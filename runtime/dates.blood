@@ -1,0 +1,1157 @@
+namespace php
+
+// Dates and times. prelude.php builds the DateTime classes on the `bp_date_` functions here.
+
+const DAY: i64 = 86400
+
+/// Days from 1970-01-01 to a date. The month can be out of range.
+fn days_to(year: i64, month: i64, day: i64) -> i64 {
+    let y = year + floor_div(month - 1, 12)
+    let m = floor_rem(month - 1, 12) + 1
+    let a = if m <= 2 { y - 1 } else { y }
+    let era = floor_div(a, 400)
+    let yoe = a - era * 400
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5
+    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468 + day - 1
+}
+
+fn floor_div(a: i64, b: i64) -> i64 { if a >= 0 { a / b } else { -((b - 1 - a) / b) } }
+fn floor_rem(a: i64, b: i64) -> i64 { a - floor_div(a, b) * b }
+
+/// A moment taken apart, in some zone
+@derive(Copy)
+pub struct Civil {
+    pub year: i64
+    pub month: i64
+    pub day: i64
+    pub hour: i64
+    pub minute: i64
+    pub second: i64
+}
+
+pub fn civil_at(local: i64) -> Civil {
+    let days = floor_div(local, DAY)
+    let rest = floor_rem(local, DAY)
+    let z = days + 719468
+    let era = floor_div(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + (if month <= 2 { 1 } else { 0 })
+    Civil { year: year, month: month, day: doy - (153 * mp + 2) / 5 + 1, hour: rest / 3600, minute: rest / 60 % 60, second: rest % 60 }
+}
+
+pub fn Civil.local(c: Civil) -> i64 { days_to(c.year, c.month, c.day) * DAY + c.hour * 3600 + c.minute * 60 + c.second }
+
+fn is_leap(y: i64) -> bool { (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 }
+
+fn month_days(y: i64, m: i64) -> i64 {
+    match m {
+        2 => if is_leap(y) { 29 } else { 28 }
+        4 | 6 | 9 | 11 => 30
+        _ => 31
+    }
+}
+
+/// Sunday is 0.
+fn weekday(days: i64) -> i64 { floor_rem(days + 4, 7) }
+
+// Zones
+
+/// What a zone says about one moment
+struct Offset {
+    secs: i64
+    is_dst: bool
+    name: str
+}
+
+/// `+02:00`, `-0530` or `+2` in seconds
+fn fixed_offset(s: [u8]) -> Option<i64> {
+    if s.len() < 2 || (s[0] != '+' && s[0] != '-') { return .None }
+    let digits: Vec<i64> = []
+    let colon: Option<u64> = .None
+    for i in 1..s.len() {
+        if s[i] == ':' && colon is .None { colon = .Some(digits.len()) } else if digit(s, i) { digits.push((s[i] - '0').to_i64()) } else { return .None }
+    }
+    let n = digits.len()
+    if n == 0 || n > 4 { return .None }
+    let hour_digits = colon ?? (if n <= 2 { n } else { n - 2 })
+    let hours: i64 = 0
+    let minutes: i64 = 0
+    for i in 0..n {
+        if i < hour_digits { hours = hours * 10 + digits[i] } else { minutes = minutes * 10 + digits[i] }
+    }
+    let total = hours * 3600 + minutes * 60
+    .Some(if s[0] == '-' { -total } else { total })
+}
+
+/// Abbreviations that strtotime() and DateTimeZone accept
+fn abbreviation(name: str) -> Option<(i64, bool)> {
+    match name {
+        "utc" | "gmt" | "z" => .Some((0, false))
+        "est" => .Some((-18000, false))
+        "edt" => .Some((-14400, true))
+        "cst" => .Some((-21600, false))
+        "cdt" => .Some((-18000, true))
+        "mst" => .Some((-25200, false))
+        "mdt" => .Some((-21600, true))
+        "pst" => .Some((-28800, false))
+        "pdt" => .Some((-25200, true))
+        "wet" => .Some((0, false))
+        "west" | "bst" => .Some((3600, true))
+        "cet" => .Some((3600, false))
+        "cest" => .Some((7200, true))
+        "eet" => .Some((7200, false))
+        "eest" => .Some((10800, true))
+        "msk" => .Some((10800, false))
+        "ist" => .Some((19800, false))
+        "jst" => .Some((32400, false))
+        "aest" => .Some((36000, false))
+        "aedt" => .Some((39600, true))
+        _ => .None
+    }
+}
+
+const ZONE_FOLDERS: [str; 2] = ["/usr/share/zoneinfo", "/etc/zoneinfo"]
+
+/// The number of a named zone in `r.zones`, reading it the first time.
+fn Rt.zone(mut r: Rt, name: str) -> Option<u64> needs { std.sys.Fs } {
+    for i in 0..r.zones.len() {
+        if r.zones[i].0 == name { return .Some(i) }
+    }
+    if !time.is_valid_zone_name(name) || !name.contains("/") { return .None }
+    for folder in ZONE_FOLDERS {
+        let found = try { time.load_from_dir(folder, name)? } catch { _ => continue }
+        r.zones.push((name.clone(), move found))
+        return .Some(r.zones.len() - 1)
+    }
+    .None
+}
+
+/// The name PHP uses for a zone as given, or `.None` when there is no such zone
+fn Rt.zone_name(mut r: Rt, given: str) -> Option<str> needs { std.sys.Fs } {
+    let low = std.text.ascii_lower_str(given).clone()
+    if low == "utc" { return .Some("UTC") }
+    if fixed_offset(given) is .Some(secs) { return .Some(offset_text(secs, true)) }
+    if abbreviation(low) is .Some(_) { return .Some(std.text.ascii_upper_str(given).clone()) }
+    if r.zone(given) is .Some(_) { return .Some(given.clone()) }
+    // Try it with capitals where names have them: "europe/athens"
+    let fixed = std.bytes.Bytes.new()
+    let start = true
+    for c in std.bytes.of_str(low) {
+        fixed.push_byte(if start { std.text.ascii_upper(c) } else { c })
+        start = c == '/' || c == '_' || c == '-'
+    }
+    let title = std.text.from_utf8_lossy(fixed)
+    let .Some(i) = r.zone(title) else { return .None }
+    // The zone keeps the name it was asked for by.
+    let same = r.zones[i].1.clone()
+    r.zones.push((given.clone(), move same))
+    .Some(given.clone())
+}
+
+fn Rt.offset_at(mut r: Rt, zone: str, at: i64) -> Offset needs { std.sys.Fs } {
+    if zone == "UTC" { return Offset { secs: 0, is_dst: false, name: "UTC" } }
+    if fixed_offset(zone) is .Some(secs) { return Offset { secs: secs, is_dst: false, name: "GMT${offset_text(secs, false)}" } }
+    if abbreviation(std.text.ascii_lower_str(zone)) is .Some((secs, dst)) { return Offset { secs: secs, is_dst: dst, name: zone.clone() } }
+    let .Some(i) = r.zone(zone) else { return Offset { secs: 0, is_dst: false, name: "UTC" } }
+    let info = r.zones[i].1.offset_at(at)
+    // Zones without letters for their offset show it as digits: "+03".
+    Offset { secs: info.offset_secs.to_i64(), is_dst: info.is_dst, name: info.abbrev.clone() }
+}
+
+/// The moment of a wall-clock time. One that is skipped in spring moves forward, and one that comes
+/// twice in autumn is the second.
+fn Rt.moment(mut r: Rt, zone: str, local: i64) -> i64 needs { std.sys.Fs } {
+    let i = r.zone(zone)
+    let .Some(z) = i else { return local - r.offset_at(zone, 0).secs }
+    match r.zones[z].1.resolve_local(local) {
+        .Unique(info) => local - info.offset_secs.to_i64()
+        .Ambiguous { later, .. } => local - later.offset_secs.to_i64()
+        .Gap { before, .. } => local - before.offset_secs.to_i64()
+    }
+}
+
+fn offset_text(secs: i64, colon: bool) -> str {
+    let a = secs.abs()
+    let sign = if secs < 0 { "-" } else { "+" }
+    "$sign${two(a / 3600)}${if colon { ":" } else { "" }}${two(a / 60 % 60)}"
+}
+
+fn two(n: i64) -> str { if n < 10 && n >= 0 { "0$n" } else { "$n" } }
+
+const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+const WEEKDAYS: [str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+
+/// The ISO week of a date and the year that week belongs to
+fn iso_week(c: Civil) -> (i64, i64) {
+    let days = days_to(c.year, c.month, c.day)
+    let day = floor_rem(weekday(days) + 6, 7)
+    // The week's Thursday decides its year.
+    let thursday = days - day + 3
+    let year = civil_at(thursday * DAY).year
+    ((thursday - days_to(year, 1, 1)) / 7 + 1, year)
+}
+
+/// date(): `micros` is the part of a second that DateTime keeps.
+fn Rt.date_text(mut r: Rt, form: [u8], at: i64, micros: i64, zone: str) -> std.bytes.Bytes needs { std.sys.Fs } {
+    let off = r.offset_at(zone, at)
+    let c = civil_at(at + off.secs)
+    let days = days_to(c.year, c.month, c.day)
+    let wd = weekday(days)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < form.len() {
+        let f = form[i]
+        i += 1
+        match f {
+            'd' => out.push_str(two(c.day))
+            'D' => out.push_str(WEEKDAYS[wd.to_u64()][0..3])
+            'j' => out.push_i64(c.day)
+            'l' => out.push_str(WEEKDAYS[wd.to_u64()])
+            'N' => out.push_i64(if wd == 0 { 7 } else { wd })
+            'S' => out.push_str(if c.day / 10 == 1 { "th" } else if c.day % 10 == 1 { "st" } else if c.day % 10 == 2 { "nd" } else if c.day % 10 == 3 { "rd" } else { "th" })
+            'w' => out.push_i64(wd)
+            'z' => out.push_i64(days - days_to(c.year, 1, 1))
+            'W' => out.push_str(two(iso_week(c).0))
+            'F' => out.push_str(MONTHS[(c.month - 1).to_u64()])
+            'm' => out.push_str(two(c.month))
+            'M' => out.push_str(MONTHS[(c.month - 1).to_u64()][0..3])
+            'n' => out.push_i64(c.month)
+            't' => out.push_i64(month_days(c.year, c.month))
+            'L' => out.push_i64(if is_leap(c.year) { 1 } else { 0 })
+            'o' => out.push_i64(iso_week(c).1)
+            'Y' => put_year(mut out, c.year, false)
+            'x' => put_year(mut out, c.year, c.year >= 10000)
+            'X' => put_year(mut out, c.year, c.year >= 0)
+            'y' => out.push_str(two(floor_rem(c.year, 100)))
+            'a' => out.push_str(if c.hour < 12 { "am" } else { "pm" })
+            'A' => out.push_str(if c.hour < 12 { "AM" } else { "PM" })
+            'B' => {
+                let beat = floor_rem(at + 3600, DAY) * 10 / 864
+                if beat < 100 { out.push_byte('0') }
+                if beat < 10 { out.push_byte('0') }
+                out.push_i64(beat)
+            }
+            'g' => out.push_i64(if c.hour % 12 == 0 { 12 } else { c.hour % 12 })
+            'G' => out.push_i64(c.hour)
+            'h' => out.push_str(two(if c.hour % 12 == 0 { 12 } else { c.hour % 12 }))
+            'H' => out.push_str(two(c.hour))
+            'i' => out.push_str(two(c.minute))
+            's' => out.push_str(two(c.second))
+            'u' | 'v' => {
+                let digits = "${1_000_000 + micros}"
+                let end: u64 = if f == 'u' { 7 } else { 4 }
+                out.push_str(digits[1..end])
+            }
+            'e' => out.push_str(zone)
+            'I' => out.push_i64(if off.is_dst { 1 } else { 0 })
+            'O' => out.push_str(offset_text(off.secs, false))
+            'P' => out.push_str(offset_text(off.secs, true))
+            'p' => out.push_str(if off.secs == 0 && (zone == "UTC" || zone == "+00:00") { "Z" } else { offset_text(off.secs, true) })
+            'T' => out.push_str(off.name)
+            'Z' => out.push_i64(off.secs)
+            'c' => out.push_bytes(r.date_text(b"Y-m-d\\TH:i:sP", at, micros, zone))
+            'r' => out.push_bytes(r.date_text(b"D, d M Y H:i:s O", at, micros, zone))
+            'U' => out.push_i64(at)
+            '\\' => {
+                if i < form.len() { out.push_byte(form[i]) }
+                i += 1
+            }
+            _ => out.push_byte(f)
+        }
+    }
+    out
+}
+
+fn put_year(mut out: std.bytes.Bytes, y: i64, plus: bool) {
+    if y < 0 { out.push_byte('-') } else if plus { out.push_byte('+') }
+    let digits = "${y.abs()}"
+    for _ in digits.len()..4 { out.push_byte('0') }
+    out.push_str(digits)
+}
+
+// Reading dates
+
+/// What a text says about a moment. What it leaves out comes from the base time.
+struct Reading {
+    c: Civil
+    micros: i64
+    zone: str
+    has_date: bool = false
+    has_time: bool = false
+    at: Option<i64> = .None
+    // Relative parts, added at the end
+    years: i64 = 0
+    months: i64 = 0
+    days: i64 = 0
+    secs: i64 = 0
+    /// A weekday to move to: the day, and how the text said it
+    wanted_day: Option<(i64, i64)> = .None
+    /// 1 for "first day of" and 2 for "last day of"
+    edge: u64 = 0
+    /// Whether the text named a week, so that a weekday is one of that week
+    in_week: bool = false
+}
+
+struct Words {
+    s: std.bytes.Bytes
+    at: u64
+}
+
+fn Words.skip(mut w: Words) {
+    while w.at < w.s.len() && (is_blank(w.s.byte(w.at)) || w.s.byte(w.at) == ',') { w.at += 1 }
+}
+
+fn Words.peek(w: Words, ahead: u64) -> u8 { if w.at + ahead < w.s.len() { w.s.byte(w.at + ahead) } else { 0 } }
+
+fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+/// The letters at the current place, in lower case
+fn Words.word(mut w: Words) -> str {
+    let from = w.at
+    while is_letter(w.peek(0)) { w.at += 1 }
+    std.text.ascii_lower_str(std.text.from_utf8_lossy(w.s.view_of()[from..w.at])).clone()
+}
+
+/// Reads digits, and how many there were
+fn Words.digits(mut w: Words) -> (i64, u64) {
+    let from = w.at
+    let n: i64 = 0
+    while w.peek(0) >= '0' && w.peek(0) <= '9' && w.at - from < 18 {
+        n = n * 10 + (w.peek(0) - '0').to_i64()
+        w.at += 1
+    }
+    (n, w.at - from)
+}
+
+/// Matches a shape such as `9999-99-99`, where 9 is a digit and other characters are themselves.
+fn Words.looks(w: Words, shape: str) -> bool {
+    for i in 0..shape.len() {
+        let c = w.peek(i)
+        let want = shape.byte(i)
+        if want == '9' { if c < '0' || c > '9' { return false } } else if c != want { return false }
+    }
+    let after = w.peek(shape.len())
+    !(after >= '0' && after <= '9')
+}
+
+fn month_named(w: str) -> Option<i64> {
+    if w.len() < 3 { return .None }
+    if w == "sept" { return .Some(9) }
+    for i in 0..12 {
+        let full = std.text.ascii_lower_str(MONTHS[i])
+        if full == w || (w.len() == 3 && full.starts_with(w)) { return .Some(i.to_i64() + 1) }
+    }
+    .None
+}
+
+fn day_named(w: str) -> Option<i64> {
+    if w.len() < 3 { return .None }
+    for i in 0..7 {
+        let full = std.text.ascii_lower_str(WEEKDAYS[i])
+        if full == w || (w.len() == 3 && full.starts_with(w)) || w == "tues" && i == 2 || w == "wednes" && i == 3 || w == "thur" && i == 4 || w == "thurs" && i == 4 { return .Some(i.to_i64()) }
+    }
+    .None
+}
+
+fn ordinal(w: str) -> Option<i64> {
+    match w {
+        "last" | "previous" => .Some(-1)
+        "this" => .Some(0)
+        "next" | "first" => .Some(1)
+        "second" => .Some(2)
+        "third" => .Some(3)
+        "fourth" => .Some(4)
+        "fifth" => .Some(5)
+        "sixth" => .Some(6)
+        "seventh" => .Some(7)
+        "eighth" => .Some(8)
+        "ninth" => .Some(9)
+        "tenth" => .Some(10)
+        "eleventh" => .Some(11)
+        "twelfth" => .Some(12)
+        _ => .None
+    }
+}
+
+/// Adds `n` of a unit. Returns false when it is not one.
+fn Reading.add(mut x: Reading, n: i64, unit: str) -> bool {
+    match unit {
+        "sec" | "secs" | "second" | "seconds" => x.secs += n
+        "min" | "mins" | "minute" | "minutes" => x.secs += n * 60
+        "hour" | "hours" => x.secs += n * 3600
+        "day" | "days" => x.days += n
+        "week" | "weeks" => x.days += n * 7
+        "fortnight" | "fortnights" => x.days += n * 14
+        "month" | "months" => x.months += n
+        "year" | "years" => x.years += n
+        "weekday" | "weekdays" => return false
+        _ => {
+            let .Some(d) = day_named(unit) else { return false }
+            // "2 monday" is the second Monday from here.
+            x.wanted_day = .Some((d, n))
+            x.reset_time()
+        }
+    }
+    true
+}
+
+fn Reading.reset_time(mut x: Reading) {
+    if x.has_time { return }
+    x.c.hour = 0
+    x.c.minute = 0
+    x.c.second = 0
+    x.micros = 0
+}
+
+fn Reading.set_time(mut x: Reading, h: i64, m: i64, s: i64) {
+    x.has_time = true
+    x.c.hour = h
+    x.c.minute = m
+    x.c.second = s
+    x.micros = 0
+}
+
+fn Reading.set_date(mut x: Reading, y: i64, m: i64, d: i64) {
+    x.has_date = true
+    x.c.year = y
+    x.c.month = m
+    x.c.day = d
+    x.reset_time()
+}
+
+/// `:30:15.123 pm` after an hour. Returns false when nothing there makes the number an hour.
+fn Words.rest_of_time(mut w: Words, mut x: Reading, hour: i64) -> bool {
+    let mark = w.at
+    let h = hour
+    let m: i64 = 0
+    let s: i64 = 0
+    let micros: i64 = 0
+    let has_minutes = false
+    if w.peek(0) == ':' && digit([w.peek(1)], 0) {
+        w.at += 1
+        m = w.digits().0
+        has_minutes = true
+        if w.peek(0) == ':' && digit([w.peek(1)], 0) {
+            w.at += 1
+            s = w.digits().0
+            if (w.peek(0) == '.' || w.peek(0) == ',') && digit([w.peek(1)], 0) {
+                w.at += 1
+                let (n, size) = w.digits()
+                micros = n
+                for _ in size..6 { micros *= 10 }
+                for _ in 6..size { micros /= 10 }
+            }
+        }
+    }
+    let here = w.at
+    while w.peek(0) == ' ' { w.at += 1 }
+    let half = std.text.ascii_lower(w.peek(0))
+    let dotted = w.peek(1) == '.'
+    let m_at: u64 = if dotted { 2 } else { 1 }
+    if (half == 'a' || half == 'p') && std.text.ascii_lower(w.peek(m_at)) == 'm' && !is_letter(w.peek(m_at + 1)) {
+        w.at += m_at + 1
+        if w.peek(0) == '.' { w.at += 1 }
+        if h < 1 || h > 12 {
+            w.at = mark
+            return false
+        }
+        h = h % 12 + (if half == 'p' { 12 } else { 0 })
+        has_minutes = true
+    } else {
+        w.at = here
+    }
+    if !has_minutes || h > 24 || m > 59 || s > 60 {
+        w.at = mark
+        return false
+    }
+    x.set_time(h, m, s)
+    x.micros = micros
+    true
+}
+
+/// A zone in a date text: `Z`, `+02:00`, `EST`, `Europe/Athens` or `(EST)`
+fn Rt.read_zone(mut r: Rt, mut w: Words) -> Option<str> needs { std.sys.Fs } {
+    let mark = w.at
+    let c = w.peek(0)
+    if c == '(' {
+        while w.at < w.s.len() && w.peek(0) != ')' { w.at += 1 }
+        w.at += 1
+        return .Some("")
+    }
+    let from = w.at
+    if c == '+' || c == '-' {
+        w.at += 1
+        while (w.peek(0) >= '0' && w.peek(0) <= '9') || w.peek(0) == ':' { w.at += 1 }
+    } else {
+        while is_letter(w.peek(0)) || w.peek(0) == '/' || w.peek(0) == '_' || (w.peek(0) == '-' && is_letter(w.peek(1))) { w.at += 1 }
+        if w.at - from == 3 && (w.peek(0) == '+' || w.peek(0) == '-') && digit([w.peek(1)], 0) {
+            // "GMT+0200"
+            let base = std.text.ascii_lower_str(std.text.from_utf8_lossy(w.s.view_of()[from..w.at])).clone()
+            if base == "gmt" || base == "utc" { return r.read_zone(mut w) }
+        }
+    }
+    let text = std.text.from_utf8_lossy(w.s.view_of()[from..w.at])
+    let found = if text.len() == 0 { Option<str>.None } else { r.zone_name(text) }
+    if found is .None { w.at = mark }
+    if text == "Z" || text == "z" { return .Some("Z") }
+    found
+}
+
+/// Reads a date text as strtotime() does. `.None` when it makes no sense.
+fn Rt.read_date(mut r: Rt, text: [u8], base: i64, base_micros: i64, zone: str) -> Option<Reading> needs { std.sys.Fs } {
+    let s = std.bytes.Bytes.new()
+    s.push_bytes(text)
+    let w = Words { s: move s, at: 0 }
+    let off = r.offset_at(zone, base)
+    let x = Reading { c: civil_at(base + off.secs), micros: base_micros, zone: zone.clone() }
+    let now = x.c
+    loop {
+        w.skip()
+        if w.at >= w.s.len() { break }
+        let c = w.peek(0)
+        if c == '@' {
+            w.at += 1
+            let negative = w.peek(0) == '-'
+            if negative { w.at += 1 }
+            let (n, size) = w.digits()
+            if size == 0 { return .None }
+            x.at = .Some(if negative { -n } else { n })
+            x.micros = 0
+            x.zone = "+00:00"
+            x.has_date = true
+            x.has_time = true
+            if w.peek(0) == '.' {
+                w.at += 1
+                let (part, k) = w.digits()
+                x.micros = part
+                for _ in k..6 { x.micros *= 10 }
+            }
+            continue
+        }
+        if c >= '0' && c <= '9' {
+            if !w.read_number(mut x, now) { return .None }
+            continue
+        }
+        if (c == '+' || c == '-') && (digit([w.peek(1)], 0) || w.peek(1) == ' ') {
+            // After a time, `+02:00` is a zone. `+2 days` is not.
+            let mark = w.at
+            if x.has_time {
+                let after = w.at + 1
+                while after < w.s.len() && (digit(w.s, after) || w.s.byte(after) == ':') { after += 1 }
+                let next = after
+                while next < w.s.len() && w.s.byte(next) == ' ' { next += 1 }
+                let is_unit = next < w.s.len() && is_letter(w.s.byte(next))
+                if !is_unit {
+                    if r.read_zone(mut w) is .Some(z) {
+                        x.zone = z
+                        continue
+                    }
+                    w.at = mark
+                }
+            }
+            w.at += 1
+            w.skip()
+            let (n, size) = w.digits()
+            if size == 0 { return .None }
+            w.skip()
+            let unit = w.word()
+            if !x.add(if c == '-' { -n } else { n }, unit) { return .None }
+            w.skip()
+            w.ago(mut x)
+            continue
+        }
+        if !is_letter(c) && c != '(' { return .None }
+        let mark = w.at
+        let word = w.word()
+        match word {
+            "now" => continue
+            "today" | "midnight" => {
+                x.has_time = false
+                x.reset_time()
+                x.has_time = true
+                continue
+            }
+            "noon" => {
+                x.set_time(12, 0, 0)
+                continue
+            }
+            "tomorrow" | "yesterday" => {
+                x.has_time = false
+                x.reset_time()
+                x.days += if word == "tomorrow" { 1 } else { -1 }
+                continue
+            }
+            "at" | "on" | "of" | "the" => continue
+            "t" => {
+                if digit([w.peek(0)], 0) { continue }
+            }
+            "back" | "front" => return .None
+            _ => {}
+        }
+        if ordinal(word) is .Some(n) {
+            w.skip()
+            let unit_at = w.at
+            let unit = w.word()
+            if unit == "day" && (word == "first" || word == "last") {
+                w.skip()
+                let of_at = w.at
+                if w.word() == "of" {
+                    x.edge = if word == "first" { 1 } else { 2 }
+                    continue
+                }
+                w.at = of_at
+            }
+            if unit == "week" && n >= -1 && n <= 1 {
+                x.days += n * 7
+                x.in_week = true
+                continue
+            }
+            if day_named(unit) is .Some(d) {
+                x.wanted_day = .Some((d, n))
+                x.reset_time()
+                w.skip()
+                let of_at = w.at
+                if w.word() == "of" {
+                    // "second monday of next month" counts inside the month.
+                    x.edge = if n < 0 { 4 } else { 3 }
+                    continue
+                }
+                w.at = of_at
+                continue
+            }
+            if x.add(n, unit) { continue }
+            w.at = unit_at
+            return .None
+        }
+        if month_named(word) is .Some(m) {
+            if !w.after_month(mut x, m, now) { return .None }
+            continue
+        }
+        if day_named(word) is .Some(d) {
+            if w.peek(0) == '.' { w.at += 1 }
+            x.wanted_day = .Some((d, 0))
+            x.reset_time()
+            continue
+        }
+        w.at = mark
+        match r.read_zone(mut w) {
+            .Some(z) => {
+                if z.len() > 0 { x.zone = z }
+            }
+            .None => return .None
+        }
+    }
+    .Some(x)
+}
+
+/// "ago" turns everything relative around.
+fn Words.ago(mut w: Words, mut x: Reading) {
+    let mark = w.at
+    if w.word() == "ago" {
+        x.years = -x.years
+        x.months = -x.months
+        x.days = -x.days
+        x.secs = -x.secs
+    } else {
+        w.at = mark
+    }
+}
+
+/// `December 24, 2026`, `Dec 2026`, `Dec-24-2026` after the month
+fn Words.after_month(mut w: Words, mut x: Reading, month: i64, now: Civil) -> bool {
+    while w.peek(0) == ' ' || w.peek(0) == '.' || w.peek(0) == '-' || w.peek(0) == ',' { w.at += 1 }
+    let mark = w.at
+    let (n, size) = w.digits()
+    if size == 4 {
+        // "December 2026"
+        x.set_date(n, month, 1)
+        return true
+    }
+    if size == 0 || size > 2 || w.peek(0) == ':' {
+        w.at = mark
+        x.set_date(now.year, month, now.day)
+        return true
+    }
+    w.suffix()
+    let year = now.year
+    let here = w.at
+    while w.peek(0) == ' ' || w.peek(0) == ',' || w.peek(0) == '-' { w.at += 1 }
+    let year_at = w.at
+    let (y, digits) = w.digits()
+    if digits == 4 && w.peek(0) != ':' { year = y } else { w.at = here }
+    let _ = year_at
+    x.set_date(year, month, n)
+    true
+}
+
+/// `st`, `nd`, `rd` or `th`
+fn Words.suffix(mut w: Words) {
+    let mark = w.at
+    let s = w.word()
+    if s != "st" && s != "nd" && s != "rd" && s != "th" { w.at = mark }
+}
+
+/// Everything that starts with a digit
+fn Words.read_number(mut w: Words, mut x: Reading, now: Civil) -> bool {
+    if w.looks("9999-99-99") || w.looks("9999/99/99") || w.looks("9999-9-99") || w.looks("9999-99-9") || w.looks("9999-9-9") || w.looks("9999/9/9") || w.looks("9999/99/9") || w.looks("9999/9/99") {
+        let y = w.digits().0
+        w.at += 1
+        let m = w.digits().0
+        w.at += 1
+        let d = w.digits().0
+        if m > 12 || d > 31 { return false }
+        x.set_date(y, m, d)
+        if std.text.ascii_lower(w.peek(0)) == 't' && digit([w.peek(1)], 0) { w.at += 1 }
+        return true
+    }
+    if w.looks("9999-99") && !w.looks("9999-99-") {
+        let y = w.digits().0
+        w.at += 1
+        let m = w.digits().0
+        if m > 12 { return false }
+        x.set_date(y, m, 1)
+        return true
+    }
+    if w.looks("99999999") || w.looks("99999999T") {
+        let n = w.digits().0
+        x.set_date(n / 10000, n / 100 % 100, n % 100)
+        if std.text.ascii_lower(w.peek(0)) == 't' { w.at += 1 }
+        return n / 100 % 100 <= 12 && n % 100 <= 31
+    }
+    if x.has_date && !x.has_time && w.looks("999999") {
+        let n = w.digits().0
+        x.set_time(n / 10000, n / 100 % 100, n % 100)
+        return true
+    }
+    let (n, size) = w.digits()
+    if size == 14 {
+        x.set_date(n / 10_000_000_000, n / 100_000_000 % 100, n / 1_000_000 % 100)
+        x.set_time(n / 10000 % 100, n / 100 % 100, n % 100)
+        return true
+    }
+    if size <= 2 && !x.has_time && w.rest_of_time(mut x, n) { return true }
+    if w.peek(0) == '/' && size <= 2 {
+        // American: month/day/year
+        w.at += 1
+        let d = w.digits().0
+        let y = now.year
+        if w.peek(0) == '/' {
+            w.at += 1
+            let (given, k) = w.digits()
+            y = if k <= 2 { given + (if given < 70 { 2000 } else { 1900 }) } else { given }
+        }
+        if n > 12 || d > 31 { return false }
+        x.set_date(y, n, d)
+        return true
+    }
+    if (w.peek(0) == '-' || w.peek(0) == '.') && size <= 2 && digit([w.peek(1)], 0) {
+        // European: day-month-year
+        let mark = w.at
+        w.at += 1
+        let m = w.digits().0
+        if w.peek(0) == '-' || w.peek(0) == '.' {
+            w.at += 1
+            let (given, k) = w.digits()
+            if m > 12 || n > 31 { return false }
+            x.set_date(if k <= 2 { given + (if given < 70 { 2000 } else { 1900 }) } else { given }, m, n)
+            return true
+        }
+        if w.s.byte(mark) == '.' && n < 24 && m < 60 && !x.has_time {
+            // "12.5" is five past twelve.
+            x.set_time(n, m, 0)
+            return true
+        }
+        w.at = mark
+    }
+    w.suffix()
+    let here = w.at
+    while w.peek(0) == ' ' || w.peek(0) == '-' || w.peek(0) == '.' || w.peek(0) == '/' { w.at += 1 }
+    let mark = w.at
+    let word = w.word()
+    if month_named(word) is .Some(m) {
+        // "24 December 2026"
+        while w.peek(0) == ' ' || w.peek(0) == '-' || w.peek(0) == '.' || w.peek(0) == ',' || w.peek(0) == '/' { w.at += 1 }
+        let year_at = w.at
+        let (y, k) = w.digits()
+        if k == 4 && w.peek(0) != ':' { x.set_date(y, m, n) } else if k == 2 && w.peek(0) != ':' { x.set_date(y + (if y < 70 { 2000 } else { 1900 }), m, n) } else {
+            w.at = year_at
+            x.set_date(now.year, m, n)
+        }
+        return true
+    }
+    if word.len() > 0 && x.add(n, word) {
+        w.skip()
+        w.ago(mut x)
+        return true
+    }
+    w.at = here
+    let _ = mark
+    if size == 4 {
+        // Four digits alone are a time, or a year when they cannot be one or follow a date.
+        if !x.has_date && !x.has_time && n / 100 < 24 && n % 100 < 60 { x.set_time(n / 100, n % 100, 0) } else { x.c.year = n }
+        return true
+    }
+    false
+}
+
+/// Turns what a text said into a moment.
+fn Rt.settle(mut r: Rt, x: Reading) -> i64 needs { std.sys.Fs } {
+    let zone = if x.zone == "Z" { "UTC" } else { x.zone.clone() }
+    let c = x.c
+    if x.at is .Some(at) { c = civil_at(at) }
+    c.year += x.years
+    c.month += x.months
+    if x.edge == 1 || x.edge == 3 { c.day = 1 }
+    if x.edge == 2 || x.edge == 4 {
+        c.month += 1
+        c.day = 0
+    }
+    let days = days_to(c.year, c.month, c.day) + x.days
+    if x.wanted_day is .Some((day, n)) {
+        let today = weekday(days)
+        if x.edge == 3 {
+            days += floor_rem(day - today, 7) + (n - 1) * 7
+        } else if x.edge == 4 {
+            days -= floor_rem(today - day, 7)
+        } else if n > 0 {
+            // "next monday" is never today.
+            let ahead = floor_rem(day - today, 7)
+            days += (if ahead == 0 { 7 } else { ahead }) + (n - 1) * 7
+        } else if n < 0 {
+            let back = floor_rem(today - day, 7)
+            days -= (if back == 0 { 7 } else { back }) + (-n - 1) * 7
+        } else if x.in_week {
+            // Weeks start on Monday.
+            days += floor_rem(day + 6, 7) - floor_rem(today + 6, 7)
+        } else {
+            days += floor_rem(day - today, 7)
+        }
+    }
+    r.moment(zone, days * DAY + c.hour * 3600 + c.minute * 60 + c.second) + x.secs
+}
+
+// Functions
+
+fn now_micros() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000 }
+
+pub fn f_time(mut r: Rt, args: [Val]) -> Val needs { std.sys.Clock } { .Int(floor_div(now_micros(), 1_000_000)) }
+
+pub fn f_microtime(mut r: Rt, args: [Val]) -> Val needs { std.sys.Clock } {
+    let n = now_micros()
+    if r.bool_arg(args, 0) { return .Float(n.to_f64() / 1_000_000.0) }
+    let digits = "${1_000_000 + n % 1_000_000}"
+    r.h.str("0.${digits[1..]}00 ${n / 1_000_000}")
+}
+
+pub fn f_hrtime(mut r: Rt, args: [Val]) -> Val needs { std.sys.Clock } {
+    let n = std.sys.Clock.now().to_i64()
+    if r.bool_arg(args, 0) { return .Int(n) }
+    r.h.array_with([.Int(n / 1_000_000_000), .Int(n % 1_000_000_000)])
+}
+
+pub fn f_usleep(mut r: Rt, args: [Val]) -> Val { .Null }
+pub fn f_sleep(mut r: Rt, args: [Val]) -> Val { .Int(0) }
+
+pub fn f_uniqid(mut r: Rt, args: [Val]) -> Val needs { Code, std.sys.Clock, std.sys.Random } fails { Stop } {
+    let prefix = r.span_arg(args, 0)?
+    let n = now_micros()
+    // Two calls within a microsecond must still differ.
+    if n <= r.last_unique { n = r.last_unique + 1 }
+    r.last_unique = n
+    let at = r.h.begin()
+    r.h.put_span(prefix)
+    r.h.text.push_hex((n / 1_000_000).to_u64(), 8, .Lower)
+    r.h.text.push_hex((n % 1_000_000).to_u64(), 5, .Lower)
+    if r.bool_arg(args, 1) {
+        // One digit, a point and eight more
+        let more = r.random_between(1_000_000_000, 1_999_999_999)?
+        r.h.put_int(more % 10)
+        r.h.put_byte('.')
+        r.h.put_int(more / 10 % 90_000_000 + 10_000_000)
+    }
+    .Str(r.h.finish(at))
+}
+
+pub fn f_date_default_timezone_get(mut r: Rt, args: [Val]) -> Val { r.h.str(r.default_zone) }
+
+pub fn f_date_default_timezone_set(mut r: Rt, args: [Val]) -> Val needs { Code, std.sys.Fs } fails { Stop } {
+    let s = r.span_arg(args, 0)?
+    match r.zone_name(r.text(s)) {
+        .Some(name) => {
+            r.default_zone = name
+            .Bool(true)
+        }
+        .None => .Bool(false)
+    }
+}
+
+fn Rt.date_with(mut r: Rt, args: [Val], zone: str) -> Val needs { Code, std.sys.Fs, std.sys.Clock } fails { Stop } {
+    let form = r.bytes_arg(args, 0)?
+    let at = r.int_arg(args, 1, floor_div(now_micros(), 1_000_000))
+    let made = r.date_text(form, at, 0, zone)
+    r.h.str_of(made)
+}
+
+pub fn f_date(mut r: Rt, args: [Val]) -> Val needs { Code, std.sys.Fs, std.sys.Clock } fails { Stop } { r.date_with(args, r.default_zone.clone())? }
+pub fn f_gmdate(mut r: Rt, args: [Val]) -> Val needs { Code, std.sys.Fs, std.sys.Clock } fails { Stop } { r.date_with(args, "UTC")? }
+
+fn Rt.make_time(mut r: Rt, args: [Val], zone: str) -> Val needs { std.sys.Fs, std.sys.Clock } {
+    let now = floor_div(now_micros(), 1_000_000)
+    let c = civil_at(now + r.offset_at(zone, now).secs)
+    let year = r.int_arg(args, 5, c.year)
+    if args.len() > 5 && year >= 0 && year < 100 { year += if year < 70 { 2000 } else { 1900 } }
+    let made = Civil {
+        year: year, month: r.int_arg(args, 3, c.month), day: r.int_arg(args, 4, c.day)
+        hour: r.int_arg(args, 0, c.hour), minute: r.int_arg(args, 1, c.minute), second: r.int_arg(args, 2, c.second)
+    }
+    .Int(r.moment(zone, made.local()))
+}
+
+pub fn f_mktime(mut r: Rt, args: [Val]) -> Val needs { std.sys.Fs, std.sys.Clock } { r.make_time(args, r.default_zone.clone()) }
+pub fn f_gmmktime(mut r: Rt, args: [Val]) -> Val needs { std.sys.Fs, std.sys.Clock } { r.make_time(args, "UTC") }
+
+pub fn f_checkdate(mut r: Rt, args: [Val]) -> Val {
+    let m = r.int_arg(args, 0, 0)
+    let d = r.int_arg(args, 1, 0)
+    let y = r.int_arg(args, 2, 0)
+    .Bool(m >= 1 && m <= 12 && y >= 1 && y <= 32767 && d >= 1 && d <= month_days(y, m))
+}
+
+pub fn f_strtotime(mut r: Rt, args: [Val]) -> Val needs { Code, std.sys.Fs, std.sys.Clock } fails { Stop } {
+    let text = r.bytes_arg(args, 0)?
+    let base = r.int_arg(args, 1, floor_div(now_micros(), 1_000_000))
+    let blank = for c in text.view_of() {
+        if !is_blank(c) { break false }
+    } else { true }
+    if blank { return .Bool(false) }
+    match r.read_date(text, base, 0, r.default_zone.clone()) {
+        .Some(x) => .Int(r.settle(x))
+        .None => .Bool(false)
+    }
+}
+
+pub fn f_getdate(mut r: Rt, args: [Val]) -> Val needs { std.sys.Fs, std.sys.Clock } {
+    let at = r.int_arg(args, 0, floor_div(now_micros(), 1_000_000))
+    let c = civil_at(at + r.offset_at(r.default_zone.clone(), at).secs)
+    let days = days_to(c.year, c.month, c.day)
+    let out = r.h.new_array()
+    r.put_named(out, "seconds", .Int(c.second))
+    r.put_named(out, "minutes", .Int(c.minute))
+    r.put_named(out, "hours", .Int(c.hour))
+    r.put_named(out, "mday", .Int(c.day))
+    r.put_named(out, "wday", .Int(weekday(days)))
+    r.put_named(out, "mon", .Int(c.month))
+    r.put_named(out, "year", .Int(c.year))
+    r.put_named(out, "yday", .Int(days - days_to(c.year, 1, 1)))
+    let day = r.h.str(WEEKDAYS[weekday(days).to_u64()])
+    r.put_named(out, "weekday", day)
+    let month = r.h.str(MONTHS[(c.month - 1).to_u64()])
+    r.put_named(out, "month", month)
+    r.h.set(out, .Int(0), .Int(at))
+    .Arr(out)
+}
+
+pub fn f_cal_days_in_month(mut r: Rt, args: [Val]) -> Val { .Int(month_days(r.int_arg(args, 2, 0), r.int_arg(args, 1, 1))) }
+
+// What prelude.php builds the DateTime classes from
+
+/// bp_date_read($text, $zone): [seconds, microseconds, zone], or false. A base time can follow.
+pub fn f_bp_date_read(mut r: Rt, args: [Val]) -> Val needs { Code, std.sys.Fs, std.sys.Clock } fails { Stop } {
+    let text = r.bytes_arg(args, 0)?
+    let zone = r.text(r.span_arg(args, 1)?)
+    let now = now_micros()
+    let base = r.int_arg(args, 2, floor_div(now, 1_000_000))
+    let micros = r.int_arg(args, 3, if args.len() > 2 { 0 } else { floor_rem(now, 1_000_000) })
+    let .Some(x) = r.read_date(text, base, micros, zone) else { return .Bool(false) }
+    let at = r.settle(x)
+    let name = r.h.str(if x.zone == "Z" { "Z" } else { x.zone })
+    r.h.array_with([.Int(at), .Int(x.micros), name])
+}
+
+pub fn f_bp_date_format(mut r: Rt, args: [Val]) -> Val needs { Code, std.sys.Fs } fails { Stop } {
+    let form = r.bytes_arg(args, 0)?
+    let zone = r.text(r.span_arg(args, 3)?)
+    let made = r.date_text(form, r.int_arg(args, 1, 0), r.int_arg(args, 2, 0), zone)
+    r.h.str_of(made)
+}
+
+/// bp_date_zone($name): the zone's own name, or false
+pub fn f_bp_date_zone(mut r: Rt, args: [Val]) -> Val needs { Code, std.sys.Fs } fails { Stop } {
+    let s = r.span_arg(args, 0)?
+    match r.zone_name(r.text(s)) {
+        .Some(name) => r.h.str(name)
+        .None => .Bool(false)
+    }
+}
+
+/// bp_date_offset($zone, $time): [seconds, is summer time, short name]
+pub fn f_bp_date_offset(mut r: Rt, args: [Val]) -> Val needs { Code, std.sys.Fs } fails { Stop } {
+    let zone = r.text(r.span_arg(args, 0)?)
+    let off = r.offset_at(zone, r.int_arg(args, 1, 0))
+    let name = r.h.str(off.name)
+    r.h.array_with([.Int(off.secs), .Bool(off.is_dst), name])
+}
+
+/// bp_date_make($zone, $y, $m, $d, $h, $i, $s): seconds
+pub fn f_bp_date_make(mut r: Rt, args: [Val]) -> Val needs { Code, std.sys.Fs } fails { Stop } {
+    let zone = r.text(r.span_arg(args, 0)?)
+    let c = Civil {
+        year: r.int_arg(args, 1, 1970), month: r.int_arg(args, 2, 1), day: r.int_arg(args, 3, 1)
+        hour: r.int_arg(args, 4, 0), minute: r.int_arg(args, 5, 0), second: r.int_arg(args, 6, 0)
+    }
+    .Int(r.moment(zone, c.local()))
+}
+
+/// bp_date_scan($format, $text, $zone): what createFromFormat() reads, as bp_date_read(), or false
+pub fn f_bp_date_scan(mut r: Rt, args: [Val]) -> Val needs { Code, std.sys.Fs, std.sys.Clock } fails { Stop } {
+    let form = r.bytes_arg(args, 0)?
+    let s = r.bytes_arg(args, 1)?
+    let zone = r.text(r.span_arg(args, 2)?)
+    let now = now_micros()
+    let base = floor_div(now, 1_000_000)
+    let c = civil_at(base + r.offset_at(zone, base).secs)
+    let w = Words { s: move s, at: 0 }
+    let micros = floor_rem(now, 1_000_000)
+    let has_time = false
+    let has_micros = false
+    let at: Option<i64> = .None
+    let half: Option<bool> = .None
+    let clears = false
+    let i: u64 = 0
+    // Giving one part of the time sets the others to zero.
+    let time: [i64; 3] = [0, 0, 0]
+    while i < form.len() {
+        let f = form.byte(i)
+        i += 1
+        match f {
+            'd' | 'j' | 'm' | 'n' | 'H' | 'G' | 'h' | 'g' | 'i' | 's' | 'y' => {
+                let from = w.at
+                let n: i64 = 0
+                while w.at - from < 2 && w.peek(0) >= '0' && w.peek(0) <= '9' {
+                    n = n * 10 + (w.peek(0) - '0').to_i64()
+                    w.at += 1
+                }
+                if w.at == from { return .Bool(false) }
+                match f {
+                    'd' | 'j' => c.day = n
+                    'm' | 'n' => c.month = n
+                    'y' => c.year = n + (if n < 70 { 2000 } else { 1900 })
+                    'i' => time[1] = n
+                    's' => time[2] = n
+                    _ => time[0] = n
+                }
+                if f == 'H' || f == 'G' || f == 'h' || f == 'g' || f == 'i' || f == 's' { has_time = true }
+            }
+            'Y' => {
+                let from = w.at
+                let n: i64 = 0
+                while w.at - from < 4 && w.peek(0) >= '0' && w.peek(0) <= '9' {
+                    n = n * 10 + (w.peek(0) - '0').to_i64()
+                    w.at += 1
+                }
+                if w.at == from { return .Bool(false) }
+                c.year = n
+            }
+            'M' | 'F' => match month_named(w.word()) {
+                .Some(m) => c.month = m
+                .None => return .Bool(false)
+            }
+            'D' | 'l' => {
+                if day_named(w.word()) is .None { return .Bool(false) }
+            }
+            'S' => w.suffix()
+            'a' | 'A' => {
+                let word = w.word()
+                if word != "am" && word != "pm" { return .Bool(false) }
+                half = .Some(word == "pm")
+            }
+            'u' | 'v' => {
+                let (n, k) = w.digits()
+                if k == 0 || k > 6 { return .Bool(false) }
+                micros = n
+                for _ in k..6 { micros *= 10 }
+                has_micros = true
+                has_time = true
+            }
+            'U' => {
+                let negative = w.peek(0) == '-'
+                if negative { w.at += 1 }
+                let (n, k) = w.digits()
+                if k == 0 { return .Bool(false) }
+                at = .Some(if negative { -n } else { n })
+                zone = "+00:00"
+            }
+            'e' | 'T' | 'O' | 'P' | 'p' => match r.read_zone(mut w) {
+                .Some(z) => zone = if z == "Z" { "Z" } else { z }
+                .None => return .Bool(false)
+            }
+            '!' | '|' => {
+                clears = true
+                if f == '!' {
+                    c = Civil { year: 1970, month: 1, day: 1, hour: 0, minute: 0, second: 0 }
+                    has_time = true
+                    micros = 0
+                    has_micros = true
+                }
+            }
+            '?' => w.at += 1
+            '*' => {
+                while w.at < w.s.len() && !(w.peek(0) == ' ' || w.peek(0) == ',' || w.peek(0) == ';' || w.peek(0) == ':' || w.peek(0) == '/' || w.peek(0) == '.' || w.peek(0) == '\\' || w.peek(0) == '(' || w.peek(0) == ')' || w.peek(0) == '-') { w.at += 1 }
+            }
+            '+' => w.at = w.s.len()
+            '\\' => {
+                if i < form.len() && w.peek(0) == form.byte(i) { w.at += 1 } else { return .Bool(false) }
+                i += 1
+            }
+            _ => {
+                if w.peek(0) != f { return .Bool(false) }
+                w.at += 1
+            }
+        }
+    }
+    if w.at < w.s.len() { return .Bool(false) }
+    if at is .Some(n) { return r.scanned(n, 0, zone) }
+    if has_time || clears {
+        if half is .Some(is_pm) { time[0] = time[0] % 12 + (if is_pm { 12 } else { 0 }) }
+        c.hour = time[0]
+        c.minute = time[1]
+        c.second = time[2]
+        if !has_micros { micros = 0 }
+    }
+    let made = r.moment(if zone == "Z" { "UTC" } else { zone }, c.local())
+    r.scanned(made, micros, zone)
+}
+
+fn Rt.scanned(mut r: Rt, at: i64, micros: i64, zone: str) -> Val {
+    let name = r.h.str(zone)
+    r.h.array_with([.Int(at), .Int(micros), name])
+}
+
+/// timezone_identifiers_list(), from the system's own index
+pub fn f_timezone_identifiers_list(mut r: Rt, args: [Val]) -> Val needs { std.sys.Fs } {
+    let names: Vec<str> = ["UTC"]
+    for folder in ZONE_FOLDERS {
+        let table = std.sys.Fs.read_text("$folder/zone1970.tab") catch { _ => std.sys.Fs.read_text("$folder/zone.tab") catch { _ => continue } }
+        for line in table.lines() {
+            if line.starts_with("#") { continue }
+            let parts = line.split("\t")
+            if parts.len() > 2 { names.push(parts[2].clone()) }
+        }
+        // zone.tab also has the names that zone1970.tab leaves out.
+        let more = std.sys.Fs.read_text("$folder/zone.tab") catch { _ => "" }
+        for line in more.lines() {
+            if line.starts_with("#") { continue }
+            let parts = line.split("\t")
+            if parts.len() > 2 && !names.contains(parts[2]) { names.push(parts[2].clone()) }
+        }
+        break
+    }
+    names.sort()
+    let out: Vec<Val> = []
+    for n in names { out.push(r.h.str(n)) }
+    r.h.array_with(move out)
+}

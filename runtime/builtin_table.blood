@@ -3,7 +3,7 @@ namespace php
 // Written by tools/builtins.mjs. Do not edit.
 
 /// The name of each built-in, by number
-pub const BUILTIN_NAMES: [str; 275] = [
+pub const BUILTIN_NAMES: [str; 298] = [
     "abs",
     "addcslashes",
     "addslashes",
@@ -64,9 +64,17 @@ pub const BUILTIN_NAMES: [str; 275] = [
     "bin2hex",
     "bindec",
     "boolval",
+    "bp_date_format",
+    "bp_date_make",
+    "bp_date_offset",
+    "bp_date_read",
+    "bp_date_scan",
+    "bp_date_zone",
+    "cal_days_in_month",
     "call_user_func",
     "call_user_func_array",
     "ceil",
+    "checkdate",
     "chop",
     "chr",
     "chunk_split",
@@ -78,6 +86,9 @@ pub const BUILTIN_NAMES: [str; 275] = [
     "count",
     "crc32",
     "current",
+    "date",
+    "date_default_timezone_get",
+    "date_default_timezone_set",
     "decbin",
     "dechex",
     "decoct",
@@ -100,8 +111,11 @@ pub const BUILTIN_NAMES: [str; 275] = [
     "get_html_translation_table",
     "get_object_vars",
     "get_parent_class",
+    "getdate",
     "getrandmax",
     "gettype",
+    "gmdate",
+    "gmmktime",
     "hash",
     "hash_algos",
     "hash_equals",
@@ -109,6 +123,7 @@ pub const BUILTIN_NAMES: [str; 275] = [
     "hash_hmac_algos",
     "hex2bin",
     "hexdec",
+    "hrtime",
     "html_entity_decode",
     "htmlentities",
     "htmlspecialchars",
@@ -159,7 +174,9 @@ pub const BUILTIN_NAMES: [str; 275] = [
     "mb_parse_str",
     "md5",
     "method_exists",
+    "microtime",
     "min",
+    "mktime",
     "mt_getrandmax",
     "mt_rand",
     "mt_srand",
@@ -220,6 +237,7 @@ pub const BUILTIN_NAMES: [str; 275] = [
     "shuffle",
     "sin",
     "sizeof",
+    "sleep",
     "sort",
     "spl_autoload_register",
     "spl_object_hash",
@@ -258,6 +276,7 @@ pub const BUILTIN_NAMES: [str; 275] = [
     "strspn",
     "strstr",
     "strtolower",
+    "strtotime",
     "strtoupper",
     "strtr",
     "strval",
@@ -266,15 +285,19 @@ pub const BUILTIN_NAMES: [str; 275] = [
     "substr_count",
     "substr_replace",
     "tan",
+    "time",
+    "timezone_identifiers_list",
     "trait_exists",
     "trim",
     "uasort",
     "ucfirst",
     "ucwords",
     "uksort",
+    "uniqid",
     "unserialize",
     "urldecode",
     "urlencode",
+    "usleep",
     "usort",
     "vprintf",
     "vsprintf",
@@ -288,9 +311,12 @@ pub fn builtin_fails(name: str) -> bool {
         "atan" => false
         "atan2" => false
         "boolval" => false
+        "cal_days_in_month" => false
         "ceil" => false
+        "checkdate" => false
         "cos" => false
         "current" => false
+        "date_default_timezone_get" => false
         "deg2rad" => false
         "doubleval" => false
         "end" => false
@@ -301,10 +327,13 @@ pub fn builtin_fails(name: str) -> bool {
         "fmod" => false
         "get_debug_type" => false
         "get_object_vars" => false
+        "getdate" => false
         "getrandmax" => false
         "gettype" => false
+        "gmmktime" => false
         "hash_algos" => false
         "hash_hmac_algos" => false
+        "hrtime" => false
         "is_array" => false
         "is_bool" => false
         "is_countable" => false
@@ -328,6 +357,8 @@ pub fn builtin_fails(name: str) -> bool {
         "log" => false
         "log10" => false
         "log2" => false
+        "microtime" => false
+        "mktime" => false
         "mt_getrandmax" => false
         "mt_srand" => false
         "next" => false
@@ -348,12 +379,16 @@ pub fn builtin_fails(name: str) -> bool {
         "reset" => false
         "round" => false
         "sin" => false
+        "sleep" => false
         "spl_autoload_register" => false
         "spl_object_hash" => false
         "spl_object_id" => false
         "sqrt" => false
         "srand" => false
         "tan" => false
+        "time" => false
+        "timezone_identifiers_list" => false
+        "usleep" => false
         _ => true
     }
 }
@@ -420,221 +455,244 @@ pub fn builtin_number(name: str) -> Option<u32> {
         "bin2hex" => .Some(57)
         "bindec" => .Some(58)
         "boolval" => .Some(59)
-        "call_user_func" => .Some(60)
-        "call_user_func_array" => .Some(61)
-        "ceil" => .Some(62)
-        "chop" => .Some(63)
-        "chr" => .Some(64)
-        "chunk_split" => .Some(65)
-        "class_alias" => .Some(66)
-        "class_exists" => .Some(67)
-        "class_implements" => .Some(68)
-        "constant" => .Some(69)
-        "cos" => .Some(70)
-        "count" => .Some(71)
-        "crc32" => .Some(72)
-        "current" => .Some(73)
-        "decbin" => .Some(74)
-        "dechex" => .Some(75)
-        "decoct" => .Some(76)
-        "define" => .Some(77)
-        "defined" => .Some(78)
-        "deg2rad" => .Some(79)
-        "doubleval" => .Some(80)
-        "end" => .Some(81)
-        "exp" => .Some(82)
-        "explode" => .Some(83)
-        "floatval" => .Some(84)
-        "floor" => .Some(85)
-        "flush" => .Some(86)
-        "fmod" => .Some(87)
-        "function_exists" => .Some(88)
-        "get_class" => .Some(89)
-        "get_class_methods" => .Some(90)
-        "get_class_vars" => .Some(91)
-        "get_debug_type" => .Some(92)
-        "get_html_translation_table" => .Some(93)
-        "get_object_vars" => .Some(94)
-        "get_parent_class" => .Some(95)
-        "getrandmax" => .Some(96)
-        "gettype" => .Some(97)
-        "hash" => .Some(98)
-        "hash_algos" => .Some(99)
-        "hash_equals" => .Some(100)
-        "hash_hmac" => .Some(101)
-        "hash_hmac_algos" => .Some(102)
-        "hex2bin" => .Some(103)
-        "hexdec" => .Some(104)
-        "html_entity_decode" => .Some(105)
-        "htmlentities" => .Some(106)
-        "htmlspecialchars" => .Some(107)
-        "htmlspecialchars_decode" => .Some(108)
-        "http_build_query" => .Some(109)
-        "implode" => .Some(110)
-        "in_array" => .Some(111)
-        "intdiv" => .Some(112)
-        "interface_exists" => .Some(113)
-        "intval" => .Some(114)
-        "is_a" => .Some(115)
-        "is_array" => .Some(116)
-        "is_bool" => .Some(117)
-        "is_callable" => .Some(118)
-        "is_countable" => .Some(119)
-        "is_double" => .Some(120)
-        "is_finite" => .Some(121)
-        "is_float" => .Some(122)
-        "is_infinite" => .Some(123)
-        "is_int" => .Some(124)
-        "is_integer" => .Some(125)
-        "is_iterable" => .Some(126)
-        "is_long" => .Some(127)
-        "is_nan" => .Some(128)
-        "is_null" => .Some(129)
-        "is_numeric" => .Some(130)
-        "is_object" => .Some(131)
-        "is_scalar" => .Some(132)
-        "is_string" => .Some(133)
-        "is_subclass_of" => .Some(134)
-        "iterator_to_array" => .Some(135)
-        "join" => .Some(136)
-        "json_decode" => .Some(137)
-        "json_encode" => .Some(138)
-        "json_last_error" => .Some(139)
-        "json_last_error_msg" => .Some(140)
-        "key" => .Some(141)
-        "key_exists" => .Some(142)
-        "krsort" => .Some(143)
-        "ksort" => .Some(144)
-        "lcfirst" => .Some(145)
-        "lcg_value" => .Some(146)
-        "log" => .Some(147)
-        "log10" => .Some(148)
-        "log2" => .Some(149)
-        "ltrim" => .Some(150)
-        "max" => .Some(151)
-        "mb_parse_str" => .Some(152)
-        "md5" => .Some(153)
-        "method_exists" => .Some(154)
-        "min" => .Some(155)
-        "mt_getrandmax" => .Some(156)
-        "mt_rand" => .Some(157)
-        "mt_srand" => .Some(158)
-        "natcasesort" => .Some(159)
-        "natsort" => .Some(160)
-        "next" => .Some(161)
-        "nl2br" => .Some(162)
-        "number_format" => .Some(163)
-        "ob_clean" => .Some(164)
-        "ob_end_clean" => .Some(165)
-        "ob_end_flush" => .Some(166)
-        "ob_flush" => .Some(167)
-        "ob_get_clean" => .Some(168)
-        "ob_get_contents" => .Some(169)
-        "ob_get_flush" => .Some(170)
-        "ob_get_length" => .Some(171)
-        "ob_get_level" => .Some(172)
-        "ob_implicit_flush" => .Some(173)
-        "ob_start" => .Some(174)
-        "octdec" => .Some(175)
-        "openssl_random_pseudo_bytes" => .Some(176)
-        "ord" => .Some(177)
-        "parse_str" => .Some(178)
-        "parse_url" => .Some(179)
-        "pi" => .Some(180)
-        "pos" => .Some(181)
-        "pow" => .Some(182)
-        "preg_filter" => .Some(183)
-        "preg_grep" => .Some(184)
-        "preg_last_error" => .Some(185)
-        "preg_last_error_msg" => .Some(186)
-        "preg_match" => .Some(187)
-        "preg_match_all" => .Some(188)
-        "preg_quote" => .Some(189)
-        "preg_replace" => .Some(190)
-        "preg_replace_callback" => .Some(191)
-        "preg_replace_callback_array" => .Some(192)
-        "preg_split" => .Some(193)
-        "prev" => .Some(194)
-        "printf" => .Some(195)
-        "property_exists" => .Some(196)
-        "quotemeta" => .Some(197)
-        "rad2deg" => .Some(198)
-        "rand" => .Some(199)
-        "random_bytes" => .Some(200)
-        "random_int" => .Some(201)
-        "range" => .Some(202)
-        "rawurldecode" => .Some(203)
-        "rawurlencode" => .Some(204)
-        "register_shutdown_function" => .Some(205)
-        "reset" => .Some(206)
-        "round" => .Some(207)
-        "rsort" => .Some(208)
-        "rtrim" => .Some(209)
-        "serialize" => .Some(210)
-        "settype" => .Some(211)
-        "sha1" => .Some(212)
-        "shuffle" => .Some(213)
-        "sin" => .Some(214)
-        "sizeof" => .Some(215)
-        "sort" => .Some(216)
-        "spl_autoload_register" => .Some(217)
-        "spl_object_hash" => .Some(218)
-        "spl_object_id" => .Some(219)
-        "sprintf" => .Some(220)
-        "sqrt" => .Some(221)
-        "srand" => .Some(222)
-        "str_contains" => .Some(223)
-        "str_ends_with" => .Some(224)
-        "str_ireplace" => .Some(225)
-        "str_pad" => .Some(226)
-        "str_repeat" => .Some(227)
-        "str_replace" => .Some(228)
-        "str_shuffle" => .Some(229)
-        "str_split" => .Some(230)
-        "str_starts_with" => .Some(231)
-        "strcasecmp" => .Some(232)
-        "strcmp" => .Some(233)
-        "strcoll" => .Some(234)
-        "strcspn" => .Some(235)
-        "strip_tags" => .Some(236)
-        "stripos" => .Some(237)
-        "stripslashes" => .Some(238)
-        "stristr" => .Some(239)
-        "strlen" => .Some(240)
-        "strnatcasecmp" => .Some(241)
-        "strnatcmp" => .Some(242)
-        "strncasecmp" => .Some(243)
-        "strncmp" => .Some(244)
-        "strpbrk" => .Some(245)
-        "strpos" => .Some(246)
-        "strrchr" => .Some(247)
-        "strrev" => .Some(248)
-        "strripos" => .Some(249)
-        "strrpos" => .Some(250)
-        "strspn" => .Some(251)
-        "strstr" => .Some(252)
-        "strtolower" => .Some(253)
-        "strtoupper" => .Some(254)
-        "strtr" => .Some(255)
-        "strval" => .Some(256)
-        "substr" => .Some(257)
-        "substr_compare" => .Some(258)
-        "substr_count" => .Some(259)
-        "substr_replace" => .Some(260)
-        "tan" => .Some(261)
-        "trait_exists" => .Some(262)
-        "trim" => .Some(263)
-        "uasort" => .Some(264)
-        "ucfirst" => .Some(265)
-        "ucwords" => .Some(266)
-        "uksort" => .Some(267)
-        "unserialize" => .Some(268)
-        "urldecode" => .Some(269)
-        "urlencode" => .Some(270)
-        "usort" => .Some(271)
-        "vprintf" => .Some(272)
-        "vsprintf" => .Some(273)
-        "wordwrap" => .Some(274)
+        "bp_date_format" => .Some(60)
+        "bp_date_make" => .Some(61)
+        "bp_date_offset" => .Some(62)
+        "bp_date_read" => .Some(63)
+        "bp_date_scan" => .Some(64)
+        "bp_date_zone" => .Some(65)
+        "cal_days_in_month" => .Some(66)
+        "call_user_func" => .Some(67)
+        "call_user_func_array" => .Some(68)
+        "ceil" => .Some(69)
+        "checkdate" => .Some(70)
+        "chop" => .Some(71)
+        "chr" => .Some(72)
+        "chunk_split" => .Some(73)
+        "class_alias" => .Some(74)
+        "class_exists" => .Some(75)
+        "class_implements" => .Some(76)
+        "constant" => .Some(77)
+        "cos" => .Some(78)
+        "count" => .Some(79)
+        "crc32" => .Some(80)
+        "current" => .Some(81)
+        "date" => .Some(82)
+        "date_default_timezone_get" => .Some(83)
+        "date_default_timezone_set" => .Some(84)
+        "decbin" => .Some(85)
+        "dechex" => .Some(86)
+        "decoct" => .Some(87)
+        "define" => .Some(88)
+        "defined" => .Some(89)
+        "deg2rad" => .Some(90)
+        "doubleval" => .Some(91)
+        "end" => .Some(92)
+        "exp" => .Some(93)
+        "explode" => .Some(94)
+        "floatval" => .Some(95)
+        "floor" => .Some(96)
+        "flush" => .Some(97)
+        "fmod" => .Some(98)
+        "function_exists" => .Some(99)
+        "get_class" => .Some(100)
+        "get_class_methods" => .Some(101)
+        "get_class_vars" => .Some(102)
+        "get_debug_type" => .Some(103)
+        "get_html_translation_table" => .Some(104)
+        "get_object_vars" => .Some(105)
+        "get_parent_class" => .Some(106)
+        "getdate" => .Some(107)
+        "getrandmax" => .Some(108)
+        "gettype" => .Some(109)
+        "gmdate" => .Some(110)
+        "gmmktime" => .Some(111)
+        "hash" => .Some(112)
+        "hash_algos" => .Some(113)
+        "hash_equals" => .Some(114)
+        "hash_hmac" => .Some(115)
+        "hash_hmac_algos" => .Some(116)
+        "hex2bin" => .Some(117)
+        "hexdec" => .Some(118)
+        "hrtime" => .Some(119)
+        "html_entity_decode" => .Some(120)
+        "htmlentities" => .Some(121)
+        "htmlspecialchars" => .Some(122)
+        "htmlspecialchars_decode" => .Some(123)
+        "http_build_query" => .Some(124)
+        "implode" => .Some(125)
+        "in_array" => .Some(126)
+        "intdiv" => .Some(127)
+        "interface_exists" => .Some(128)
+        "intval" => .Some(129)
+        "is_a" => .Some(130)
+        "is_array" => .Some(131)
+        "is_bool" => .Some(132)
+        "is_callable" => .Some(133)
+        "is_countable" => .Some(134)
+        "is_double" => .Some(135)
+        "is_finite" => .Some(136)
+        "is_float" => .Some(137)
+        "is_infinite" => .Some(138)
+        "is_int" => .Some(139)
+        "is_integer" => .Some(140)
+        "is_iterable" => .Some(141)
+        "is_long" => .Some(142)
+        "is_nan" => .Some(143)
+        "is_null" => .Some(144)
+        "is_numeric" => .Some(145)
+        "is_object" => .Some(146)
+        "is_scalar" => .Some(147)
+        "is_string" => .Some(148)
+        "is_subclass_of" => .Some(149)
+        "iterator_to_array" => .Some(150)
+        "join" => .Some(151)
+        "json_decode" => .Some(152)
+        "json_encode" => .Some(153)
+        "json_last_error" => .Some(154)
+        "json_last_error_msg" => .Some(155)
+        "key" => .Some(156)
+        "key_exists" => .Some(157)
+        "krsort" => .Some(158)
+        "ksort" => .Some(159)
+        "lcfirst" => .Some(160)
+        "lcg_value" => .Some(161)
+        "log" => .Some(162)
+        "log10" => .Some(163)
+        "log2" => .Some(164)
+        "ltrim" => .Some(165)
+        "max" => .Some(166)
+        "mb_parse_str" => .Some(167)
+        "md5" => .Some(168)
+        "method_exists" => .Some(169)
+        "microtime" => .Some(170)
+        "min" => .Some(171)
+        "mktime" => .Some(172)
+        "mt_getrandmax" => .Some(173)
+        "mt_rand" => .Some(174)
+        "mt_srand" => .Some(175)
+        "natcasesort" => .Some(176)
+        "natsort" => .Some(177)
+        "next" => .Some(178)
+        "nl2br" => .Some(179)
+        "number_format" => .Some(180)
+        "ob_clean" => .Some(181)
+        "ob_end_clean" => .Some(182)
+        "ob_end_flush" => .Some(183)
+        "ob_flush" => .Some(184)
+        "ob_get_clean" => .Some(185)
+        "ob_get_contents" => .Some(186)
+        "ob_get_flush" => .Some(187)
+        "ob_get_length" => .Some(188)
+        "ob_get_level" => .Some(189)
+        "ob_implicit_flush" => .Some(190)
+        "ob_start" => .Some(191)
+        "octdec" => .Some(192)
+        "openssl_random_pseudo_bytes" => .Some(193)
+        "ord" => .Some(194)
+        "parse_str" => .Some(195)
+        "parse_url" => .Some(196)
+        "pi" => .Some(197)
+        "pos" => .Some(198)
+        "pow" => .Some(199)
+        "preg_filter" => .Some(200)
+        "preg_grep" => .Some(201)
+        "preg_last_error" => .Some(202)
+        "preg_last_error_msg" => .Some(203)
+        "preg_match" => .Some(204)
+        "preg_match_all" => .Some(205)
+        "preg_quote" => .Some(206)
+        "preg_replace" => .Some(207)
+        "preg_replace_callback" => .Some(208)
+        "preg_replace_callback_array" => .Some(209)
+        "preg_split" => .Some(210)
+        "prev" => .Some(211)
+        "printf" => .Some(212)
+        "property_exists" => .Some(213)
+        "quotemeta" => .Some(214)
+        "rad2deg" => .Some(215)
+        "rand" => .Some(216)
+        "random_bytes" => .Some(217)
+        "random_int" => .Some(218)
+        "range" => .Some(219)
+        "rawurldecode" => .Some(220)
+        "rawurlencode" => .Some(221)
+        "register_shutdown_function" => .Some(222)
+        "reset" => .Some(223)
+        "round" => .Some(224)
+        "rsort" => .Some(225)
+        "rtrim" => .Some(226)
+        "serialize" => .Some(227)
+        "settype" => .Some(228)
+        "sha1" => .Some(229)
+        "shuffle" => .Some(230)
+        "sin" => .Some(231)
+        "sizeof" => .Some(232)
+        "sleep" => .Some(233)
+        "sort" => .Some(234)
+        "spl_autoload_register" => .Some(235)
+        "spl_object_hash" => .Some(236)
+        "spl_object_id" => .Some(237)
+        "sprintf" => .Some(238)
+        "sqrt" => .Some(239)
+        "srand" => .Some(240)
+        "str_contains" => .Some(241)
+        "str_ends_with" => .Some(242)
+        "str_ireplace" => .Some(243)
+        "str_pad" => .Some(244)
+        "str_repeat" => .Some(245)
+        "str_replace" => .Some(246)
+        "str_shuffle" => .Some(247)
+        "str_split" => .Some(248)
+        "str_starts_with" => .Some(249)
+        "strcasecmp" => .Some(250)
+        "strcmp" => .Some(251)
+        "strcoll" => .Some(252)
+        "strcspn" => .Some(253)
+        "strip_tags" => .Some(254)
+        "stripos" => .Some(255)
+        "stripslashes" => .Some(256)
+        "stristr" => .Some(257)
+        "strlen" => .Some(258)
+        "strnatcasecmp" => .Some(259)
+        "strnatcmp" => .Some(260)
+        "strncasecmp" => .Some(261)
+        "strncmp" => .Some(262)
+        "strpbrk" => .Some(263)
+        "strpos" => .Some(264)
+        "strrchr" => .Some(265)
+        "strrev" => .Some(266)
+        "strripos" => .Some(267)
+        "strrpos" => .Some(268)
+        "strspn" => .Some(269)
+        "strstr" => .Some(270)
+        "strtolower" => .Some(271)
+        "strtotime" => .Some(272)
+        "strtoupper" => .Some(273)
+        "strtr" => .Some(274)
+        "strval" => .Some(275)
+        "substr" => .Some(276)
+        "substr_compare" => .Some(277)
+        "substr_count" => .Some(278)
+        "substr_replace" => .Some(279)
+        "tan" => .Some(280)
+        "time" => .Some(281)
+        "timezone_identifiers_list" => .Some(282)
+        "trait_exists" => .Some(283)
+        "trim" => .Some(284)
+        "uasort" => .Some(285)
+        "ucfirst" => .Some(286)
+        "ucwords" => .Some(287)
+        "uksort" => .Some(288)
+        "uniqid" => .Some(289)
+        "unserialize" => .Some(290)
+        "urldecode" => .Some(291)
+        "urlencode" => .Some(292)
+        "usleep" => .Some(293)
+        "usort" => .Some(294)
+        "vprintf" => .Some(295)
+        "vsprintf" => .Some(296)
+        "wordwrap" => .Some(297)
         _ => .None
     }
 }
@@ -701,233 +759,256 @@ fn builtin_group_0(mut r: Rt, id: u32, args: [Val]) -> Val needs { Code, std.sys
         57 => f_bin2hex(mut r, args)?
         58 => f_bindec(mut r, args)?
         59 => f_boolval(mut r, args)
-        60 => f_call_user_func(mut r, args)?
-        61 => f_call_user_func_array(mut r, args)?
-        62 => f_ceil(mut r, args)
-        63 => f_chop(mut r, args)?
-        64 => f_chr(mut r, args)?
-        65 => f_chunk_split(mut r, args)?
-        66 => f_class_alias(mut r, args)?
-        67 => f_class_exists(mut r, args)?
-        68 => f_class_implements(mut r, args)?
-        69 => f_constant(mut r, args)?
-        70 => f_cos(mut r, args)
-        71 => f_count(mut r, args)?
-        72 => f_crc32(mut r, args)?
-        73 => f_current(mut r, args)
-        74 => f_decbin(mut r, args)?
-        75 => f_dechex(mut r, args)?
-        76 => f_decoct(mut r, args)?
-        77 => f_define(mut r, args)?
-        78 => f_defined(mut r, args)?
-        79 => f_deg2rad(mut r, args)
-        80 => f_doubleval(mut r, args)
-        81 => f_end(mut r, args)
-        82 => f_exp(mut r, args)
-        83 => f_explode(mut r, args)?
-        84 => f_floatval(mut r, args)
-        85 => f_floor(mut r, args)
-        86 => f_flush(mut r, args)
-        87 => f_fmod(mut r, args)
-        88 => f_function_exists(mut r, args)?
-        89 => f_get_class(mut r, args)?
-        90 => f_get_class_methods(mut r, args)?
-        91 => f_get_class_vars(mut r, args)?
-        92 => f_get_debug_type(mut r, args)
-        93 => f_get_html_translation_table(mut r, args)?
-        94 => f_get_object_vars(mut r, args)
-        95 => f_get_parent_class(mut r, args)?
-        96 => f_getrandmax(mut r, args)
-        97 => f_gettype(mut r, args)
-        98 => f_hash(mut r, args)?
-        99 => f_hash_algos(mut r, args)
+        60 => f_bp_date_format(mut r, args)?
+        61 => f_bp_date_make(mut r, args)?
+        62 => f_bp_date_offset(mut r, args)?
+        63 => f_bp_date_read(mut r, args)?
+        64 => f_bp_date_scan(mut r, args)?
+        65 => f_bp_date_zone(mut r, args)?
+        66 => f_cal_days_in_month(mut r, args)
+        67 => f_call_user_func(mut r, args)?
+        68 => f_call_user_func_array(mut r, args)?
+        69 => f_ceil(mut r, args)
+        70 => f_checkdate(mut r, args)
+        71 => f_chop(mut r, args)?
+        72 => f_chr(mut r, args)?
+        73 => f_chunk_split(mut r, args)?
+        74 => f_class_alias(mut r, args)?
+        75 => f_class_exists(mut r, args)?
+        76 => f_class_implements(mut r, args)?
+        77 => f_constant(mut r, args)?
+        78 => f_cos(mut r, args)
+        79 => f_count(mut r, args)?
+        80 => f_crc32(mut r, args)?
+        81 => f_current(mut r, args)
+        82 => f_date(mut r, args)?
+        83 => f_date_default_timezone_get(mut r, args)
+        84 => f_date_default_timezone_set(mut r, args)?
+        85 => f_decbin(mut r, args)?
+        86 => f_dechex(mut r, args)?
+        87 => f_decoct(mut r, args)?
+        88 => f_define(mut r, args)?
+        89 => f_defined(mut r, args)?
+        90 => f_deg2rad(mut r, args)
+        91 => f_doubleval(mut r, args)
+        92 => f_end(mut r, args)
+        93 => f_exp(mut r, args)
+        94 => f_explode(mut r, args)?
+        95 => f_floatval(mut r, args)
+        96 => f_floor(mut r, args)
+        97 => f_flush(mut r, args)
+        98 => f_fmod(mut r, args)
+        99 => f_function_exists(mut r, args)?
         _ => .Null
     }
 }
 
 fn builtin_group_1(mut r: Rt, id: u32, args: [Val]) -> Val needs { Code, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Stop } {
     match id {
-        100 => f_hash_equals(mut r, args)?
-        101 => f_hash_hmac(mut r, args)?
-        102 => f_hash_hmac_algos(mut r, args)
-        103 => f_hex2bin(mut r, args)?
-        104 => f_hexdec(mut r, args)?
-        105 => f_html_entity_decode(mut r, args)?
-        106 => f_htmlentities(mut r, args)?
-        107 => f_htmlspecialchars(mut r, args)?
-        108 => f_htmlspecialchars_decode(mut r, args)?
-        109 => f_http_build_query(mut r, args)?
-        110 => f_implode(mut r, args)?
-        111 => f_in_array(mut r, args)?
-        112 => f_intdiv(mut r, args)?
-        113 => f_interface_exists(mut r, args)?
-        114 => f_intval(mut r, args)?
-        115 => f_is_a(mut r, args)?
-        116 => f_is_array(mut r, args)
-        117 => f_is_bool(mut r, args)
-        118 => f_is_callable(mut r, args)?
-        119 => f_is_countable(mut r, args)
-        120 => f_is_double(mut r, args)
-        121 => f_is_finite(mut r, args)
-        122 => f_is_float(mut r, args)
-        123 => f_is_infinite(mut r, args)
-        124 => f_is_int(mut r, args)
-        125 => f_is_integer(mut r, args)
-        126 => f_is_iterable(mut r, args)
-        127 => f_is_long(mut r, args)
-        128 => f_is_nan(mut r, args)
-        129 => f_is_null(mut r, args)
-        130 => f_is_numeric(mut r, args)
-        131 => f_is_object(mut r, args)
-        132 => f_is_scalar(mut r, args)
-        133 => f_is_string(mut r, args)
-        134 => f_is_subclass_of(mut r, args)?
-        135 => f_iterator_to_array(mut r, args)?
-        136 => f_join(mut r, args)?
-        137 => f_json_decode(mut r, args)?
-        138 => f_json_encode(mut r, args)?
-        139 => f_json_last_error(mut r, args)
-        140 => f_json_last_error_msg(mut r, args)
-        141 => f_key(mut r, args)
-        142 => f_key_exists(mut r, args)?
-        143 => f_krsort(mut r, args)?
-        144 => f_ksort(mut r, args)?
-        145 => f_lcfirst(mut r, args)?
-        146 => f_lcg_value(mut r, args)?
-        147 => f_log(mut r, args)
-        148 => f_log10(mut r, args)
-        149 => f_log2(mut r, args)
-        150 => f_ltrim(mut r, args)?
-        151 => f_max(mut r, args)?
-        152 => f_mb_parse_str(mut r, args)?
-        153 => f_md5(mut r, args)?
-        154 => f_method_exists(mut r, args)?
-        155 => f_min(mut r, args)?
-        156 => f_mt_getrandmax(mut r, args)
-        157 => f_mt_rand(mut r, args)?
-        158 => f_mt_srand(mut r, args)
-        159 => f_natcasesort(mut r, args)?
-        160 => f_natsort(mut r, args)?
-        161 => f_next(mut r, args)
-        162 => f_nl2br(mut r, args)?
-        163 => f_number_format(mut r, args)?
-        164 => f_ob_clean(mut r, args)
-        165 => f_ob_end_clean(mut r, args)?
-        166 => f_ob_end_flush(mut r, args)?
-        167 => f_ob_flush(mut r, args)
-        168 => f_ob_get_clean(mut r, args)?
-        169 => f_ob_get_contents(mut r, args)
-        170 => f_ob_get_flush(mut r, args)?
-        171 => f_ob_get_length(mut r, args)
-        172 => f_ob_get_level(mut r, args)
-        173 => f_ob_implicit_flush(mut r, args)
-        174 => f_ob_start(mut r, args)
-        175 => f_octdec(mut r, args)?
-        176 => f_openssl_random_pseudo_bytes(mut r, args)?
-        177 => f_ord(mut r, args)?
-        178 => f_parse_str(mut r, args)?
-        179 => f_parse_url(mut r, args)?
-        180 => f_pi(mut r, args)
-        181 => f_pos(mut r, args)
-        182 => f_pow(mut r, args)?
-        183 => f_preg_filter(mut r, args)?
-        184 => f_preg_grep(mut r, args)?
-        185 => f_preg_last_error(mut r, args)
-        186 => f_preg_last_error_msg(mut r, args)
-        187 => f_preg_match(mut r, args)?
-        188 => f_preg_match_all(mut r, args)?
-        189 => f_preg_quote(mut r, args)?
-        190 => f_preg_replace(mut r, args)?
-        191 => f_preg_replace_callback(mut r, args)?
-        192 => f_preg_replace_callback_array(mut r, args)?
-        193 => f_preg_split(mut r, args)?
-        194 => f_prev(mut r, args)
-        195 => f_printf(mut r, args)?
-        196 => f_property_exists(mut r, args)?
-        197 => f_quotemeta(mut r, args)?
-        198 => f_rad2deg(mut r, args)
-        199 => f_rand(mut r, args)?
+        100 => f_get_class(mut r, args)?
+        101 => f_get_class_methods(mut r, args)?
+        102 => f_get_class_vars(mut r, args)?
+        103 => f_get_debug_type(mut r, args)
+        104 => f_get_html_translation_table(mut r, args)?
+        105 => f_get_object_vars(mut r, args)
+        106 => f_get_parent_class(mut r, args)?
+        107 => f_getdate(mut r, args)
+        108 => f_getrandmax(mut r, args)
+        109 => f_gettype(mut r, args)
+        110 => f_gmdate(mut r, args)?
+        111 => f_gmmktime(mut r, args)
+        112 => f_hash(mut r, args)?
+        113 => f_hash_algos(mut r, args)
+        114 => f_hash_equals(mut r, args)?
+        115 => f_hash_hmac(mut r, args)?
+        116 => f_hash_hmac_algos(mut r, args)
+        117 => f_hex2bin(mut r, args)?
+        118 => f_hexdec(mut r, args)?
+        119 => f_hrtime(mut r, args)
+        120 => f_html_entity_decode(mut r, args)?
+        121 => f_htmlentities(mut r, args)?
+        122 => f_htmlspecialchars(mut r, args)?
+        123 => f_htmlspecialchars_decode(mut r, args)?
+        124 => f_http_build_query(mut r, args)?
+        125 => f_implode(mut r, args)?
+        126 => f_in_array(mut r, args)?
+        127 => f_intdiv(mut r, args)?
+        128 => f_interface_exists(mut r, args)?
+        129 => f_intval(mut r, args)?
+        130 => f_is_a(mut r, args)?
+        131 => f_is_array(mut r, args)
+        132 => f_is_bool(mut r, args)
+        133 => f_is_callable(mut r, args)?
+        134 => f_is_countable(mut r, args)
+        135 => f_is_double(mut r, args)
+        136 => f_is_finite(mut r, args)
+        137 => f_is_float(mut r, args)
+        138 => f_is_infinite(mut r, args)
+        139 => f_is_int(mut r, args)
+        140 => f_is_integer(mut r, args)
+        141 => f_is_iterable(mut r, args)
+        142 => f_is_long(mut r, args)
+        143 => f_is_nan(mut r, args)
+        144 => f_is_null(mut r, args)
+        145 => f_is_numeric(mut r, args)
+        146 => f_is_object(mut r, args)
+        147 => f_is_scalar(mut r, args)
+        148 => f_is_string(mut r, args)
+        149 => f_is_subclass_of(mut r, args)?
+        150 => f_iterator_to_array(mut r, args)?
+        151 => f_join(mut r, args)?
+        152 => f_json_decode(mut r, args)?
+        153 => f_json_encode(mut r, args)?
+        154 => f_json_last_error(mut r, args)
+        155 => f_json_last_error_msg(mut r, args)
+        156 => f_key(mut r, args)
+        157 => f_key_exists(mut r, args)?
+        158 => f_krsort(mut r, args)?
+        159 => f_ksort(mut r, args)?
+        160 => f_lcfirst(mut r, args)?
+        161 => f_lcg_value(mut r, args)?
+        162 => f_log(mut r, args)
+        163 => f_log10(mut r, args)
+        164 => f_log2(mut r, args)
+        165 => f_ltrim(mut r, args)?
+        166 => f_max(mut r, args)?
+        167 => f_mb_parse_str(mut r, args)?
+        168 => f_md5(mut r, args)?
+        169 => f_method_exists(mut r, args)?
+        170 => f_microtime(mut r, args)
+        171 => f_min(mut r, args)?
+        172 => f_mktime(mut r, args)
+        173 => f_mt_getrandmax(mut r, args)
+        174 => f_mt_rand(mut r, args)?
+        175 => f_mt_srand(mut r, args)
+        176 => f_natcasesort(mut r, args)?
+        177 => f_natsort(mut r, args)?
+        178 => f_next(mut r, args)
+        179 => f_nl2br(mut r, args)?
+        180 => f_number_format(mut r, args)?
+        181 => f_ob_clean(mut r, args)
+        182 => f_ob_end_clean(mut r, args)?
+        183 => f_ob_end_flush(mut r, args)?
+        184 => f_ob_flush(mut r, args)
+        185 => f_ob_get_clean(mut r, args)?
+        186 => f_ob_get_contents(mut r, args)
+        187 => f_ob_get_flush(mut r, args)?
+        188 => f_ob_get_length(mut r, args)
+        189 => f_ob_get_level(mut r, args)
+        190 => f_ob_implicit_flush(mut r, args)
+        191 => f_ob_start(mut r, args)
+        192 => f_octdec(mut r, args)?
+        193 => f_openssl_random_pseudo_bytes(mut r, args)?
+        194 => f_ord(mut r, args)?
+        195 => f_parse_str(mut r, args)?
+        196 => f_parse_url(mut r, args)?
+        197 => f_pi(mut r, args)
+        198 => f_pos(mut r, args)
+        199 => f_pow(mut r, args)?
         _ => .Null
     }
 }
 
 fn builtin_group_2(mut r: Rt, id: u32, args: [Val]) -> Val needs { Code, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Stop } {
     match id {
-        200 => f_random_bytes(mut r, args)?
-        201 => f_random_int(mut r, args)?
-        202 => f_range(mut r, args)?
-        203 => f_rawurldecode(mut r, args)?
-        204 => f_rawurlencode(mut r, args)?
-        205 => f_register_shutdown_function(mut r, args)
-        206 => f_reset(mut r, args)
-        207 => f_round(mut r, args)
-        208 => f_rsort(mut r, args)?
-        209 => f_rtrim(mut r, args)?
-        210 => f_serialize(mut r, args)?
-        211 => f_settype(mut r, args)?
-        212 => f_sha1(mut r, args)?
-        213 => f_shuffle(mut r, args)?
-        214 => f_sin(mut r, args)
-        215 => f_sizeof(mut r, args)?
-        216 => f_sort(mut r, args)?
-        217 => f_spl_autoload_register(mut r, args)
-        218 => f_spl_object_hash(mut r, args)
-        219 => f_spl_object_id(mut r, args)
-        220 => f_sprintf(mut r, args)?
-        221 => f_sqrt(mut r, args)
-        222 => f_srand(mut r, args)
-        223 => f_str_contains(mut r, args)?
-        224 => f_str_ends_with(mut r, args)?
-        225 => f_str_ireplace(mut r, args)?
-        226 => f_str_pad(mut r, args)?
-        227 => f_str_repeat(mut r, args)?
-        228 => f_str_replace(mut r, args)?
-        229 => f_str_shuffle(mut r, args)?
-        230 => f_str_split(mut r, args)?
-        231 => f_str_starts_with(mut r, args)?
-        232 => f_strcasecmp(mut r, args)?
-        233 => f_strcmp(mut r, args)?
-        234 => f_strcoll(mut r, args)?
-        235 => f_strcspn(mut r, args)?
-        236 => f_strip_tags(mut r, args)?
-        237 => f_stripos(mut r, args)?
-        238 => f_stripslashes(mut r, args)?
-        239 => f_stristr(mut r, args)?
-        240 => f_strlen(mut r, args)?
-        241 => f_strnatcasecmp(mut r, args)?
-        242 => f_strnatcmp(mut r, args)?
-        243 => f_strncasecmp(mut r, args)?
-        244 => f_strncmp(mut r, args)?
-        245 => f_strpbrk(mut r, args)?
-        246 => f_strpos(mut r, args)?
-        247 => f_strrchr(mut r, args)?
-        248 => f_strrev(mut r, args)?
-        249 => f_strripos(mut r, args)?
-        250 => f_strrpos(mut r, args)?
-        251 => f_strspn(mut r, args)?
-        252 => f_strstr(mut r, args)?
-        253 => f_strtolower(mut r, args)?
-        254 => f_strtoupper(mut r, args)?
-        255 => f_strtr(mut r, args)?
-        256 => f_strval(mut r, args)?
-        257 => f_substr(mut r, args)?
-        258 => f_substr_compare(mut r, args)?
-        259 => f_substr_count(mut r, args)?
-        260 => f_substr_replace(mut r, args)?
-        261 => f_tan(mut r, args)
-        262 => f_trait_exists(mut r, args)?
-        263 => f_trim(mut r, args)?
-        264 => f_uasort(mut r, args)?
-        265 => f_ucfirst(mut r, args)?
-        266 => f_ucwords(mut r, args)?
-        267 => f_uksort(mut r, args)?
-        268 => f_unserialize(mut r, args)?
-        269 => f_urldecode(mut r, args)?
-        270 => f_urlencode(mut r, args)?
-        271 => f_usort(mut r, args)?
-        272 => f_vprintf(mut r, args)?
-        273 => f_vsprintf(mut r, args)?
-        274 => f_wordwrap(mut r, args)?
+        200 => f_preg_filter(mut r, args)?
+        201 => f_preg_grep(mut r, args)?
+        202 => f_preg_last_error(mut r, args)
+        203 => f_preg_last_error_msg(mut r, args)
+        204 => f_preg_match(mut r, args)?
+        205 => f_preg_match_all(mut r, args)?
+        206 => f_preg_quote(mut r, args)?
+        207 => f_preg_replace(mut r, args)?
+        208 => f_preg_replace_callback(mut r, args)?
+        209 => f_preg_replace_callback_array(mut r, args)?
+        210 => f_preg_split(mut r, args)?
+        211 => f_prev(mut r, args)
+        212 => f_printf(mut r, args)?
+        213 => f_property_exists(mut r, args)?
+        214 => f_quotemeta(mut r, args)?
+        215 => f_rad2deg(mut r, args)
+        216 => f_rand(mut r, args)?
+        217 => f_random_bytes(mut r, args)?
+        218 => f_random_int(mut r, args)?
+        219 => f_range(mut r, args)?
+        220 => f_rawurldecode(mut r, args)?
+        221 => f_rawurlencode(mut r, args)?
+        222 => f_register_shutdown_function(mut r, args)
+        223 => f_reset(mut r, args)
+        224 => f_round(mut r, args)
+        225 => f_rsort(mut r, args)?
+        226 => f_rtrim(mut r, args)?
+        227 => f_serialize(mut r, args)?
+        228 => f_settype(mut r, args)?
+        229 => f_sha1(mut r, args)?
+        230 => f_shuffle(mut r, args)?
+        231 => f_sin(mut r, args)
+        232 => f_sizeof(mut r, args)?
+        233 => f_sleep(mut r, args)
+        234 => f_sort(mut r, args)?
+        235 => f_spl_autoload_register(mut r, args)
+        236 => f_spl_object_hash(mut r, args)
+        237 => f_spl_object_id(mut r, args)
+        238 => f_sprintf(mut r, args)?
+        239 => f_sqrt(mut r, args)
+        240 => f_srand(mut r, args)
+        241 => f_str_contains(mut r, args)?
+        242 => f_str_ends_with(mut r, args)?
+        243 => f_str_ireplace(mut r, args)?
+        244 => f_str_pad(mut r, args)?
+        245 => f_str_repeat(mut r, args)?
+        246 => f_str_replace(mut r, args)?
+        247 => f_str_shuffle(mut r, args)?
+        248 => f_str_split(mut r, args)?
+        249 => f_str_starts_with(mut r, args)?
+        250 => f_strcasecmp(mut r, args)?
+        251 => f_strcmp(mut r, args)?
+        252 => f_strcoll(mut r, args)?
+        253 => f_strcspn(mut r, args)?
+        254 => f_strip_tags(mut r, args)?
+        255 => f_stripos(mut r, args)?
+        256 => f_stripslashes(mut r, args)?
+        257 => f_stristr(mut r, args)?
+        258 => f_strlen(mut r, args)?
+        259 => f_strnatcasecmp(mut r, args)?
+        260 => f_strnatcmp(mut r, args)?
+        261 => f_strncasecmp(mut r, args)?
+        262 => f_strncmp(mut r, args)?
+        263 => f_strpbrk(mut r, args)?
+        264 => f_strpos(mut r, args)?
+        265 => f_strrchr(mut r, args)?
+        266 => f_strrev(mut r, args)?
+        267 => f_strripos(mut r, args)?
+        268 => f_strrpos(mut r, args)?
+        269 => f_strspn(mut r, args)?
+        270 => f_strstr(mut r, args)?
+        271 => f_strtolower(mut r, args)?
+        272 => f_strtotime(mut r, args)?
+        273 => f_strtoupper(mut r, args)?
+        274 => f_strtr(mut r, args)?
+        275 => f_strval(mut r, args)?
+        276 => f_substr(mut r, args)?
+        277 => f_substr_compare(mut r, args)?
+        278 => f_substr_count(mut r, args)?
+        279 => f_substr_replace(mut r, args)?
+        280 => f_tan(mut r, args)
+        281 => f_time(mut r, args)
+        282 => f_timezone_identifiers_list(mut r, args)
+        283 => f_trait_exists(mut r, args)?
+        284 => f_trim(mut r, args)?
+        285 => f_uasort(mut r, args)?
+        286 => f_ucfirst(mut r, args)?
+        287 => f_ucwords(mut r, args)?
+        288 => f_uksort(mut r, args)?
+        289 => f_uniqid(mut r, args)?
+        290 => f_unserialize(mut r, args)?
+        291 => f_urldecode(mut r, args)?
+        292 => f_urlencode(mut r, args)?
+        293 => f_usleep(mut r, args)
+        294 => f_usort(mut r, args)?
+        295 => f_vprintf(mut r, args)?
+        296 => f_vsprintf(mut r, args)?
+        297 => f_wordwrap(mut r, args)?
         _ => .Null
     }
 }
