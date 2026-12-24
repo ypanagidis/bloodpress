@@ -60,6 +60,10 @@ struct Rewriter {
     in_condition: bool
     /// Inside HAVING, the items of the select list, whose aliases MySQL allows there
     having: Vec<(u64, u64)>
+    /// The aliases of the select list, and where ORDER BY starts. From there on they keep their case
+    /// when reading information_schema.
+    aliases: Vec<str>
+    sorts_from: u64
     /// Reading information_schema, whose names ignore case. The views in compat.sql are upper-case.
     in_catalogue: bool
 }
@@ -568,7 +572,7 @@ fn Rewriter.word_piece(mut r: Rewriter, i: u64, to: u64) -> u64 fails { Error } 
             r.having = items
             return i + 1
         }
-        r.put_column(if r.in_catalogue && !r.is(i - 1, "as") { upper(w) } else { name })
+        r.put_column(if r.in_catalogue && !r.is(i - 1, "as") && !(i > r.sorts_from && r.aliases.contains(name)) { upper(w) } else { name })
     }
     i + 1
 }
@@ -643,6 +647,23 @@ fn Rewriter.call(mut r: Rewriter, i: u64, w: str) -> Option<u64> fails { Error }
         r.put(")")
         return .Some(after)
     }
+    if w == "coalesce" || w == "ifnull" || w == "if" || w == "greatest" || w == "least" || w == "nullif" {
+        // MySQL mixes text and numbers here. In quotes, a number takes the type of the others.
+        let parts = r.split(i + 2, after - 1)
+        let has_other = false
+        let from: u64 = if w == "if" { 1 } else { 0 }
+        for k in from..parts.len() {
+            if !(parts[k].1 - parts[k].0 == 1 && (r.is_kind(parts[k].0, .Number) || r.is(parts[k].0, "null"))) { has_other = true }
+        }
+        r.put(if w == "coalesce" || w == "greatest" || w == "least" || w == "nullif" { "$w(" } else { "mysql.${quoted(w)}(" })
+        for k in 0..parts.len() {
+            if k > 0 { r.put(",") }
+            let (a, b) = parts[k]
+            if has_other && k >= from && b - a == 1 && r.is_kind(a, .Number) { r.put("'${r.word(a)}'") } else { r.range(a, b)? }
+        }
+        r.put(")")
+        return .Some(after)
+    }
     if is_keyword(w) && w != "left" && w != "right" { return .None }
     // `COUNT(*)`, `MAX(x)` and the like are PostgreSQL's own. The rest resolve to compat.sql first.
     r.put("$w(")
@@ -699,7 +720,7 @@ fn Rewriter.limit(mut r: Rewriter, i: u64, to: u64) -> u64 fails { Error } {
 pub fn translate(sql: str, schema: Schema) -> Query fails { Error } {
     let src = std.bytes.of_str(sql)
     let toks = scan(src)?
-    let r = Rewriter { src: move src, toks: move toks, out: std.bytes.Bytes.new(), in_upsert: false, owner: "", in_condition: false, having: [], in_catalogue: false }
+    let r = Rewriter { src: move src, toks: move toks, out: std.bytes.Bytes.new(), in_upsert: false, owner: "", in_condition: false, having: [], aliases: [], sorts_from: 0, in_catalogue: false }
     for k in 0..r.toks.len() {
         if r.is(k, "information_schema") { r.in_catalogue = true }
     }
@@ -802,7 +823,8 @@ fn Rewriter.split(r: Rewriter, from: u64, to: u64) -> Vec<(u64, u64)> {
 fn Rewriter.alias_at(r: Rewriter, a: u64, b: u64) -> u64 {
     let marked = r.find(a, b, ["as"])
     if marked < b { return marked }
-    let is_name = r.is_kind(b - 1, .Ident) || (r.is_kind(b - 1, .Word) && !is_keyword(r.word(b - 1)))
+    // An alias can be a string too: `round(x) 'x'`
+    let is_name = r.is_kind(b - 1, .Ident) || r.is_kind(b - 1, .Text) || (r.is_kind(b - 1, .Word) && !is_keyword(r.word(b - 1)))
     if b - a < 2 || !is_name { return b }
     // `x y` and `f(x) y` have an alias. `x.y`, `a + y` and `DISTINCT y` do not.
     let named = r.is_kind(b - 2, .Ident) || r.is(b - 2, ")") || (r.is_kind(b - 2, .Word) && !is_keyword(r.word(b - 2)))
@@ -826,6 +848,12 @@ fn Rewriter.select_list(mut r: Rewriter, end: u64) fails { Error } {
     let group = r.find(from, end, ["group"])
     let groups = if group < end { r.split(group + 2, r.find(group, end, ["having", "order", "limit"])) } else { [] }
     let sums = group < end || r.is_total(first, from)
+    if r.in_catalogue {
+        r.sorts_from = order
+        for (a, b) in items {
+            if r.alias_at(a, b) < b { r.aliases.push(if r.is_kind(b - 1, .Text) { r.value(b - 1)? } else { r.name(b - 1)? }) }
+        }
+    }
     r.put("SELECT")
     if !regroups { r.range(1, first)? }
     for k in 0..items.len() {
@@ -843,6 +871,12 @@ fn Rewriter.select_list(mut r: Rewriter, end: u64) fails { Error } {
                 r.put("AS")
                 r.put(quoted(if is_column { r.name(b - 1)? } else { r.original(a, b) }))
             }
+            continue
+        }
+        if alias == b - 1 && r.is_kind(alias, .Text) {
+            r.range(a, alias)?
+            r.put("AS")
+            r.put(quoted(r.value(alias)?))
             continue
         }
         r.range(a, b)?
@@ -926,7 +960,9 @@ fn Rewriter.sort_by(mut r: Rewriter, items: [(u64, u64)], groups: [(u64, u64)], 
         if k > 0 { r.put(",") }
         let falls = r.is(b - 1, "desc")
         let stop = if falls || r.is(b - 1, "asc") { b - 1 } else { b }
-        if r.is_item(items, a, stop) || r.is_grouped(groups, a, stop) || r.has_aggregate(a, stop) {
+        // An item that takes any value of its group only has one under its alias.
+        let is_listed = r.is_item(items, a, stop) && (groups.len() == 0 || r.is_alias(items, a, stop))
+        if is_listed || r.is_grouped(groups, a, stop) || r.has_aggregate(a, stop) {
             r.range(a, stop)?
         } else {
             r.put(if falls { "max(" } else { "min(" })
@@ -976,6 +1012,14 @@ fn Rewriter.is_item(r: Rewriter, items: [(u64, u64)], a: u64, b: u64) -> bool {
 }
 
 /// Whether the column `a..b` is one of the GROUP BY expressions, with or without its table.
+/// Whether `a..b` is the alias of one of the select items.
+fn Rewriter.is_alias(r: Rewriter, items: [(u64, u64)], a: u64, b: u64) -> bool {
+    for (from, to) in items {
+        if b - a == 1 && r.alias_at(from, to) < to && r.source(to - 1, to) == r.source(a, b) { return true }
+    }
+    false
+}
+
 fn Rewriter.is_grouped(r: Rewriter, groups: [(u64, u64)], a: u64, b: u64) -> bool {
     for (from, to) in groups {
         if r.source(from, to) == r.source(a, b) { return true }
@@ -1411,6 +1455,11 @@ test "dates move by an interval" {
 test "any value will do for what stands beside a sum" {
     assert pg("SELECT SUM(a) AS s, DATE_ADD(d, INTERVAL 0 SECOND) AS p FROM t") == "SELECT sum(\"a\") AS \"s\", any_value(mysql.date_add(\"d\", (0), 'second')) AS \"p\" FROM \"t\""
     assert pg("SELECT ROUND(x, 2) AS r, YEAR(d) AS y, 'k' AS k FROM t GROUP BY y") == "SELECT any_value(round(\"x\", 2)) AS \"r\", year(\"d\") AS \"y\", 'k' AS \"k\" FROM \"t\" GROUP BY \"y\""
+}
+
+test "a number beside text takes its type" {
+    assert pg("SELECT COALESCE(MAX(v), 0) AS a, IFNULL(NULL, 1) AS b FROM t") == "SELECT coalesce(max(\"v\"), '0') AS \"a\", mysql.\"ifnull\"(NULL, 1) AS \"b\" FROM \"t\""
+    assert pg("SELECT round(a) 'x', b FROM t") == "SELECT round(\"a\") AS \"x\", \"b\" FROM \"t\""
 }
 
 test "HAVING knows aliases, and filters rows when nothing is grouped" {

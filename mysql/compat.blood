@@ -3,9 +3,9 @@ namespace bloodpress.mysql
 // Written by tools/embed-sql.mjs from compat.sql. Do not edit.
 
 /// Tells one version of the script from another.
-pub const COMPAT_MARK: str = "d4c15d4cd0d4204d"
+pub const COMPAT_MARK: str = "23403bedf6cdc6b0"
 
-const COMPAT_LINES: [str; 359] = [
+const COMPAT_LINES: [str; 372] = [
     "-- What PostgreSQL needs to answer translated MySQL queries the way MySQL does.\n",
     "-- Needs PostgreSQL 18, the first version whose LIKE works with collations that ignore case.\n",
     "-- Connections use: SET search_path = public, mysql, pg_catalog\n",
@@ -36,6 +36,14 @@ const COMPAT_LINES: [str; 359] = [
     "      EXECUTE format('CREATE OPERATOR mysql.%s (leftarg = numeric, rightarg = text, function = mysql.%s, commutator = OPERATOR(mysql.%s))', op.sign, op.name, op.flipped);\n",
     "    END IF;\n",
     "  END LOOP;\n",
+    "  -- Sums over text are doubles.\n",
+    "  FOR op IN SELECT o.*, t.a, t.b FROM (VALUES ('=', 'eq'), ('<>', 'ne'), ('<', 'lt'), ('<=', 'le'), ('>', 'gt'), ('>=', 'ge')) AS o (sign, name), (VALUES ('text', 'double precision'), ('double precision', 'text')) AS t (a, b) LOOP\n",
+    "    IF NOT EXISTS (SELECT FROM pg_operator WHERE oprname = op.sign AND oprnamespace = 'mysql'::regnamespace AND oprleft = op.a::regtype AND oprright = op.b::regtype AND oprcode <> 0) THEN\n",
+    "      EXECUTE format('CREATE OR REPLACE FUNCTION mysql.%s(%s, %s) RETURNS boolean LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$f$$ SELECT %s %s %s $$f$$', op.name, op.a, op.b,\n",
+    "        CASE op.a WHEN 'text' THEN 'mysql.to_num($$1)::double precision' ELSE '$$1' END, op.sign, CASE op.b WHEN 'text' THEN 'mysql.to_num($$2)::double precision' ELSE '$$2' END);\n",
+    "      EXECUTE format('CREATE OPERATOR mysql.%s (leftarg = %s, rightarg = %s, function = mysql.%s)', op.sign, op.a, op.b, op.name);\n",
+    "    END IF;\n",
+    "  END LOOP;\n",
     "  -- Whole-number columns get their own comparisons, which the planner can still answer from an index.\n",
     "  FOR op IN SELECT o.*, t.kind FROM (VALUES ('=', 'eq'), ('<>', 'ne'), ('<', 'lt'), ('<=', 'le'), ('>', 'gt'), ('>=', 'ge')) AS o (sign, name), (VALUES ('bigint'), ('integer')) AS t (kind) LOOP\n",
     "    EXECUTE format('CREATE OR REPLACE FUNCTION mysql.%s(%s, text) RETURNS boolean LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$f$$ SELECT $$1 OPERATOR(pg_catalog.%s) mysql.to_int($$2) $$f$$', op.name, op.kind, op.sign);\n",
@@ -43,11 +51,16 @@ const COMPAT_LINES: [str; 359] = [
     "      EXECUTE format('CREATE OPERATOR mysql.%s (leftarg = %s, rightarg = text, function = mysql.%s)', op.sign, op.kind, op.name);\n",
     "    END IF;\n",
     "  END LOOP;\n",
-    "  IF NOT EXISTS (SELECT FROM pg_operator WHERE oprname = '+' AND oprnamespace = 'mysql'::regnamespace) THEN\n",
-    "    -- `ORDER BY meta_value + 0` is how WordPress sorts text as numbers.\n",
-    "    EXECUTE 'CREATE FUNCTION mysql.plus(text, numeric) RETURNS numeric LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$f$$ SELECT mysql.to_num($$1) + $$2 $$f$$';\n",
-    "    EXECUTE 'CREATE OPERATOR mysql.+ (leftarg = text, rightarg = numeric, function = mysql.plus)';\n",
-    "  END IF;\n",
+    "  -- Arithmetic with text is in doubles, so 7 - 2.000000 is 5. `ORDER BY meta_value + 0` is how WordPress sorts text as numbers.\n",
+    "  DROP OPERATOR IF EXISTS mysql.+ (text, numeric);\n",
+    "  DROP FUNCTION IF EXISTS mysql.plus(text, numeric);\n",
+    "  FOR op IN SELECT o.*, t.a, t.b FROM (VALUES ('+', 'plus'), ('-', 'minus'), ('*', 'times'), ('/', 'over')) AS o (sign, name), (VALUES ('text', 'numeric'), ('numeric', 'text'), ('text', 'double precision'), ('double precision', 'text'), ('text', 'text')) AS t (a, b) LOOP\n",
+    "    IF NOT EXISTS (SELECT FROM pg_operator WHERE oprname = op.sign AND oprnamespace = 'mysql'::regnamespace AND oprleft = op.a::regtype AND oprright = op.b::regtype AND oprcode <> 0) THEN\n",
+    "      EXECUTE format('CREATE OR REPLACE FUNCTION mysql.%s(%s, %s) RETURNS double precision LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$f$$ SELECT (%s %s %s)::double precision $$f$$', op.name || '_text', op.a, op.b,\n",
+    "        CASE op.a WHEN 'text' THEN 'mysql.to_num($$1)' ELSE '$$1' END, op.sign, CASE op.b WHEN 'text' THEN 'mysql.to_num($$2)' ELSE '$$2' END);\n",
+    "      EXECUTE format('CREATE OPERATOR mysql.%s (leftarg = %s, rightarg = %s, function = mysql.%s)', op.sign, op.a, op.b, op.name || '_text');\n",
+    "    END IF;\n",
+    "  END LOOP;\n",
     "  IF NOT EXISTS (SELECT FROM pg_operator WHERE oprname = '~*' AND oprnamespace = 'mysql'::regnamespace) THEN\n",
     "    -- PostgreSQL has no regular expressions on collations that ignore case, so match on plain text.\n",
     "    EXECUTE 'CREATE FUNCTION mysql.matches(text, text) RETURNS boolean LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$f$$ SELECT ($$1 COLLATE pg_catalog.\"default\") OPERATOR(pg_catalog.~*) ($$2 COLLATE pg_catalog.\"default\") $$f$$';\n",

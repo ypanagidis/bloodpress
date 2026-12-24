@@ -28,6 +28,14 @@ BEGIN
       EXECUTE format('CREATE OPERATOR mysql.%s (leftarg = numeric, rightarg = text, function = mysql.%s, commutator = OPERATOR(mysql.%s))', op.sign, op.name, op.flipped);
     END IF;
   END LOOP;
+  -- Sums over text are doubles.
+  FOR op IN SELECT o.*, t.a, t.b FROM (VALUES ('=', 'eq'), ('<>', 'ne'), ('<', 'lt'), ('<=', 'le'), ('>', 'gt'), ('>=', 'ge')) AS o (sign, name), (VALUES ('text', 'double precision'), ('double precision', 'text')) AS t (a, b) LOOP
+    IF NOT EXISTS (SELECT FROM pg_operator WHERE oprname = op.sign AND oprnamespace = 'mysql'::regnamespace AND oprleft = op.a::regtype AND oprright = op.b::regtype AND oprcode <> 0) THEN
+      EXECUTE format('CREATE OR REPLACE FUNCTION mysql.%s(%s, %s) RETURNS boolean LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $f$ SELECT %s %s %s $f$', op.name, op.a, op.b,
+        CASE op.a WHEN 'text' THEN 'mysql.to_num($1)::double precision' ELSE '$1' END, op.sign, CASE op.b WHEN 'text' THEN 'mysql.to_num($2)::double precision' ELSE '$2' END);
+      EXECUTE format('CREATE OPERATOR mysql.%s (leftarg = %s, rightarg = %s, function = mysql.%s)', op.sign, op.a, op.b, op.name);
+    END IF;
+  END LOOP;
   -- Whole-number columns get their own comparisons, which the planner can still answer from an index.
   FOR op IN SELECT o.*, t.kind FROM (VALUES ('=', 'eq'), ('<>', 'ne'), ('<', 'lt'), ('<=', 'le'), ('>', 'gt'), ('>=', 'ge')) AS o (sign, name), (VALUES ('bigint'), ('integer')) AS t (kind) LOOP
     EXECUTE format('CREATE OR REPLACE FUNCTION mysql.%s(%s, text) RETURNS boolean LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $f$ SELECT $1 OPERATOR(pg_catalog.%s) mysql.to_int($2) $f$', op.name, op.kind, op.sign);
@@ -35,11 +43,16 @@ BEGIN
       EXECUTE format('CREATE OPERATOR mysql.%s (leftarg = %s, rightarg = text, function = mysql.%s)', op.sign, op.kind, op.name);
     END IF;
   END LOOP;
-  IF NOT EXISTS (SELECT FROM pg_operator WHERE oprname = '+' AND oprnamespace = 'mysql'::regnamespace) THEN
-    -- `ORDER BY meta_value + 0` is how WordPress sorts text as numbers.
-    EXECUTE 'CREATE FUNCTION mysql.plus(text, numeric) RETURNS numeric LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $f$ SELECT mysql.to_num($1) + $2 $f$';
-    EXECUTE 'CREATE OPERATOR mysql.+ (leftarg = text, rightarg = numeric, function = mysql.plus)';
-  END IF;
+  -- Arithmetic with text is in doubles, so 7 - 2.000000 is 5. `ORDER BY meta_value + 0` is how WordPress sorts text as numbers.
+  DROP OPERATOR IF EXISTS mysql.+ (text, numeric);
+  DROP FUNCTION IF EXISTS mysql.plus(text, numeric);
+  FOR op IN SELECT o.*, t.a, t.b FROM (VALUES ('+', 'plus'), ('-', 'minus'), ('*', 'times'), ('/', 'over')) AS o (sign, name), (VALUES ('text', 'numeric'), ('numeric', 'text'), ('text', 'double precision'), ('double precision', 'text'), ('text', 'text')) AS t (a, b) LOOP
+    IF NOT EXISTS (SELECT FROM pg_operator WHERE oprname = op.sign AND oprnamespace = 'mysql'::regnamespace AND oprleft = op.a::regtype AND oprright = op.b::regtype AND oprcode <> 0) THEN
+      EXECUTE format('CREATE OR REPLACE FUNCTION mysql.%s(%s, %s) RETURNS double precision LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $f$ SELECT (%s %s %s)::double precision $f$', op.name || '_text', op.a, op.b,
+        CASE op.a WHEN 'text' THEN 'mysql.to_num($1)' ELSE '$1' END, op.sign, CASE op.b WHEN 'text' THEN 'mysql.to_num($2)' ELSE '$2' END);
+      EXECUTE format('CREATE OPERATOR mysql.%s (leftarg = %s, rightarg = %s, function = mysql.%s)', op.sign, op.a, op.b, op.name || '_text');
+    END IF;
+  END LOOP;
   IF NOT EXISTS (SELECT FROM pg_operator WHERE oprname = '~*' AND oprnamespace = 'mysql'::regnamespace) THEN
     -- PostgreSQL has no regular expressions on collations that ignore case, so match on plain text.
     EXECUTE 'CREATE FUNCTION mysql.matches(text, text) RETURNS boolean LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $f$ SELECT ($1 COLLATE pg_catalog."default") OPERATOR(pg_catalog.~*) ($2 COLLATE pg_catalog."default") $f$';

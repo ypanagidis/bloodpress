@@ -79,6 +79,11 @@ SELECT SUM(val) AS total FROM m WHERE id > 99
 SELECT SUM(val) AS total, CONCAT(k, 'x') AS any FROM m WHERE k = 'a'
 SELECT UPPER(k) AS up, COUNT(*) AS n, CONCAT('n', 1) AS one FROM m GROUP BY up ORDER BY up
 SELECT k FROM m WHERE val > 2 ORDER BY id
+UPDATE m SET val = val - 2.000000 WHERE id = 1
+SELECT id, val, val + 1 AS more, val * 2 AS twice, 10 - val AS rest, val / 4 AS part FROM m WHERE id < 3 ORDER BY id
+SELECT COALESCE(MAX(val), 0) AS top, COALESCE(SUM(id), 0) AS ids, IFNULL(MAX(k), 0) AS k, IF(COUNT(*) > 1, MAX(val), 0) AS chosen FROM m
+SELECT YEAR('2026-05-04') AS y, COUNT(*) AS n, UPPER(k) AS up FROM m GROUP BY k ORDER BY UPPER(k)
+SELECT table_name AS 'name', round((1024 / 1024), 2) 'size' FROM information_schema.TABLES WHERE table_name = 'm' ORDER BY name ASC
 SELECT k FROM m WHERE val >= 2 AND val <= 11 ORDER BY id
 SELECT '2026-01-31 10:00:00' + INTERVAL 1 MONTH AS later, DATE_ADD('2026-01-01', INTERVAL 2 DAY) AS d
 START TRANSACTION
@@ -88,6 +93,8 @@ INSERT INTO m (k, val) VALUES ('u', '2')
 ROLLBACK TO SAVEPOINT here
 COMMIT
 SELECT k FROM m WHERE id > 5 ORDER BY id
+SELECT (SELECT MAX(val) FROM m WHERE k = 'a') - (SELECT SUM(val) FROM m WHERE k = 'b') AS d, (SELECT SUM(val) FROM m WHERE k = 'a') >= '3' AS e, (SELECT MAX(val) FROM m) > (SELECT SUM(val) FROM m WHERE k = 'c') AS f
+SELECT table_name AS 'name', engine AS 'engine' FROM information_schema.TABLES WHERE table_name = 'm' AND engine = 'InnoDB' ORDER BY name ASC, engine
 DROP TABLE m
 DROP TABLE IF EXISTS b, v
 SHOW TABLES

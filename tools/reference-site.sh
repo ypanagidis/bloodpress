@@ -44,7 +44,7 @@ start)
   echo "$site is ready, version $(curl -fsS "$site/?feed=rss2" | sed -n 's/.*<generator>.*v=\(.*\)<.*/\1/p')"
   ;;
 queries)
-  sql wordpress -e "SET GLOBAL general_log = 0; SELECT thread_id, TO_BASE64(argument) FROM mysql.general_log WHERE command_type = 'Query' AND user_host NOT LIKE '%[127.0.0.1]' ORDER BY event_time" \
+  sql wordpress -e "SET GLOBAL general_log = 0; SELECT thread_id, TO_BASE64(argument) FROM mysql.general_log WHERE command_type = 'Query' AND user_host NOT LIKE '%[127.0.0.1]' AND user_host NOT LIKE '%.1]' ORDER BY event_time" \
     | sed 's/\\n//g' > "$2"
   sql -e 'SET GLOBAL general_log = 1'
   wc -l "$2"
