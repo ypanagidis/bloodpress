@@ -15,6 +15,10 @@ if [ ! -f "$site/wp-config.php" ]; then
   cp "$repo/templates/wp-config.php" "$site/wp-config.php"
 fi
 
+# Each worker of the compiler takes memory, and more than 8 do not make it faster.
+cores=$(nproc)
+export BLOOD_JOBS="${BLOOD_JOBS:-$((cores < 8 ? cores : 8))}"
+
 # A build must never take the machine down with it.
 capped() {
   if command -v systemd-run >/dev/null && systemd-run --user --scope --quiet true 2>/dev/null; then
