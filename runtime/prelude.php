@@ -30,6 +30,7 @@ interface UnitEnum {}
 interface BackedEnum extends UnitEnum {}
 
 class stdClass {}
+class __PHP_Incomplete_Class {}
 final class Closure {}
 
 interface Throwable extends Stringable {}

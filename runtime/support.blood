@@ -288,10 +288,11 @@ pub fn Rt.array_of(mut r: Rt, v: Val) -> Val {
     if r.objs[o.to_u64()].closure is .Some(_) { return r.h.array_with([x]) }
     let out = r.h.new_array()
     let props = r.objs[o.to_u64()].props
+    let class = r.objs[o.to_u64()].class
     let e: u64 = 0
     while r.h.entry_from(props, e) is .Some(at) {
         let k: Key = match r.h.key_at(props, at) {
-            .Str(s) => r.h.text_key(s)
+            .Str(s) => r.h.text_key(r.marked_name(class, s))
             .Int(n) => .Int(n)
         }
         let held = r.h.hold(r.h.val_at(props, at))
@@ -299,6 +300,24 @@ pub fn Rt.array_of(mut r: Rt, v: Val) -> Val {
         e = at + 1
     }
     .Arr(out)
+}
+
+/// A property's name as casts and serialize() write it: "\0*\0name" when it is protected and
+/// "\0Class\0name" when it is private.
+pub fn Rt.marked_name(mut r: Rt, class: u32, name: Span) -> Span {
+    let guarded = r.classes[class.to_u64()].guarded
+    let .Some(e) = r.h.find(guarded, .Str(name)) else { return name }
+    let .Int(packed) = r.h.val_at(guarded, e) else { return name }
+    let at = r.h.begin()
+    r.h.put_byte(0)
+    if (packed / 4294967296).to_u32() & PRIVATE != 0 {
+        r.h.put_span(r.classes[(packed % 4294967296).to_u64()].name)
+    } else {
+        r.h.put_byte('*')
+    }
+    r.h.put_byte(0)
+    r.h.put_span(name)
+    r.h.finish(at)
 }
 
 pub fn Rt.object_of(mut r: Rt, v: Val) -> Val needs { Code } fails { Stop } {

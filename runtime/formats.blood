@@ -293,7 +293,7 @@ fn JsonReader.stop(mut j: JsonReader, code: i64) -> Val {
 fn JsonReader.word(mut j: JsonReader, w: [u8]) -> bool {
     if j.at + w.len() > j.s.len() { return false }
     for i in 0..w.len() {
-        if std.text.ascii_lower(j.s.byte(j.at + i)) != w[i] { return false }
+        if j.s.byte(j.at + i) != w[i] { return false }
     }
     j.at += w.len()
     true
@@ -453,9 +453,9 @@ fn Rt.json_read(mut r: Rt, mut j: JsonReader, depth: i64) -> Val needs { Code } 
             let s = r.json_text(mut j)
             if j.error != 0 { .Null } else { .Str(s) }
         }
-        't' | 'T' => if j.word(b"true") { .Bool(true) } else { j.stop(JSON_SYNTAX) }
-        'f' | 'F' => if j.word(b"false") { .Bool(false) } else { j.stop(JSON_SYNTAX) }
-        'n' | 'N' => if j.word(b"null") { .Null } else { j.stop(JSON_SYNTAX) }
+        't' => if j.word(b"true") { .Bool(true) } else { j.stop(JSON_SYNTAX) }
+        'f' => if j.word(b"false") { .Bool(false) } else { j.stop(JSON_SYNTAX) }
+        'n' => if j.word(b"null") { .Null } else { j.stop(JSON_SYNTAX) }
         _ => r.json_number(mut j)
     }
 }
@@ -488,8 +488,6 @@ fn Rt.json_number(mut r: Rt, mut j: JsonReader) -> Val {
     let big = whole && n is .Float(_)
     let text = if big && j.flags & JSON_BIGINT_AS_STRING != 0 { r.h.str_of(s[from..i]) } else { n }
     j.at = i
-    // "-0" is an integer in the text, but only a float can hold it.
-    if whole && text is .Int(0) && i - from == 2 { return .Float(-0.0) }
     text
 }
 
@@ -618,24 +616,8 @@ fn Rt.pack_entries(mut r: Rt, mut out: std.bytes.Bytes, mut seen: Map<u32, u64>,
                 out.push_str(";")
             }
             .Str(s) => {
-                let name = std.bytes.Bytes.new()
-                if class is .Some(c) {
-                    // "\0*\0name" is protected and "\0Class\0name" is private.
-                    let guarded = r.classes[c.to_u64()].guarded
-                    if r.h.find(guarded, k) is .Some(e) {
-                        if r.h.val_at(guarded, e) is .Int(packed) {
-                            name.push_byte(0)
-                            if (packed / 4294967296).to_u32() & PRIVATE != 0 {
-                                name.push_bytes(r.h.bytes(r.classes[(packed % 4294967296).to_u64()].name))
-                            } else {
-                                name.push_byte('*')
-                            }
-                            name.push_byte(0)
-                        }
-                    }
-                }
-                name.push_bytes(r.h.bytes(s))
-                put_packed_text(mut out, name)
+                let name = if class is .Some(c) { r.marked_name(c, s) } else { s }
+                put_packed_text(mut out, r.h.bytes(name))
             }
         }
         r.pack_value(mut out, mut seen, mut count, v)?
@@ -955,8 +937,22 @@ fn read_url(s: [u8]) -> Option<Url> {
                     at = colon + 1
                 }
             }
-        } else if colon == 0 || n > 1 && s[0] == '/' && s[1] == '/' {
-            if n > 1 && s[0] == '/' && s[1] == '/' {
+        } else {
+            let doubled = n > 1 && s[0] == '/' && s[1] == '/'
+            let mark = n
+            for i in 0..n {
+                if s[i] == '?' || s[i] == '#' {
+                    mark = i
+                    break
+                }
+            }
+            if colon + 1 < n && colon < mark {
+                // PHP takes digits after any colon for a port, even in "/a:80", which then has no host.
+                let k = colon + 1
+                while digit(s, k) { k += 1 }
+                if k > colon + 1 && k - colon < 7 && (k == n || s[k] == '/') { has_host = true }
+            }
+            if doubled {
                 at = 2
                 has_host = true
             }
@@ -1109,7 +1105,24 @@ pub fn Rt.add_query(mut r: Rt, root: Val, name: [u8], v: Val) -> Val needs { Cod
         }
         i = c + 1
     }
-    r.put(root, steps, v)?
+    r.put_query(root, steps, v)?
+}
+
+/// Like Rt.put, but a plain value on the way makes room for an array.
+fn Rt.put_query(mut r: Rt, root: Val, steps: [Step], v: Val) -> Val needs { Code } fails { Stop } {
+    if steps.len() == 0 { return v }
+    let a: u32 = if root is .Arr(held) { r.h.owned(held) } else { r.h.new_array() }
+    let k: Key = match steps[0] {
+        .Push => .Int(r.h.next_key(a))
+        .At(key) => r.h.to_key(key)?
+    }
+    let old: Val = match r.h.find(a, k) {
+        .Some(e) => r.h.val_at(a, e)
+        .None => .Undef
+    }
+    let made = r.put_query(old, steps[1..], v)?
+    r.h.set(a, k, made)
+    .Arr(a)
 }
 
 /// Reads a query string such as `a=1&b[]=2`.
@@ -1215,6 +1228,10 @@ fn reference_size(s: [u8], i: u64) -> u64 {
     if k < s.len() && s[k] == ';' { k + 1 - i } else { 0 }
 }
 
+fn is_entity(name: [u8]) -> bool {
+    name.eq(b"amp") || name.eq(b"lt") || name.eq(b"gt") || name.eq(b"quot") || entity_code(std.text.from_utf8_lossy(name)) != 0
+}
+
 fn Rt.html_escaped(mut r: Rt, args: [Val], all: bool) -> Val needs { Code } fails { Stop } {
     let s = r.span_arg(args, 0)?
     let flags = r.int_arg(args, 1, 11)
@@ -1254,6 +1271,8 @@ fn Rt.html_escaped(mut r: Rt, args: [Val], all: bool) -> Val needs { Code } fail
         match c {
             '&' => {
                 let size = if twice { 0 } else { reference_size(b, i) }
+                // Only names that exist count as already encoded.
+                if size > 0 && b[i + 1] != '#' && !is_entity(b[i + 1..i + size - 1]) { size = 0 }
                 if size > 0 {
                     out.push_bytes(b[i..i + size])
                     i += size
@@ -1376,7 +1395,8 @@ pub fn f_strip_tags(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop }
                 }
             }
             1 => {
-                tag.push_byte(c)
+                // Brackets inside the tag count, but are not kept.
+                if c != '<' && (c != '>' || (quote == 0 && depth == 0)) { tag.push_byte(c) }
                 if quote != 0 {
                     if c == quote { quote = 0 }
                 } else if c == '"' || c == '\'' {

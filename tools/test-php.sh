@@ -29,7 +29,7 @@ for f in "$tests"/*.php; do
   else
     bad=1
     echo "DIFFERENT  $name (< PHP, > Blood)"
-    diff "$work/php/$name.txt" "$work/blood/$name.txt" | head -"${LINES_SHOWN:-12}" || true
+    diff -a "$work/php/$name.txt" "$work/blood/$name.txt" | head -"${LINES_SHOWN:-12}" || true
     head -5 "$work/blood/$name.err"
   fi
 done

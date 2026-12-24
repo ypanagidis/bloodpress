@@ -58,12 +58,13 @@ pub fn f_is_infinite(mut r: Rt, args: [Val]) -> Val { .Bool(as_float(r.num_arg(a
 
 pub fn Rt.random_bytes(mut r: Rt, n: u64) -> std.bytes.Bytes needs { std.sys.Random } fails { Stop } {
     let out = std.bytes.Bytes.new()
-    out.resize(n, 0)
-    std.sys.Random.fill(out.slice_mut(0, n)) catch {
+    let made = std.sys.Random.bytes(n) catch {
         _ => {
             let _ = raise("Random\\RandomException", "Could not gather sufficient random data")?
+            return out
         }
     }
+    out.push_bytes(made)
     out
 }
 
@@ -178,7 +179,7 @@ fn digest_of(name: str, s: [u8]) -> Option<std.bytes.Bytes> {
         "sha384" => out.push_bytes(std.crypto.sha384(s))
         "sha512" => out.push_bytes(std.crypto.sha512(s))
         "crc32b" => out.push_u32_be(std.hash.crc32(s))
-        "adler32" => out.push_u32_be(std.compress.flate.adler32(s))
+        "adler32" => out.push_u32_be(std.compress.deflate.adler32(s))
         _ => return .None
     }
     .Some(out)
