@@ -1,0 +1,462 @@
+namespace php
+
+// The GD functions, over Blood's image package. An image is held as RGBA with 8 bits each.
+
+struct Picture {
+    image: image.Image
+    /// Whether what is drawn mixes with what is there, or replaces it
+    blends: bool = true
+    /// Whether a saved file keeps the transparency
+    keeps_alpha: bool = false
+    /// Colors handed out by imagecolorallocate()
+    colors: i64 = 0
+}
+
+fn Rt.new_picture(mut r: Rt, move made: image.Image, keeps_alpha: bool) -> Val needs { Code } fails { Stop } {
+    r.pictures.push(Picture { image: move made, keeps_alpha: keeps_alpha })
+    let v = r.new_named("GdImage", [])?
+    r.fill_prop(v, "id", .Int(r.pictures.len().to_i64() - 1))
+    v
+}
+
+fn Rt.picture_arg(mut r: Rt, args: [Val], i: u64, name: str) -> u64 fails { Stop } {
+    let v = r.arg(args, i)
+    if v is .Obj(o) {
+        if r.h.find_name(r.objs[o.to_u64()].props, b"id") is .Some(e) {
+            let k = r.h.to_int(r.h.val_at(r.objs[o.to_u64()].props, e)).to_u64()
+            if k < r.pictures.len() { return k }
+        }
+    }
+    let _ = raise("TypeError", "$name(): Argument #${i + 1} ($$image) must be of type GdImage, ${type_name(v)} given")?
+    0
+}
+
+fn Rt.read_picture(mut r: Rt, data: [u8]) -> Val needs { Code } fails { Stop } {
+    let made = image.decode(data, image.Caps.default()) catch { _ => return .Bool(false) }
+    r.new_picture(move made, false)?
+}
+
+fn Rt.open_picture(mut r: Rt, args: [Val]) -> Val needs { Code, std.sys.Fs } fails { Stop } {
+    let whole = f_file_get_contents(mut r, [r.arg(args, 0)])?
+    let .Str(s) = whole else { return .Bool(false) }
+    let data = r.taken(s)
+    r.read_picture(data)?
+}
+
+pub fn f_imagecreatefromstring(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let data = r.bytes_arg(args, 0)?
+    r.read_picture(data)?
+}
+pub fn f_imagecreatefromjpeg(mut r: Rt, args: [Val]) -> Val needs { Code, std.sys.Fs } fails { Stop } { r.open_picture(args)? }
+pub fn f_imagecreatefrompng(mut r: Rt, args: [Val]) -> Val needs { Code, std.sys.Fs } fails { Stop } { r.open_picture(args)? }
+pub fn f_imagecreatefromgif(mut r: Rt, args: [Val]) -> Val needs { Code, std.sys.Fs } fails { Stop } { r.open_picture(args)? }
+pub fn f_imagecreatefromwebp(mut r: Rt, args: [Val]) -> Val needs { Code, std.sys.Fs } fails { Stop } { r.open_picture(args)? }
+pub fn f_imagecreatefrombmp(mut r: Rt, args: [Val]) -> Val needs { Code, std.sys.Fs } fails { Stop } { r.open_picture(args)? }
+
+fn plain_image(w: u32, h: u32) -> image.Image {
+    let pixels: Vec<u8> = Vec.filled<u8>(w.to_u64() * h.to_u64() * 4, 0)
+    // Black, and not transparent
+    let i: u64 = 3
+    while i < pixels.len() {
+        pixels[i] = 255
+        i += 4
+    }
+    image.Image { w: w, h: h, pixels: move pixels }
+}
+
+pub fn f_imagecreatetruecolor(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let w = r.int_arg(args, 0, 0)
+    let h = r.int_arg(args, 1, 0)
+    if w < 1 { return raise("ValueError", "imagecreatetruecolor(): Argument #1 ($$width) must be greater than 0")? }
+    if h < 1 { return raise("ValueError", "imagecreatetruecolor(): Argument #2 ($$height) must be greater than 0")? }
+    if w * h > 268435456 { return .Bool(false) }
+    r.new_picture(plain_image(w.to_u32(), h.to_u32()), false)?
+}
+pub fn f_imagecreate(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } { f_imagecreatetruecolor(mut r, args)? }
+
+pub fn f_imagedestroy(mut r: Rt, args: [Val]) -> Val { .Bool(true) }
+pub fn f_imagesx(mut r: Rt, args: [Val]) -> Val fails { Stop } { .Int(r.pictures[r.picture_arg(args, 0, "imagesx")?].image.w.to_i64()) }
+pub fn f_imagesy(mut r: Rt, args: [Val]) -> Val fails { Stop } { .Int(r.pictures[r.picture_arg(args, 0, "imagesy")?].image.h.to_i64()) }
+pub fn f_imageistruecolor(mut r: Rt, args: [Val]) -> Val { .Bool(true) }
+pub fn f_imagepalettetotruecolor(mut r: Rt, args: [Val]) -> Val { .Bool(true) }
+pub fn f_imagetruecolortopalette(mut r: Rt, args: [Val]) -> Val { .Bool(true) }
+pub fn f_imageantialias(mut r: Rt, args: [Val]) -> Val { .Bool(true) }
+pub fn f_imageinterlace(mut r: Rt, args: [Val]) -> Val { .Bool(false) }
+
+pub fn f_imageresolution(mut r: Rt, args: [Val]) -> Val {
+    if args.len() > 1 { .Bool(true) } else { r.h.array_with([.Int(96), .Int(96)]) }
+}
+
+pub fn f_imagecolorstotal(mut r: Rt, args: [Val]) -> Val fails { Stop } { .Int(r.pictures[r.picture_arg(args, 0, "imagecolorstotal")?].colors) }
+
+pub fn f_imagealphablending(mut r: Rt, args: [Val]) -> Val fails { Stop } {
+    let k = r.picture_arg(args, 0, "imagealphablending")?
+    r.pictures[k].blends = r.bool_arg(args, 1)
+    .Bool(true)
+}
+
+pub fn f_imagesavealpha(mut r: Rt, args: [Val]) -> Val fails { Stop } {
+    let k = r.picture_arg(args, 0, "imagesavealpha")?
+    r.pictures[k].keeps_alpha = r.bool_arg(args, 1)
+    .Bool(true)
+}
+
+/// GIF, JPEG, PNG, BMP and WebP
+pub fn f_imagetypes(mut r: Rt, args: [Val]) -> Val { .Int(1 | 2 | 4 | 64 | 32) }
+
+pub fn f_gd_info(mut r: Rt, args: [Val]) -> Val {
+    let out = r.h.new_array()
+    let version = r.h.str("bundled (2.1.0 compatible)")
+    r.put_named(out, "GD Version", version)
+    for (name, has) in [("FreeType Support", false), ("GIF Read Support", true), ("GIF Create Support", true), ("JPEG Support", true), ("PNG Support", true), ("WBMP Support", false), ("XPM Support", false), ("XBM Support", false), ("WebP Support", true), ("BMP Support", true), ("AVIF Support", false), ("TGA Read Support", false), ("JIS-mapped Japanese Font Support", false)] { r.put_named(out, name, .Bool(has)) }
+    .Arr(out)
+}
+
+// Colors. GD counts transparency from 0 to 127, where 127 cannot be seen.
+
+fn rgba_of(color: i64) -> [u8; 4] {
+    let a = (color >> 24) & 127
+    [((color >> 16) & 255).to_u8(), ((color >> 8) & 255).to_u8(), (color & 255).to_u8(), (255 - (a * 2 + a / 64)).to_u8()]
+}
+
+fn Rt.color(mut r: Rt, args: [Val], name: str, alpha: i64) -> Val fails { Stop } {
+    let k = r.picture_arg(args, 0, name)?
+    r.pictures[k].colors += 1
+    .Int((alpha & 127) << 24 | (r.int_arg(args, 1, 0) & 255) << 16 | (r.int_arg(args, 2, 0) & 255) << 8 | (r.int_arg(args, 3, 0) & 255))
+}
+pub fn f_imagecolorallocate(mut r: Rt, args: [Val]) -> Val fails { Stop } { r.color(args, "imagecolorallocate", 0)? }
+pub fn f_imagecolorallocatealpha(mut r: Rt, args: [Val]) -> Val fails { Stop } { r.color(args, "imagecolorallocatealpha", r.int_arg(args, 4, 0))? }
+pub fn f_imagecolortransparent(mut r: Rt, args: [Val]) -> Val { .Int(-1) }
+
+pub fn f_imagecolorat(mut r: Rt, args: [Val]) -> Val fails { Stop } {
+    let k = r.picture_arg(args, 0, "imagecolorat")?
+    let x = r.int_arg(args, 1, 0)
+    let y = r.int_arg(args, 2, 0)
+    let w = r.pictures[k].image.w.to_i64()
+    if x < 0 || y < 0 || x >= w || y >= r.pictures[k].image.h.to_i64() { return .Bool(false) }
+    let at = ((y * w + x) * 4).to_u64()
+    let p = r.pictures[k].image.pixels.view_of()
+    .Int((127 - p[at + 3].to_i64() / 2) << 24 | p[at].to_i64() << 16 | p[at + 1].to_i64() << 8 | p[at + 2].to_i64())
+}
+
+pub fn f_imagecolorsforindex(mut r: Rt, args: [Val]) -> Val {
+    let c = r.int_arg(args, 1, 0)
+    let out = r.h.new_array()
+    for (name, shift) in [("red", 16i64), ("green", 8), ("blue", 0)] { r.put_named(out, name, .Int((c >> shift) & 255)) }
+    r.put_named(out, "alpha", .Int((c >> 24) & 127))
+    .Arr(out)
+}
+
+/// Puts one pixel, mixed with what is there when `blends`.
+fn put_pixel(mut pixels: Vec<u8>, at: u64, c: [u8; 4], blends: bool) {
+    if !blends || c[3] == 255 {
+        for i in 0..4 { pixels[at + i] = c[i] }
+        return
+    }
+    if c[3] == 0 { return }
+    let a = c[3].to_u32()
+    let under = pixels[at + 3].to_u32() * (255 - a) / 255
+    let whole = a + under
+    for i in 0..3 { pixels[at + i] = ((c[i].to_u32() * a + pixels[at + i].to_u32() * under) / whole).to_u8() }
+    pixels[at + 3] = whole.to_u8()
+}
+
+pub fn f_imagefilledrectangle(mut r: Rt, args: [Val]) -> Val fails { Stop } {
+    let k = r.picture_arg(args, 0, "imagefilledrectangle")?
+    let c = rgba_of(r.int_arg(args, 5, 0))
+    let w = r.pictures[k].image.w.to_i64()
+    let h = r.pictures[k].image.h.to_i64()
+    let blends = r.pictures[k].blends
+    let y = std.num.max<i64>(0, r.int_arg(args, 2, 0))
+    while y <= std.num.min<i64>(h - 1, r.int_arg(args, 4, 0)) {
+        let x = std.num.max<i64>(0, r.int_arg(args, 1, 0))
+        while x <= std.num.min<i64>(w - 1, r.int_arg(args, 3, 0)) {
+            put_pixel(mut r.pictures[k].image.pixels, ((y * w + x) * 4).to_u64(), c, blends)
+            x += 1
+        }
+        y += 1
+    }
+    .Bool(true)
+}
+
+pub fn f_imagesetpixel(mut r: Rt, args: [Val]) -> Val fails { Stop } {
+    f_imagefilledrectangle(mut r, [r.arg(args, 0), r.arg(args, 1), r.arg(args, 2), r.arg(args, 1), r.arg(args, 2), r.arg(args, 3)])?
+}
+
+/// Fills the area of one color around a point.
+pub fn f_imagefill(mut r: Rt, args: [Val]) -> Val fails { Stop } {
+    let k = r.picture_arg(args, 0, "imagefill")?
+    let c = rgba_of(r.int_arg(args, 3, 0))
+    let w = r.pictures[k].image.w.to_i64()
+    let h = r.pictures[k].image.h.to_i64()
+    let x = r.int_arg(args, 1, 0)
+    let y = r.int_arg(args, 2, 0)
+    if x < 0 || y < 0 || x >= w || y >= h { return .Bool(false) }
+    let start = ((y * w + x) * 4).to_u64()
+    let old: [u8; 4] = [0, 0, 0, 0]
+    for i in 0..4 { old[i] = r.pictures[k].image.pixels[start + i] }
+    if old == c { return .Bool(true) }
+    let todo: Vec<(i64, i64)> = [(x, y)]
+    while todo.len() > 0 {
+        let (a, b) = todo.pop() catch { _ => break }
+        let at = ((b * w + a) * 4).to_u64()
+        let fits = for i in 0..4 {
+            if r.pictures[k].image.pixels[at + i] != old[i] { break false }
+        } else { true }
+        if !fits { continue }
+        put_pixel(mut r.pictures[k].image.pixels, at, c, false)
+        if a > 0 { todo.push((a - 1, b)) }
+        if a + 1 < w { todo.push((a + 1, b)) }
+        if b > 0 { todo.push((a, b - 1)) }
+        if b + 1 < h { todo.push((a, b + 1)) }
+    }
+    .Bool(true)
+}
+
+// Copying
+
+/// A part of an image. What lies outside it is black that cannot be seen.
+fn part_of(src: image.Image, x: i64, y: i64, w: i64, h: i64) -> image.Image {
+    let pixels: Vec<u8> = Vec.filled<u8>((w * h * 4).to_u64(), 0)
+    let from_w = src.w.to_i64()
+    for row in 0..h {
+        let sy = y + row
+        if sy < 0 || sy >= src.h.to_i64() { continue }
+        let a = std.num.max<i64>(0, -x)
+        let b = std.num.min<i64>(w, from_w - x)
+        if b <= a { continue }
+        let to = ((row * w + a) * 4).to_u64()
+        let from = ((sy * from_w + x + a) * 4).to_u64()
+        for i in 0..((b - a) * 4).to_u64() { pixels[to + i] = src.pixels[from + i] }
+    }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move pixels }
+}
+
+/// Copies part of `s` into `d`, scaled to `dw` by `dh`.
+fn Rt.copy_scaled(mut r: Rt, d: u64, s: u64, spot: [i64; 8], smooth: bool) -> bool {
+    let dx = spot[0]
+    let dy = spot[1]
+    let sx = spot[2]
+    let sy = spot[3]
+    let dw = spot[4]
+    let dh = spot[5]
+    let sw = spot[6]
+    let sh = spot[7]
+    if dw < 1 || dh < 1 || sw < 1 || sh < 1 || dw * dh > 268435456 { return false }
+    let piece = part_of(r.pictures[s].image, sx, sy, sw, sh)
+    if dw != sw || dh != sh {
+        // GD averages the pixels that shrink into one.
+        let filter: image.Filter = if !smooth { .Nearest } else if dw <= sw && dh <= sh { .Box } else { .Bilinear }
+        piece = image.resample(piece, dw.to_u32(), dh.to_u32(), filter) catch { _ => return false }
+    }
+    let w = r.pictures[d].image.w.to_i64()
+    let h = r.pictures[d].image.h.to_i64()
+    let blends = r.pictures[d].blends
+    for y in 0..dh {
+        if dy + y < 0 || dy + y >= h { continue }
+        for x in 0..dw {
+            if dx + x < 0 || dx + x >= w { continue }
+            let from = ((y * dw + x) * 4).to_u64()
+            let c: [u8; 4] = [piece.pixels[from], piece.pixels[from + 1], piece.pixels[from + 2], piece.pixels[from + 3]]
+            put_pixel(mut r.pictures[d].image.pixels, (((dy + y) * w + dx + x) * 4).to_u64(), c, blends)
+        }
+    }
+    true
+}
+
+fn Rt.copy_args(mut r: Rt, args: [Val], name: str, smooth: bool) -> Val fails { Stop } {
+    let d = r.picture_arg(args, 0, name)?
+    let s = r.picture_arg(args, 1, name)?
+    let spot: [i64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..8 { spot[i] = r.int_arg(args, i + 2, 0) }
+    .Bool(r.copy_scaled(d, s, spot, smooth))
+}
+pub fn f_imagecopyresampled(mut r: Rt, args: [Val]) -> Val fails { Stop } { r.copy_args(args, "imagecopyresampled", true)? }
+pub fn f_imagecopyresized(mut r: Rt, args: [Val]) -> Val fails { Stop } { r.copy_args(args, "imagecopyresized", false)? }
+
+pub fn f_imagecopy(mut r: Rt, args: [Val]) -> Val fails { Stop } {
+    let d = r.picture_arg(args, 0, "imagecopy")?
+    let s = r.picture_arg(args, 1, "imagecopy")?
+    let w = r.int_arg(args, 6, 0)
+    let h = r.int_arg(args, 7, 0)
+    .Bool(r.copy_scaled(d, s, [r.int_arg(args, 2, 0), r.int_arg(args, 3, 0), r.int_arg(args, 4, 0), r.int_arg(args, 5, 0), w, h, w, h], false))
+}
+
+pub fn f_imagescale(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let k = r.picture_arg(args, 0, "imagescale")?
+    let w = r.int_arg(args, 1, 0)
+    let sw = r.pictures[k].image.w.to_i64()
+    let sh = r.pictures[k].image.h.to_i64()
+    let h = r.int_arg(args, 2, -1)
+    if h < 0 { h = std.num.max<i64>(1, sh * w / sw) }
+    if w < 1 || h < 1 { return .Bool(false) }
+    let made = image.resample(r.pictures[k].image, w.to_u32(), h.to_u32(), if w <= sw && h <= sh { .Box } else { .Bilinear }) catch { _ => return .Bool(false) }
+    r.new_picture(move made, r.pictures[k].keeps_alpha)?
+}
+
+pub fn f_imagecrop(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let k = r.picture_arg(args, 0, "imagecrop")?
+    let a = r.array_arg(args, 1, "imagecrop")?
+    let spot: [i64; 4] = [0, 0, 0, 0]
+    for (i, name) in [(0u64, "x"), (1, "y"), (2, "width"), (3, "height")] {
+        if r.h.find_name(a, std.bytes.of_str(name)) is .Some(e) { spot[i] = r.h.to_int(r.h.val_at(a, e)) }
+    }
+    if spot[2] < 1 || spot[3] < 1 { return .Bool(false) }
+    let made = part_of(r.pictures[k].image, spot[0], spot[1], spot[2], spot[3])
+    r.new_picture(move made, r.pictures[k].keeps_alpha)?
+}
+
+pub fn f_imageflip(mut r: Rt, args: [Val]) -> Val fails { Stop } {
+    let k = r.picture_arg(args, 0, "imageflip")?
+    let mode = r.int_arg(args, 1, 0)
+    let w = r.pictures[k].image.w.to_u64()
+    let h = r.pictures[k].image.h.to_u64()
+    let out: Vec<u8> = Vec.filled<u8>(w * h * 4, 0)
+    for y in 0..h {
+        for x in 0..w {
+            let from = ((if mode & 2 != 0 { h - 1 - y } else { y }) * w + (if mode & 1 != 0 { w - 1 - x } else { x })) * 4
+            for i in 0..4 { out[(y * w + x) * 4 + i] = r.pictures[k].image.pixels[from + i] }
+        }
+    }
+    r.pictures[k].image.pixels = move out
+    .Bool(true)
+}
+
+/// Turns an image against the clock. The corners that appear get the background color.
+pub fn f_imagerotate(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let k = r.picture_arg(args, 0, "imagerotate")?
+    let angle = r.h.to_float(r.arg(args, 1))
+    let back = rgba_of(r.int_arg(args, 2, 0))
+    let turn = angle - (angle / 360.0).floor() * 360.0
+    let w = r.pictures[k].image.w.to_i64()
+    let h = r.pictures[k].image.h.to_i64()
+    let exact = turn == 0.0 || turn == 90.0 || turn == 180.0 || turn == 270.0
+    let radians = turn * 3.141592653589793 / 180.0
+    let cos = if exact { if turn == 0.0 { 1.0 } else if turn == 180.0 { -1.0 } else { 0.0 } } else { std.f64.cos(radians) }
+    let sin = if exact { if turn == 90.0 { 1.0 } else if turn == 270.0 { -1.0 } else { 0.0 } } else { std.f64.sin(radians) }
+    let nw = (w.to_f64() * std.f64.abs(cos) + h.to_f64() * std.f64.abs(sin) + 0.5).floor().to_i64()
+    let nh = (w.to_f64() * std.f64.abs(sin) + h.to_f64() * std.f64.abs(cos) + 0.5).floor().to_i64()
+    let out: Vec<u8> = Vec.filled<u8>((nw * nh * 4).to_u64(), 0)
+    for y in 0..nh {
+        for x in 0..nw {
+            // Where this pixel comes from, measured from the middles of both images
+            let px = x.to_f64() + 0.5 - nw.to_f64() / 2.0
+            let py = y.to_f64() + 0.5 - nh.to_f64() / 2.0
+            let sx = (px * cos - py * sin + w.to_f64() / 2.0).floor().to_i64()
+            let sy = (px * sin + py * cos + h.to_f64() / 2.0).floor().to_i64()
+            let to = ((y * nw + x) * 4).to_u64()
+            let inside = sx >= 0 && sy >= 0 && sx < w && sy < h
+            for i in 0..4 { out[to + i] = if inside { r.pictures[k].image.pixels[((sy * w + sx) * 4).to_u64() + i] } else { back[i] } }
+        }
+    }
+    r.new_picture(image.Image { w: nw.to_u32(), h: nh.to_u32(), pixels: move out }, r.pictures[k].keeps_alpha)?
+}
+
+// Writing
+
+/// The first five bits of each color of a pixel, as one number
+fn slot(p: [u8], at: u64) -> u64 { (p[at].to_u64() >> 3) << 10 | (p[at + 1].to_u64() >> 3) << 5 | (p[at + 2].to_u64() >> 3) }
+
+/// Brings an image down to 255 colors and one that cannot be seen, for GIF.
+fn few_colors(src: image.Image) -> image.Image {
+    let counts: Vec<u32> = Vec.filled<u32>(32768, 0)
+    let i: u64 = 0
+    let n = src.pixels.len()
+    while i < n {
+        if src.pixels[i + 3] >= 128 { counts[slot(src.pixels, i)] += 1 }
+        i += 4
+    }
+    let used: Vec<(u32, u64)> = []
+    for k in 0..32768u64 {
+        if counts[k] > 0 { used.push((counts[k], k)) }
+    }
+    used.sort_by { a, b => b.0.cmp(a.0) }
+    let kept: Vec<u64> = []
+    for k in 0..std.num.min<u64>(255, used.len()) { kept.push(used[k].1) }
+    // The nearest kept color for every one that is used
+    let nearest: Vec<u64> = Vec.filled<u64>(32768, 0)
+    for (_, k) in used {
+        let best: u64 = std.u64.MAX
+        for c in kept {
+            let gap: u64 = 0
+            for shift in [10u64, 5, 0] {
+                let a = (k >> shift) & 31
+                let b = (c >> shift) & 31
+                let d = if a > b { a - b } else { b - a }
+                gap += d * d
+            }
+            if gap < best {
+                best = gap
+                nearest[k] = c
+            }
+        }
+    }
+    let out: Vec<u8> = Vec.filled<u8>(n, 0)
+    i = 0
+    while i < n {
+        if src.pixels[i + 3] >= 128 {
+            let c = nearest[slot(src.pixels, i)]
+            for (j, shift) in [(0u64, 10u64), (1, 5), (2, 0)] {
+                let v = (c >> shift) & 31
+                out[i + j] = (v << 3 | v >> 2).to_u8()
+            }
+            out[i + 3] = 255
+        }
+        i += 4
+    }
+    image.Image { w: src.w, h: src.h, pixels: move out }
+}
+
+/// Sends the bytes of a file to a path or stream, or to the page.
+fn Rt.deliver(mut r: Rt, args: [Val], move bytes: Vec<u8>) -> Val needs { Code, std.sys.Fs } fails { Stop } {
+    let made = r.h.str_of(bytes)
+    let to = r.arg(args, 1)
+    if to is .Null {
+        r.echo_val(made)?
+        return .Bool(true)
+    }
+    if r.stream_of(to) is .Some(_) { return .Bool(!(f_fwrite(mut r, [to, made])? is .Bool(false))) }
+    .Bool(!(f_file_put_contents(mut r, [to, made])? is .Bool(false)))
+}
+
+pub fn f_imagejpeg(mut r: Rt, args: [Val]) -> Val needs { Code, std.sys.Fs } fails { Stop } {
+    let k = r.picture_arg(args, 0, "imagejpeg")?
+    let q = r.int_arg(args, 2, -1)
+    // 75 is what the JPEG library uses when it is not told.
+    let quality: u32 = if q < 0 { 75 } else { std.num.max<i64>(1, std.num.min<i64>(100, q)).to_u32() }
+    let bytes = image.jpeg_encode_420(r.pictures[k].image, quality) catch { _ => return .Bool(false) }
+    r.deliver(args, move bytes)?
+}
+
+pub fn f_imagepng(mut r: Rt, args: [Val]) -> Val needs { Code, std.sys.Fs } fails { Stop } {
+    let k = r.picture_arg(args, 0, "imagepng")?
+    let copy = image.Image { w: r.pictures[k].image.w, h: r.pictures[k].image.h, pixels: r.pictures[k].image.pixels.clone() }
+    if !r.pictures[k].keeps_alpha {
+        let i: u64 = 3
+        while i < copy.pixels.len() {
+            copy.pixels[i] = 255
+            i += 4
+        }
+    }
+    let bytes = image.png_encode(copy) catch { _ => return .Bool(false) }
+    r.deliver(args, move bytes)?
+}
+
+pub fn f_imagegif(mut r: Rt, args: [Val]) -> Val needs { Code, std.sys.Fs } fails { Stop } {
+    let k = r.picture_arg(args, 0, "imagegif")?
+    let bytes = image.gif_encode(r.pictures[k].image) catch { _ => image.gif_encode(few_colors(r.pictures[k].image)) catch { _ => return .Bool(false) } }
+    r.deliver(args, move bytes)?
+}
+
+/// Always without loss. Blood's encoder has no other way yet, so photographs come out large.
+pub fn f_imagewebp(mut r: Rt, args: [Val]) -> Val needs { Code, std.sys.Fs } fails { Stop } {
+    let k = r.picture_arg(args, 0, "imagewebp")?
+    let bytes = image.webp_encode(r.pictures[k].image) catch { _ => return .Bool(false) }
+    r.deliver(args, move bytes)?
+}
+
+pub fn f_imagebmp(mut r: Rt, args: [Val]) -> Val needs { Code, std.sys.Fs } fails { Stop } {
+    let k = r.picture_arg(args, 0, "imagebmp")?
+    let bytes = image.bmp_encode(r.pictures[k].image) catch { _ => return .Bool(false) }
+    r.deliver(args, move bytes)?
+}

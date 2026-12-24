@@ -202,6 +202,7 @@ pub struct Rt {
     /// The environment, for getenv() and $_SERVER
     pub env: Vec<(str, str)>
     late: Vec<Late>
+    pictures: Vec<Picture>
     /// Cells that a variable of a file was bound to by reference
     bound: Set<u32>
     /// Constant arrays that have been read, by where their data starts
@@ -250,7 +251,7 @@ pub fn Rt.new(literals: [u8], root: str, files: [str], decls: u64, statics: u64)
         class_names: class_names, funcs: funcs, consts: consts, globals: globals, included: included, files: paths, autoloaders: autoloaders
         decls: Vec.filled<u32>(decls, 0), statics: Vec.filled<u32>(statics, 0), out_filters: out_filters, at_exit: at_exit, root: root.clone(), regexes: [], patterns: Map.new(), work: pcre.Work.new(), last_error: 0, json_error: 0, zones: [], default_zone: "UTC", last_unique: 0, streams: [], folder: root.clone(), input: std.bytes.Bytes.new(), uploads: uploads, status: 200, headers: []
         settings: settings, error_handlers: error_handlers, exception_handler: .Null, last_warning: .Null, reporting: 32767, log: [], byte_text: false, token: (Span { at: 0, len: 0 }, 0)
-        answers: [], db_code: 0, db_error: "", db_changed: 0, db_insert_id: 0, db_connect_code: 0, db_connect_error: "", db_raises: true, env: [], late: [], bound: Set.new(), data: Map.new()
+        answers: [], db_code: 0, db_error: "", db_changed: 0, db_insert_id: 0, db_connect_code: 0, db_connect_error: "", db_raises: true, env: [], late: [], pictures: [], bound: Set.new(), data: Map.new()
     }
 }
 

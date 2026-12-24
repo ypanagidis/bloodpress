@@ -1,4 +1,6 @@
 <?php
+final class GdImage {}
+
 // What kind of file some bytes are: getimagesize(), finfo and their relatives.
 
 /** Width, height, IMAGETYPE_ number, and bits and channels where the format has them. */

@@ -19,8 +19,7 @@ find "$work/site" -name '*.blood' -delete
 "$bin" convert "$tests" "$work/site" "$repo/runtime/prelude"
 cp "$repo"/templates/cli/*.blood "$work/site/"
 # Its packages are fewer than the repository's, so it has a lock file of its own.
-[ -f "$work/package.lock" ] && grep -q '"http"' "$work/package.lock" && rm "$work/package.lock"
-[ -f "$work/package.lock" ] || (cd "$work" && blood pkg lock)
+(cd "$work" && blood pkg lock >/dev/null)
 (cd "$work" && blood build site.main --dev -o "$work/run")
 wait
 bad=0

@@ -27,11 +27,12 @@ start)
   docker run -d --name "$db" --network "$net" --network-alias db \
     -e MYSQL_ROOT_PASSWORD=reference -e MYSQL_DATABASE=wordpress mysql:8.0 \
     --log-output=TABLE --general-log=0 --skip-log-bin >/dev/null
+  # It listens on the same port inside, because WordPress makes requests to its own address.
   # The image brings PHP with mysqli and gd. The WordPress it serves is our checkout, copied in.
-  docker run -d --name "$web" --network "$net" -p 127.0.0.1:8472:80 \
+  docker run -d --name "$web" --network "$net" -p 127.0.0.1:8472:8472 \
     -e WORDPRESS_DB_HOST=db -e WORDPRESS_DB_USER=root -e WORDPRESS_DB_PASSWORD=reference -e WORDPRESS_DB_NAME=wordpress \
     -v "$source":/reference:ro --entrypoint sh wordpress:php8.4-apache \
-    -c 'cp -r /reference/. /var/www/html/ && rm -rf /var/www/html/.git && chown -R www-data:www-data /var/www/html && exec docker-entrypoint.sh apache2-foreground' >/dev/null
+    -c 'sed -i "s/80/8472/" /etc/apache2/ports.conf /etc/apache2/sites-available/000-default.conf && cp -r /reference/. /var/www/html/ && rm -rf /var/www/html/.git && chown -R www-data:www-data /var/www/html && exec docker-entrypoint.sh apache2-foreground' >/dev/null
   wait_for sql -e 'SELECT 1'
   wait_for curl -fsS -o /dev/null "$site/wp-admin/install.php"
   sql -e 'SET GLOBAL general_log = 1'
