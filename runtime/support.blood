@@ -78,19 +78,8 @@ pub fn Rt.unset_in(mut r: Rt, c: u32, path: [Step]) needs { Code } fails { Stop 
     r.h.refs[c.to_u64()] = made
 }
 
-/// An element of an array, or a property, that something made a reference. PHP counts who shares a
-/// reference, and treats one that only its array holds as a plain value again, so that a copy of the
-/// array has a value of its own. Here the element is written down when it becomes a reference, and
-/// given back when the variable, the call or the function that shared it is done.
-@derive(Copy)
-struct Loan {
-    array: u32
-    entry: u64
-    cell: u32
-}
-
 fn Rt.lend(mut r: Rt, a: u32, k: Key, cell: u32) {
-    if r.h.find(a, k) is .Some(e) { r.loans.push(Loan { array: a, entry: e, cell: cell }) }
+    if r.h.find(a, k) is .Some(e) { r.h.loans.push(Loan { array: a, entry: e, cell: cell }) }
 }
 
 fn is_ref_to(v: Val, cell: u32) -> bool {
@@ -112,12 +101,12 @@ fn Rt.give_back(mut r: Rt, l: Loan) {
     r.h.arrs[i].vals[at] = r.h.refs[l.cell.to_u64()]
 }
 
-pub fn Rt.ref_mark(r: Rt) -> u64 { r.loans.len() }
+pub fn Rt.ref_mark(r: Rt) -> u64 { r.h.loans.len() }
 
 /// Ends every loan since `mark`, when a call or a function that took them is over.
 pub fn Rt.release(mut r: Rt, mark: u64) {
-    while r.loans.len() > mark {
-        let l = r.loans.pop() catch { _ => return }
+    while r.h.loans.len() > mark {
+        let l = r.h.loans.pop() catch { _ => return }
         r.give_back(l)
     }
 }
@@ -142,14 +131,13 @@ pub fn Rt.let_go(mut r: Rt, c: u32) {
         return
     }
     if left == 1 { r.holds.remove(c) }
-    let i = r.loans.len()
+    let i = r.h.loans.len()
     while i > 0 {
         i -= 1
-        if r.loans[i].cell == c {
-            let l = r.loans[i]
-            let _ = r.loans.remove(i) catch { _ => l }
+        if r.h.loans[i].cell == c {
+            let l = r.h.loans[i]
+            let _ = r.h.loans.remove(i) catch { _ => l }
             r.give_back(l)
-            return
         }
     }
 }
@@ -647,7 +635,7 @@ pub fn Rt.walk_cell(mut r: Rt, mut w: Walk) -> u32 {
     if v is .Ref(k) { return k }
     let k = r.h.cell(v)
     r.h.arrs[own.to_u64()].vals[e] = .Ref(k)
-    r.loans.push(Loan { array: own, entry: e, cell: k })
+    r.h.loans.push(Loan { array: own, entry: e, cell: k })
     w.lent = k + 1
     k
 }

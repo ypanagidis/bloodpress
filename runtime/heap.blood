@@ -64,10 +64,23 @@ pub struct Heap {
     next_room: u64
     pub arrs: Vec<Arr>
     pub refs: Vec<Val>
+    /// Elements that are references for now, oldest first
+    loans: Vec<Loan>
+}
+
+/// An element of an array, or a property, that something made a reference. PHP counts who shares a
+/// reference, and treats one that only its array holds as a plain value again, so that a copy of the
+/// array has a value of its own. Here the element is written down when it becomes a reference, and
+/// given back when the variable, the call or the function that shared it is done.
+@derive(Copy)
+struct Loan {
+    array: u32
+    entry: u64
+    cell: u32
 }
 
 pub fn Heap.new() -> Heap {
-    Heap { text: std.bytes.Bytes.new(), rooms: [], next_room: 0, arrs: [], refs: [] }
+    Heap { text: std.bytes.Bytes.new(), rooms: [], next_room: 0, arrs: [], refs: [], loans: [] }
 }
 
 // Text
@@ -181,7 +194,21 @@ pub fn Heap.owned(mut h: Heap, a: u32) -> u32 {
         at: old.at
     }
     h.arrs.push(move copy)
-    (h.arrs.len() - 1).to_u32()
+    let made = (h.arrs.len() - 1).to_u32()
+    // The copy shares what is lent now, and has to give it back too.
+    let lent = h.loans.len()
+    if lent == 0 { return made }
+    for e in 0..h.arrs[i].vals.len() {
+        if h.arrs[i].vals[e] is .Ref(c) {
+            for k in 0..lent {
+                if h.loans[k].cell == c {
+                    h.loans.push(Loan { array: made, entry: e, cell: c })
+                    break
+                }
+            }
+        }
+    }
+    made
 }
 
 pub fn Heap.count(h: Heap, a: u32) -> u64 { h.arrs[a.to_u64()].live }
