@@ -44,3 +44,20 @@ shown
 hidden
 <?php endif;
 echo 'done'; exit( " bye\n" ); echo 'never';
+
+function both_ways( $x ) {
+	if ( $x > 1 ) {
+		if ( $x > 5 ) {
+			return 'many';
+		} else {
+			return 'some';
+		}
+	} elseif ( $x === 1 ) {
+		return 'one';
+	} else {
+		return 'none';
+	}
+	trigger_never();
+	return strtoupper( 'never' );
+}
+echo both_ways( 9 ), both_ways( 3 ), both_ways( 1 ), both_ways( 0 ), "\n";

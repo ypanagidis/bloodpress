@@ -2091,6 +2091,25 @@ fn Program.last_line(p: Program) -> str {
 
 fn Program.statements(mut p: Program, list: u32) { p.sequence(p.list(list)) }
 
+/// Whether a statement always ends in `return`
+fn Program.always_returns(p: Program, id: u32) -> bool {
+    if id == 0 { return false }
+    let n = p.node(id)
+    match n.tag {
+        .Return => true
+        .If => n.c != 0 && p.always_returns(n.b) && p.always_returns(n.c)
+        .Block => {
+            for x in p.list(n.a) {
+                // A label can be reached from elsewhere.
+                if p.node(x).tag == .Label { return false }
+                if p.always_returns(x) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
 fn Program.sequence(mut p: Program, all: Vec<u32>) {
     // Nothing can reach a statement after `return`, up to the next label. Declarations still count.
     let items: Vec<u32> = []
@@ -2103,7 +2122,7 @@ fn Program.sequence(mut p: Program, all: Vec<u32>) {
             has_label = true
         }
         if !is_dead || n.tag == .Func || n.tag == .Class { items.push(x) }
-        if n.tag == .Return { is_dead = true }
+        if p.always_returns(x) { is_dead = true }
     }
     if has_label || p.enters_if(items) {
         p.labelled(items)
