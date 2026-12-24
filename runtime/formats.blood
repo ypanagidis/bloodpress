@@ -231,7 +231,7 @@ fn Rt.json_items(mut r: Rt, mut w: JsonWriter, a: u32, is_list: bool, class: Opt
         let k = r.h.key_at(a, at)
         if class is .Some(c) {
             if k is .Str(s) {
-                if !r.can_see(0, c, s) { continue }
+                if r.seen_name(0, c, s) is .None { continue }
             }
         }
         if !first { w.out.push_byte(',') }
@@ -716,7 +716,7 @@ fn Rt.unpack_value(mut r: Rt, mut u: Unpacker, is_key: bool) -> Val needs { Code
             let n = u.number(':')
             let a = r.h.new_array()
             u.vals[slot] = .Arr(a)
-            r.unpack_entries(mut u, a, n, true)?
+            r.unpack_entries(mut u, a, n, .None)?
             .Arr(a)
         }
         'O' => {
@@ -733,7 +733,7 @@ fn Rt.unpack_value(mut r: Rt, mut u: Unpacker, is_key: bool) -> Val needs { Code
                 .Some(k) => k
                 .None => r.class_named(b"__PHP_Incomplete_Class") ?? 0
             }
-            let made = r.blank(class)
+            let made = r.fresh(class)?
             let .Obj(o) = made else { return .Null }
             u.vals[slot] = made
             let props = r.objs[o.to_u64()].props
@@ -744,11 +744,11 @@ fn Rt.unpack_value(mut r: Rt, mut u: Unpacker, is_key: bool) -> Val needs { Code
             }
             if found is .Some(_) && r.method_named(class, b"__unserialize") is .Some(_) {
                 let data = r.h.new_array()
-                r.unpack_entries(mut u, data, n, true)?
+                r.unpack_entries(mut u, data, n, .None)?
                 if !u.failed { let _ = r.method_of(made, "__unserialize", [.Arr(data)])? }
                 return made
             }
-            r.unpack_entries(mut u, props, n, false)?
+            r.unpack_entries(mut u, props, n, .Some(class))?
             if r.method_named(class, b"__wakeup") is .Some(_) { u.woken.push(made) }
             made
         }
@@ -769,8 +769,10 @@ fn Rt.unpack_value(mut r: Rt, mut u: Unpacker, is_key: bool) -> Val needs { Code
     }
 }
 
-fn Rt.unpack_entries(mut r: Rt, mut u: Unpacker, a: u32, n: i64, numbers: bool) needs { Code } fails { Stop } {
+fn Rt.unpack_entries(mut r: Rt, mut u: Unpacker, a: u32, n: i64, class: Option<u32>) needs { Code } fails { Stop } {
     u.expect('{')
+    // Without a class the entries are an array's.
+    let numbers = class is .None
     for _ in 0..n {
         if u.failed { return }
         let k = r.unpack_value(mut u, true)?
@@ -789,6 +791,12 @@ fn Rt.unpack_entries(mut r: Rt, mut u: Unpacker, a: u32, n: i64, numbers: bool) 
                     from += 1
                 }
                 let plain = sub(s, from, b.len() - from)
+                // A parent's private property keeps its marks.
+                if class is .Some(k) && from > 0 {
+                    for h in r.classes[k.to_u64()].hidden {
+                        if r.h.bytes(h.key).eq(b) { plain = h.key }
+                    }
+                }
                 if numbers { r.h.text_key(plain) } else { .Str(plain) }
             }
             .Int(x) => {

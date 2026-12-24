@@ -130,7 +130,22 @@ pub fn Rt.named_cell(mut r: Rt, scope: u32, name: Val) -> u32 needs { Code } fai
     r.name_cell(scope, s)
 }
 
-pub fn Rt.bind_name(mut r: Rt, scope: u32, name: Span, c: u32) { r.h.set(scope, .Str(name), .Ref(c)) }
+pub fn Rt.bind_name(mut r: Rt, scope: u32, name: Span, c: u32) {
+    let _ = r.bound.insert(c)
+    r.h.set(scope, .Str(name), .Ref(c))
+}
+
+/// `unset($name)` where files share their variables. The file that included this one knows the
+/// variable by its cell, so the cell stays, and only a reference is let go.
+pub fn Rt.unset_name(mut r: Rt, scope: u32, name: Span, c: u32) -> u32 {
+    if !r.bound.contains(c) {
+        r.h.refs[c.to_u64()] = .Undef
+        return c
+    }
+    let new = r.h.cell(.Undef)
+    r.h.set(scope, .Str(name), .Ref(new))
+    new
+}
 
 pub fn Rt.global_cell(mut r: Rt, name: Span) -> u32 { r.name_cell(r.globals, name) }
 
@@ -305,6 +320,7 @@ pub fn Rt.array_of(mut r: Rt, v: Val) -> Val {
 /// A property's name as casts and serialize() write it: "\0*\0name" when it is protected and
 /// "\0Class\0name" when it is private.
 pub fn Rt.marked_name(mut r: Rt, class: u32, name: Span) -> Span {
+    if name.len > 0 && r.h.bytes(name)[0] == 0 { return name }
     let guarded = r.classes[class.to_u64()].guarded
     let .Some(e) = r.h.find(guarded, .Str(name)) else { return name }
     let .Int(packed) = r.h.val_at(guarded, e) else { return name }
@@ -353,7 +369,10 @@ pub fn Rt.object_vars(mut r: Rt, from: u32, args: [Val]) -> Val {
         e = at + 1
         let k = r.h.key_at(props, at)
         if k is .Str(s) {
-            if !r.can_see(from, class, s) { continue }
+            // A parent sees its own private property before one that a child added by that name.
+            if s.len > 0 && r.h.bytes(s)[0] != 0 && r.prop_key(from, class, s).at != s.at { continue }
+            let .Some(name) = r.seen_name(from, class, s) else { continue }
+            k = .Str(name)
         }
         let held = r.h.hold(r.h.val_at(props, at))
         r.h.set(out, k, held)
@@ -460,6 +479,12 @@ enum Walking {
     Refs(u32)
     Iterator { object: Val, started: bool }
     Done
+}
+
+/// `foreach ($this as ...)` sees what the class can see.
+pub fn Rt.walk_this(mut r: Rt, from: u32, v: Val) -> Walk needs { Code } fails { Stop } {
+    if r.instance_of(v, b"Traversable") { return r.walk(v)? }
+    r.walk(r.object_vars(from, [v]))?
 }
 
 pub fn Rt.walk(mut r: Rt, v: Val) -> Walk needs { Code } fails { Stop } {
@@ -619,27 +644,46 @@ pub fn Rt.method_value(mut r: Rt, from: u32, object: Val, what: Val, args: [Val]
 
 // Generators run to their end at once, and hand out what they collected.
 
+// `made` holds the next number for a value without a key, and then each key and value in turn.
+
 pub fn Rt.yield_value(mut r: Rt, made: u32, v: Val) -> Val {
+    let next: i64 = match r.h.find(made, .Int(0)) {
+        .Some(e) => r.h.to_int(r.h.val_at(made, e))
+        .None => 0
+    }
+    r.h.set(made, .Int(0), .Int(next + 1))
+    r.h.push(made, .Int(next))
     r.h.push(made, v)
     .Null
 }
 
-pub fn Rt.yield_pair(mut r: Rt, made: u32, k: Val, v: Val) -> Val fails { Stop } {
-    let key = r.h.to_key(k)?
-    r.h.set(made, key, v)
+pub fn Rt.yield_pair(mut r: Rt, made: u32, k: Val, v: Val) -> Val {
+    if r.h.count(made) == 0 { r.h.set(made, .Int(0), .Int(0)) }
+    if r.h.known(k) is .Int(n) {
+        if r.h.find(made, .Int(0)) is .Some(e) {
+            if r.h.val_at(made, e) is .Int(next) {
+                if n >= next { r.h.set(made, .Int(0), .Int(n + 1)) }
+            }
+        }
+    }
+    r.h.push(made, r.h.hold(k))
+    r.h.push(made, v)
     .Null
 }
 
 pub fn Rt.yield_from(mut r: Rt, made: u32, v: Val) -> Val needs { Code } fails { Stop } {
     let w = r.walk(v)?
     while r.advance(mut w)? {
+        if r.h.count(made) == 0 { r.h.set(made, .Int(0), .Int(0)) }
         let held = r.h.hold(w.val)
+        r.h.push(made, r.h.hold(w.key))
         r.h.push(made, held)
     }
-    .Null
+    // The value of `yield from` is what the inner generator returned.
+    if r.instance_of(v, b"Generator") { r.method_of(v, "getReturn", [])? } else { .Null }
 }
 
-pub fn Rt.generator(mut r: Rt, made: u32) -> Val needs { Code } fails { Stop } { r.new_named("Generator", [.Arr(made)])? }
+pub fn Rt.generator(mut r: Rt, made: u32, returned: Val) -> Val needs { Code } fails { Stop } { r.new_named("Generator", [.Arr(made), returned])? }
 
 // Errors
 
@@ -782,29 +826,39 @@ pub fn Rt.instance_of_class(r: Rt, v: Val, class: u32) -> bool {
     r.is_a(r.objs[o.to_u64()].class, class)
 }
 
-pub fn Rt.class_constant(mut r: Rt, class: u32, name: Span) -> Val fails { Stop } {
+pub fn Rt.class_constant(mut r: Rt, class: u32, name: Span) -> Val needs { Code } fails { Stop } {
     let consts = r.classes[class.to_u64()].consts
     match r.h.find(consts, .Str(name)) {
-        .Some(e) => r.h.val_at(consts, e)
+        .Some(e) => {
+            let v = r.h.val_at(consts, e)
+            let made = r.settled(v)?
+            if v is .Obj(_) { r.h.set(consts, .Str(name), made) }
+            made
+        }
         .None => raise("Error", "Undefined constant ${r.text(r.classes[class.to_u64()].name)}::${r.text(name)}")?
     }
 }
 
-pub fn Rt.static_cell(mut r: Rt, class: u32, name: Span) -> u32 fails { Stop } {
+pub fn Rt.static_cell(mut r: Rt, class: u32, name: Span) -> u32 needs { Code } fails { Stop } {
     let statics = r.classes[class.to_u64()].statics
     if r.h.find(statics, .Str(name)) is .Some(e) {
-        if r.h.arrs[statics.to_u64()].vals[e] is .Ref(c) { return c }
+        if r.h.arrs[statics.to_u64()].vals[e] is .Ref(c) {
+            if r.h.refs[c.to_u64()] is .Obj(_) {
+                let made = r.settled(r.h.refs[c.to_u64()])?
+                r.h.refs[c.to_u64()] = made
+            }
+            return c
+        }
     }
     let _ = raise("Error", "Access to undeclared static property ${r.text(r.classes[class.to_u64()].name)}::$$${r.text(name)}")?
     0
 }
 
-pub fn Rt.peek_static(r: Rt, class: u32, name: Span) -> Val {
+pub fn Rt.peek_static(mut r: Rt, class: u32, name: Span) -> Val needs { Code } fails { Stop } {
     let statics = r.classes[class.to_u64()].statics
-    match r.h.find(statics, .Str(name)) {
-        .Some(e) => r.h.val_at(statics, e)
-        .None => .Undef
-    }
+    if r.h.find(statics, .Str(name)) is .None { return .Undef }
+    let c = r.static_cell(class, name)?
+    r.h.refs[c.to_u64()]
 }
 
 /// Copies a trait's members into a class.

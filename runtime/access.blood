@@ -277,6 +277,27 @@ pub fn Rt.unset_at(mut r: Rt, root: Val, path: [Step]) -> Val needs { Code } fai
 // `from` is the class whose code runs, plus one, and 0 outside a class. It decides whether a
 // private or protected property can be seen.
 
+/// The key a property has in an object's table. That is its name, except for a private property of
+/// a parent class, which only that parent's code can mean.
+fn Rt.prop_key(r: Rt, from: u32, class: u32, name: Span) -> Span {
+    if from == 0 { return name }
+    for h in r.classes[class.to_u64()].hidden {
+        if h.owner == from - 1 && r.h.bytes(h.name).eq(r.h.bytes(name)) { return h.key }
+    }
+    name
+}
+
+/// The name that code in class `from` sees for a key of an object's table, if it may see it
+fn Rt.seen_name(r: Rt, from: u32, class: u32, key: Span) -> Option<Span> {
+    if key.len > 0 && r.h.bytes(key)[0] == 0 {
+        for h in r.classes[class.to_u64()].hidden {
+            if h.owner + 1 == from && r.h.bytes(h.key).eq(r.h.bytes(key)) { return .Some(h.name) }
+        }
+        return .None
+    }
+    if r.can_see(from, class, key) { .Some(key) } else { .None }
+}
+
 fn Rt.can_see(r: Rt, from: u32, class: u32, name: Span) -> bool {
     let guarded = r.classes[class.to_u64()].guarded
     if r.h.count(guarded) == 0 { return true }
@@ -304,8 +325,9 @@ fn Rt.hidden(r: Rt, class: u32, name: Span) -> Val fails { Stop } {
 }
 
 /// `$v->name`, or Undef when it is not set and there is no __get().
-fn Rt.find_prop(mut r: Rt, from: u32, o: u32, name: Span) -> Val needs { Code } fails { Stop } {
+fn Rt.find_prop(mut r: Rt, from: u32, o: u32, title: Span) -> Val needs { Code } fails { Stop } {
     let class = r.objs[o.to_u64()].class
+    let name = r.prop_key(from, class, title)
     let props = r.objs[o.to_u64()].props
     let seen = r.can_see(from, class, name)
     if seen {
@@ -314,9 +336,9 @@ fn Rt.find_prop(mut r: Rt, from: u32, o: u32, name: Span) -> Val needs { Code } 
     let at = r.classes[class.to_u64()].get
     if at != 0 {
         // Inside its own __get(), an object sees the property as missing.
-        if !r.entered(o, name, 'g') {
+        if !r.entered(o, title, 'g') {
             let m = r.magic(class, at)
-            let got = Code.call(mut r, m.id, Ctx { this: .Obj(o), class: class + 1 }, [.Str(name)]) catch {
+            let got = Code.call(mut r, m.id, Ctx { this: .Obj(o), class: class + 1 }, [.Str(title)]) catch {
                 e => {
                     r.leave()
                     fail e
@@ -337,17 +359,18 @@ pub fn Rt.prop(mut r: Rt, from: u32, v: Val, name: Span) -> Val needs { Code } f
 }
 
 /// `isset($v->name)`
-pub fn Rt.has_prop(mut r: Rt, from: u32, v: Val, name: Span) -> bool needs { Code } fails { Stop } {
+pub fn Rt.has_prop(mut r: Rt, from: u32, v: Val, title: Span) -> bool needs { Code } fails { Stop } {
     let .Obj(o) = r.h.deref(v) else { return false }
     let class = r.objs[o.to_u64()].class
+    let name = r.prop_key(from, class, title)
     let props = r.objs[o.to_u64()].props
     if r.can_see(from, class, name) {
         if r.h.find(props, .Str(name)) is .Some(e) { return is_set(r.h.val_at(props, e)) }
     }
     let at = r.classes[class.to_u64()].isset
-    if at == 0 || r.entered(o, name, 'i') { return false }
+    if at == 0 || r.entered(o, title, 'i') { return false }
     let m = r.magic(class, at)
-    let got = Code.call(mut r, m.id, Ctx { this: .Obj(o), class: class + 1 }, [.Str(name)]) catch {
+    let got = Code.call(mut r, m.id, Ctx { this: .Obj(o), class: class + 1 }, [.Str(title)]) catch {
         e => {
             r.leave()
             fail e
@@ -364,13 +387,14 @@ pub fn Rt.peek_prop(mut r: Rt, from: u32, v: Val, name: Span) -> Val needs { Cod
     r.find_prop(from, o, name)?
 }
 
-pub fn Rt.set_prop(mut r: Rt, from: u32, v: Val, name: Span, x: Val) needs { Code } fails { Stop } {
+pub fn Rt.set_prop(mut r: Rt, from: u32, v: Val, title: Span, x: Val) needs { Code } fails { Stop } {
     let target = r.h.deref(v)
     let .Obj(o) = target else {
-        let _ = raise("Error", "Attempt to assign property \"${r.text(name)}\" on ${type_name(target)}")?
+        let _ = raise("Error", "Attempt to assign property \"${r.text(title)}\" on ${type_name(target)}")?
         return
     }
     let class = r.objs[o.to_u64()].class
+    let name = r.prop_key(from, class, title)
     let props = r.objs[o.to_u64()].props
     let seen = r.can_see(from, class, name)
     if seen {
@@ -381,9 +405,9 @@ pub fn Rt.set_prop(mut r: Rt, from: u32, v: Val, name: Span, x: Val) needs { Cod
         }
     }
     let at = r.classes[class.to_u64()].set
-    if at != 0 && !r.entered(o, name, 's') {
+    if at != 0 && !r.entered(o, title, 's') {
         let m = r.magic(class, at)
-        let _ = Code.call(mut r, m.id, Ctx { this: .Obj(o), class: class + 1 }, [.Str(name), x]) catch {
+        let _ = Code.call(mut r, m.id, Ctx { this: .Obj(o), class: class + 1 }, [.Str(title), x]) catch {
             e => {
                 r.leave()
                 fail e
@@ -399,19 +423,20 @@ pub fn Rt.set_prop(mut r: Rt, from: u32, v: Val, name: Span, x: Val) needs { Cod
 }
 
 /// `$v->name[..] = x`
-pub fn Rt.put_prop(mut r: Rt, from: u32, v: Val, name: Span, path: [Step], x: Val) needs { Code } fails { Stop } {
+pub fn Rt.put_prop(mut r: Rt, from: u32, v: Val, title: Span, path: [Step], x: Val) needs { Code } fails { Stop } {
     let target = r.h.deref(v)
     let .Obj(o) = target else {
-        let _ = raise("Error", "Attempt to assign property \"${r.text(name)}\" on ${type_name(target)}")?
+        let _ = raise("Error", "Attempt to assign property \"${r.text(title)}\" on ${type_name(target)}")?
         return
     }
     let class = r.objs[o.to_u64()].class
+    let name = r.prop_key(from, class, title)
     let props = r.objs[o.to_u64()].props
     if r.can_see(from, class, name) {
         // The element stays in place, so that a reference in it is written through.
         let old: Val = match r.h.find(props, .Str(name)) {
             .Some(e) => r.h.arrs[props.to_u64()].vals[e]
-            .None => if r.classes[class.to_u64()].get == 0 { .Undef } else { r.find_prop(from, o, name)? }
+            .None => if r.classes[class.to_u64()].get == 0 { .Undef } else { r.find_prop(from, o, title)? }
         }
         let made = r.put(old, path, x)?
         // A value from __get() is a copy. Only an object in it can keep the change.
@@ -423,13 +448,14 @@ pub fn Rt.put_prop(mut r: Rt, from: u32, v: Val, name: Span, path: [Step], x: Va
 }
 
 /// A reference to `$v->name[..]`
-pub fn Rt.ref_prop(mut r: Rt, from: u32, v: Val, name: Span, path: [Step]) -> u32 needs { Code } fails { Stop } {
+pub fn Rt.ref_prop(mut r: Rt, from: u32, v: Val, title: Span, path: [Step]) -> u32 needs { Code } fails { Stop } {
     let target = r.h.deref(v)
     let .Obj(o) = target else {
         let _ = raise("Error", "Cannot take a reference to a property of ${type_name(target)}")?
         return 0
     }
     let class = r.objs[o.to_u64()].class
+    let name = r.prop_key(from, class, title)
     let props = r.objs[o.to_u64()].props
     if !r.can_see(from, class, name) {
         let got = r.find_prop(from, o, name)?
@@ -444,9 +470,10 @@ pub fn Rt.ref_prop(mut r: Rt, from: u32, v: Val, name: Span, path: [Step]) -> u3
     placed.cell
 }
 
-pub fn Rt.unset_prop(mut r: Rt, from: u32, v: Val, name: Span, path: [Step]) needs { Code } fails { Stop } {
+pub fn Rt.unset_prop(mut r: Rt, from: u32, v: Val, title: Span, path: [Step]) needs { Code } fails { Stop } {
     let .Obj(o) = r.h.deref(v) else { return }
     let class = r.objs[o.to_u64()].class
+    let name = r.prop_key(from, class, title)
     let props = r.objs[o.to_u64()].props
     if r.can_see(from, class, name) {
         if r.h.find(props, .Str(name)) is .Some(e) {
@@ -465,9 +492,9 @@ pub fn Rt.unset_prop(mut r: Rt, from: u32, v: Val, name: Span, path: [Step]) nee
         return
     }
     let at = r.classes[class.to_u64()].unset
-    if at == 0 || r.entered(o, name, 'u') { return }
+    if at == 0 || r.entered(o, title, 'u') { return }
     let m = r.magic(class, at)
-    let _ = Code.call(mut r, m.id, Ctx { this: .Obj(o), class: class + 1 }, [.Str(name)]) catch {
+    let _ = Code.call(mut r, m.id, Ctx { this: .Obj(o), class: class + 1 }, [.Str(title)]) catch {
         e => {
             r.leave()
             fail e

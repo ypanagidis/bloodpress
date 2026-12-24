@@ -66,6 +66,10 @@ pub struct Class {
     pub props: u32
     /// The visibility of each declared property that is not public, by name
     pub guarded: u32
+    /// Private properties of the parents
+    pub hidden: Vec<Hidden> = []
+    /// Whether a property's first value still has to be worked out
+    pub has_late: bool = false
     // Methods the language itself calls, as positions in `method_list` plus one.
     pub constructor: u32 = 0
     pub get: u32 = 0
@@ -77,6 +81,26 @@ pub struct Class {
     pub to_string: u32 = 0
     pub invoke: u32 = 0
 }
+
+/// A parent's private property. A child can have one with the same name, so this one is stored
+/// under "\0Parent\0name".
+@derive(Copy)
+pub struct Hidden {
+    pub owner: u32
+    pub name: Span
+    pub key: Span
+}
+
+/// A constant, or a property's first value, that is worked out when it is first needed: value
+/// `index` of function `id`. In a table, `.Obj(LATE + n)` stands for the n-th of these.
+@derive(Copy)
+struct Late {
+    id: u32
+    index: i64
+    class: u32
+}
+
+const LATE: u32 = 0xf0000000
 
 /// What a closure object runs.
 @derive(Copy)
@@ -177,6 +201,9 @@ pub struct Rt {
     db_raises: bool
     /// The environment, for getenv() and $_SERVER
     pub env: Vec<(str, str)>
+    late: Vec<Late>
+    /// Cells that a variable of a file was bound to by reference
+    bound: Set<u32>
     /// Constant arrays that have been read, by where their data starts
     data: Map<u32, Val>
 }
@@ -223,7 +250,7 @@ pub fn Rt.new(literals: [u8], root: str, files: [str], decls: u64, statics: u64)
         class_names: class_names, funcs: funcs, consts: consts, globals: globals, included: included, files: paths, autoloaders: autoloaders
         decls: Vec.filled<u32>(decls, 0), statics: Vec.filled<u32>(statics, 0), out_filters: out_filters, at_exit: at_exit, root: root.clone(), regexes: [], patterns: Map.new(), work: pcre.Work.new(), last_error: 0, json_error: 0, zones: [], default_zone: "UTC", last_unique: 0, streams: [], folder: root.clone(), input: std.bytes.Bytes.new(), uploads: uploads, status: 200, headers: []
         settings: settings, error_handlers: error_handlers, exception_handler: .Null, last_warning: .Null, reporting: 32767, log: [], byte_text: false, token: (Span { at: 0, len: 0 }, 0)
-        answers: [], db_code: 0, db_error: "", db_changed: 0, db_insert_id: 0, db_connect_code: 0, db_connect_error: "", db_raises: true, env: [], data: Map.new()
+        answers: [], db_code: 0, db_error: "", db_changed: 0, db_insert_id: 0, db_connect_code: 0, db_connect_error: "", db_raises: true, env: [], late: [], bound: Set.new(), data: Map.new()
     }
 }
 
@@ -381,6 +408,33 @@ pub fn Rt.class(mut r: Rt, name: str, parent: str, interfaces: [str], flags: u32
         made.statics = r.copy_table(r.classes[i].statics)
         made.props = r.copy_table(r.classes[i].props)
         made.guarded = r.copy_table(r.classes[i].guarded)
+        made.has_late = r.classes[i].has_late
+        for h in r.classes[i].hidden { made.hidden.push(h) }
+        for (k, v) in r.entries(r.classes[i].guarded) {
+            let .Int(packed) = v else { continue }
+            let how = (packed / 4294967296).to_u32()
+            let .Str(name) = k else { continue }
+            if how & PRIVATE == 0 || how & STATIC != 0 { continue }
+            made.hidden.push(Hidden { owner: p, name: name, key: r.marked_name(p, name) })
+            r.h.remove(made.guarded, k)
+        }
+        if made.hidden.len() > 0 {
+            let moved = table(mut r.h)
+            // Not Rt.entries, which leaves out typed properties without a value.
+            for e in 0..r.h.arrs[made.props.to_u64()].vals.len() {
+                let k = r.h.key_at(made.props, e)
+                let v = r.h.arrs[made.props.to_u64()].vals[e]
+                let key = k
+                for h in made.hidden {
+                    if h.owner != p { continue }
+                    if k is .Str(s) {
+                        if r.h.bytes(s).eq(r.h.bytes(h.name)) { key = .Str(h.key) }
+                    }
+                }
+                r.h.set(moved, key, v)
+            }
+            made.props = moved
+        }
     } else {
         made.methods = table(mut r.h)
         made.consts = table(mut r.h)
@@ -447,6 +501,21 @@ pub fn Rt.add_const(mut r: Rt, class: u32, name: str, v: Val) {
     r.h.set(r.classes[class.to_u64()].consts, .Str(r.h.finish(at)), held)
 }
 
+/// Stands for value `index` of function `id` until something needs it.
+pub fn Rt.later(mut r: Rt, class: u32, id: u32, index: i64) -> Val {
+    r.late.push(Late { id: id, index: index, class: class })
+    .Obj(LATE + (r.late.len() - 1).to_u32())
+}
+
+/// The value itself, worked out now if it was put off.
+fn Rt.settled(mut r: Rt, v: Val) -> Val needs { Code } fails { Stop } {
+    let .Obj(o) = v else { return v }
+    if o < LATE { return v }
+    let l = r.late[(o - LATE).to_u64()]
+    let made = Code.call(mut r, l.id, Ctx { class: l.class + 1 }, [.Int(l.index)])?
+    r.h.share(made)
+}
+
 /// Declares a property. A static one lives in a reference that the class owns.
 pub fn Rt.add_prop(mut r: Rt, class: u32, name: str, v: Val, flags: u32) {
     let i = class.to_u64()
@@ -459,6 +528,9 @@ pub fn Rt.add_prop(mut r: Rt, class: u32, name: str, v: Val, flags: u32) {
         r.h.set(r.classes[i].statics, key, .Ref(cell))
     } else {
         r.h.set(r.classes[i].props, key, held)
+        if held is .Obj(o) {
+            if o >= LATE { r.classes[i].has_late = true }
+        }
     }
     if flags & (PROTECTED | PRIVATE) != 0 { r.h.set(r.classes[i].guarded, key, .Int(flags.to_i64() * 4294967296 + class.to_i64())) }
 }
@@ -510,6 +582,19 @@ pub fn Rt.blank(mut r: Rt, class: u32) -> Val {
     .Obj((r.objs.len() - 1).to_u32())
 }
 
+/// A new object, before its constructor
+fn Rt.fresh(mut r: Rt, class: u32) -> Val needs { Code } fails { Stop } {
+    if r.classes[class.to_u64()].has_late {
+        r.classes[class.to_u64()].has_late = false
+        let props = r.classes[class.to_u64()].props
+        for (k, v) in r.entries(props) {
+            let made = r.settled(v)?
+            r.h.set(props, k, made)
+        }
+    }
+    r.blank(class)
+}
+
 pub fn Rt.new_object(mut r: Rt, class: u32, args: [Val]) -> Val needs { Code } fails { Stop } {
     let i = class.to_u64()
     let flags = r.classes[i].flags
@@ -518,7 +603,7 @@ pub fn Rt.new_object(mut r: Rt, class: u32, args: [Val]) -> Val needs { Code } f
         let name = r.text(r.classes[i].name)
         return raise("Error", "Cannot instantiate $kind $name")?
     }
-    let made = r.blank(class)
+    let made = r.fresh(class)?
     let at = r.classes[i].constructor
     if at != 0 {
         let m = r.classes[i].method_list[(at - 1).to_u64()]

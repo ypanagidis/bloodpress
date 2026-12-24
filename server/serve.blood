@@ -162,6 +162,8 @@ fn response_of(mut r: php.Rt) -> http.Response {
             }
         }
     }
+    // PHP names the charset of text itself.
+    if kind.starts_with("text/") && !std.text.ascii_lower_str(kind).contains("charset") { kind.push(";charset=UTF-8") }
     let page = r.page()
     http.Response { status: r.status.to_u16(), content_type: kind, headers: lines, body: .Bytes(std.bytes.Bytes.into_vec(move page)) }
 }

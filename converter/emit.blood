@@ -137,6 +137,8 @@ pub struct Program {
     /// Functions and classes the program uses, that neither it nor the runtime has: how often, and
     /// where first
     used: Map<str, Use>
+    /// The function with the late values of the class being written
+    late_id: u64
 }
 
 struct Use {
@@ -147,7 +149,7 @@ struct Use {
 pub fn Program.new() -> Program {
     Program {
         sources: [], file: 0, literals: std.bytes.Bytes.new(), literal_at: Map.new(), funcs: Map.new(), spaces: [], method_refs: Map.new()
-        ids: [], classes: 0, statics: 0, temps: 0, frame: Frame.new(), out: std.bytes.Bytes.new(), later: std.bytes.Bytes.new(), problems: [], classes_here: [], declared: Set.new(), used: Map.new()
+        ids: [], classes: 0, statics: 0, temps: 0, frame: Frame.new(), out: std.bytes.Bytes.new(), later: std.bytes.Bytes.new(), problems: [], classes_here: [], declared: Set.new(), used: Map.new(), late_id: 0
     }
 }
 
@@ -870,7 +872,7 @@ fn Program.value(mut p: Program, id: u32) -> str fails { Unsupported } {
             let v = if n.a == 0 { "php.Val.Null" } else { p.stored(n.a)? }
             if n.b == 0 { return "r.yield_value(made, $v)" }
             let k = p.value(n.b)?
-            "r.yield_pair(made, $k, $v)?"
+            "r.yield_pair(made, $k, $v)"
         }
         .YieldFrom => {
             let v = p.value(n.a)?
@@ -1390,7 +1392,7 @@ fn Program.quiet(mut p: Program, id: u32) -> str fails { Unsupported } {
         .StaticProp => {
             let class = p.class_id(n.a)?
             let name = if p.node(n.b).tag == .Var { p.span(p.var_name(p.node(n.b).tok)) } else { return p.value(id)? }
-            "r.peek_static($class, $name)"
+            "r.peek_static($class, $name)?"
         }
         _ => p.value(id)?
     }
@@ -1873,6 +1875,15 @@ fn Program.put(mut p: Program, line: str) {
     p.out.push_str("\n")
 }
 
+fn Program.last_line(p: Program) -> str {
+    let b = p.out.view_of()
+    let end = b.len()
+    while end > 0 && b[end - 1] == '\n' { end -= 1 }
+    let from = end
+    while from > 0 && b[from - 1] != '\n' { from -= 1 }
+    std.text.from_utf8_lossy(b[from..end])
+}
+
 fn Program.statements(mut p: Program, list: u32) { p.sequence(p.list(list)) }
 
 fn Program.sequence(mut p: Program, all: Vec<u32>) {
@@ -2077,8 +2088,9 @@ fn Program.write_statement(mut p: Program, id: u32) fails { Unsupported } {
         .Return => {
             let v = if n.a == 0 { "php.Val.Null" } else if p.is_held(n.a) { "r.h.hold(${p.value(n.a)?})" } else { p.value(n.a)? }
             if p.frame.is_generator {
-                p.put("let _ = $v")
-                v = "r.generator(made)?"
+                let last = p.temp("last")
+                p.put("let $last = $v")
+                v = "r.generator(made, $last)?"
             }
             p.put_return(v)
         }
@@ -2457,7 +2469,8 @@ fn Program.foreach(mut p: Program, n: bloodpress.parse.Node) fails { Unsupported
         let subject = p.value(n.a)?
         // The loop goes over the array as it was, so a change inside the loop must copy it.
         let safe = !p.is_held(n.a) || (p.node(n.a).tag == .Var && !p.is_cell(p.var_name(p.node(n.a).tok)) && !p.frame.edited.contains(p.var_name(p.node(n.a).tok)))
-        p.put(if safe { "let $walk = r.walk($subject)?" } else { "let $walk = r.walk(r.h.hold($subject))?" })
+        let is_this = p.node(n.a).tag == .Var && p.var_name(p.node(n.a).tok) == "this"
+        p.put(if is_this { "let $walk = r.walk_this(${p.from()}, $subject)?" } else if safe { "let $walk = r.walk($subject)?" } else { "let $walk = r.walk(r.h.hold($subject))?" })
     }
     p.start_loop()
     p.put("while r.advance(mut $walk)? {")
@@ -2645,7 +2658,8 @@ fn Program.unset(mut p: Program, id: u32) fails { Unsupported } {
             p.put("r.set(r.global_cell(${p.span(name)}), php.Val.Undef)")
         } else if p.is_cell(name) {
             // Only this name lets go. Others keep the reference.
-            p.put(p.rebind(name, "r.h.cell(php.Val.Undef)"))
+            let c = p.cell(name)
+            p.put(if p.frame.named { "$c = r.unset_name(scope, ${p.span(name)}, $c)" } else { "$c = r.h.cell(php.Val.Undef)" })
         } else {
             p.put("${local(name)} = php.Val.Undef")
         }
@@ -2815,7 +2829,9 @@ fn Program.write_function(mut p: Program, n: bloodpress.parse.Node, id: u32, cod
         p.put(if p.is_held(n.b) { "r.h.hold($v)" } else { v })
     } else {
         p.body(n.b)
-        p.put(if p.frame.is_generator { "r.generator(made)?" } else { "php.Val.Null" })
+        // Code that fails must not stand after a `return`, where nothing reaches it.
+        let returns = p.last_line().starts_with("return ")
+        p.put(if p.frame.is_generator && !returns { "r.generator(made, php.Val.Null)?" } else { "php.Val.Null" })
     }
     p.put("}")
     p.put("")
@@ -2971,6 +2987,7 @@ fn Program.write_class(mut p: Program, n: bloodpress.parse.Node, decl: u64, anon
     }
     p.put("fn declare_$decl(mut r: php.Rt, c: php.Ctx) needs { php.Code, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { php.Stop } {")
     p.put("let k = r.start_class($decl, ${p.span(title)}, ${p.span(parent)}, [${std.text.join(contracts, ", ")}], ${n.d & 0xffff})?")
+    let late: Vec<str> = []
     let members = p.list(n.c)
     // Traits first, so that the class's own members replace theirs.
     for x in members {
@@ -3002,7 +3019,7 @@ fn Program.write_class(mut p: Program, n: bloodpress.parse.Node, decl: u64, anon
         if m.tag == .Const {
             for i in p.list(m.a) {
                 let item = p.node(i)
-                let v = p.value(item.a)?
+                let v = p.first_value(item.a, decl, mut late)?
                 p.put("{ let v = $v; r.add_const(k, \"${p.text(item.tok)}\", v) }")
             }
         }
@@ -3022,13 +3039,53 @@ fn Program.write_class(mut p: Program, n: bloodpress.parse.Node, decl: u64, anon
             let item = p.node(i)
             if item.b != 0 { let _ = p.refuse(item.tok, "a property hook")? }
             // A typed property without a value is not set until something assigns it.
-            let v = if item.a != 0 { p.value(item.a)? } else if m.c != 0 { "php.Val.Undef" } else { "php.Val.Null" }
+            let v = if item.a != 0 { p.first_value(item.a, decl, mut late)? } else if m.c != 0 { "php.Val.Undef" } else { "php.Val.Null" }
             p.put("{ let v = $v; r.add_prop(k, \"${p.var_name(item.tok)}\", v, ${m.b & 0xffff}) }")
         }
     }
     p.put("r.finish_class(k)")
     p.put("}")
     p.put("")
+    if late.len() == 0 { return }
+    p.put("fn late_$decl$SIGNATURE")
+    p.put("match args[0] {")
+    for i in 0..late.len() { p.put(".Int($i) => ${late[i]}") }
+    p.put("_ => php.Val.Null")
+    p.put("}")
+    p.put("}")
+    p.put("")
+}
+
+/// The code for a constant or a property's first value. PHP works these out when they are first
+/// needed, so one that is more than a plain value goes into a function of its own.
+fn Program.first_value(mut p: Program, id: u32, decl: u64, mut late: Vec<str>) -> str fails { Unsupported } {
+    let v = p.value(id)?
+    if p.is_plain(id) { return v }
+    if late.len() == 0 { p.late_id = p.new_id("late_$decl") }
+    late.push(v)
+    "r.later(k, ${p.late_id}, ${late.len() - 1})"
+}
+
+/// Whether an expression is a number, a text, or an array of those
+fn Program.is_plain(p: Program, id: u32) -> bool {
+    if id == 0 { return true }
+    let n = p.node(id)
+    match n.tag {
+        .Str | .Number => true
+        .Name => match p.lower(n.tok) {
+            "true" | "false" | "null" => true
+            _ => false
+        }
+        .Unary => p.is_plain(n.a)
+        .Array => {
+            for x in p.list(n.a) {
+                let item = p.node(x)
+                if !p.is_plain(item.a) || !p.is_plain(item.b) || item.c != 0 { return false }
+            }
+            true
+        }
+        _ => false
+    }
 }
 
 // The program

@@ -191,11 +191,9 @@ pub fn f_constant(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
 fn Rt.constant_named(mut r: Rt, name: Span) -> Option<Val> needs { Code } fails { Stop } {
     if find_in(r.h.bytes(name), b"::", 0) is .Some(at) {
         let .Some(class) = r.find_class(sub(name, 0, at))? else { return .None }
-        let consts = r.classes[class.to_u64()].consts
-        return match r.h.find(consts, .Str(sub(name, at + 2, name.len.to_u64() - at - 2))) {
-            .Some(e) => .Some(r.h.val_at(consts, e))
-            .None => .None
-        }
+        let own = sub(name, at + 2, name.len.to_u64() - at - 2)
+        if r.h.find(r.classes[class.to_u64()].consts, .Str(own)) is .None { return .None }
+        return .Some(r.class_constant(class, own)?)
     }
     let v = r.known_constant(name)
     if v is .Undef { .None } else { .Some(v) }
@@ -308,7 +306,8 @@ pub fn f_get_class_vars(mut r: Rt, args: [Val]) -> Val needs { Code } fails { St
             if key is .Str(s) {
                 if !r.can_see(0, k, s) { continue }
             }
-            r.h.set(out, key, r.h.hold(v))
+            let made = r.settled(r.h.deref(v))?
+            r.h.set(out, key, r.h.hold(made))
         }
     }
     .Arr(out)

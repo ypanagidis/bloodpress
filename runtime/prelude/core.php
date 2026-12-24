@@ -111,14 +111,20 @@ final class Generator implements Iterator {
 	private $values;
 	private $at = 0;
 
-	public function __construct( $made ) {
+	private $returned;
+
+	public function __construct( $made, $returned ) {
 		$this->keys   = array();
 		$this->values = array();
-		foreach ( $made as $key => $value ) {
-			$this->keys[]   = $key;
-			$this->values[] = $value;
+		// After the first entry come keys and values in turn.
+		for ( $i = 1, $n = count( $made ); $i < $n; $i += 2 ) {
+			$this->keys[]   = $made[ $i ];
+			$this->values[] = $made[ $i + 1 ];
 		}
+		$this->returned = $returned;
 	}
+	public function getReturn() { return $this->returned; }
+	public function send( $value ) { throw new Error( 'BloodPress cannot send values into a generator' ); }
 	public function current() { return $this->values[ $this->at ] ?? null; }
 	public function key() { return $this->keys[ $this->at ] ?? null; }
 	public function next() { ++$this->at; }

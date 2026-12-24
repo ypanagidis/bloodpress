@@ -1,6 +1,7 @@
 // Fetches the same pages from two WordPress sites and compares them.
 // usage: node tools/compare-pages.mjs REFERENCE_URL OTHER_URL USER PASSWORD OUT_DIR [PATH ...]
 // Without paths it takes the list below. The pages land in OUT_DIR/reference and OUT_DIR/other.
+// ROOTS=/var/www/html,/path/to/other names the folder of each site, which some pages show.
 import { execFileSync } from "node:child_process";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -35,6 +36,8 @@ async function sign_in(site) {
 function evened(text, site) {
   const { host, port, hostname } = new URL(site);
   text = text.replaceAll(site, "SITE").replaceAll(site.replaceAll("/", "\\/"), "SITE").replaceAll(encodeURIComponent(site), "SITE").replaceAll(host, "HOST").replaceAll(encodeURIComponent(host), "HOST");
+  const root = (process.env.ROOTS ?? "").split(",")[site === reference ? 0 : 1];
+  if (root) text = text.replaceAll(root, "ROOT").replaceAll(root.replaceAll("/", "\\/"), "ROOT");
   if (port) text = text.replaceAll(`${hostname}:${port}`, "HOST");
   return text
     .replace(/(nonce\w*(?:&quot;|\\?"|'|=|:|\s|%3D|value=|name=|id=|\\)*?["'=:;]\s*(?:&quot;|\\?["'])?)[0-9a-f]{10}\b/gi, "$1NONCE")
@@ -43,7 +46,14 @@ function evened(text, site) {
     .replace(/"[0-9a-f]{10}"/g, '"NONCE"')
     .replace(/\b\d{4}-\d\d-\d\d([ T])\d\d:\d\d(:\d\d)?(?:[+-]\d\d:?\d\d|Z)?/g, "DATE$1TIME")
     .replace(/\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d\d \w{3} \d{4} \d\d:\d\d:\d\d [+-]?\w+/g, "HTTPDATE")
-    .replace(/\b17\d{8}\b/g, "UNIXTIME")
+    .replace(/\b1[78]\d{8}(\.\d+)?\b/g, "UNIXTIME")
+    // antispambot() writes letters as numbers at random.
+    .replace(/&#0?(\d{2,3});/g, (all, n) => (/[\w@.:]/.test(String.fromCharCode(n)) ? String.fromCharCode(n) : all))
+    .replace(/&#x([0-9a-f]{2});|%([0-9a-f]{2})(?=[\w@.%]*@|[\w%.]*%40)/gi, (all, a, b) => (/[\w@.:]/.test(String.fromCharCode(parseInt(a ?? b, 16))) ? String.fromCharCode(parseInt(a ?? b, 16)) : all))
+    .replace(/data-pw="[^"]*"/g, 'data-pw="PASSWORD"')
+    // The clock of a post form.
+    .replace(/(<div class="(?:jj|mn|hh|ss)">|(?:id|name)="(?:hidden_|cur_)?(?:jj|mn|hh|ss)" value=")\d+/g, "$1CLOCK")
+    .replace(/(name="post_ID" value=")\d+/g, "$1ID")
     .replace(/\b\d{1,2}:\d\d (am|pm)\b/g, "CLOCK");
 }
 // One element or statement to a line, so that a difference shows itself and not its whole page.

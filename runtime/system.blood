@@ -317,6 +317,18 @@ fn Rt.indent(mut out: std.bytes.Bytes, n: u64) {
     for _ in 0..n { out.push_byte(' ') }
 }
 
+/// The name of an entry of an array or object, with the class that a private property belongs to
+fn Rt.label_of(mut r: Rt, whole: Val, k: Key) -> (Span, Span, u32) {
+    let name = r.h.to_span(key_val(k))
+    let .Obj(o) = whole else { return (name, name, 0) }
+    let marked = r.marked_name(r.objs[o.to_u64()].class, name)
+    let b = r.h.bytes(marked)
+    if b.len() < 3 || b[0] != 0 { return (name, name, 0) }
+    let end = index_of(b, 0, 1, b.len()) ?? 0
+    let size = marked.len.to_u64()
+    (sub(marked, end + 1, size - end - 1), sub(marked, 1, end - 1), if b[1] == '*' { PROTECTED } else { PRIVATE })
+}
+
 fn Rt.print_value(mut r: Rt, mut out: std.bytes.Bytes, v: Val, depth: u64) needs { Code } fails { Stop } {
     let x = r.h.known(v)
     let a: u32 = match x {
@@ -345,23 +357,14 @@ fn Rt.print_value(mut r: Rt, mut out: std.bytes.Bytes, v: Val, depth: u64) needs
     for (k, item) in r.entries(a) {
         Rt.indent(mut out, depth + 4)
         out.push_str("[")
-        let name = r.h.to_span(key_val(k))
+        let (name, owner, how) = r.label_of(x, k)
         out.push_bytes(r.h.bytes(name))
-        if x is .Obj(o) {
-            let class = r.objs[o.to_u64()].class
-            let guarded = r.classes[class.to_u64()].guarded
-            if r.h.find(guarded, k) is .Some(e) {
-                if r.h.val_at(guarded, e) is .Int(packed) {
-                    if (packed / 4294967296).to_u32() & PRIVATE != 0 {
-                        out.push_str(":")
-                        out.push_bytes(r.h.bytes(r.classes[(packed % 4294967296).to_u64()].name))
-                        out.push_str(":private")
-                    } else {
-                        out.push_str(":protected")
-                    }
-                }
-            }
+        if how == PRIVATE {
+            out.push_str(":")
+            out.push_bytes(r.h.bytes(owner))
+            out.push_str(":private")
         }
+        if how == PROTECTED { out.push_str(":protected") }
         out.push_str("] => ")
         r.print_value(mut out, item, depth + 8)?
         out.push_str("\n")
@@ -437,7 +440,7 @@ fn Rt.export_value(mut r: Rt, mut out: std.bytes.Bytes, v: Val, depth: u64) need
             out.push_str(if is_plain { "(object) array(\n" } else { "\\$name::__set_state(array(\n" })
             for (k, item) in r.entries(r.objs[o.to_u64()].props) {
                 Rt.indent(mut out, depth + 3)
-                let key = r.h.to_span(key_val(k))
+                let (key, _, _) = r.label_of(.Obj(o), k)
                 Rt.export_text(mut out, r.h.bytes(key))
                 out.push_str(" => ")
                 r.export_value(mut out, item, depth + 2)?
@@ -504,10 +507,18 @@ fn Rt.dump_value(mut r: Rt, mut out: std.bytes.Bytes, v: Val, depth: u64) needs 
                 Rt.indent(mut out, depth + 2)
                 match k {
                     .Int(n) => out.push_str("[$n]=>\n")
-                    .Str(s) => {
+                    .Str(_) => {
+                        let (name, owner, how) = r.label_of(x, k)
                         out.push_str("[\"")
-                        out.push_bytes(r.h.bytes(s))
-                        out.push_str("\"]=>\n")
+                        out.push_bytes(r.h.bytes(name))
+                        out.push_str("\"")
+                        if how == PRIVATE {
+                            out.push_str(":\"")
+                            out.push_bytes(r.h.bytes(owner))
+                            out.push_str("\":private")
+                        }
+                        if how == PROTECTED { out.push_str(":protected") }
+                        out.push_str("]=>\n")
                     }
                 }
                 if depth < 60 { r.dump_value(mut out, item, depth + 2)? }
