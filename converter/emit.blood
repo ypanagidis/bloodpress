@@ -45,6 +45,8 @@ struct Loop {
     id: u64
     /// A block that only exists for `goto`, which `break 2` does not count
     is_block: bool
+    /// A `switch` written without a loop. PHP counts it, but Blood has nothing to leave.
+    is_flat: bool = false
 }
 
 struct Label {
@@ -1713,8 +1715,9 @@ fn Program.put(mut p: Program, line: str) {
     p.out.push_str("\n")
 }
 
-fn Program.statements(mut p: Program, list: u32) {
-    let items = p.list(list)
+fn Program.statements(mut p: Program, list: u32) { p.sequence(p.list(list)) }
+
+fn Program.sequence(mut p: Program, items: Vec<u32>) {
     let has_label = for x in items {
         if p.node(x).tag == .Label { break true }
     } else { false }
@@ -1914,8 +1917,8 @@ fn Program.open_loop(mut p: Program, is_block: bool) -> u64 {
 fn Program.end_loop(mut p: Program) {
     p.put("}")
     p.frame.loops.truncate(p.frame.loops.len() - 1)
-    if !p.frame.uses_jump || p.frame.loops.len() == 0 { return }
-    let outer = p.frame.loops[p.frame.loops.len() - 1].id
+    if !p.frame.uses_jump { return }
+    let .Some(outer) = p.innermost() else { return }
     // `jump` is twice the number of the loop to leave, or that plus one to continue it.
     p.put("if jump == ${outer * 2} {")
     p.put("jump = 0")
@@ -1928,9 +1931,19 @@ fn Program.end_loop(mut p: Program) {
     p.put("if jump != 0 { break }")
 }
 
+/// The loop that a Blood `break` would leave here.
+fn Program.innermost(p: Program) -> Option<u64> {
+    let at = p.frame.loops.len()
+    while at > 0 {
+        at -= 1
+        if !p.frame.loops[at].is_flat { return .Some(p.frame.loops[at].id) }
+    }
+    .None
+}
+
 /// Leaves or continues the enclosing loop `id`.
 fn Program.jump_to(mut p: Program, id: u64, leaves: bool) {
-    if p.frame.loops[p.frame.loops.len() - 1].id == id {
+    if (p.innermost() ?? 0) == id {
         p.put(if leaves { "break" } else { "continue" })
         return
     }
@@ -2064,14 +2077,70 @@ fn Program.foreach(mut p: Program, n: bloodpress.parse.Node) fails { Unsupported
     p.end_loop()
 }
 
+/// Whether a `break` or `continue` under `id` ends the loop or switch `level` levels out.
+fn Program.leaves(p: Program, id: u32, level: u64) -> bool {
+    if id == 0 { return false }
+    let n = p.node(id)
+    match n.tag {
+        .Break | .Continue => {
+            let levels: u64 = if n.a == 0 { 1 } else { std.num.parse_u64(p.text(p.node(n.a).tok)) ?? 1 }
+            levels == level
+        }
+        .Block => p.any_leaves(n.a, level)
+        .If => p.leaves(n.b, level) || p.leaves(n.c, level)
+        .While => p.leaves(n.b, level + 1)
+        .DoWhile => p.leaves(n.a, level + 1)
+        .For | .Foreach => p.leaves(n.d, level + 1)
+        .Switch => {
+            for x in p.list(n.b) {
+                if p.any_leaves(p.node(x).b, level + 1) { return true }
+            }
+            false
+        }
+        .Try => {
+            if p.leaves(n.a, level) || p.leaves(n.c, level) { return true }
+            for x in p.list(n.b) {
+                if p.leaves(p.node(x).b, level) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+fn Program.any_leaves(p: Program, list: u32, level: u64) -> bool {
+    for x in p.list(list) {
+        if p.leaves(x, level) { return true }
+    }
+    false
+}
+
+/// The statements of a case, without the `break` that ends it, and whether it runs into the next.
+fn Program.case_body(p: Program, id: u32) -> (Vec<u32>, bool) {
+    let items = p.list(p.node(id).b)
+    if items.len() == 1 && p.node(items[0]).tag == .Block { items = p.list(p.node(items[0]).a) }
+    if items.len() == 0 { return (items, true) }
+    let last = p.node(items[items.len() - 1])
+    match last.tag {
+        .Break => {
+            if last.a == 0 { items.truncate(items.len() - 1) }
+            (items, false)
+        }
+        .Return | .Continue => (items, false)
+        _ => (items, true)
+    }
+}
+
 fn Program.switch(mut p: Program, n: bloodpress.parse.Node) fails { Unsupported } {
     let s = p.temp("s")
     let pick = p.temp("n")
     let subject = p.value(n.a)?
     let cases = p.list(n.b)
+    let none = cases.len()
     p.put("let $s = $subject")
-    let checks: Vec<(u64, str)> = []
-    let fallback = cases.len()
+    // No loops here: the compiler's ownership check gets slower with each loop inside another.
+    p.put("let $pick: u64 = $none")
+    let fallback = none
     for i in 0..cases.len() {
         let check = p.node(cases[i]).a
         if check == 0 {
@@ -2079,28 +2148,39 @@ fn Program.switch(mut p: Program, n: bloodpress.parse.Node) fails { Unsupported 
             continue
         }
         let v = p.value(check)?
-        checks.push((i, move v))
+        p.put("if $pick == $none && r.equal($s, $v)? { $pick = $i }")
     }
-    p.put("let $pick: u64 = $fallback")
-    p.put("while r.goes_on() {")
-    for (i, v) in checks {
-        p.put("if r.equal($s, $v)? {")
-        p.put("$pick = $i")
-        p.put("break")
-        p.put("}")
+    if fallback != none { p.put("if $pick == $none { $pick = $fallback }") }
+    let bodies: Vec<(Vec<u32>, bool)> = []
+    let needs_loop = false
+    for x in cases {
+        let (items, runs_on) = p.case_body(x)
+        for y in items {
+            if p.leaves(y, 1) { needs_loop = true }
+        }
+        bodies.push((move items, runs_on))
     }
-    p.put("break")
-    p.put("}")
-    // Each case runs when it or an earlier one was picked, until a `break`.
-    p.start_loop()
-    p.put("while r.goes_on() {")
+    if needs_loop {
+        p.start_loop()
+        p.put("while r.goes_on() {")
+    } else {
+        p.temps += 1
+        p.frame.loops.push(Loop { id: p.temps, is_block: false, is_flat: true })
+    }
     for i in 0..cases.len() {
-        p.put("if $pick <= $i {")
-        p.statements(p.node(cases[i]).b)
+        let items = bodies[i].0.clone()
+        let runs_on = bodies[i].1 && i + 1 < cases.len()
+        p.put("if $pick == $i {")
+        p.sequence(items)
+        if runs_on { p.put("$pick = ${i + 1}") }
         p.put("}")
     }
-    p.put("break")
-    p.end_loop()
+    if needs_loop {
+        p.put("break")
+        p.end_loop()
+    } else {
+        p.frame.loops.truncate(p.frame.loops.len() - 1)
+    }
 }
 
 fn Program.unset(mut p: Program, id: u32) fails { Unsupported } {
