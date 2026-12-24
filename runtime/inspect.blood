@@ -167,6 +167,37 @@ pub fn f_spl_autoload_register(mut r: Rt, args: [Val]) -> Val {
     .Bool(true)
 }
 
+pub fn f_spl_autoload_functions(mut r: Rt, args: [Val]) -> Val {
+    let all = r.vals_of(r.autoloaders)
+    r.list_of(all)
+}
+
+pub fn f_spl_autoload_unregister(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let gone = r.arg(args, 0)
+    let kept: Vec<Val> = []
+    let found = false
+    for v in r.vals_of(r.autoloaders) {
+        if !found && r.equal(v, gone)? { found = true } else { kept.push(v) }
+    }
+    if r.h.array_with(move kept) is .Arr(a) { r.autoloaders = a }
+    .Bool(found)
+}
+
+pub fn f_get_included_files(mut r: Rt, args: [Val]) -> Val {
+    let out: Vec<Val> = []
+    for (k, _) in r.entries(r.included) { out.push(key_val(k)) }
+    r.list_of(out)
+}
+pub fn f_get_required_files(mut r: Rt, args: [Val]) -> Val { f_get_included_files(mut r, args) }
+
+pub fn f_get_declared_classes(mut r: Rt, args: [Val]) -> Val {
+    let out: Vec<Val> = []
+    for i in 0..r.classes.len() {
+        if r.classes[i].flags & (INTERFACE | TRAIT) == 0 { out.push(.Str(r.classes[i].name)) }
+    }
+    r.list_of(out)
+}
+
 // Constants
 
 pub fn f_define(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {

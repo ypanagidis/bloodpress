@@ -1059,12 +1059,13 @@ fn Parser.yield_expr(mut p: Parser) -> u32 fails { Error } {
 
 /// The class after `new` or `instanceof`. It takes no call, so `new $a->b()` builds `$a->b`.
 fn Parser.class_ref(mut p: Parser) -> u32 fails { Error } {
+    let base: u32 = 0
     if p.sees(0, .Name) {
         let word = p.take()
-        return p.add(Node { tag: .Name, tok: word })
-    }
-    let base: u32 = 0
-    if p.accept("(") {
+        base = p.add(Node { tag: .Name, tok: word })
+        // `new self::$class` goes on. `new Name` is complete.
+        if !(p.is("::") && (p.sees(1, .Var) || p.is_at(1, "$"))) { return base }
+    } else if p.accept("(") {
         base = p.expr(0)?
         p.expect(")")?
     } else {
