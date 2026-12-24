@@ -22,6 +22,10 @@ pub service Code {
     fn call(mut r: Rt, id: u32, c: Ctx, args: [Val]) -> Val fails { Stop }
     /// Runs the top level of an included file, with the variables of the file that includes it.
     fn include(mut r: Rt, file: u32, c: Ctx, scope: u32) -> Val fails { Stop }
+    // The site's database. A program that has none leaves these out.
+    fn db_connect(host: str, port: i64, user: str, password: str) -> Reply { Reply.failed(2002, "This program has no database") }
+    fn db_choose(name: str) -> Reply { Reply.failed(2006, "This program has no database") }
+    fn db_query(sql: str) -> Reply { Reply.failed(2006, "This program has no database") }
 }
 
 pub const STATIC: u32 = 4
@@ -158,6 +162,19 @@ pub struct Rt {
     byte_text: bool
     /// What strtok() is reading, and where it is
     token: (Span, u64)
+    /// Results of queries that PHP code still holds
+    answers: Vec<Answer>
+    /// What the last query and the last connection did
+    db_code: i64
+    db_error: str
+    db_changed: i64
+    db_insert_id: i64
+    db_connect_code: i64
+    db_connect_error: str
+    /// Whether a failed query throws, which mysqli_report() decides
+    db_raises: bool
+    /// The environment, for getenv() and $_SERVER
+    pub env: Vec<(str, str)>
     /// Constant arrays that have been read, by where their data starts
     data: Map<u32, Val>
 }
@@ -203,7 +220,8 @@ pub fn Rt.new(literals: [u8], root: str, files: [str], decls: u64, statics: u64)
         h: move h, guards: [], out: [std.bytes.Bytes.new()], objs: [], classes: []
         class_names: class_names, funcs: funcs, consts: consts, globals: globals, included: included, files: paths, autoloaders: autoloaders
         decls: Vec.filled<u32>(decls, 0), statics: Vec.filled<u32>(statics, 0), out_filters: out_filters, at_exit: at_exit, root: root.clone(), regexes: [], patterns: Map.new(), work: pcre.Work.new(), last_error: 0, json_error: 0, zones: [], default_zone: "UTC", last_unique: 0, streams: [], folder: root.clone(), input: std.bytes.Bytes.new(), uploads: uploads, status: 200, headers: []
-        settings: settings, error_handlers: error_handlers, exception_handler: .Null, last_warning: .Null, reporting: 32767, log: [], byte_text: false, token: (Span { at: 0, len: 0 }, 0), data: Map.new()
+        settings: settings, error_handlers: error_handlers, exception_handler: .Null, last_warning: .Null, reporting: 32767, log: [], byte_text: false, token: (Span { at: 0, len: 0 }, 0)
+        answers: [], db_code: 0, db_error: "", db_changed: 0, db_insert_id: 0, db_connect_code: 0, db_connect_error: "", db_raises: true, env: [], data: Map.new()
     }
 }
 

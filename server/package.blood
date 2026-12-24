@@ -1,0 +1,13 @@
+// Serves a converted site over HTTP, with its data in PostgreSQL.
+//
+// Blood's TLS and cryptography are unaudited. Put a real web server in front of this one.
+Package {
+    name: "bloodpress.server"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "php", source: .Path { path: "../runtime" }, caps: [.Fs, .Clock, .Random] }
+        Dep { name: "bloodpress.mysql", source: .Path { path: "../mysql" } }
+        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

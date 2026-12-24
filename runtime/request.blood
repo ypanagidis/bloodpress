@@ -1,0 +1,260 @@
+namespace php
+
+// What PHP sees of an HTTP request: $_SERVER, $_GET, $_POST, $_COOKIE, $_FILES and $_REQUEST.
+
+pub struct Request {
+    pub method: str
+    /// The path and query, as they were sent
+    pub target: str
+    pub headers: Vec<(str, str)>
+    pub body: std.bytes.Bytes
+    /// The PHP file that answers, as a path under the site, such as `/index.php`
+    pub script: str
+    /// What follows the script in the path, as in `/index.php/a/b`
+    pub path_info: str = ""
+    pub host: str
+    pub port: i64
+    pub remote: str
+    pub is_secure: bool = false
+}
+
+fn Rt.super_table(mut r: Rt, name: str) -> u32 {
+    let at = r.h.begin()
+    r.h.put_str(name)
+    let c = r.global_cell(r.h.finish(at))
+    let out = r.h.new_array()
+    r.set(c, .Arr(out))
+    out
+}
+
+fn Rt.put_text(mut r: Rt, a: u32, name: str, value: str) {
+    let v = r.h.str(value)
+    r.put_named(a, name, v)
+}
+
+/// Copies the entries of one array over those of another.
+fn Rt.merge_into(mut r: Rt, to: u32, from: Val) {
+    if from is .Arr(a) {
+        for (k, v) in r.entries(a) { r.h.set(to, k, r.h.hold(v)) }
+    }
+}
+
+/// The value of a header, given its lower-case name
+fn Request.header(q: Request, name: str) -> str {
+    for (known, value) in q.headers {
+        if std.text.ascii_lower_str(known) == name { return value.clone() }
+    }
+    ""
+}
+
+/// Fills the superglobals. Uploads are written to temporary files.
+pub fn Rt.take_request(mut r: Rt, q: Request) needs { Code, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Stop } {
+    let mark = std.text.find(q.target, "?") catch { _ => q.target.len() }
+    let path = q.target[..mark].clone()
+    let query = if mark < q.target.len() { q.target[mark + 1..].clone() } else { "" }
+
+    let server = r.super_table("_SERVER")
+    for (name, value) in r.env {
+        let v = r.h.str(value)
+        r.put_named(server, name, v)
+    }
+    for (name, value) in q.headers {
+        let title = std.text.ascii_upper_str(name).replace("-", "_").clone()
+        // These two have no prefix. HTTP_PROXY would be taken for the environment's.
+        if title == "CONTENT_TYPE" || title == "CONTENT_LENGTH" { r.put_text(server, title, value) } else if title != "PROXY" { r.put_text(server, "HTTP_$title", value) }
+    }
+    r.put_text(server, "REQUEST_METHOD", q.method)
+    r.put_text(server, "REQUEST_URI", q.target)
+    r.put_text(server, "QUERY_STRING", query)
+    r.put_text(server, "SCRIPT_NAME", q.script)
+    r.put_text(server, "SCRIPT_FILENAME", "${r.root}${q.script}")
+    r.put_text(server, "PHP_SELF", "${q.script}${q.path_info}")
+    if q.path_info.len() > 0 { r.put_text(server, "PATH_INFO", q.path_info) }
+    r.put_text(server, "DOCUMENT_ROOT", r.root)
+    r.put_text(server, "SERVER_NAME", q.host)
+    r.put_text(server, "SERVER_ADDR", "127.0.0.1")
+    r.put_text(server, "SERVER_PORT", "${q.port}")
+    r.put_text(server, "REMOTE_ADDR", q.remote)
+    r.put_text(server, "SERVER_PROTOCOL", "HTTP/1.1")
+    r.put_text(server, "SERVER_SOFTWARE", "BloodPress")
+    r.put_text(server, "GATEWAY_INTERFACE", "CGI/1.1")
+    r.put_text(server, "REQUEST_SCHEME", if q.is_secure { "https" } else { "http" })
+    if q.is_secure { r.put_text(server, "HTTPS", "on") }
+    let auth = q.header("authorization")
+    if auth.len() > 6 && std.text.ascii_lower_str(auth[..6].clone()) == "basic " {
+        // Application passwords come this way.
+        let coded = r.h.str(auth[6..].trim().clone())
+        let plain = f_base64_decode(mut r, [coded])?
+        if plain is .Str(s) {
+            let both = r.text(s)
+            let colon = std.text.find(both, ":") catch { _ => both.len() }
+            r.put_text(server, "PHP_AUTH_USER", both[..colon].clone())
+            r.put_text(server, "PHP_AUTH_PW", if colon < both.len() { both[colon + 1..].clone() } else { "" })
+        }
+    }
+    let micros = now_micros()
+    r.put_named(server, "REQUEST_TIME", .Int(floor_div(micros, 1_000_000)))
+    r.put_named(server, "REQUEST_TIME_FLOAT", .Float(micros.to_f64() / 1000000.0))
+
+    let get = r.super_table("_GET")
+    let asked = r.read_query(std.bytes.of_str(query), '&')?
+    r.merge_into(get, asked)
+    let cookie = r.super_table("_COOKIE")
+    let sent = r.read_query(std.bytes.of_str(q.header("cookie").replace("; ", ";").clone()), ';')?
+    r.merge_into(cookie, sent)
+    let post = r.super_table("_POST")
+    let files = r.super_table("_FILES")
+    let env = r.super_table("_ENV")
+    let _ = env
+    let kind = q.header("content-type")
+    let plain_kind = std.text.ascii_lower_str(kind).clone()
+    r.input = q.body.clone()
+    if q.method == "POST" && plain_kind.starts_with("application/x-www-form-urlencoded") {
+        let form = r.read_query(q.body, '&')?
+        r.merge_into(post, form)
+    } else if q.method == "POST" && plain_kind.starts_with("multipart/form-data") {
+        r.input.clear()
+        r.read_parts(q.body, kind, post, files)?
+    }
+    let all = r.super_table("_REQUEST")
+    r.merge_into(all, .Arr(get))
+    r.merge_into(all, .Arr(post))
+}
+
+/// The value of `name=` in a header such as Content-Disposition
+fn header_part(line: str, name: str) -> Option<str> {
+    let at = std.text.find(std.text.ascii_lower_str(line).clone(), "$name=") catch { _ => return .None }
+    // `filename=` also ends in `name=`.
+    if at > 0 && line.byte(at - 1) != ' ' && line.byte(at - 1) != ';' {
+        let rest = line[at + 1..].clone()
+        return header_part(rest, name)
+    }
+    let from = at + name.len() + 1
+    if from < line.len() && line.byte(from) == '"' {
+        let out = std.bytes.Bytes.new()
+        let i = from + 1
+        while i < line.len() && line.byte(i) != '"' {
+            if line.byte(i) == '\\' && i + 1 < line.len() && line.byte(i + 1) == '"' { i += 1 }
+            out.push_byte(line.byte(i))
+            i += 1
+        }
+        return .Some(std.text.from_utf8_lossy(out))
+    }
+    let to = from
+    while to < line.len() && line.byte(to) != ';' && line.byte(to) != ' ' { to += 1 }
+    .Some(line[from..to].clone())
+}
+
+/// Reads a form with files in it.
+fn Rt.read_parts(mut r: Rt, body: std.bytes.Bytes, kind: str, post: u32, files: u32) needs { Code, std.sys.Fs, std.sys.Random } fails { Stop } {
+    let .Some(boundary) = header_part(kind, "boundary") else { return }
+    let line = std.bytes.of_str("--$boundary")
+    let next = std.bytes.of_str("\r\n--$boundary")
+    let at = match find_in(body, line, 0) { .Some(i) => i + line.len(), .None => return }
+    let fields = std.bytes.Bytes.new()
+    loop {
+        // `--` after a boundary ends the form.
+        if at + 2 > body.len() || body.byte(at) == '-' { break }
+        at += 2
+        let .Some(head_end) = find_in(body, b"\r\n\r\n", at) else { break }
+        let .Some(end) = find_in(body, next, head_end + 2) else { break }
+        let from = head_end + 4
+        let shape = ""
+        let mime = ""
+        for x in std.text.from_utf8_lossy(body.view_of()[at..head_end]).split("\r\n") {
+            let low = std.text.ascii_lower_str(x.clone()).clone()
+            if low.starts_with("content-disposition:") { shape = x.clone() }
+            if low.starts_with("content-type:") { mime = x[13..].trim().clone() }
+        }
+        at = end + next.len()
+        let .Some(name) = header_part(shape, "name") else { continue }
+        let data = if from <= end { body.view_of()[from..end] } else { b"" }
+        let .Some(file) = header_part(shape, "filename") else {
+            // Written as a query string, so that names such as `a[b][]` nest in one place.
+            if fields.len() > 0 { fields.push_byte('&') }
+            put_percent(mut fields, std.bytes.of_str(name), true)
+            fields.push_byte('=')
+            put_percent(mut fields, data, true)
+            continue
+        }
+        let temp = ""
+        let error: i64 = 4
+        if file.len() > 0 {
+            let folder = r.h.str("/tmp")
+            let prefix = r.h.str("php")
+            let made = f_tempnam(mut r, [folder, prefix])?
+            if made is .Str(s) {
+                temp = r.text(s)
+                let bytes: Vec<u8> = Vec.with_capacity(data.len())
+                for c in data { bytes.push(c) }
+                error = 0
+                std.sys.Fs.write(temp, bytes) catch { _ => error = 7 }
+                r.h.set(r.uploads, .Str(s), .Bool(true))
+            }
+        }
+        // Only the last part of a path is a name.
+        let slash = file.len()
+        while slash > 0 && file.byte(slash - 1) != '/' && file.byte(slash - 1) != '\\' { slash -= 1 }
+        r.put_upload(files, name, file[slash..].clone(), mime, temp, error, data.len().to_i64())
+    }
+    let form = r.read_query(fields, '&')?
+    r.merge_into(post, form)
+}
+
+/// Adds a file to $_FILES. `a[b]` puts `b` under each part: `$_FILES['a']['name']['b']`.
+fn Rt.put_upload(mut r: Rt, files: u32, title: str, name: str, mime: str, temp: str, error: i64, size: i64) {
+    let open = std.text.find(title, "[") catch { _ => title.len() }
+    let base = title[..open].clone()
+    let keys: Vec<str> = []
+    let rest = title[open..].clone()
+    while rest.starts_with("[") {
+        let close = std.text.find(rest, "]") catch { _ => break }
+        keys.push(rest[1..close].clone())
+        rest = rest[close + 1..].clone()
+    }
+    let entry = r.sub_table(files, base)
+    let texts: [(str, str); 4] = [("name", name.clone()), ("full_path", name.clone()), ("type", mime.clone()), ("tmp_name", temp.clone())]
+    for (part, text) in texts {
+        let v = r.h.str(text)
+        r.put_under(entry, part, keys, v)
+    }
+    r.put_under(entry, "error", keys, .Int(error))
+    r.put_under(entry, "size", keys, .Int(size))
+}
+
+/// The array under a name, made when it is not there yet
+fn Rt.sub_table(mut r: Rt, a: u32, name: str) -> u32 {
+    if name.len() > 0 {
+        let at = r.h.begin()
+        r.h.put_str(name)
+        let key = r.h.text_key(r.h.finish(at))
+        if r.h.find(a, key) is .Some(e) {
+            if r.h.val_at(a, e) is .Arr(old) { return old }
+        }
+        let made = r.h.new_array()
+        r.h.set(a, key, .Arr(made))
+        return made
+    }
+    let made = r.h.new_array()
+    r.h.push(a, .Arr(made))
+    made
+}
+
+fn Rt.put_under(mut r: Rt, a: u32, part: str, keys: Vec<str>, v: Val) {
+    if keys.len() == 0 {
+        r.put_named(a, part, v)
+        return
+    }
+    let at = r.sub_table(a, part)
+    for i in 0..keys.len() - 1 { at = r.sub_table(at, keys[i]) }
+    let last = keys[keys.len() - 1].clone()
+    if last.len() == 0 { r.h.push(at, v) } else {
+        let k = r.h.begin()
+        r.h.put_str(last)
+        let key = r.h.text_key(r.h.finish(k))
+        r.h.set(at, key, v)
+    }
+}
+
+/// The whole page, once every output buffer is closed.
+pub fn Rt.page(mut r: Rt) -> std.bytes.Bytes { std.mem.replace(mut r.out[0], std.bytes.Bytes.new()) }

@@ -1,4 +1,10 @@
 Workspace {
-    members: ["syntax", "mysql", "runtime", "converter"]
+    members: ["syntax", "mysql", "runtime", "server", "converter"]
+    // What packages inside packages may use
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["pg", "tls"], caps: [.Fs] }
+        Grant { via: ["pg", "tls.io"], caps: [.Fs, .Net] }
+    ]
     toolchain: "0.0.22"
 }

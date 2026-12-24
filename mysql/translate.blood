@@ -220,6 +220,10 @@ fn literal(value: str) -> str {
     out.to_str() ?? "''"
 }
 
+/// What stands for a zero byte in the database: U+FDD0, which Unicode keeps out of text. Whoever
+/// reads a value back must turn it into a zero byte again.
+pub const ZERO: str = "\u{FDD0}"
+
 /// The text a MySQL string stands for.
 fn Rewriter.value(r: Rewriter, i: u64) -> str fails { Error } {
     let t = r.toks[i]
@@ -237,8 +241,8 @@ fn Rewriter.value(r: Rewriter, i: u64) -> str fails { Error } {
                 'r' => out.push_byte('\r')
                 'b' => out.push_byte(8)
                 'Z' => out.push_byte(26)
-                // PostgreSQL text cannot hold a zero byte. Dropping it would change the data.
-                '0' => fail .Unsupported("a zero byte in a string")
+                // PostgreSQL text cannot hold a zero byte, and serialized PHP objects have them.
+                '0' => out.push_str(ZERO)
                 // LIKE patterns keep their backslash before a wildcard.
                 '%' | '_' => {
                     out.push_byte('\\')

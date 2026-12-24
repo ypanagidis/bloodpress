@@ -1,0 +1,170 @@
+namespace bloodpress.server
+
+// Turns HTTP requests into PHP requests, and PHP's pages into HTTP responses.
+
+/// A converted site: what the converter wrote about it, and where its files are.
+pub struct Program {
+    /// The folder with the site's own files. Styles, scripts and uploads are served from it.
+    pub root: str
+    pub literals: std.bytes.Bytes
+    pub files: Vec<str>
+    pub classes: u64
+    pub statics: u64
+    pub host: str
+    pub port: u16
+    pub env: Vec<(str, str)>
+}
+
+/// Which file answers a path
+enum Target {
+    /// A file to send as it is
+    Plain
+    /// A PHP file, and what follows it in the path
+    Script { path: str, rest: str }
+    /// A folder without its last slash
+    Folder
+}
+
+fn is_kind(path: str, kind: std.sys.FileKind) -> bool needs { std.sys.Fs } {
+    let s = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => return false }
+    s.kind == kind
+}
+
+/// Finds what answers a path, by the rules WordPress asks web servers for: a file that exists, a
+/// folder's index.php, and /index.php for everything else.
+fn Program.target(p: Program, path: str) -> Target needs { std.sys.Fs } {
+    if path.contains("/../") || path.ends_with("/..") || path.contains("\0") { return .Script { path: "/index.php", rest: "" } }
+    let php_at = std.text.find(path, ".php/") catch { _ => path.len() }
+    if php_at < path.len() {
+        let script = path[..php_at + 4].clone()
+        if is_kind("${p.root}$script", .File) { return .Script { path: move script, rest: path[php_at + 4..].clone() } }
+    }
+    let full = "${p.root}$path"
+    if is_kind(full, .File) {
+        if path.ends_with(".php") { return .Script { path: path.clone(), rest: "" } }
+        // Files such as .htaccess and .env are not for visitors.
+        return if path.contains("/.") && !path.starts_with("/.well-known/") { .Script { path: "/index.php", rest: "" } } else { .Plain }
+    }
+    if is_kind(full, .Dir) {
+        if !path.ends_with("/") { return .Folder }
+        if is_kind("${full}index.php", .File) { return .Script { path: "${path}index.php", rest: "" } }
+    }
+    .Script { path: "/index.php", rest: "" }
+}
+
+/// The header lines of a request, as names and values
+fn headers_of(rx: [u8], from: u64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let at = from
+    let is_first = true
+    while at < rx.len() {
+        let end = at
+        while end < rx.len() && rx[end] != '\r' && rx[end] != '\n' { end += 1 }
+        if end == at { break }
+        if !is_first {
+            let line = std.text.from_utf8_lossy(rx[at..end])
+            let colon = std.text.find(line, ":") catch { _ => line.len() }
+            if colon < line.len() {
+                let name = line[..colon].clone()
+                let value = line[colon + 1..].clone()
+                out.push((move name, value.trim().clone()))
+            }
+        }
+        is_first = false
+        at = end
+        if at < rx.len() && rx[at] == '\r' { at += 1 }
+        if at < rx.len() && rx[at] == '\n' { at += 1 }
+    }
+    out
+}
+
+fn header(all: Vec<(str, str)>, name: str) -> str {
+    for (known, value) in all {
+        if std.text.ascii_lower_str(known) == name { return value.clone() }
+    }
+    ""
+}
+
+/// Runs a PHP file for a request, and the shutdown functions after it.
+fn run(mut r: php.Rt, q: php.Request) needs { php.Code, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let globals = r.globals
+    let entry = r.h.str("${r.root}${q.script}")
+    let done: Result<php.Val, php.Stop> = try {
+        r.take_request(q)?
+        // File 0 declares PHP's own classes.
+        let _ = php.Code.include(mut r, 0, php.Ctx {}, globals)?
+        r.include(php.Ctx {}, globals, entry, entry, false, true)?
+    }
+    let failed = r.tell(done)
+    while r.next_at_exit() is .Some(call) {
+        let ended: Result<php.Val, php.Stop> = try { r.call_value(call.0, call.1)? }
+        if r.tell(ended) { failed = true }
+    }
+    r.close_all()
+    r.flush_streams()
+    if failed && r.status == 200 { r.status = 500 }
+}
+
+/// Answers one request.
+pub fn Program.answer(p: Program, req: http.Request) -> http.Response needs { php.Code, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let rx = req.rx.view_of()
+    let start = req.head.target.off.to_u64()
+    // A path that is not well formed cannot name a file, so WordPress gets to say 404.
+    let decoded: Vec<u8> = std.enc.percent_decode_bytes(req.path()) catch { _ => ['/'] }
+    let path = std.text.from_utf8_lossy(decoded)
+    let raw = std.text.from_utf8_lossy(rx[start..start + req.head.target.len.to_u64()])
+    let headers = headers_of(rx, start)
+    let script = "/index.php"
+    let rest = ""
+    match p.target(path) {
+        .Plain => return http.serve_file(std.path.OsPath.from_str(p.root), std.text.from_utf8_lossy(req.path()), req)
+        .Folder => {
+            let mark = std.text.find(raw, "?") catch { _ => raw.len() }
+            return http.Response { status: 301, content_type: "text/html; charset=UTF-8", headers: "Location: ${raw[..mark]}/${raw[mark..]}\r\n", body: .Empty }
+        }
+        .Script { path: found, rest: more } => {
+            script = move found
+            rest = move more
+        }
+    }
+    let host = header(headers, "host")
+    let colon = std.text.find(host, ":") catch { _ => host.len() }
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(req.body_bytes())
+    // A web server in front says who the visitor is and whether they came over HTTPS.
+    let forwarded = header(headers, "x-forwarded-proto")
+    let method = http.method_name(req.method())
+    let q = php.Request {
+        method: std.text.ascii_upper_str(method).clone(), target: move raw, headers: move headers, body: move body, script: move script, path_info: move rest
+        host: if colon > 0 { host[..colon].clone() } else { p.host.clone() }, port: p.port.to_i64(), remote: "127.0.0.1", is_secure: forwarded == "https"
+    }
+    let r = php.Rt.new(p.literals, p.root, p.files, p.classes, p.statics)
+    for (name, value) in p.env { r.env.push((name.clone(), value.clone())) }
+    run(mut r, q)
+    for line in r.log { std.sys.Stdio.eprintln(line) }
+    response_of(mut r)
+}
+
+fn response_of(mut r: php.Rt) -> http.Response {
+    let kind = "text/html; charset=UTF-8"
+    let lines = ""
+    for (name, line) in r.headers {
+        match name {
+            "content-type" => kind = line[13..].trim().clone()
+            // The server writes these itself.
+            "content-length" | "connection" | "transfer-encoding" | "date" => {}
+            _ => {
+                lines.push(line)
+                lines.push("\r\n")
+            }
+        }
+    }
+    let page = r.page()
+    http.Response { status: r.status.to_u16(), content_type: kind, headers: lines, body: .Bytes(std.bytes.Bytes.into_vec(move page)) }
+}
+
+/// Serves the site. Every path reaches `Program.answer`, so there are no routes.
+pub layer Web(program: Program): http.App needs { php.Code, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {}
+    fn handle(mut req: http.Request) -> http.Response { program.answer(req) }
+}

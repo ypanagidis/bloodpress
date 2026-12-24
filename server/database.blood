@@ -1,0 +1,272 @@
+namespace bloodpress.server
+
+// Answers the site's MySQL from PostgreSQL.
+
+struct Site {
+    host: str
+    port: u16
+    user: str
+    password: str
+    database: str
+    /// The open connection. Empty before the first one, and after one breaks.
+    conns: Vec<pg.Conn>
+    /// The unique keys of each table, which an upsert needs. Read when first asked for.
+    schema: bloodpress.mysql.Schema
+    /// What FOUND_ROWS() answers
+    found: str
+}
+
+const SESSION: str = "SET search_path = public, mysql, pg_catalog; SET client_min_messages = error; SET timezone = 'UTC'"
+
+const KEYS: str = "SELECT c.relname, string_agg(a.attname, ',' ORDER BY k.n) FROM pg_index i JOIN pg_class c ON c.oid = i.indrelid CROSS JOIN LATERAL unnest(i.indkey::int[]) WITH ORDINALITY AS k (attnum, n) JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum WHERE i.indisunique AND i.indexprs IS NULL AND c.relnamespace = 'public'::regnamespace GROUP BY i.indexrelid, c.relname ORDER BY i.indexrelid"
+
+fn say(e: pg.Error) -> str {
+    match e {
+        .Server(s) => s.message.clone()
+        .Config(m) | .Io(m) | .Protocol(m) | .Auth(m) | .Tls(m) | .Codec(m) | .Unsupported(m) => m.clone()
+        .Closed => "the connection is closed"
+    }
+}
+
+/// MySQL's number and text for an error, for code that looks at them
+fn explain(e: pg.Error, database: str) -> php.Reply {
+    let text = say(e)
+    let .Server(s) = e else { return php.Reply.failed(2006, "MySQL server has gone away ($text)") }
+    match s.code {
+        "42P01" => {
+            // relation "x" does not exist
+            let parts = text.split("\"")
+            php.Reply.failed(1146, if parts.len() > 1 { "Table '$database.${parts[1]}' doesn't exist" } else { text })
+        }
+        "42703" => php.Reply.failed(1054, text)
+        "42P07" => php.Reply.failed(1050, text)
+        "23505" => php.Reply.failed(1062, "Duplicate entry: $text")
+        "28P01" | "28000" => php.Reply.failed(1045, text)
+        "3D000" => php.Reply.failed(1049, text)
+        "40P01" => php.Reply.failed(1213, text)
+        _ => php.Reply.failed(1064, text)
+    }
+}
+
+/// MySQL's number for a type, from PostgreSQL's
+fn kind_of(oid: u32) -> i64 {
+    match oid {
+        20 => 8
+        16 | 21 | 23 => 3
+        700 | 701 => 5
+        1700 => 246
+        _ => 253
+    }
+}
+
+/// A value as MySQL would send it. True is 1, and U+FDD0 stands for a zero byte.
+fn restored(move b: Vec<u8>, oid: u32) -> Vec<u8> {
+    if oid == 16 { return if b.len() > 0 && b[0] == 't' { ['1'] } else { ['0'] } }
+    let at: u64 = 0
+    while at + 2 < b.len() && !(b[at] == 0xef && b[at + 1] == 0xb7 && b[at + 2] == 0x90) { at += 1 }
+    if at + 2 >= b.len() { return b }
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        if i + 2 < b.len() && b[i] == 0xef && b[i + 1] == 0xb7 && b[i + 2] == 0x90 {
+            out.push(0)
+            i += 3
+        } else {
+            out.push(b[i])
+            i += 1
+        }
+    }
+    out
+}
+
+fn reply_of(move q: pg.QueryResult) -> php.Reply {
+    let pg.QueryResult { fields, rows, rows_affected, .. } = move q
+    let out = php.Reply { has_rows: fields.len() > 0, changed: rows_affected }
+    for f in fields {
+        out.names.push(f.name.clone())
+        out.kinds.push(kind_of(f.type_oid))
+    }
+    for row in move rows {
+        let cells: Vec<Option<Vec<u8>>> = []
+        let i: u64 = 0
+        for cell in move row {
+            match move cell {
+                .Some(b) => cells.push(.Some(restored(move b, fields[i].type_oid)))
+                .None => cells.push(.None)
+            }
+            i += 1
+        }
+        out.rows.push(move cells)
+    }
+    out
+}
+
+/// The text of the first value of a reply
+fn first_text(r: php.Reply) -> str {
+    if r.rows.len() == 0 || r.rows[0].len() == 0 { return "" }
+    match r.rows[0][0] {
+        .Some(b) => std.text.from_utf8_lossy(b)
+        .None => ""
+    }
+}
+
+/// Sends PostgreSQL's own SQL and gives a reply for each statement.
+fn Site.send(mut s: Site, sql: str) -> Vec<php.Reply> needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let c = s.conns.pop() catch { _ => fail .Closed }
+    let ran: Result<Vec<pg.QueryResult>, pg.Error> = try c.simple_query(sql)
+    if c.is_closed() { c.close() } else { s.conns.push(move c) }
+    match move ran {
+        .Ok(all) => {
+            let out: Vec<php.Reply> = []
+            for q in move all { out.push(reply_of(move q)) }
+            out
+        }
+        .Err(e) => fail e
+    }
+}
+
+fn Site.hang_up(mut s: Site) needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        let c = s.conns.pop() catch { _ => return }
+        c.close()
+    }
+}
+
+fn Site.open(mut s: Site, database: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pg.Error } {
+    s.hang_up()
+    let config = pg.Config { host: s.host.clone(), port: s.port, user: s.user.clone(), password: s.password.clone(), database: database.clone(), application_name: "bloodpress" }
+    s.conns.push(pg.connect(config)?)
+    s.database = database.clone()
+    s.schema = bloodpress.mysql.Schema { uniques: Map.new() }
+}
+
+/// Installs or renews the functions that translated queries call.
+fn Site.prepare(mut s: Site) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let mark = "bloodpress ${bloodpress.mysql.COMPAT_MARK}"
+    let ask = "SELECT coalesce(obj_description(to_regnamespace('mysql'), 'pg_namespace'), '')"
+    let now = s.send(ask)?
+    if first_text(now[0]) != mark {
+        // Two servers can start at once, so one waits for the other.
+        let _ = s.send("BEGIN; SELECT pg_advisory_xact_lock(8472)")?
+        let again = s.send(ask)?
+        if first_text(again[0]) != mark {
+            let _ = s.send(bloodpress.mysql.compat_sql())?
+            let _ = s.send("COMMENT ON SCHEMA mysql IS '$mark'")?
+        }
+        let _ = s.send("COMMIT")?
+    }
+    let _ = s.send(SESSION)?
+}
+
+fn Site.read_keys(mut s: Site) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let all = s.send(KEYS)?
+    let uniques: Map<str, Vec<Vec<str>>> = Map.new()
+    for row in all[0].rows {
+        let .Some(t) = row[0] else { continue }
+        let .Some(c) = row[1] else { continue }
+        let table = std.text.from_utf8_lossy(t)
+        let columns: Vec<str> = []
+        for x in std.text.from_utf8_lossy(c).split(",") { columns.push(x.clone()) }
+        let keys = uniques.get(table) ?? []
+        keys.push(move columns)
+        uniques.insert(table, move keys)
+    }
+    s.schema = bloodpress.mysql.Schema { uniques: move uniques }
+}
+
+/// Runs one MySQL statement.
+fn Site.run(mut s: Site, sql: str) -> php.Reply needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    if s.conns.len() == 0 { fail .Closed }
+    let first: Result<bloodpress.mysql.Query, bloodpress.mysql.Error> = try bloodpress.mysql.translate(sql, s.schema)
+    if first is .Err(.Unsupported(_)) {
+        // An upsert needs the table's keys, which may not have been read since the table was made.
+        s.read_keys()?
+        first = try bloodpress.mysql.translate(sql, s.schema)
+    }
+    let q = match move first {
+        .Ok(q) => q
+        .Err(.Syntax(what)) => return php.Reply.failed(1064, "You have an error in your SQL syntax: $what")
+        .Err(.Unsupported(what)) => return php.Reply.failed(1235, "BloodPress has no translation for $what")
+    }
+    if q.is_nothing { return php.Reply {} }
+    if q.is_found_rows {
+        let bytes: Vec<u8> = []
+        for c in std.bytes.of_str(s.found).view_of() { bytes.push(c) }
+        return php.Reply { names: ["FOUND_ROWS()"], kinds: [8], rows: [[.Some(move bytes)]], has_rows: true }
+    }
+    let verb = std.text.ascii_lower_str(sql.trim().clone()).clone()
+    let inserts = verb.starts_with("insert") || verb.starts_with("replace")
+    // One round trip for both. They also stand or fall together.
+    let all = s.send(if inserts { "${q.sql}; SELECT mysql.last_insert_id()" } else { q.sql })?
+    if q.is_script || all.len() == 0 { return php.Reply {} }
+    if inserts {
+        let id = std.num.parse_i64(first_text(all[all.len() - 1])) ?? 0
+        return php.Reply { changed: all[0].changed, insert_id: id }
+    }
+    if q.count is .Some(count) {
+        let counted = s.send(count)?
+        s.found = first_text(counted[0])
+    }
+    std.mem.replace(mut all[0], php.Reply {})
+}
+
+fn hang_up(move shared: std.sync.Shared<std.sync.Mutex<Site>>) needs { std.sys.Net, std.sys.Poll } {
+    std.sync.Shared.release_mutex_with(move shared) { move s =>
+        s.hang_up()
+        let Site { conns, .. } = move s
+        for c in move conns { c.close() }
+    }
+}
+
+/// Keeps one connection, which every request of this server shares in turn.
+pub layer Postgres: php.Database needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let shared: std.sync.Shared<std.sync.Mutex<Site>> = std.sync.Shared.new_mutex<Site>(Site { host: "", port: 5432, user: "", password: "", database: "", conns: [], schema: bloodpress.mysql.Schema { uniques: Map.new() }, found: "0" })
+    defer hang_up(move shared)
+
+    fn connect(host: str, port: i64, user: str, password: str) -> php.Reply {
+        std.sync.Shared.with_mutex(shared, |mut s: Site| -> php.Reply {
+            let wanted: u16 = if port > 0 && port < 65536 { port.to_u16() } else { 5432 }
+            if s.conns.len() > 0 && s.host == host && s.port == wanted && s.user == user && s.password == password { return php.Reply {} }
+            s.host = host.clone()
+            s.port = wanted
+            s.user = user.clone()
+            s.password = password.clone()
+            // PostgreSQL wants a database at once, and this one is on every server.
+            let done: Result<(), pg.Error> = try s.open("postgres")
+            match done {
+                .Ok(_) => php.Reply {}
+                // Being let in is what counts here.
+                .Err(.Server(e)) => if e.code == "3D000" { php.Reply {} } else { php.Reply.failed(1045, e.message) }
+                .Err(e) => php.Reply.failed(2002, say(e))
+            }
+        })
+    }
+
+    fn choose(name: str) -> php.Reply {
+        std.sync.Shared.with_mutex(shared, |mut s: Site| -> php.Reply {
+            if s.conns.len() > 0 && s.database == name { return php.Reply {} }
+            let done: Result<(), pg.Error> = try {
+                s.open(name)?
+                s.prepare()?
+            }
+            match done {
+                .Ok(_) => php.Reply {}
+                .Err(e) => {
+                    s.hang_up()
+                    s.database = ""
+                    explain(e, name)
+                }
+            }
+        })
+    }
+
+    fn query(sql: str) -> php.Reply {
+        std.sync.Shared.with_mutex(shared, |mut s: Site| -> php.Reply {
+            let done: Result<php.Reply, pg.Error> = try s.run(sql)
+            match move done {
+                .Ok(reply) => reply
+                .Err(e) => explain(e, s.database)
+            }
+        })
+    }
+}
