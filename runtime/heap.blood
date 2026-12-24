@@ -36,7 +36,8 @@ pub struct Arr {
     pub vals: Vec<Val>
     keys: Vec<Key>
     hashes: Vec<u32>
-    /// An open-addressing table from hash to entry number plus one. 0 is free.
+    /// An open-addressing table from hash to entry number plus one. 0 is free. An array with few
+    /// entries has none, because looking at each hash is faster.
     slots: Vec<u32>
     /// How many entries are set. Removed ones stay in `vals` as Undef.
     live: u64
@@ -219,8 +220,7 @@ fn is_packed(a: Arr) -> bool { a.keys.len() == 0 }
 
 @overflow(wrap)
 fn hash_bytes(s: [u8]) -> u32 {
-    let x: u64 = 0xcbf2_9ce4_8422_2325
-    for c in s { x = (x ^ c.to_u64()) * 0x0000_0100_0000_01b3 }
+    let x = std.hash.wyhash(s, 0)
     (x ^ (x >> 32)).to_u32()
 }
 
@@ -259,7 +259,16 @@ pub fn Heap.find(h: Heap, a: u32, k: Key) -> Option<u64> {
         }
         return .None
     }
-    let hash = h.hash(k)
+    h.find_hashed(i, k, h.hash(k))
+}
+
+fn Heap.find_hashed(h: Heap, i: u64, k: Key, hash: u32) -> Option<u64> {
+    if h.arrs[i].slots.len() == 0 {
+        for e in 0..h.arrs[i].hashes.len() {
+            if h.arrs[i].hashes[e] == hash && !(h.arrs[i].vals[e] is .Undef) && h.same_key(h.arrs[i].keys[e], k) { return .Some(e) }
+        }
+        return .None
+    }
     let mask = h.arrs[i].slots.len() - 1
     let slot = hash.to_u64() & mask
     loop {
@@ -277,19 +286,26 @@ pub fn Heap.find_name(h: Heap, a: u32, name: [u8]) -> Option<u64> {
     let i = a.to_u64()
     if is_packed(h.arrs[i]) { return .None }
     let hash = hash_bytes(name)
+    if h.arrs[i].slots.len() == 0 {
+        for e in 0..h.arrs[i].hashes.len() {
+            if h.arrs[i].hashes[e] == hash && h.is_name(i, e, name) { return .Some(e) }
+        }
+        return .None
+    }
     let mask = h.arrs[i].slots.len() - 1
     let slot = hash.to_u64() & mask
     loop {
         let entry = h.arrs[i].slots[slot]
         if entry == 0 { return .None }
         let e = (entry - 1).to_u64()
-        if h.arrs[i].hashes[e] == hash && !(h.arrs[i].vals[e] is .Undef) {
-            if h.arrs[i].keys[e] is .Str(s) {
-                if h.bytes(s).eq(name) { return .Some(e) }
-            }
-        }
+        if h.arrs[i].hashes[e] == hash && h.is_name(i, e, name) { return .Some(e) }
         slot = (slot + 1) & mask
     }
+}
+
+fn Heap.is_name(h: Heap, i: u64, e: u64, name: [u8]) -> bool {
+    if h.arrs[i].vals[e] is .Undef { return false }
+    if h.arrs[i].keys[e] is .Str(s) { h.bytes(s).eq(name) } else { false }
 }
 
 fn Heap.place(mut h: Heap, i: u64, hash: u32, e: u64) {
@@ -299,13 +315,17 @@ fn Heap.place(mut h: Heap, i: u64, hash: u32, e: u64) {
     h.arrs[i].slots[slot] = (e + 1).to_u32()
 }
 
+/// From this many entries on, an array has a table.
+const FEW: u64 = 8
+
 /// Drops removed entries and rebuilds the table with room for as many again.
 fn Heap.rebuild(mut h: Heap, i: u64) {
     let n = h.arrs[i].vals.len()
     let packed = is_packed(h.arrs[i])
-    let vals: Vec<Val> = Vec.with_capacity(n + 1)
-    let keys: Vec<Key> = Vec.with_capacity(n + 1)
-    let hashes: Vec<u32> = Vec.with_capacity(n + 1)
+    let room = std.num.max<u64>(4, n + n / 2)
+    let vals: Vec<Val> = Vec.with_capacity(room)
+    let keys: Vec<Key> = Vec.with_capacity(room)
+    let hashes: Vec<u32> = Vec.with_capacity(room)
     let at: u64 = 0
     for e in 0..n {
         if e == h.arrs[i].at { at = vals.len() }
@@ -317,23 +337,35 @@ fn Heap.rebuild(mut h: Heap, i: u64) {
         keys.push(k)
     }
     if h.arrs[i].at >= n { at = vals.len() }
-    let size: u64 = 8
+    let size: u64 = 16
     while size < vals.len() * 2 + 2 { size *= 2 }
-    h.arrs[i].slots = Vec.filled<u32>(size, 0)
     let live = vals.len()
+    h.arrs[i].slots = if live < FEW { [] } else { Vec.filled<u32>(size, 0) }
     h.arrs[i].vals = move vals
     h.arrs[i].keys = move keys
     h.arrs[i].hashes = move hashes
     h.arrs[i].at = at
+    if live < FEW { return }
     for e in 0..live { h.place(i, h.arrs[i].hashes[e], e) }
 }
 
 /// Sets `k` in an array that is not shared.
 pub fn Heap.set(mut h: Heap, a: u32, k: Key, v: Val) {
     let i = a.to_u64()
-    if h.find(a, k) is .Some(e) {
-        h.arrs[i].vals[e] = v
-        return
+    let hash: u32 = 0
+    if is_packed(h.arrs[i]) {
+        if k is .Int(n) {
+            if n >= 0 && n.to_u64() < h.arrs[i].vals.len() {
+                h.arrs[i].vals[n.to_u64()] = v
+                return
+            }
+        }
+    } else {
+        hash = h.hash(k)
+        if h.find_hashed(i, k, hash) is .Some(e) {
+            h.arrs[i].vals[e] = v
+            return
+        }
     }
     if k is .Int(n) {
         if is_packed(h.arrs[i]) && n >= 0 && n.to_u64() == h.arrs[i].vals.len() && n == h.arrs[i].next {
@@ -348,14 +380,17 @@ pub fn Heap.set(mut h: Heap, a: u32, k: Key, v: Val) {
         }
     }
     let used = h.arrs[i].vals.len()
-    if h.arrs[i].slots.len() == 0 || (used + 1) * 4 > h.arrs[i].slots.len() * 3 { h.rebuild(i) }
+    let size = h.arrs[i].slots.len()
+    if is_packed(h.arrs[i]) {
+        h.rebuild(i)
+        hash = h.hash(k)
+    } else if if size == 0 { used >= FEW } else { (used + 1) * 4 > size * 3 } { h.rebuild(i) }
     let e = h.arrs[i].vals.len()
-    let hash = h.hash(k)
     h.arrs[i].vals.push(v)
     h.arrs[i].keys.push(k)
     h.arrs[i].hashes.push(hash)
     h.arrs[i].live += 1
-    h.place(i, hash, e)
+    if h.arrs[i].slots.len() > 0 { h.place(i, hash, e) }
 }
 
 pub fn Heap.push(mut h: Heap, a: u32, v: Val) { h.set(a, .Int(h.arrs[a.to_u64()].next), v) }

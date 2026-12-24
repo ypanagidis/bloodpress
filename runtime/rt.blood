@@ -279,9 +279,18 @@ fn Rt.name_key(mut r: Rt, name: [u8]) -> Key {
     .Str(r.h.finish(at))
 }
 
+fn is_low(s: [u8]) -> bool {
+    if s.len() > 0 && s[0] == '\\' { return false }
+    for c in s {
+        if c >= 'A' && c <= 'Z' { return false }
+    }
+    true
+}
+
 fn Rt.number_named(r: Rt, table: u32, name: [u8]) -> Option<u32> {
-    let low = lowered(name)
-    let .Some(e) = r.h.find_name(table, low) else { return .None }
+    // Most names are in lower case already, and then nothing has to be copied.
+    let found = if is_low(name) { r.h.find_name(table, name) } else { r.h.find_name(table, lowered(name)) }
+    let .Some(e) = found else { return .None }
     match r.h.val_at(table, e) {
         .Int(n) => .Some(n.to_u32())
         _ => .None
