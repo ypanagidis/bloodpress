@@ -76,6 +76,8 @@ CREATE TABLE m (id bigint NOT NULL AUTO_INCREMENT PRIMARY KEY, k varchar(20), va
 INSERT INTO m (k, val) VALUES ('a', '10.50'), ('a', '2'), ('b', 'x'), ('b', NULL), ('c', '-3.25 kg')
 SELECT k, SUM(val) AS total, AVG(val) AS mean FROM m GROUP BY k ORDER BY k
 SELECT SUM(val) AS total FROM m WHERE id > 99
+SELECT SUM(val) AS total, CONCAT(k, 'x') AS any FROM m WHERE k = 'a'
+SELECT UPPER(k) AS up, COUNT(*) AS n, CONCAT('n', 1) AS one FROM m GROUP BY up ORDER BY up
 SELECT k FROM m WHERE val > 2 ORDER BY id
 SELECT k FROM m WHERE val >= 2 AND val <= 11 ORDER BY id
 SELECT '2026-01-31 10:00:00' + INTERVAL 1 MONTH AS later, DATE_ADD('2026-01-01', INTERVAL 2 DAY) AS d

@@ -825,6 +825,7 @@ fn Rewriter.select_list(mut r: Rewriter, end: u64) fails { Error } {
     // MySQL lets a column stand beside GROUP BY without being in it, and picks any of its values.
     let group = r.find(from, end, ["group"])
     let groups = if group < end { r.split(group + 2, r.find(group, end, ["having", "order", "limit"])) } else { [] }
+    let sums = group < end || r.is_total(first, from)
     r.put("SELECT")
     if !regroups { r.range(1, first)? }
     for k in 0..items.len() {
@@ -832,9 +833,7 @@ fn Rewriter.select_list(mut r: Rewriter, end: u64) fails { Error } {
         if k > 0 { r.put(",") }
         let is_column = r.is(b - 1, "*") || ((b - a == 1 || r.is(b - 2, ".")) && !r.is_kind(b - 1, .Number) && !r.is_kind(b - 1, .Text))
         let alias = r.alias_at(a, b)
-        let is_plain = alias - a == 1 || (alias - a == 3 && r.is(a + 1, "."))
-        let is_name = r.is_kind(alias - 1, .Ident) || (r.is_kind(alias - 1, .Word) && !is_keyword(r.word(alias - 1)))
-        if group < end && is_plain && is_name && !r.is_grouped(groups, a, alias) {
+        if sums && r.needs_any(groups, a, alias, b) {
             r.put("any_value(")
             r.range(a, alias)?
             r.put(")")
@@ -842,7 +841,7 @@ fn Rewriter.select_list(mut r: Rewriter, end: u64) fails { Error } {
                 r.range(alias, b)?
             } else {
                 r.put("AS")
-                r.put(quoted(r.name(b - 1)?))
+                r.put(quoted(if is_column { r.name(b - 1)? } else { r.original(a, b) }))
             }
             continue
         }
@@ -983,6 +982,19 @@ fn Rewriter.is_grouped(r: Rewriter, groups: [(u64, u64)], a: u64, b: u64) -> boo
         if (to - from == 1 || b - a == 1) && r.source(to - 1, to) == r.source(b - 1, b) { return true }
     }
     false
+}
+
+/// Whether the item `a..alias` stands beside GROUP BY or a sum without being part of either.
+fn Rewriter.needs_any(r: Rewriter, groups: [(u64, u64)], a: u64, alias: u64, b: u64) -> bool {
+    if r.is(alias - 1, "*") || r.is_grouped(groups, a, alias) || r.is_total(a, alias) { return false }
+    // GROUP BY can name the item by its alias.
+    if alias < b && r.is_grouped(groups, b - 1, b) { return false }
+    let has_column = false
+    for k in a..alias {
+        if r.is(k, "over") { return false }
+        if r.is_kind(k, .Ident) || (r.is_kind(k, .Word) && !is_keyword(r.word(k)) && !r.is(k + 1, "(") && !is_unit(r.word(k))) { has_column = true }
+    }
+    has_column
 }
 
 fn Rewriter.orders_by_items(r: Rewriter, items: [(u64, u64)], from: u64, to: u64) -> bool {
@@ -1333,7 +1345,7 @@ test "INSERT ... SET names its columns" {
 }
 
 test "unnamed columns take their own text as a name" {
-    assert pg("SELECT COUNT(*), MAX(id) AS top, t.a FROM t") == "SELECT count(*) AS \"COUNT(*)\", max(\"id\") AS \"top\", \"t\".\"a\" FROM \"t\""
+    assert pg("SELECT COUNT(*), MAX(id) AS top, t.a FROM t") == "SELECT count(*) AS \"COUNT(*)\", max(\"id\") AS \"top\", any_value(\"t\".\"a\") AS \"a\" FROM \"t\""
 }
 
 test "distinct rows ordered by another column are grouped" {
@@ -1394,6 +1406,11 @@ test "a value is made to fit its column" {
 
 test "dates move by an interval" {
     assert pg("SELECT NOW() + INTERVAL 5 MINUTE AS a, t.d - INTERVAL 1 DAY AS b FROM t") == "SELECT mysql.date_add(now(), (5), 'minute') AS \"a\", mysql.date_add(\"t\".\"d\", - (1), 'day') AS \"b\" FROM \"t\""
+}
+
+test "any value will do for what stands beside a sum" {
+    assert pg("SELECT SUM(a) AS s, DATE_ADD(d, INTERVAL 0 SECOND) AS p FROM t") == "SELECT sum(\"a\") AS \"s\", any_value(mysql.date_add(\"d\", (0), 'second')) AS \"p\" FROM \"t\""
+    assert pg("SELECT ROUND(x, 2) AS r, YEAR(d) AS y, 'k' AS k FROM t GROUP BY y") == "SELECT any_value(round(\"x\", 2)) AS \"r\", year(\"d\") AS \"y\", 'k' AS \"k\" FROM \"t\" GROUP BY \"y\""
 }
 
 test "HAVING knows aliases, and filters rows when nothing is grouped" {
