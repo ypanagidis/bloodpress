@@ -1141,9 +1141,10 @@ pub fn Rt.read_query(mut r: Rt, s: [u8], separator: u8) -> Val needs { Code } fa
         let end = index_of(s, separator, at, s.len()) ?? s.len()
         if end > at {
             let eq = index_of(s, '=', at, end)
-            let name = unpercent(s[at..eq ?? end], true)
+            // A `+` is a space in a query, and itself in a cookie.
+            let name = unpercent(s[at..eq ?? end], separator != ';')
             let text = match eq {
-                .Some(e) => unpercent(s[e + 1..end], true)
+                .Some(e) => unpercent(s[e + 1..end], separator != ';')
                 .None => std.bytes.Bytes.new()
             }
             let v = r.h.str_of(text)

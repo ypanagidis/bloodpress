@@ -38,6 +38,14 @@ pub fn Rt.entries(r: Rt, a: u32) -> Vec<(Key, Val)> {
     out
 }
 
+/// An element for a new array. One that something else also refers to stays a reference.
+fn Rt.passed(mut r: Rt, raw: Val) -> Val {
+    if raw is .Ref(c) {
+        if r.pins.contains(c) { return raw }
+    }
+    r.h.hold(raw)
+}
+
 fn Rt.from_entries(mut r: Rt, entries: [(Key, Val)]) -> u32 {
     let out = r.h.new_array()
     for (k, v) in entries { r.h.set(out, k, if v is .Ref(_) { v } else { r.h.hold(v) }) }
@@ -148,8 +156,9 @@ pub fn f_array_keys(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop }
 
 pub fn f_array_values(mut r: Rt, args: [Val]) -> Val fails { Stop } {
     let a = r.array_arg(args, 0, "array_values")?
-    let vals = r.vals_of(a)
-    r.list_of(vals)
+    let out = r.h.new_array()
+    for (_, raw) in r.entries(a) { r.h.push(out, r.passed(raw)) }
+    .Arr(out)
 }
 
 pub fn f_array_is_list(mut r: Rt, args: [Val]) -> Val fails { Stop } {
@@ -249,7 +258,7 @@ pub fn f_array_merge(mut r: Rt, args: [Val]) -> Val fails { Stop } {
         let a = r.array_arg(args, i, "array_merge")?
         let e: u64 = 0
         while r.h.entry_from(a, e) is .Some(at) {
-            let v = r.h.hold(r.h.arrs[a.to_u64()].vals[at])
+            let v = r.passed(r.h.arrs[a.to_u64()].vals[at])
             let k = r.h.key_at(a, at)
             if k is .Str(_) { r.h.set(out, k, v) } else { r.h.push(out, v) }
             e = at + 1
@@ -332,7 +341,7 @@ pub fn f_array_slice(mut r: Rt, args: [Val]) -> Val fails { Stop } {
     let out = r.h.new_array()
     for i in from..from + n {
         let (k, raw) = all[i]
-        let v = r.h.hold(raw)
+        let v = r.passed(raw)
         if keeps || k is .Str(_) { r.h.set(out, k, v) } else { r.h.push(out, v) }
     }
     .Arr(out)
@@ -367,7 +376,7 @@ pub fn f_array_reverse(mut r: Rt, args: [Val]) -> Val fails { Stop } {
     let out = r.h.new_array()
     for i in 0..all.len() {
         let (k, raw) = all[all.len() - 1 - i]
-        let v = r.h.hold(raw)
+        let v = r.passed(raw)
         if keeps || k is .Str(_) { r.h.set(out, k, v) } else { r.h.push(out, v) }
     }
     .Arr(out)
