@@ -118,6 +118,8 @@ pub struct Rt {
     pub statics: Vec<u32>
     /// The folder the program runs in
     pub root: str
+    /// Constant arrays that have been read, by where their data starts
+    data: Map<u32, Val>
 }
 
 fn table(mut h: Heap) -> u32 {
@@ -155,7 +157,7 @@ pub fn Rt.new(literals: [u8], root: str, files: [str], decls: u64, statics: u64)
     Rt {
         h: move h, guards: [], out: [std.bytes.Bytes.new()], objs: [], classes: []
         class_names: class_names, funcs: funcs, consts: consts, globals: globals, included: included, files: paths, autoloaders: autoloaders
-        decls: Vec.filled<u32>(decls, 0), statics: Vec.filled<u32>(statics, 0), root: root.clone()
+        decls: Vec.filled<u32>(decls, 0), statics: Vec.filled<u32>(statics, 0), root: root.clone(), data: Map.new()
     }
 }
 

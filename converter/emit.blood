@@ -734,7 +734,7 @@ fn Program.value(mut p: Program, id: u32) -> str fails { Unsupported } {
         }
         .Template => p.template(n)?
         .Name => p.constant(n)?
-        .Array => p.array(n)?
+        .Array => p.array(n, id)?
         .Index => {
             if n.b == 0 { return p.refuse(n.tok, "[] in a value")? }
             let key = p.value(n.b)?
@@ -864,7 +864,88 @@ fn Program.constant(mut p: Program, n: bloodpress.parse.Node) -> str fails { Uns
     "r.constant(${p.span(last)})?"
 }
 
-fn Program.array(mut p: Program, n: bloodpress.parse.Node) -> str fails { Unsupported } {
+/// Arrays with at least this many constants are stored as data. As code, WordPress's largest one
+/// takes the compiler more than 8 GB.
+const DATA_SIZE: u64 = 24
+
+/// Adds the constant at `id` to `out`, in the form that Rt.data reads. Returns how many constants
+/// it holds, or `.None` when part of it has to be worked out at run time.
+fn Program.pack(mut p: Program, id: u32, mut out: std.bytes.Bytes) -> Option<u64> {
+    let n = p.node(id)
+    match n.tag {
+        .Str => {
+            let b = p.string_bytes(n.tok)
+            p.pack_text(mut out, 'S', b)
+        }
+        .Number => {
+            let code = number(p.text(n.tok))
+            let is_int = code.starts_with("php.Val.Int(")
+            let from: u64 = if is_int { 12 } else { 14 }
+            p.pack_text(mut out, if is_int { 'I' } else { 'D' }, std.bytes.of_str(code[from..code.len() - 1]))
+        }
+        .Unary => {
+            if p.text(n.tok) != "-" || p.node(n.a).tag != .Number { return .None }
+            out.push_byte('-')
+            return p.pack(n.a, mut out)
+        }
+        .Name => {
+            match p.lower(n.tok) {
+                "true" => out.push_byte('T')
+                "false" => out.push_byte('F')
+                "null" => out.push_byte('N')
+                _ => return .None
+            }
+        }
+        .Array => {
+            let items = p.list(n.a)
+            out.push_byte('A')
+            out.push_u32_le(items.len().to_u32())
+            let count: u64 = 1
+            for x in items {
+                let item = p.node(x)
+                if item.c != 0 || item.b == 0 { return .None }
+                if item.a == 0 {
+                    out.push_byte('+')
+                } else {
+                    let key = p.node(item.a).tag
+                    if key != .Str && key != .Number { return .None }
+                    let .Some(_) = p.pack(item.a, mut out) else { return .None }
+                }
+                let .Some(inner) = p.pack(item.b, mut out) else { return .None }
+                count += inner
+            }
+            return .Some(count)
+        }
+        _ => return .None
+    }
+    .Some(1)
+}
+
+/// A tag, then where the text is among the literals.
+fn Program.pack_text(mut p: Program, mut out: std.bytes.Bytes, tag: u8, text: [u8]) {
+    let s: Option<str> = (try std.text.from_utf8_slice(text)).ok()
+    let at = p.literals.len()
+    match s {
+        .Some(known) => {
+            let _ = p.literal(known)
+            at = p.literal_at.lookup(known) ?? 0
+        }
+        .None => p.literals.push_bytes(text)
+    }
+    out.push_byte(tag)
+    out.push_u32_le(at.to_u32())
+    out.push_u32_le(text.len().to_u32())
+}
+
+fn Program.array(mut p: Program, n: bloodpress.parse.Node, id: u32) -> str fails { Unsupported } {
+    let packed = std.bytes.Bytes.new()
+    if p.pack(id, mut packed) is .Some(count) {
+        if count >= DATA_SIZE {
+            let at = p.literals.len()
+            p.literals.push_bytes(packed)
+            return "r.data($at)"
+        }
+    }
     let items = p.list(n.a)
     let plain = true
     for x in items {

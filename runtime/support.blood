@@ -862,3 +862,68 @@ pub fn Rt.report(mut r: Rt, stop: Stop) -> Option<str> needs { Code } {
         }
     }
 }
+
+// Constant arrays
+
+/// The array packed at `at` in the literals. It is read once, then shared.
+pub fn Rt.data(mut r: Rt, at: u32) -> Val {
+    if r.data.lookup(at) is .Some(v) { return v }
+    let (v, _) = r.unpack(at.to_u64())
+    let held = r.h.share(v)
+    r.data.insert(at, held)
+    held
+}
+
+fn Rt.word_at(r: Rt, at: u64) -> u32 {
+    let b = r.h.text.view_range(at, at + 4)
+    b[0].to_u32() | (b[1].to_u32() << 8) | (b[2].to_u32() << 16) | (b[3].to_u32() << 24)
+}
+
+/// Reads one packed constant, and returns it with where the next one starts.
+fn Rt.unpack(mut r: Rt, at: u64) -> (Val, u64) {
+    match r.h.text.byte(at) {
+        'T' => (.Bool(true), at + 1)
+        'F' => (.Bool(false), at + 1)
+        'S' => (.Str(Span { at: r.word_at(at + 1), len: r.word_at(at + 5) }), at + 9)
+        'I' | 'D' => {
+            let s = Span { at: r.word_at(at + 1), len: r.word_at(at + 5) }
+            (parse_number(r.h.bytes(s)).1, at + 9)
+        }
+        '-' => {
+            let (v, next) = r.unpack(at + 1)
+            let negative: Val = match v {
+                .Int(n) => .Int(-n)
+                .Float(x) => .Float(-x)
+                _ => v
+            }
+            (negative, next)
+        }
+        'A' => {
+            let count = r.word_at(at + 1)
+            let a = r.h.new_array()
+            let next = at + 5
+            for _ in 0..count {
+                let key: Option<Key> = .None
+                if r.h.text.byte(next) == '+' {
+                    next += 1
+                } else {
+                    let (k, after) = r.unpack(next)
+                    next = after
+                    key = .Some(match k {
+                        .Str(s) => r.h.text_key(s)
+                        .Int(n) => .Int(n)
+                        _ => .Int(r.h.to_int(k))
+                    })
+                }
+                let (v, after) = r.unpack(next)
+                next = after
+                match key {
+                    .Some(k) => r.h.set(a, k, v)
+                    .None => r.h.push(a, v)
+                }
+            }
+            (.Arr(a), next)
+        }
+        _ => (.Null, at + 1)
+    }
+}
