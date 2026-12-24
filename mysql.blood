@@ -1,0 +1,917 @@
+namespace bloodpress.mysql
+
+// Rewrites the MySQL that WordPress and its plugins send into PostgreSQL.
+// compat.sql defines the functions, operators and collation that the output relies on.
+
+pub enum Error {
+    /// The text is not MySQL we can read.
+    Syntax(str)
+    /// Valid MySQL that has no translation yet. The caller must report it, never guess.
+    Unsupported(str)
+}
+
+/// The unique keys of each table, as lists of column names. PostgreSQL needs one for an upsert.
+pub struct Schema {
+    pub uniques: Map<str, Vec<Vec<str>>>
+}
+
+pub struct Query {
+    pub sql: str
+    /// For SQL_CALC_FOUND_ROWS: the query whose single value a later FOUND_ROWS() returns.
+    pub count: Option<str> = .None
+    /// Whether this is `SELECT FOUND_ROWS()`, which the caller answers itself.
+    pub is_found_rows: bool = false
+    /// Whether `sql` holds several statements.
+    pub is_script: bool = false
+    /// Whether there is nothing to run, as for SET NAMES.
+    pub is_nothing: bool = false
+}
+
+@derive(Copy, Eq)
+enum Kind {
+    Word
+    /// `name` in backticks
+    Ident
+    Text
+    Number
+    Op
+}
+
+@derive(Copy)
+struct Token {
+    kind: Kind
+    start: u64
+    end: u64
+}
+
+struct Rewriter {
+    src: Vec<u8>
+    toks: Vec<Token>
+    out: std.bytes.Bytes
+    /// Inside ON DUPLICATE KEY UPDATE, where VALUES(x) means the row that was refused.
+    in_upsert: bool
+    /// Inside WHERE, ON or HAVING, where MySQL compares any type with any other.
+    in_condition: bool
+    /// Reading information_schema, whose names ignore case. The views in compat.sql are upper-case.
+    in_catalogue: bool
+}
+
+// Reading
+
+fn is_word(c: u8) -> bool { bloodpress.lex.is_name(c) || c == '$' }
+
+fn scan(src: [u8]) -> Vec<Token> fails { Error } {
+    let out: Vec<Token> = []
+    let i: u64 = 0
+    while i < src.len() {
+        let start = i
+        let c = src[i]
+        let next = bloodpress.lex.peek(src, i + 1)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            i += 1
+            continue
+        }
+        if c == '#' || (c == '-' && next == '-') {
+            while i < src.len() && src[i] != '\n' { i += 1 }
+            continue
+        }
+        if c == '/' && next == '*' {
+            i += 2
+            while i + 1 < src.len() && !(src[i] == '*' && src[i + 1] == '/') { i += 1 }
+            i += 2
+            continue
+        }
+        let kind: Kind = .Op
+        if c == '\'' || c == '"' || c == '`' {
+            kind = if c == '`' { .Ident } else { .Text }
+            i += 1
+            loop {
+                if i >= src.len() { fail .Syntax("unterminated quote") }
+                if src[i] == '\\' && c != '`' {
+                    i += 2
+                } else if src[i] == c {
+                    // A doubled quote stands for one.
+                    if bloodpress.lex.peek(src, i + 1) != c { break }
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            i += 1
+        } else if (c >= '0' && c <= '9') || (c == '.' && next >= '0' && next <= '9') {
+            kind = .Number
+            while i < src.len() && (is_word(src[i]) || src[i] == '.') {
+                let exponent = src[i] == 'e' || src[i] == 'E'
+                i += 1
+                if exponent && (bloodpress.lex.peek(src, i) == '-' || bloodpress.lex.peek(src, i) == '+') { i += 1 }
+            }
+        } else if is_word(c) || c == '@' {
+            kind = .Word
+            i += 1
+            while i < src.len() && (is_word(src[i]) || src[i] == '@') { i += 1 }
+        } else {
+            let two = (c == '<' && (next == '=' || next == '>')) || (c == '>' && next == '=')
+                || (c == '!' && next == '=') || (c == '&' && next == '&') || (c == '|' && next == '|')
+                || (c == ':' && next == '=')
+            i += if c == '<' && next == '=' && bloodpress.lex.peek(src, i + 2) == '>' { 3 } else if two { 2 } else { 1 }
+        }
+        out.push(Token { kind: kind, start: start, end: i })
+    }
+    // A trailing semicolon ends the statement and carries no meaning.
+    while out.len() > 0 && src[out[out.len() - 1].start] == ';' && out[out.len() - 1].kind == .Op {
+        out.truncate(out.len() - 1)
+    }
+    out
+}
+
+fn Rewriter.is(r: Rewriter, i: u64, word: str) -> bool {
+    if i >= r.toks.len() { return false }
+    let t = r.toks[i]
+    (t.kind == .Word || t.kind == .Op) && t.end - t.start == word.len() && bloodpress.lex.has_at(r.src, t.start, word)
+}
+
+fn Rewriter.is_any(r: Rewriter, i: u64, words: [str]) -> bool {
+    for w in words {
+        if r.is(i, w) { return true }
+    }
+    false
+}
+
+fn Rewriter.is_kind(r: Rewriter, i: u64, kind: Kind) -> bool { i < r.toks.len() && r.toks[i].kind == kind }
+
+fn Rewriter.word(r: Rewriter, i: u64) -> str {
+    if i >= r.toks.len() { return "" }
+    let out = std.bytes.Bytes.new()
+    for k in r.toks[i].start..r.toks[i].end { out.push_byte(bloodpress.lex.lower(r.src[k])) }
+    out.to_str() ?? ""
+}
+
+/// The name a word or backticked token spells.
+fn Rewriter.name(r: Rewriter, i: u64) -> str fails { Error } {
+    if i >= r.toks.len() { fail .Syntax("expected a name at the end") }
+    let t = r.toks[i]
+    let out = std.bytes.Bytes.new()
+    match t.kind {
+        .Word => out.push_bytes(r.src[t.start..t.end])
+        .Ident => {
+            let k = t.start + 1
+            while k < t.end - 1 {
+                out.push_byte(r.src[k])
+                k += if r.src[k] == '`' { 2 } else { 1 }
+            }
+        }
+        _ => fail .Syntax("expected a name")
+    }
+    out.to_str() catch { _ => fail .Syntax("a name is not UTF-8") }
+}
+
+/// The token after the parenthesis that closes the one at `open`.
+fn Rewriter.after_group(r: Rewriter, open: u64) -> u64 fails { Error } {
+    let depth: u64 = 0
+    for i in open..r.toks.len() {
+        if r.is(i, "(") { depth += 1 }
+        if r.is(i, ")") {
+            depth -= 1
+            if depth == 0 { return i + 1 }
+        }
+    }
+    fail .Syntax("unbalanced parenthesis")
+}
+
+/// The first of `words` outside parentheses in `from..to`, or `to`.
+fn Rewriter.find(r: Rewriter, from: u64, to: u64, words: [str]) -> u64 {
+    let depth: u64 = 0
+    for i in from..to {
+        if depth == 0 && r.is_any(i, words) { return i }
+        if r.is(i, "(") { depth += 1 }
+        if r.is(i, ")") && depth > 0 { depth -= 1 }
+    }
+    to
+}
+
+// Writing
+
+fn Rewriter.put(mut r: Rewriter, s: str) {
+    if s.len() == 0 { return }
+    let n = r.out.len()
+    if n > 0 {
+        let last = r.out.view_of()[n - 1]
+        let first = s.byte(0)
+        if last != '(' && last != '.' && first != ')' && first != ',' && first != '.' { r.out.push_byte(' ') }
+    }
+    r.out.push_str(s)
+}
+
+fn quoted(name: str) -> str {
+    let inner = name.replace("\"", "\"\"")
+    "\"$inner\""
+}
+
+/// A standard SQL string. Backslashes are plain characters in one.
+fn literal(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('\'')
+    for k in 0..value.len() {
+        let c = value.byte(k)
+        if c == '\'' { out.push_byte(c) }
+        out.push_byte(c)
+    }
+    out.push_byte('\'')
+    out.to_str() ?? "''"
+}
+
+/// The text a MySQL string stands for.
+fn Rewriter.value(r: Rewriter, i: u64) -> str fails { Error } {
+    let t = r.toks[i]
+    let quote = r.src[t.start]
+    let out = std.bytes.Bytes.new()
+    let k = t.start + 1
+    while k < t.end - 1 {
+        let c = r.src[k]
+        if c == '\\' {
+            let e = r.src[k + 1]
+            k += 2
+            match e {
+                'n' => out.push_byte('\n')
+                't' => out.push_byte('\t')
+                'r' => out.push_byte('\r')
+                'b' => out.push_byte(8)
+                'Z' => out.push_byte(26)
+                // PostgreSQL text cannot hold a zero byte. Dropping it would change the data.
+                '0' => fail .Unsupported("a zero byte in a string")
+                // LIKE patterns keep their backslash before a wildcard.
+                '%' | '_' => {
+                    out.push_byte('\\')
+                    out.push_byte(e)
+                }
+                _ => out.push_byte(e)
+            }
+            continue
+        }
+        // A doubled quote stands for one.
+        if c == quote { k += 1 }
+        out.push_byte(c)
+        k += 1
+    }
+    out.to_str() catch { _ => fail .Syntax("a string is not UTF-8") }
+}
+
+/// Words that keep their meaning. Every other bare word is a name, and is quoted to keep its case.
+fn is_keyword(w: str) -> bool {
+    match w {
+        "select" | "from" | "where" | "and" | "or" | "not" | "in" | "is" | "null" | "like" | "between" | "exists" => true
+        "group" | "by" | "having" | "order" | "asc" | "desc" | "limit" | "offset" | "union" | "all" | "distinct" => true
+        "as" | "on" | "using" | "join" | "inner" | "left" | "right" | "outer" | "cross" | "natural" => true
+        "case" | "when" | "then" | "else" | "end" | "values" | "set" | "true" | "false" | "escape" | "any" | "some" => true
+        "insert" | "into" | "update" | "delete" | "default" | "with" | "recursive" | "current_timestamp" => true
+        _ => false
+    }
+}
+
+fn is_whole_number(s: str) -> bool {
+    if s.len() == 0 || s.len() > 18 { return false }
+    for k in 0..s.len() {
+        if s.byte(k) < '0' || s.byte(k) > '9' { return false }
+    }
+    true
+}
+
+fn is_unit(w: str) -> bool {
+    match w {
+        "second" | "minute" | "hour" | "day" | "week" | "month" | "quarter" | "year" => true
+        _ => false
+    }
+}
+
+/// Writes `from..to`, rewriting each piece of MySQL that PostgreSQL reads differently.
+fn Rewriter.range(mut r: Rewriter, from: u64, to: u64) fails { Error } {
+    let i = from
+    while i < to { i = r.piece(i, to)? }
+}
+
+/// Whether the number at `i` stands alone as a condition, as in `WHERE 1`.
+fn Rewriter.is_bare_condition(r: Rewriter, i: u64, from_start: bool) -> bool {
+    if from_start || i == 0 { return false }
+    if !r.is_any(i - 1, ["where", "and", "or", "having", "on", "not"]) { return false }
+    // The AND in `BETWEEN 1 AND 5` is not a condition.
+    if r.is(i - 1, "and") && i >= 3 && r.is(i - 3, "between") { return false }
+    i + 1 >= r.toks.len() || r.is_any(i + 1, ["and", "or", ")", "group", "order", "limit", "having", "union"])
+}
+
+/// Writes the piece at `i` and returns the index after it.
+fn Rewriter.piece(mut r: Rewriter, i: u64, to: u64) -> u64 fails { Error } {
+    let t = r.toks[i]
+    match t.kind {
+        .Ident => {
+            let name = r.name(i)?
+            r.put(quoted(name))
+            return i + 1
+        }
+        .Text => {
+            let value = r.value(i)?
+            // MySQL lets a string name a column.
+            if i > 0 && r.is(i - 1, "as") {
+                r.put(quoted(value))
+            } else {
+                r.put(literal(value))
+                // PostgreSQL reads a bare literal as the other side's type, so `ID = ''` would fail.
+                // Marked as text, it goes through the comparisons in compat.sql.
+                if r.in_condition && !is_whole_number(value) { r.out.push_str("::text") }
+            }
+            return i + 1
+        }
+        .Number => {
+            let digits = r.word(i)
+            if r.is_bare_condition(i, false) {
+                r.put(if digits == "0" { "FALSE" } else { "TRUE" })
+            } else {
+                r.put(digits)
+            }
+            return i + 1
+        }
+        .Op => {
+            if r.is(i, "&&") { r.put("AND") }
+            else if r.is(i, "||") { r.put("OR") }
+            else if r.is(i, "<=>") { r.put("IS NOT DISTINCT FROM") }
+            else if r.is(i, "!") { r.put("NOT") }
+            else if r.is(i, ":=") { fail .Unsupported("user variables") }
+            else {
+                let op = r.word(i)
+                r.put(op)
+            }
+            return i + 1
+        }
+        .Word => {}
+    }
+    r.word_piece(i, to)?
+}
+
+fn Rewriter.word_piece(mut r: Rewriter, i: u64, to: u64) -> u64 fails { Error } {
+    let w = r.word(i)
+    if w == "information_schema" && r.is(i + 1, ".") {
+        // Views in compat.sql with MySQL's upper-case names.
+        r.put("mysql.")
+        r.put(quoted(upper(r.word(i + 2))))
+        return i + 3
+    }
+    // A name after a dot is a column whatever it spells.
+    let after_dot = i > 0 && r.is(i - 1, ".")
+    if after_dot || r.is(i + 1, ".") {
+        let name = r.name(i)?
+        r.put(quoted(name))
+        return i + 1
+    }
+    if w.starts_with("@") { fail .Unsupported("variables") }
+    if r.is(i + 1, "(") {
+        if r.call(i, w)? is .Some(next) { return next }
+    }
+    match w {
+        "limit" => return r.limit(i, to)?
+        "regexp" | "rlike" => {
+            r.put("OPERATOR(mysql.~*)")
+            return i + 1
+        }
+        "not" => {
+            if r.is(i + 1, "regexp") || r.is(i + 1, "rlike") {
+                r.put("OPERATOR(mysql.!~*)")
+                return i + 2
+            }
+        }
+        "binary" => {
+            // `LIKE BINARY x` and `BINARY a = b` compare bytes.
+            let next = r.piece(i + 1, to)?
+            r.put("COLLATE \"C\"")
+            return next
+        }
+        "div" => {
+            r.put("/")
+            return i + 1
+        }
+        "straight_join" => {
+            r.put("JOIN")
+            return i + 1
+        }
+        "sql_calc_found_rows" | "sql_no_cache" | "high_priority" => return i + 1
+        "force" | "use" | "ignore" => {
+            // Index hints: `USE INDEX (name)`.
+            if r.is(i + 1, "index") || r.is(i + 1, "key") { return r.after_group(i + 2)? }
+        }
+        "for" => fail .Unsupported("row locks")
+        _ => {}
+    }
+    if is_keyword(w) {
+        match w {
+            "where" | "on" | "having" => r.in_condition = true
+            "select" | "from" | "group" | "order" | "set" | "values" | "join" => r.in_condition = false
+            _ => {}
+        }
+        r.put(upper(w))
+    } else {
+        let name = r.name(i)?
+        r.put(quoted(if r.in_catalogue && !r.is(i - 1, "as") { upper(w) } else { name }))
+    }
+    i + 1
+}
+
+fn upper(w: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for k in 0..w.len() {
+        let c = w.byte(k)
+        out.push_byte(if c >= 'a' && c <= 'z' { c - 32 } else { c })
+    }
+    out.to_str() ?? ""
+}
+
+/// Rewrites a function call. `.None` means the word is a keyword before a parenthesis.
+fn Rewriter.call(mut r: Rewriter, i: u64, w: str) -> Option<u64> fails { Error } {
+    let after = r.after_group(i + 1)?
+    if w == "cast" || w == "convert" {
+        let split = r.find(i + 2, after - 1, ["as", ","])
+        if split == after - 1 || (w == "convert" && !r.is(split, ",")) { fail .Unsupported("this form of $w") }
+        r.cast(i + 2, split, split + 1, after - 1)?
+        return .Some(after)
+    }
+    if w == "values" && r.in_upsert {
+        let name = r.name(i + 2)?
+        r.put("excluded.")
+        r.put(quoted(name))
+        return .Some(after)
+    }
+    if w == "date_add" || w == "date_sub" || w == "adddate" || w == "subdate" {
+        let comma = r.find(i + 2, after - 1, [","])
+        let unit = r.word(after - 2)
+        if !r.is(comma + 1, "interval") || !is_unit(unit) { fail .Unsupported("this form of $w") }
+        r.put("mysql.date_add(")
+        r.range(i + 2, comma)?
+        r.put(if w == "date_sub" || w == "subdate" { ", - (" } else { ", (" })
+        r.range(comma + 2, after - 2)?
+        r.put("), '$unit')")
+        return .Some(after)
+    }
+    if w == "group_concat" {
+        // GROUP_CONCAT([DISTINCT] x [ORDER BY y] [SEPARATOR 's'])
+        let close = after - 1
+        let marked = r.find(i + 2, close, ["separator"])
+        let order = r.find(i + 2, marked, ["order"])
+        let start = if r.is(i + 2, "distinct") { i + 3 } else { i + 2 }
+        r.put(if start > i + 2 { "string_agg(DISTINCT (" } else { "string_agg((" })
+        r.range(start, order)?
+        let between = if marked < close { literal(r.value(marked + 1)?) } else { "','" }
+        r.out.push_str(")::text, $between")
+        r.range(order, marked)?
+        r.put(")")
+        return .Some(after)
+    }
+    if is_keyword(w) && w != "left" && w != "right" { return .None }
+    // `COUNT(*)`, `MAX(x)` and the like are PostgreSQL's own. The rest resolve to compat.sql first.
+    r.put("$w(")
+    r.range(i + 2, after - 1)?
+    r.put(")")
+    .Some(after)
+}
+
+/// MySQL casts read a leading number and never fail, so they go through functions that do the same.
+fn Rewriter.cast(mut r: Rewriter, from: u64, to: u64, target: u64, end: u64) fails { Error } {
+    let kind = r.word(target)
+    let (open, close) = match kind {
+        "signed" | "unsigned" => ("mysql.to_int((", ")::text)")
+        "decimal" => ("mysql.to_num((", ")::text)::numeric")
+        "char" | "nchar" => ("(", ")::text")
+        "binary" => ("(", ")::text COLLATE \"C\"")
+        "date" => ("mysql.date((", ")::text)")
+        "datetime" => ("mysql.datetime((", ")::text)")
+        "time" => ("mysql.time((", ")::text)")
+        _ => fail .Unsupported("a cast to $kind")
+    }
+    r.put(open)
+    r.range(from, to)?
+    r.out.push_str(close)
+    if kind == "decimal" {
+        // MySQL's bare DECIMAL is DECIMAL(10,0).
+        if r.is(target + 1, "(") {
+            for k in target + 1..end {
+                let part = r.word(k)
+                r.out.push_str(part)
+            }
+        } else {
+            r.out.push_str("(10,0)")
+        }
+    }
+}
+
+/// `LIMIT offset, count` puts its numbers the other way round.
+fn Rewriter.limit(mut r: Rewriter, i: u64, to: u64) -> u64 fails { Error } {
+    let first = r.word(i + 1)
+    if r.is(i + 2, ",") {
+        let count = r.word(i + 3)
+        r.put("LIMIT $count OFFSET $first")
+        return i + 4
+    }
+    if i + 1 >= to { fail .Syntax("LIMIT without a number") }
+    r.put("LIMIT $first")
+    i + 2
+}
+
+// Statements
+
+/// Translates one MySQL statement.
+pub fn translate(sql: str, schema: Schema) -> Query fails { Error } {
+    let src = std.bytes.of_str(sql)
+    let toks = scan(src)?
+    let r = Rewriter { src: move src, toks: move toks, out: std.bytes.Bytes.new(), in_upsert: false, in_condition: false, in_catalogue: false }
+    for k in 0..r.toks.len() {
+        if r.is(k, "information_schema") { r.in_catalogue = true }
+    }
+    let end = r.toks.len()
+    let verb = r.word(0)
+    match verb {
+        "select" | "(" => return r.select(end)?
+        "insert" | "replace" => r.insert(schema)?
+        "update" => r.update(end)?
+        "delete" => r.delete(end)?
+        "create" => return r.create(end)?
+        "describe" | "desc" | "show" => return r.show(end)?
+        // Character set, SQL mode and timeouts have no counterpart here.
+        "set" => return Query { sql: "", is_nothing: true }
+        "drop" | "truncate" => {
+            if !r.is(1, "table") { fail .Unsupported("$verb ${r.word(1)}") }
+            r.put(upper(verb))
+            r.put("TABLE")
+            let first: u64 = 2
+            if r.is(2, "if") {
+                r.put("IF EXISTS")
+                first = 4
+            }
+            r.range(first, end)?
+        }
+        "start" => r.put("BEGIN")
+        "begin" | "commit" | "rollback" => r.put(upper(verb))
+        _ => fail .Unsupported("a statement starting with $verb")
+    }
+    Query { sql: r.done()? }
+}
+
+fn Rewriter.done(mut r: Rewriter) -> str fails { Error } {
+    let text = r.out.to_str() catch { _ => fail .Syntax("the statement is not UTF-8") }
+    r.out.clear()
+    text
+}
+
+fn Rewriter.select(mut r: Rewriter, end: u64) -> Query fails { Error } {
+    if r.is(1, "found_rows") { return Query { sql: "", is_found_rows: true } }
+    if r.word(1).starts_with("@@") {
+        // `@@name`, `@@SESSION.name` or `@@GLOBAL.name`
+        let last = if r.is(2, ".") { 3 } else { 1 }
+        let variable = r.word(last).replace("@@", "").clone()
+        let title = quoted(r.original(1, last + 1))
+        return Query { sql: "SELECT mysql.variable('$variable') AS $title" }
+    }
+    if r.is(0, "select") { r.select_list(end)? } else { r.range(0, end)? }
+    let sql = r.done()?
+    if !r.is(1, "sql_calc_found_rows") { return Query { sql: move sql } }
+    // The order does not change the count, and the limit must not apply to it.
+    r.put("SELECT count(*) FROM (")
+    r.range(0, r.find(0, end, ["order", "limit"]))?
+    r.put(") AS found")
+    let count = r.done()?
+    Query { sql: move sql, count: .Some(move count) }
+}
+
+/// The statement's own text for `from..to`.
+fn Rewriter.original(r: Rewriter, from: u64, to: u64) -> str {
+    std.text.from_utf8_lossy(r.src[r.toks[from].start..r.toks[to - 1].end])
+}
+
+/// Where the comma-separated items of `from..to` start and end.
+fn Rewriter.split(r: Rewriter, from: u64, to: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let at = from
+    while at < to {
+        let stop = r.find(at, to, [","])
+        out.push((at, stop))
+        at = stop + 1
+    }
+    out
+}
+
+/// Where the alias of the select item `a..b` starts, or `b` when it has none.
+fn Rewriter.alias_at(r: Rewriter, a: u64, b: u64) -> u64 {
+    let marked = r.find(a, b, ["as"])
+    if marked < b { return marked }
+    let is_name = r.is_kind(b - 1, .Ident) || (r.is_kind(b - 1, .Word) && !is_keyword(r.word(b - 1)))
+    if b - a < 2 || !is_name { return b }
+    // `x y` and `f(x) y` have an alias. `x.y`, `a + y` and `DISTINCT y` do not.
+    let named = r.is_kind(b - 2, .Ident) || r.is(b - 2, ")") || (r.is_kind(b - 2, .Word) && !is_keyword(r.word(b - 2)))
+    if named { b - 1 } else { b }
+}
+
+/// Writes a SELECT, naming its unnamed columns after their own text, as MySQL does.
+fn Rewriter.select_list(mut r: Rewriter, end: u64) fails { Error } {
+    let from = r.find(0, end, ["from", "limit", "union"])
+    let first: u64 = 1
+    while r.is_any(first, ["distinct", "all", "sql_calc_found_rows", "sql_no_cache", "high_priority"]) { first += 1 }
+    let items = r.split(first, from)
+    let order = r.find(from, end, ["order"])
+    let limit = r.find(from, end, ["limit"])
+    let regroups = r.is(1, "distinct") || (r.is(1, "sql_calc_found_rows") && r.is(2, "distinct"))
+    if regroups {
+        // PostgreSQL refuses `SELECT DISTINCT a ... ORDER BY b`. Grouping by a gives the same rows.
+        regroups = r.find(from, end, ["group", "union"]) == end && order < end && !r.orders_by_items(items, order + 2, limit)
+    }
+    // MySQL lets a column stand beside GROUP BY without being in it, and picks any of its values.
+    let group = r.find(from, end, ["group"])
+    let groups = if group < end { r.split(group + 2, r.find(group, end, ["having", "order", "limit"])) } else { [] }
+    r.put("SELECT")
+    if !regroups { r.range(1, first)? }
+    for k in 0..items.len() {
+        let (a, b) = items[k]
+        if k > 0 { r.put(",") }
+        let is_column = r.is(b - 1, "*") || ((b - a == 1 || r.is(b - 2, ".")) && !r.is_kind(b - 1, .Number) && !r.is_kind(b - 1, .Text))
+        let alias = r.alias_at(a, b)
+        let is_plain = alias - a == 1 || (alias - a == 3 && r.is(a + 1, "."))
+        let is_name = r.is_kind(alias - 1, .Ident) || (r.is_kind(alias - 1, .Word) && !is_keyword(r.word(alias - 1)))
+        if group < end && is_plain && is_name && !r.is_grouped(groups, a, alias) {
+            r.put("any_value(")
+            r.range(a, alias)?
+            r.put(")")
+            if alias < b {
+                r.range(alias, b)?
+            } else {
+                r.put("AS")
+                r.put(quoted(r.name(b - 1)?))
+            }
+            continue
+        }
+        r.range(a, b)?
+        if !is_column && r.alias_at(a, b) == b {
+            r.put("AS")
+            r.put(quoted(r.original(a, b)))
+        }
+    }
+    if !regroups {
+        r.range(from, end)?
+        return
+    }
+    r.range(from, order)?
+    r.put("GROUP BY")
+    for k in 0..items.len() {
+        let (a, b) = items[k]
+        if r.is(b - 1, "*") { fail .Unsupported("SELECT DISTINCT * ordered by another column") }
+        if k > 0 { r.put(",") }
+        r.range(a, r.alias_at(a, b))?
+    }
+    r.put("ORDER BY")
+    let sorts = r.split(order + 2, limit)
+    for k in 0..sorts.len() {
+        let (a, b) = sorts[k]
+        if k > 0 { r.put(",") }
+        let falls = r.is(b - 1, "desc")
+        let stop = if falls || r.is(b - 1, "asc") { b - 1 } else { b }
+        if r.is_item(items, a, stop) {
+            r.range(a, stop)?
+        } else {
+            r.put(if falls { "max(" } else { "min(" })
+            r.range(a, stop)?
+            r.put(")")
+        }
+        if falls { r.put("DESC") }
+    }
+    r.range(limit, end)?
+}
+
+/// Whether the ORDER BY expression `a..b` is one of the select items, by text or alias.
+fn Rewriter.is_item(r: Rewriter, items: [(u64, u64)], a: u64, b: u64) -> bool {
+    let wanted = r.source(a, b)
+    for (from, to) in items {
+        let alias = r.alias_at(from, to)
+        if r.source(from, alias) == wanted { return true }
+        if alias < to && r.source(to - 1, to) == wanted { return true }
+        // `t.name` in the list also answers to `name`.
+        if alias == to && to - from == 3 && r.source(to - 1, to) == wanted { return true }
+    }
+    false
+}
+
+/// Whether the column `a..b` is one of the GROUP BY expressions, with or without its table.
+fn Rewriter.is_grouped(r: Rewriter, groups: [(u64, u64)], a: u64, b: u64) -> bool {
+    for (from, to) in groups {
+        if r.source(from, to) == r.source(a, b) { return true }
+        if (to - from == 1 || b - a == 1) && r.source(to - 1, to) == r.source(b - 1, b) { return true }
+    }
+    false
+}
+
+fn Rewriter.orders_by_items(r: Rewriter, items: [(u64, u64)], from: u64, to: u64) -> bool {
+    for (a, b) in r.split(from, to) {
+        let stop = if r.is_any(b - 1, ["asc", "desc"]) { b - 1 } else { b }
+        if !r.is_item(items, a, stop) { return false }
+    }
+    true
+}
+
+fn Rewriter.update(mut r: Rewriter, end: u64) fails { Error } {
+    let set = r.find(0, end, ["set"])
+    if r.find(1, set, [",", "join"]) != set { fail .Unsupported("UPDATE of several tables") }
+    if r.find(set, end, ["limit"]) != end { fail .Unsupported("UPDATE with LIMIT") }
+    r.range(0, end)?
+}
+
+/// The columns of the unique key an insert can collide with: the first key it sets in full.
+fn conflict_key(schema: Schema, table: str, columns: [str]) -> Vec<str> fails { Error } {
+    let .Some(keys) = schema.uniques.get_view(table) else { fail .Unsupported("an upsert into $table, whose keys are unknown") }
+    for key in keys.view_of() {
+        let covered = true
+        for column in key {
+            let found = false
+            for c in columns {
+                if c == column { found = true }
+            }
+            if !found { covered = false }
+        }
+        if covered { return key.clone() }
+    }
+    fail .Unsupported("an upsert into $table that sets no unique key")
+}
+
+fn listed(names: [str]) -> str {
+    let out = ""
+    for n in names {
+        if out.len() > 0 { out.push(", ") }
+        out.push(quoted(n))
+    }
+    out
+}
+
+fn Rewriter.insert(mut r: Rewriter, schema: Schema) fails { Error } {
+    let end = r.toks.len()
+    let replaces = r.is(0, "replace")
+    let i: u64 = 1
+    let ignores = r.is(i, "ignore")
+    while r.is_any(i, ["ignore", "into", "delayed", "low_priority"]) { i += 1 }
+    let table = r.name(i)?
+    let target = quoted(table)
+    r.put("INSERT INTO $target")
+    i += 1
+    let columns: Vec<str> = []
+    if r.is(i, "(") {
+        let after = r.after_group(i)?
+        for k in i + 1..after - 1 {
+            if !r.is(k, ",") { columns.push(r.name(k)?) }
+        }
+        i = after
+        let names = listed(columns)
+        r.put("($names)")
+    }
+    if r.is(i, "set") { fail .Unsupported("INSERT ... SET") }
+    let upsert = end
+    let depth: u64 = 0
+    for k in i..end {
+        if r.is(k, "(") { depth += 1 }
+        if r.is(k, ")") { depth -= 1 }
+        if depth == 0 && r.is(k, "on") && r.is(k + 1, "duplicate") {
+            upsert = k
+            break
+        }
+    }
+    r.range(i, upsert)?
+    if ignores {
+        r.put("ON CONFLICT DO NOTHING")
+        return
+    }
+    if !replaces && upsert == end { return }
+    let key = conflict_key(schema, table, columns)?
+    let names = listed(key)
+    r.put("ON CONFLICT ($names) DO UPDATE SET")
+    if replaces {
+        for k in 0..columns.len() {
+            if k > 0 { r.put(",") }
+            let column = quoted(columns[k])
+            r.put("$column = excluded.$column")
+        }
+        return
+    }
+    // ON DUPLICATE KEY UPDATE
+    r.in_upsert = true
+    r.range(upsert + 4, end)?
+    r.in_upsert = false
+}
+
+fn Rewriter.delete(mut r: Rewriter, end: u64) fails { Error } {
+    let from = r.find(0, end, ["from"])
+    if r.find(from, end, ["limit"]) != end { fail .Unsupported("DELETE with LIMIT") }
+    if from == 1 {
+        r.range(0, end)?
+        return
+    }
+    // `DELETE a, b FROM t a, t b WHERE ..` removes the matched rows of both. The aliases must
+    // name one table, as they do in WordPress, because PostgreSQL deletes from one at a time.
+    let table = ""
+    let rows = std.bytes.Bytes.new()
+    for k in 1..from {
+        if r.is(k, ",") { continue }
+        let alias = r.name(k)?
+        let owner = r.table_of(alias, from + 1, end)?
+        if table.len() > 0 && table != owner { fail .Unsupported("DELETE from several tables") }
+        table = move owner
+        if rows.len() > 0 { rows.push_str(" UNION ALL ") }
+        r.put("SELECT")
+        r.put(quoted(alias))
+        r.put(".ctid")
+        r.range(from, end)?
+        rows.push_str(r.done()?)
+    }
+    let target = quoted(table)
+    r.put("DELETE FROM $target WHERE ctid = ANY (ARRAY(")
+    r.out.push_bytes(rows)
+    r.put("))")
+}
+
+/// The table that `alias` names in the FROM list at `from`.
+fn Rewriter.table_of(r: Rewriter, alias: str, from: u64, end: u64) -> str fails { Error } {
+    let stop = r.find(from, end, ["where", "order"])
+    for k in from..stop {
+        if r.is_kind(k, .Op) || r.name(k)? != alias { continue }
+        let before = if k > from && r.is(k - 1, "as") { k - 1 } else { k }
+        // `t a` and `t AS a` name t. A lone `a` is the table itself.
+        if before > from && !r.is_any(before - 1, [",", "join", "from"]) { return r.name(before - 1)? }
+        return alias.clone()
+    }
+    fail .Syntax("$alias is not in the FROM list")
+}
+
+priv fn wordpress() -> Schema {
+    let uniques: Map<str, Vec<Vec<str>>> = Map.new()
+    uniques.insert("wp_options", [["option_id"], ["option_name"]])
+    Schema { uniques: move uniques }
+}
+
+priv fn pg(sql: str) -> str {
+    let q = translate(sql, wordpress()) catch {
+        Error.Syntax(what) => return "syntax: $what"
+        Error.Unsupported(what) => return "unsupported: $what"
+    }
+    q.sql.clone()
+}
+
+test "names keep their case and keywords stay bare" {
+    assert pg("SELECT ID, `post_title` FROM wp_posts WHERE post_status = 'publish'") == "SELECT \"ID\", \"post_title\" FROM \"wp_posts\" WHERE \"post_status\" = 'publish'::text"
+    assert pg("SELECT p.ID FROM wp_posts AS p") == "SELECT \"p\".\"ID\" FROM \"wp_posts\" AS \"p\""
+}
+
+test "strings lose MySQL's escapes and cannot end early" {
+    assert pg("SELECT a FROM t ORDER BY FIELD(a, 'it\\'s', \"a'b\", 'x''y')").ends_with("field(\"a\", 'it''s', 'a''b', 'x''y')")
+    assert pg("INSERT INTO t (a) VALUES ('a\\\\')").ends_with("VALUES ('a\\')")
+    assert pg("SELECT x FROM t WHERE x LIKE '50\\%'") == "SELECT \"x\" FROM \"t\" WHERE \"x\" LIKE '50\\%'::text"
+}
+
+test "a limit with an offset swaps its numbers" {
+    assert pg("SELECT a FROM t LIMIT 20, 10") == "SELECT \"a\" FROM \"t\" LIMIT 10 OFFSET 20"
+}
+
+test "a counted query also gives the count without its order and limit" {
+    let q = translate("SELECT SQL_CALC_FOUND_ROWS ID FROM wp_posts WHERE 1=1 ORDER BY post_date DESC LIMIT 0, 10", wordpress())?
+    assert q.sql == "SELECT \"ID\" FROM \"wp_posts\" WHERE 1 = 1 ORDER BY \"post_date\" DESC LIMIT 10 OFFSET 0"
+    assert q.count == .Some("SELECT count(*) FROM (SELECT \"ID\" FROM \"wp_posts\" WHERE 1 = 1) AS found")
+}
+
+test "an upsert names the unique key it sets" {
+    assert pg("INSERT INTO wp_options (option_name, option_value) VALUES ('a', 'b') ON DUPLICATE KEY UPDATE option_value = VALUES(option_value)")
+        == "INSERT INTO \"wp_options\" (\"option_name\", \"option_value\") VALUES ('a', 'b') ON CONFLICT (\"option_name\") DO UPDATE SET \"option_value\" = excluded.\"option_value\""
+    assert pg("INSERT INTO other (a) VALUES (1) ON DUPLICATE KEY UPDATE a = 2").starts_with("unsupported: an upsert into other")
+}
+
+test "a delete through two aliases removes both rows" {
+    assert pg("DELETE a, b FROM wp_options a, wp_options b WHERE a.option_name = b.option_value")
+        == "DELETE FROM \"wp_options\" WHERE ctid = ANY (ARRAY(SELECT \"a\".ctid FROM \"wp_options\" \"a\", \"wp_options\" \"b\" WHERE \"a\".\"option_name\" = \"b\".\"option_value\" UNION ALL SELECT \"b\".ctid FROM \"wp_options\" \"a\", \"wp_options\" \"b\" WHERE \"a\".\"option_name\" = \"b\".\"option_value\"))"
+}
+
+test "unnamed columns take their own text as a name" {
+    assert pg("SELECT COUNT(*), MAX(id) AS top, t.a FROM t") == "SELECT count(*) AS \"COUNT(*)\", max(\"id\") AS \"top\", \"t\".\"a\" FROM \"t\""
+}
+
+test "distinct rows ordered by another column are grouped" {
+    assert pg("SELECT DISTINCT t.id FROM t ORDER BY t.name DESC LIMIT 5") == "SELECT \"t\".\"id\" FROM \"t\" GROUP BY \"t\".\"id\" ORDER BY max(\"t\".\"name\") DESC LIMIT 5"
+    assert pg("SELECT DISTINCT t.id FROM t ORDER BY id ASC") == "SELECT DISTINCT \"t\".\"id\" FROM \"t\" ORDER BY \"id\" ASC"
+}
+
+test "a column outside GROUP BY takes any of its values" {
+    assert pg("SELECT t.a, b, COUNT(c) AS n FROM t GROUP BY a") == "SELECT \"t\".\"a\", any_value(\"b\") AS \"b\", count(\"c\") AS \"n\" FROM \"t\" GROUP BY \"a\""
+}
+
+test "GROUP_CONCAT keeps its order and separator" {
+    assert pg("SELECT GROUP_CONCAT(DISTINCT a ORDER BY a SEPARATOR '|') AS x FROM t") == "SELECT string_agg(DISTINCT (\"a\")::text, '|' ORDER BY \"a\") AS \"x\" FROM \"t\""
+    assert pg("SELECT GROUP_CONCAT(a) AS x FROM t") == "SELECT string_agg((\"a\")::text, ',') AS \"x\" FROM \"t\""
+}
+
+test "text in a condition is marked, and whole numbers are left alone" {
+    assert pg("SELECT a FROM t WHERE id IN ('', '7')") == "SELECT \"a\" FROM \"t\" WHERE \"id\" IN (''::text, '7')"
+}
+
+test "a number alone is a condition, except inside BETWEEN" {
+    assert pg("SELECT a FROM t WHERE 1 AND b BETWEEN 1 AND 5") == "SELECT \"a\" FROM \"t\" WHERE TRUE AND \"b\" BETWEEN 1 AND 5"
+}
+
+test "what cannot be translated is refused" {
+    assert pg("DELETE FROM t WHERE a = 1 LIMIT 5") == "unsupported: DELETE with LIMIT"
+    assert pg("SELECT 'abc") == "syntax: unterminated quote"
+}

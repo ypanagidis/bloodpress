@@ -1,0 +1,279 @@
+namespace bloodpress.mysql
+
+// CREATE TABLE, DESCRIBE and SHOW. Each column keeps its MySQL definition in a comment, because
+// WordPress compares those definitions to decide what an upgrade has to change.
+
+/// How PostgreSQL stores a MySQL column type.
+struct Storage {
+    /// The type with its collation
+    sql: str
+    /// What a NOT NULL column holds when an insert leaves it out
+    zero: str
+}
+
+fn storage(kind: str, size: str, is_binary: bool) -> Storage fails { Error } {
+    let collation = if is_binary { "COLLATE \"C\"" } else { "COLLATE mysql.ci" }
+    match kind {
+        "bigint" | "int" | "integer" | "mediumint" | "smallint" | "tinyint" | "year" | "bool" | "boolean" => Storage { sql: "bigint", zero: "0" }
+        "float" | "double" | "real" => Storage { sql: "double precision", zero: "0" }
+        "decimal" | "numeric" => Storage { sql: "numeric${if size == "" { "(10,0)" } else { size }}", zero: "0" }
+        "varchar" | "char" => Storage { sql: "varchar$size $collation", zero: "''" }
+        "text" | "tinytext" | "mediumtext" | "longtext" | "json" | "enum" | "set" => Storage { sql: "text $collation", zero: "''" }
+        "datetime" | "timestamp" => Storage { sql: "varchar(26) COLLATE \"C\"", zero: "'0000-00-00 00:00:00'" }
+        "date" => Storage { sql: "varchar(10) COLLATE \"C\"", zero: "'0000-00-00'" }
+        "time" => Storage { sql: "varchar(17) COLLATE \"C\"", zero: "'00:00:00'" }
+        _ => fail .Unsupported("a $kind column")
+    }
+}
+
+/// Whether an index can hold the whole value. Long text would exceed PostgreSQL's row limit.
+fn is_long_text(kind: str) -> bool {
+    match kind {
+        "text" | "tinytext" | "mediumtext" | "longtext" | "json" => true
+        _ => false
+    }
+}
+
+/// The source text of `from..to` with single spaces, as MySQL prints a type.
+fn Rewriter.source(r: Rewriter, from: u64, to: u64) -> str {
+    let out = ""
+    for i in from..to {
+        let word = r.word(i)
+        let tight = out.len() == 0 || r.is_any(i, ["(", ")", ","]) || r.is_any(i - 1, ["(", ","])
+        if !tight { out.push(" ") }
+        out.push(word)
+    }
+    out
+}
+
+fn Rewriter.create(mut r: Rewriter, end: u64) -> Query fails { Error } {
+    if !r.is(1, "table") { fail .Unsupported("CREATE ${r.word(1)}") }
+    let i: u64 = 2
+    let guard = ""
+    if r.is(i, "if") {
+        guard = "IF NOT EXISTS "
+        i += 3
+    }
+    let table = r.name(i)?
+    if !r.is(i + 1, "(") { fail .Unsupported("this form of CREATE TABLE") }
+    let close = r.after_group(i + 1)? - 1
+    let columns: Vec<str> = []
+    let after: Vec<str> = []
+    // Which columns hold long text, for the indexes that come later in the list.
+    let long: Set<str> = Set.new()
+    let at = i + 2
+    while at < close {
+        let stop = r.find(at, close, [","])
+        if r.is_any(at, ["primary", "unique", "key", "index", "fulltext", "spatial"]) {
+            r.key(at, stop, table, long, mut columns, mut after)?
+        } else {
+            r.column(at, stop, table, mut long, mut columns, mut after)?
+        }
+        at = stop + 1
+    }
+    if end < close { fail .Syntax("unbalanced parenthesis") }
+    let target = quoted(table)
+    let body = std.text.join(columns, ", ")
+    let sql = "CREATE TABLE $guard$target ($body)"
+    for s in after {
+        sql.push(";\n")
+        sql.push(s)
+    }
+    Query { sql: move sql, is_script: true }
+}
+
+fn Rewriter.column(mut r: Rewriter, at: u64, stop: u64, table: str, mut long: Set<str>, mut columns: Vec<str>, mut after: Vec<str>) fails { Error } {
+    let name = r.name(at)?
+    let kind = r.word(at + 1)
+    let i = at + 2
+    let size = ""
+    if r.is(i, "(") {
+        let next = r.after_group(i)?
+        // An enum's values keep their quotes and case, so only numbers go through `source`.
+        if kind != "enum" && kind != "set" { size = r.source(i, next) }
+        i = next
+    }
+    while r.is_any(i, ["unsigned", "zerofill"]) { i += 1 }
+    let declared = r.source(at + 1, i)
+    // MySQL 8 no longer prints the display width of whole numbers, except for tinyint(1).
+    if storage(kind, size, false)?.sql == "bigint" && size != "(1)" { declared = declared.replace(size, "").clone() }
+    let not_null = false
+    let counts = false
+    let is_binary = false
+    let default: Option<str> = .None
+    let constraint = ""
+    while i < stop {
+        if r.is(i, "not") && r.is(i + 1, "null") {
+            not_null = true
+            i += 2
+        } else if r.is(i, "null") {
+            i += 1
+        } else if r.is(i, "default") {
+            if r.is(i + 1, "-") { fail .Unsupported("a negative default") }
+            if r.is_any(i + 1, ["current_timestamp", "now"]) {
+                default = .Some("mysql.now()")
+                i = if r.is(i + 2, "(") { r.after_group(i + 2)? } else { i + 2 }
+            } else {
+                if !r.is(i + 1, "null") {
+                    default = .Some(if r.is_kind(i + 1, .Text) { literal(r.value(i + 1)?) } else { r.word(i + 1) })
+                }
+                i += 2
+            }
+        } else if r.is(i, "auto_increment") {
+            counts = true
+            i += 1
+        } else if r.is(i, "primary") {
+            constraint = " PRIMARY KEY"
+            i += 2
+        } else if r.is(i, "unique") {
+            constraint = " UNIQUE"
+            i += if r.is(i + 1, "key") { 2 } else { 1 }
+        } else if r.is(i, "collate") {
+            is_binary = r.word(i + 1).ends_with("_bin")
+            i += 2
+        } else if r.is(i, "character") {
+            i += 3
+        } else if r.is(i, "charset") || r.is(i, "comment") {
+            i += 2
+        } else {
+            fail .Unsupported("`${r.word(i)}` on a column")
+        }
+    }
+    if is_long_text(kind) { let _ = long.insert(name.clone()) }
+    let store = storage(kind, size, is_binary)?
+    let column = quoted(name)
+    let line = "$column ${store.sql}"
+    if counts {
+        line.push(" GENERATED BY DEFAULT AS IDENTITY")
+    } else {
+        // Outside strict mode, which WordPress turns off, MySQL fills a missing NOT NULL column.
+        let value = default.clone() ?? (if not_null { store.zero.clone() } else { "" })
+        if value.len() > 0 { line.push(" DEFAULT $value") }
+    }
+    if not_null { line.push(" NOT NULL") }
+    line.push(constraint)
+    columns.push(move line)
+    let target = quoted(table)
+    let shown = declared.clone()
+    if default is .Some(value) {
+        // DESCRIBE prints a default only when the table declared one.
+        shown.push("\n")
+        if value.starts_with("'") { shown.push(value[1..value.len() - 1]) } else { shown.push(value) }
+    }
+    let note = literal(shown)
+    after.push("COMMENT ON COLUMN $target.$column IS $note")
+    if counts {
+        // An explicit id moves the counter on, and 0 or NULL asks for the next one.
+        let arg = literal(name)
+        after.push("CREATE TRIGGER mysql_insert_id BEFORE INSERT ON $target FOR EACH STATEMENT EXECUTE FUNCTION mysql.forget_insert_id()")
+        after.push("CREATE TRIGGER mysql_auto_increment BEFORE INSERT ON $target FOR EACH ROW EXECUTE FUNCTION mysql.auto_increment($arg)")
+    }
+}
+
+fn Rewriter.key(mut r: Rewriter, at: u64, stop: u64, table: str, long: Set<str>, mut columns: Vec<str>, mut after: Vec<str>) fails { Error } {
+    let i = at
+    let is_primary = r.is(i, "primary")
+    let is_unique = r.is(i, "unique")
+    if r.is(i, "spatial") { fail .Unsupported("a spatial index") }
+    if is_primary || is_unique || r.is(i, "fulltext") { i += 1 }
+    if r.is_any(i, ["key", "index"]) { i += 1 }
+    let name = ""
+    if !r.is(i, "(") {
+        name = r.name(i)?
+        i += 1
+    }
+    let close = r.after_group(i)? - 1
+    let parts: Vec<str> = []
+    let k = i + 1
+    while k < close {
+        let column = r.name(k)?
+        if name.len() == 0 { name = column.clone() }
+        let part = quoted(column)
+        k += 1
+        if r.is(k, "(") {
+            let size = r.word(k + 1)
+            // A prefix is only needed for text that is too long to index whole.
+            if long.contains(column) { part = "left($part, $size)" }
+            k = r.after_group(k)?
+        }
+        parts.push(move part)
+        if r.is_any(k, ["asc", "desc"]) { k += 1 }
+        k += 1
+    }
+    if stop < close { fail .Syntax("unbalanced parenthesis") }
+    let list = std.text.join(parts, ", ")
+    if is_primary {
+        columns.push("PRIMARY KEY ($list)")
+        return
+    }
+    // Index names are unique to a table in MySQL and to a schema in PostgreSQL.
+    let index = quoted("$table.$name")
+    let target = quoted(table)
+    after.push("CREATE ${if is_unique { "UNIQUE " } else { "" }}INDEX $index ON $target ($list)")
+}
+
+/// DESCRIBE and SHOW read the catalogue through functions in compat.sql.
+fn Rewriter.show(mut r: Rewriter, end: u64) -> Query fails { Error } {
+    if r.is(0, "describe") || r.is(0, "desc") {
+        let table = literal(r.name(1)?)
+        return Query { sql: "SELECT \"Field\", \"Type\", \"Null\", \"Key\", \"Default\", \"Extra\" FROM mysql.show_columns($table)" }
+    }
+    let i: u64 = 1
+    let full = r.is(i, "full")
+    if full { i += 1 }
+    if r.is(i, "table") && r.is(i + 1, "status") {
+        let pattern = "'%'"
+        if r.is(i + 2, "like") {
+            pattern = literal(r.value(i + 3)?)
+        } else if i + 2 != end {
+            fail .Unsupported("this form of SHOW TABLE STATUS")
+        }
+        return Query { sql: "SELECT * FROM mysql.show_table_status($pattern)" }
+    }
+    if r.is(i, "tables") {
+        if i + 1 == end { return Query { sql: "SELECT * FROM mysql.show_tables('%')" } }
+        if !r.is(i + 1, "like") { fail .Unsupported("this form of SHOW TABLES") }
+        let pattern = literal(r.value(i + 2)?)
+        return Query { sql: "SELECT * FROM mysql.show_tables($pattern)" }
+    }
+    if r.is_any(i, ["columns", "fields"]) && r.is(i + 1, "from") {
+        let table = literal(r.name(i + 2)?)
+        let pattern = "'%'"
+        if r.is(i + 3, "like") {
+            pattern = literal(r.value(i + 4)?)
+        } else if i + 3 != end {
+            fail .Unsupported("this form of SHOW COLUMNS")
+        }
+        let list = if full { "*" } else { "\"Field\", \"Type\", \"Null\", \"Key\", \"Default\", \"Extra\"" }
+        return Query { sql: "SELECT $list FROM mysql.show_columns($table) WHERE \"Field\" LIKE $pattern" }
+    }
+    if r.is_any(i, ["index", "indexes", "keys"]) && r.is(i + 1, "from") {
+        let table = literal(r.name(i + 2)?)
+        r.put("SELECT * FROM mysql.show_index($table)")
+        if i + 3 < end { r.range(i + 3, end)? }
+        return Query { sql: r.done()? }
+    }
+    if r.is(i, "variables") && r.is(i + 1, "like") {
+        let pattern = literal(r.value(i + 2)?)
+        return Query { sql: "SELECT * FROM mysql.show_variables($pattern)" }
+    }
+    fail .Unsupported("SHOW ${r.source(1, end)}")
+}
+
+test "a table keeps its case, defaults, keys and MySQL types" {
+    let q = translate("CREATE TABLE wp_t (\n ID bigint(20) unsigned NOT NULL auto_increment,\n name varchar(200) NOT NULL default 'a''b',\n body longtext NOT NULL,\n PRIMARY KEY  (ID),\n KEY name (name(191)),\n KEY body (body(20))\n) DEFAULT CHARACTER SET utf8mb4", wordpress())?
+    assert q.is_script
+    assert q.sql.contains("\"ID\" bigint GENERATED BY DEFAULT AS IDENTITY NOT NULL, \"name\" varchar(200) COLLATE mysql.ci DEFAULT 'a''b' NOT NULL, \"body\" text COLLATE mysql.ci DEFAULT '' NOT NULL, PRIMARY KEY (\"ID\")")
+    assert q.sql.contains("COMMENT ON COLUMN \"wp_t\".\"ID\" IS 'bigint unsigned'")
+    assert q.sql.contains("CREATE INDEX \"wp_t.name\" ON \"wp_t\" (\"name\")")
+    assert q.sql.contains("CREATE INDEX \"wp_t.body\" ON \"wp_t\" (left(\"body\", 20))")
+}
+
+test "a column type with no storage is refused" {
+    assert pg("CREATE TABLE t (a geometry)") == "unsupported: a geometry column"
+}
+
+test "describe and show read the catalogue" {
+    assert pg("SHOW TABLES LIKE 'wp\\_%'") == "SELECT * FROM mysql.show_tables('wp\\_%')"
+    assert pg("SHOW COLUMNS FROM t LIKE 'a'").ends_with("FROM mysql.show_columns('t') WHERE \"Field\" LIKE 'a'")
+}

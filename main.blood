@@ -1,0 +1,121 @@
+namespace bloodpress
+
+/// Prints every token of each file as `start length kind`, for comparison with PHP's tokenizer.
+fn print_tokens(files: Vec<str>) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let failed: u64 = 0
+    let out = std.bytes.Bytes.new()
+    for file in files {
+        out.push_str("== $file\n")
+        let src = std.sys.Fs.read(file)?
+        let found = lex.tokens(src) catch {
+            lex.Error { at, what } => {
+                failed += 1
+                out.push_str("error $at $what\n")
+                []
+            }
+        }
+        for t in found {
+            out.push_u64(t.start)
+            out.push_str(" ")
+            out.push_u64(t.end - t.start)
+            out.push_str(" ")
+            out.push_str(t.kind.letter())
+            out.push_str("\n")
+        }
+        std.sys.Stdio.write_out(out)?
+        out.clear()
+    }
+    failed
+}
+
+/// Parses each file and prints the ones that fail.
+fn check_files(files: Vec<str>) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let failed: u64 = 0
+    let nodes: u64 = 0
+    for file in files {
+        let src = std.sys.Fs.read(file)?
+        let ast = parse.file(move src) catch {
+            parse.Error { line, what } => {
+                failed += 1
+                std.sys.Stdio.write_out("$file:$line: $what\n")?
+                continue
+            }
+        }
+        nodes += ast.nodes.len()
+    }
+    std.sys.Stdio.write_out("${files.len()} files, $failed failed, $nodes nodes\n")?
+    failed
+}
+
+/// Prints the syntax tree of each file, for comparison with PHP-Parser.
+fn print_trees(files: Vec<str>) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let failed: u64 = 0
+    for file in files {
+        let src = std.sys.Fs.read(file)?
+        std.sys.Stdio.write_out("== $file")?
+        let ast = parse.file(move src) catch {
+            parse.Error { line, what } => {
+                failed += 1
+                std.sys.Stdio.write_out("\nerror $line: $what\n")?
+                continue
+            }
+        }
+        std.sys.Stdio.write_out(show.tree(move ast))?
+    }
+    failed
+}
+
+/// One translated query, or why it was refused.
+@derive(std.Json)
+struct Translated {
+    sql: str = ""
+    count: str = ""
+    error: str = ""
+}
+
+/// Translates a JSON list of MySQL queries and prints a JSON list of `Translated`.
+/// `keys` is a JSON object from each table to its unique keys.
+fn translate_queries(queries: str, keys: str) needs { std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
+    let schema = mysql.Schema { uniques: std.json.decode<Map<str, Vec<Vec<str>>>>(keys)? }
+    let out: Vec<Translated> = []
+    for q in std.json.decode<Vec<str>>(queries)? {
+        let done = mysql.translate(q, schema) catch {
+            mysql.Error.Syntax(what) => {
+                out.push(Translated { error: "syntax: $what" })
+                continue
+            }
+            mysql.Error.Unsupported(what) => {
+                out.push(Translated { error: "unsupported: $what" })
+                continue
+            }
+        }
+        out.push(Translated { sql: done.sql.clone(), count: done.count.clone() ?? "" })
+    }
+    std.sys.Stdio.write_out(std.json.encode(out))?
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 2 && args[0] == "tokens" {
+            // The list of files comes from a file, because a WordPress tree is too long for argv.
+            let files = std.sys.Fs.read_text(args[1])?.lines()
+            return if print_tokens(files)? == 0 { 0 } else { 1 }
+        }
+        if args.len() == 2 && args[0] == "check" {
+            let files = std.sys.Fs.read_text(args[1])?.lines()
+            return if check_files(files)? == 0 { 0 } else { 1 }
+        }
+        if args.len() == 2 && args[0] == "tree" {
+            let files = std.sys.Fs.read_text(args[1])?.lines()
+            return if print_trees(files)? == 0 { 0 } else { 1 }
+        }
+        if args.len() == 3 && args[0] == "sql" {
+            translate_queries(std.sys.Fs.read_text(args[1])?, std.sys.Fs.read_text(args[2])?)?
+            return 0
+        }
+        std.sys.Stdio.eprintln("usage: bloodpress tokens|check|tree FILE_LIST")
+        std.sys.Stdio.eprintln("       bloodpress sql QUERIES.json KEYS.json")
+        2
+    }
+}
