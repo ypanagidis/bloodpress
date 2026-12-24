@@ -259,7 +259,38 @@ fn Rewriter.value(r: Rewriter, i: u64) -> str fails { Error } {
         out.push_byte(c)
         k += 1
     }
-    out.to_str() catch { _ => fail .Syntax("a string is not UTF-8") }
+    let made = out.view_of()
+    out.to_str() ?? marked_bytes(made)
+}
+
+/// Text for bytes that are not all UTF-8, such as a packed address or a hash. A byte that does not
+/// fit is stored as the character U+10FF00 plus the byte, which no text uses. Like ZERO, whoever
+/// reads it back must undo it.
+fn marked_bytes(src: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < src.len() {
+        let c = src[i]
+        let size: u64 = if c < 0x80 { 1 } else if c >= 0xc2 && c < 0xe0 { 2 } else if c >= 0xe0 && c < 0xf0 { 3 } else if c >= 0xf0 && c < 0xf5 { 4 } else { 0 }
+        let fits = size > 0 && i + size <= src.len()
+        if fits {
+            let one = std.bytes.Bytes.new()
+            one.push_bytes(src[i..i + size])
+            let read = one.to_str() ?? ""
+            fits = read.len() > 0
+        }
+        if fits {
+            out.push_bytes(src[i..i + size])
+            i += size
+        } else {
+            out.push_byte(0xf4)
+            out.push_byte(0x8f)
+            out.push_byte(0xbc | (c >> 6))
+            out.push_byte(0x80 | (c & 0x3f))
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
 }
 
 /// Words that keep their meaning. Every other bare word is a name, and is quoted to keep its case.
@@ -269,7 +300,7 @@ fn is_keyword(w: str) -> bool {
         "group" | "by" | "having" | "order" | "asc" | "desc" | "limit" | "offset" | "union" | "all" | "distinct" => true
         "as" | "on" | "using" | "join" | "inner" | "left" | "right" | "outer" | "cross" | "natural" => true
         "case" | "when" | "then" | "else" | "end" | "values" | "set" | "true" | "false" | "escape" | "any" | "some" => true
-        "insert" | "into" | "update" | "delete" | "default" | "with" | "recursive" | "current_timestamp" => true
+        "insert" | "into" | "update" | "delete" | "default" | "with" | "recursive" | "partition" | "rows" | "over" | "current_timestamp" => true
         _ => false
     }
 }
@@ -402,7 +433,29 @@ fn Rewriter.word_piece(mut r: Rewriter, i: u64, to: u64) -> u64 fails { Error } 
             // Index hints: `USE INDEX (name)`.
             if r.is(i + 1, "index") || r.is(i + 1, "key") { return r.after_group(i + 2)? }
         }
-        "for" => fail .Unsupported("row locks")
+        "for" => {
+            if r.is_any(i + 1, ["update", "share"]) {
+                let next = i + 2
+                let how = upper(r.word(i + 1))
+                if r.is(next, "skip") {
+                    how.push(" SKIP LOCKED")
+                    next += 2
+                } else if r.is(next, "nowait") {
+                    how.push(" NOWAIT")
+                    next += 1
+                }
+                if r.can_lock() { r.put("FOR $how") }
+                return next
+            }
+            r.put("FOR")
+            return i + 1
+        }
+        "lock" => {
+            if r.is(i + 1, "in") && r.is(i + 2, "share") {
+                if r.can_lock() { r.put("FOR SHARE") }
+                return i + 4
+            }
+        }
         _ => {}
     }
     if is_keyword(w) {
@@ -417,6 +470,18 @@ fn Rewriter.word_piece(mut r: Rewriter, i: u64, to: u64) -> u64 fails { Error } 
         r.put_column(if r.in_catalogue && !r.is(i - 1, "as") { upper(w) } else { name })
     }
     i + 1
+}
+
+/// Whether PostgreSQL can lock the rows this statement reads. It refuses where a result row does
+/// not stand for one stored row, and there the statement runs without the lock.
+fn Rewriter.can_lock(r: Rewriter) -> bool {
+    for k in 0..r.toks.len() {
+        if r.is_any(k, ["group", "distinct", "union", "having"]) { return false }
+        let is_call = r.is(k + 1, "(")
+        if is_call && r.is_any(k, ["count", "sum", "min", "max", "avg", "group_concat"]) { return false }
+        if !is_call && r.is_any(k, ["left", "right"]) { return false }
+    }
+    true
 }
 
 /// Writes a name that stands alone.
@@ -540,7 +605,7 @@ pub fn translate(sql: str, schema: Schema) -> Query fails { Error } {
     let end = r.toks.len()
     let verb = r.word(0)
     match verb {
-        "select" | "(" => return r.select(end)?
+        "select" | "(" | "with" => return r.select(end)?
         "insert" | "replace" => r.insert(schema)?
         "update" => r.update(end)?
         "delete" => r.delete(end)?
@@ -548,14 +613,27 @@ pub fn translate(sql: str, schema: Schema) -> Query fails { Error } {
         "describe" | "desc" | "show" => return r.show(end)?
         // Character set, SQL mode and timeouts have no counterpart here.
         "set" => return Query { sql: "", is_nothing: true }
-        "drop" | "truncate" => {
-            if !r.is(1, "table") { fail .Unsupported("$verb ${r.word(1)}") }
-            r.put(upper(verb))
-            r.put("TABLE")
-            let first: u64 = 2
-            if r.is(2, "if") {
+        "alter" => return r.alter(end)?
+        "rename" => return r.rename(end)?
+        "lock" | "unlock" => return Query { sql: "", is_nothing: true }
+        "optimize" | "analyze" | "check" | "repair" => {
+            let table = literal(r.name(end - 1)?)
+            return Query { sql: "SELECT current_database() || '.' || $table AS \"Table\", '$verb' AS \"Op\", 'status' AS \"Msg_type\", 'OK' AS \"Msg_text\"" }
+        }
+        "truncate" => {
+            r.put("TRUNCATE TABLE")
+            r.range(if r.is(1, "table") { 2 } else { 1 }, end)?
+            r.put("RESTART IDENTITY")
+        }
+        "drop" => {
+            if r.is(1, "index") { return script(["CALL mysql.drop_index(${literal(r.name(4)?)}, ${literal(r.name(2)?)})"]) }
+            let first: u64 = if r.is(1, "temporary") { 2 } else { 1 }
+            if !r.is(first, "table") { fail .Unsupported("$verb ${r.word(first)}") }
+            r.put("DROP TABLE")
+            first += 1
+            if r.is(first, "if") {
                 r.put("IF EXISTS")
-                first = 4
+                first += 2
             }
             r.range(first, end)?
         }
@@ -566,7 +644,11 @@ pub fn translate(sql: str, schema: Schema) -> Query fails { Error } {
             return Query { sql: r.done()?, is_script: true }
         }
         "start" => r.put("BEGIN")
-        "begin" | "commit" | "rollback" => r.put(upper(verb))
+        "begin" | "commit" => r.put(upper(verb))
+        // ROLLBACK [TO [SAVEPOINT] name], SAVEPOINT name, RELEASE SAVEPOINT name
+        "rollback" | "savepoint" | "release" => {
+            for k in 0..end { r.put(if r.is_any(k, ["rollback", "to", "savepoint", "release"]) { upper(r.word(k)) } else { quoted(r.name(k)?) }) }
+        }
         _ => fail .Unsupported("a statement starting with $verb")
     }
     Query { sql: r.done()? }
@@ -750,34 +832,88 @@ fn Rewriter.orders_by_items(r: Rewriter, items: [(u64, u64)], from: u64, to: u64
     true
 }
 
+/// `UPDATE t SET ..`. MySQL leaves a row alone, and does not count it, when it already holds the new
+/// values, so the WHERE asks for a difference.
 fn Rewriter.update(mut r: Rewriter, end: u64) fails { Error } {
-    let set = r.find(0, end, ["set"])
-    if r.find(1, set, [",", "join"]) != set { fail .Unsupported("UPDATE of several tables") }
-    if r.find(set, end, ["limit"]) != end { fail .Unsupported("UPDATE with LIMIT") }
-    // MySQL leaves a row alone, and does not count it, when it already holds the new values.
-    let filter = r.find(set, end, ["where"])
+    let first: u64 = 1
+    while r.is_any(first, ["ignore", "low_priority"]) { first += 1 }
+    let set = r.find(first, end, ["set"])
+    let filter = r.find(set, end, ["where", "order", "limit"])
+    if r.find(first, set, [",", "join", "straight_join"]) != set { return r.update_joined(first, set, filter, end)? }
+    let last = r.find(filter, end, ["order", "limit"])
+    let is_limited = r.find(last, end, ["limit"]) != end
     let changes = std.bytes.Bytes.new()
+    let values = std.bytes.Bytes.new()
     for (a, b) in r.split(set + 1, filter) {
         let sign = r.find(a, b, ["="])
         if sign == b { fail .Syntax("SET without =") }
-        if changes.len() > 0 { changes.push_str(" OR ") }
-        r.put("(")
-        r.range(a, sign)?
-        r.put(")::text COLLATE \"C\" IS DISTINCT FROM (")
+        let column = quoted(r.name(sign - 1)?)
+        if changes.len() > 0 {
+            changes.push_str(" OR ")
+            values.push_str(", ")
+        }
         r.range(sign + 1, b)?
-        r.put(")::text COLLATE \"C\"")
-        changes.push_str(r.done()?)
+        let value = r.done()?
+        changes.push_str("($column)::text COLLATE \"C\" IS DISTINCT FROM ($value)::text COLLATE \"C\"")
+        values.push_str("$column = $value")
     }
-    r.range(0, filter)?
+    r.range(first, set)?
+    let target = r.done()?
+    r.put("UPDATE $target SET")
+    r.put(values.to_str() ?? "")
     r.put("WHERE (")
     r.out.push_bytes(changes)
     r.put(")")
-    if filter < end {
+    if is_limited {
+        r.put("AND ctid = ANY (ARRAY(")
+        r.put("SELECT ctid FROM $target")
+        r.range(filter, end)?
+        r.put("FOR UPDATE))")
+    } else if filter < last {
         r.in_condition = true
         r.put("AND (")
-        r.range(filter + 1, end)?
+        r.range(filter + 1, last)?
         r.put(")")
     }
+}
+
+/// `UPDATE a JOIN b ON .. SET a.x = b.y`. A query finds the rows and their new values, and the update
+/// joins it to the table by the place of each row, which works for every kind of join.
+fn Rewriter.update_joined(mut r: Rewriter, first: u64, set: u64, filter: u64, end: u64) fails { Error } {
+    let alias = ""
+    let table = ""
+    let changes = ""
+    let values = ""
+    let found = ""
+    let n: u64 = 0
+    for (a, b) in r.split(set + 1, filter) {
+        let sign = r.find(a, b, ["="])
+        if sign == b { fail .Syntax("SET without =") }
+        let owner = if sign - a == 3 { r.name(a)? } else { r.name(first)? }
+        let from = r.table_of(owner, first, set)?
+        if table.len() > 0 && from != table { fail .Unsupported("UPDATE that changes several tables") }
+        table = move from
+        alias = move owner
+        let column = quoted(r.name(sign - 1)?)
+        r.range(sign + 1, b)?
+        let value = r.done()?
+        // A value written out takes the column's type, which it would lose on its way through the query.
+        if b - sign > 2 || r.is_kind(sign + 1, .Word) || r.is_kind(sign + 1, .Ident) {
+            found.push(", $value AS v$n")
+            value = "bp_found.v$n"
+        }
+        if n > 0 {
+            changes.push(" OR ")
+            values.push(", ")
+        }
+        changes.push("(bp_row.$column)::text COLLATE \"C\" IS DISTINCT FROM ($value)::text COLLATE \"C\"")
+        values.push("$column = $value")
+        n += 1
+    }
+    r.put("UPDATE ${quoted(table)} AS bp_row SET $values FROM (SELECT ${quoted(alias)}.ctid AS place$found FROM")
+    r.range(first, set)?
+    r.range(filter, end)?
+    r.put(") AS bp_found WHERE bp_row.ctid = bp_found.place AND ($changes)")
 }
 
 /// The columns of the unique key an insert can collide with: the first key it sets in full.
@@ -826,7 +962,6 @@ fn Rewriter.insert(mut r: Rewriter, schema: Schema) fails { Error } {
         let names = listed(columns)
         r.put("($names)")
     }
-    if r.is(i, "set") { fail .Unsupported("INSERT ... SET") }
     let upsert = end
     let depth: u64 = 0
     for k in i..end {
@@ -837,7 +972,21 @@ fn Rewriter.insert(mut r: Rewriter, schema: Schema) fails { Error } {
             break
         }
     }
-    r.range(i, upsert)?
+    if r.is(i, "set") {
+        // INSERT INTO t SET a = 1, b = 2
+        let pairs = r.split(i + 1, upsert)
+        for (a, _) in pairs { columns.push(r.name(a)?) }
+        r.put("(${listed(columns)}) VALUES (")
+        let at: u64 = 0
+        for (a, b) in pairs {
+            if at > 0 { r.put(",") }
+            r.range(a + 2, b)?
+            at += 1
+        }
+        r.put(")")
+    } else {
+        r.range(i, upsert)?
+    }
     if ignores {
         r.put("ON CONFLICT DO NOTHING")
         return
@@ -874,32 +1023,43 @@ fn Rewriter.insert(mut r: Rewriter, schema: Schema) fails { Error } {
 
 fn Rewriter.delete(mut r: Rewriter, end: u64) fails { Error } {
     let from = r.find(0, end, ["from"])
-    if r.find(from, end, ["limit"]) != end { fail .Unsupported("DELETE with LIMIT") }
-    if from == 1 {
-        r.range(0, end)?
+    if from == 1 || r.is(1, "ignore") {
+        if r.find(from, end, ["limit"]) == end {
+            r.put("DELETE")
+            r.range(from, r.find(from, end, ["order"]))?
+            return
+        }
+        r.put("DELETE FROM ${quoted(r.name(from + 1)?)} WHERE ctid = ANY (ARRAY(SELECT ctid")
+        r.range(from, end)?
+        r.put("FOR UPDATE))")
         return
     }
-    // `DELETE a, b FROM t a, t b WHERE ..` removes the matched rows of both. The aliases must
-    // name one table, as they do in WordPress, because PostgreSQL deletes from one at a time.
-    let table = ""
-    let rows = std.bytes.Bytes.new()
+    // `DELETE a, b FROM t a, u b WHERE ..` removes the matched rows of both. PostgreSQL deletes from
+    // one table at a time, so one query finds the places of the rows and each table gets a delete.
+    let tables: Vec<str> = []
+    let places: Vec<Vec<str>> = []
+    let found = ""
     for k in 1..from {
-        if r.is(k, ",") { continue }
+        if r.is_any(k, [",", ".", "*"]) { continue }
         let alias = r.name(k)?
-        let owner = r.table_of(alias, from + 1, end)?
-        if table.len() > 0 && table != owner { fail .Unsupported("DELETE from several tables") }
-        table = move owner
-        if rows.len() > 0 { rows.push_str(" UNION ALL ") }
-        r.put("SELECT")
-        r.put(quoted(alias))
-        r.put(".ctid")
-        r.range(from, end)?
-        rows.push_str(r.done()?)
+        let table = r.table_of(alias, from + 1, end)?
+        if found.len() > 0 { found.push(", ") }
+        found.push("${quoted(alias)}.ctid AS ${quoted(alias)}")
+        let at: u64 = 0
+        while at < tables.len() && tables[at] != table { at += 1 }
+        if at == tables.len() {
+            tables.push(move table)
+            places.push([])
+        }
+        places[at].push("SELECT ${quoted(alias)} FROM bp_found")
     }
-    let target = quoted(table)
-    r.put("DELETE FROM $target WHERE ctid = ANY (ARRAY(")
-    r.out.push_bytes(rows)
-    r.put("))")
+    r.put("WITH bp_found AS MATERIALIZED (SELECT $found")
+    r.range(from, end)?
+    r.put(")")
+    let deletes: Vec<str> = []
+    for k in 0..tables.len() { deletes.push("DELETE FROM ${quoted(tables[k])} WHERE ctid = ANY (ARRAY(${std.text.join(places[k], " UNION ALL ")}))") }
+    for k in 1..deletes.len() { r.put(", bp_$k AS (${deletes[k]})") }
+    r.put(deletes[0])
 }
 
 /// The table that `alias` names in the FROM list at `from`.
@@ -958,7 +1118,30 @@ test "an upsert names the unique key it sets" {
 
 test "a delete through two aliases removes both rows" {
     assert pg("DELETE a, b FROM wp_options a, wp_options b WHERE a.option_name = b.option_value")
-        == "DELETE FROM \"wp_options\" WHERE ctid = ANY (ARRAY(SELECT \"a\".ctid FROM \"wp_options\" \"a\", \"wp_options\" \"b\" WHERE \"a\".\"option_name\" = \"b\".\"option_value\" UNION ALL SELECT \"b\".ctid FROM \"wp_options\" \"a\", \"wp_options\" \"b\" WHERE \"a\".\"option_name\" = \"b\".\"option_value\"))"
+        == "WITH bp_found AS MATERIALIZED (SELECT \"a\".ctid AS \"a\", \"b\".ctid AS \"b\" FROM \"wp_options\" \"a\", \"wp_options\" \"b\" WHERE \"a\".\"option_name\" = \"b\".\"option_value\") DELETE FROM \"wp_options\" WHERE ctid = ANY (ARRAY(SELECT \"a\" FROM bp_found UNION ALL SELECT \"b\" FROM bp_found))"
+}
+
+test "a delete from two tables deletes from each" {
+    assert pg("DELETE a, b FROM t a LEFT JOIN u b ON a.id = b.id").ends_with(", bp_1 AS (DELETE FROM \"u\" WHERE ctid = ANY (ARRAY(SELECT \"b\" FROM bp_found))) DELETE FROM \"t\" WHERE ctid = ANY (ARRAY(SELECT \"a\" FROM bp_found))")
+}
+
+test "a joined update finds its rows first" {
+    assert pg("UPDATE t a JOIN u b ON a.id = b.id SET a.x = b.y, a.z = 1 WHERE b.y > 2")
+        == "UPDATE \"t\" AS bp_row SET \"x\" = bp_found.v0, \"z\" = 1 FROM (SELECT \"a\".ctid AS place, \"b\".\"y\" AS v0 FROM \"t\" \"a\" JOIN \"u\" \"b\" ON \"a\".\"id\" = \"b\".\"id\" WHERE \"b\".\"y\" > 2) AS bp_found WHERE bp_row.ctid = bp_found.place AND ((bp_row.\"x\")::text COLLATE \"C\" IS DISTINCT FROM (bp_found.v0)::text COLLATE \"C\" OR (bp_row.\"z\")::text COLLATE \"C\" IS DISTINCT FROM (1)::text COLLATE \"C\")"
+}
+
+test "a limited update or delete picks its rows first" {
+    assert pg("DELETE FROM t WHERE a = 1 LIMIT 5") == "DELETE FROM \"t\" WHERE ctid = ANY (ARRAY(SELECT ctid FROM \"t\" WHERE \"a\" = 1 LIMIT 5 FOR UPDATE))"
+    assert pg("UPDATE t SET a = 2 WHERE a = 1 LIMIT 5").ends_with("AND ctid = ANY (ARRAY(SELECT ctid FROM \"t\" WHERE \"a\" = 1 LIMIT 5 FOR UPDATE))")
+}
+
+test "rows are locked where PostgreSQL can" {
+    assert pg("SELECT a FROM t FOR UPDATE SKIP LOCKED") == "SELECT \"a\" FROM \"t\" FOR UPDATE SKIP LOCKED"
+    assert pg("SELECT MAX(a) AS a FROM t FOR UPDATE") == "SELECT max(\"a\") AS \"a\" FROM \"t\""
+}
+
+test "INSERT ... SET names its columns" {
+    assert pg("INSERT INTO t SET a = 1, `b` = 'x'") == "INSERT INTO \"t\" (\"a\", \"b\") VALUES (1, 'x')"
 }
 
 test "unnamed columns take their own text as a name" {
@@ -988,7 +1171,7 @@ test "a number alone is a condition, except inside BETWEEN" {
 }
 
 test "what cannot be translated is refused" {
-    assert pg("DELETE FROM t WHERE a = 1 LIMIT 5") == "unsupported: DELETE with LIMIT"
+    assert pg("UPDATE t a, u b SET a.x = 1, b.x = 2") == "unsupported: UPDATE that changes several tables"
     assert pg("SELECT 'abc") == "syntax: unterminated quote"
 }
 

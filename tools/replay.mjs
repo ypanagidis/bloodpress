@@ -28,6 +28,10 @@ for (const q of queries) {
   keys[table] = [...q.matchAll(/(?:PRIMARY KEY|UNIQUE KEY \w+)\s*\(((?:[^()]|\(\d+\))*)\)/gi)].map((m) =>
     m[1].split(",").map((c) => c.replace(/\(\d+\)/, "").replaceAll("`", "").trim()));
 }
+for (const q of queries) {
+  const [, table, columns] = /^\s*ALTER TABLE `?(\w+)`? ADD UNIQUE KEY \w+ \(([^()]*)\)/i.exec(q) ?? [];
+  if (table) keys[table].push(columns.split(",").map((c) => c.trim()));
+}
 const work = mkdtempSync(join(tmpdir(), "bloodpress-replay-"));
 writeFileSync(join(work, "queries.json"), JSON.stringify(queries));
 writeFileSync(join(work, "keys.json"), JSON.stringify(keys));

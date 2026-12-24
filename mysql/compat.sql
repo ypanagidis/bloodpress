@@ -128,6 +128,137 @@ BEGIN
   RETURN id;
 END $$;
 
+-- Indexes. Their names are unique to a table in MySQL and to a schema in PostgreSQL, which also cuts
+-- names after 63 bytes. A key is called table.key, or a hash of that with the key in a comment.
+CREATE OR REPLACE FUNCTION mysql.key_name(tbl text, id oid) RETURNS text LANGUAGE sql STABLE AS $$
+  SELECT CASE WHEN i.indisprimary THEN 'PRIMARY' ELSE coalesce(obj_description(id, 'pg_class'), substr(c.relname, length(tbl) + 2)) END
+  FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indexrelid = id $$;
+CREATE OR REPLACE FUNCTION mysql.key_id(tbl text, key text) RETURNS oid LANGUAGE plpgsql STABLE AS $$
+DECLARE id oid := (SELECT i.indexrelid FROM pg_index i WHERE i.indrelid = mysql.table_id(tbl) AND lower(mysql.key_name(tbl, i.indexrelid)) = lower(key));
+BEGIN
+  IF id IS NULL THEN RAISE EXCEPTION 'Can''t DROP ''%''; check that column/key exists', key USING ERRCODE = 'undefined_object'; END IF;
+  RETURN id;
+END $$;
+CREATE OR REPLACE FUNCTION mysql.stored_key(tbl text, key text) RETURNS text LANGUAGE sql IMMUTABLE AS $$
+  SELECT CASE WHEN octet_length(tbl || '.' || key) <= 63 THEN tbl || '.' || key ELSE left(regexp_replace(tbl, '[^ -~]', '', 'g'), 30) || '.' || md5(tbl || '.' || key) END $$;
+CREATE OR REPLACE PROCEDURE mysql.add_index(tbl text, key text, is_unique boolean, names text[], sizes int[]) LANGUAGE plpgsql AS $$
+DECLARE parts text := ''; stored text := mysql.stored_key(tbl, key); kind oid;
+BEGIN
+  FOR i IN 1..cardinality(names) LOOP
+    SELECT atttypid INTO kind FROM pg_attribute WHERE attrelid = mysql.table_id(tbl) AND attname = names[i] AND NOT attisdropped;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Key column ''%'' doesn''t exist in table', names[i] USING ERRCODE = 'undefined_column'; END IF;
+    -- Only text without a limit can be too long to index whole. The others serve more queries whole.
+    parts := parts || CASE WHEN i > 1 THEN ', ' ELSE '' END || CASE WHEN sizes[i] > 0 AND kind = 'text'::regtype THEN format('left(%I, %s)', names[i], sizes[i]) ELSE quote_ident(names[i]) END;
+  END LOOP;
+  IF EXISTS (SELECT FROM pg_index i WHERE i.indrelid = mysql.table_id(tbl) AND lower(mysql.key_name(tbl, i.indexrelid)) = lower(key)) THEN
+    RAISE EXCEPTION 'Duplicate key name ''%''', key USING ERRCODE = 'duplicate_object';
+  END IF;
+  EXECUTE format('CREATE %s INDEX %I ON %I (%s)', CASE WHEN is_unique THEN 'UNIQUE' ELSE '' END, stored, tbl, parts);
+  IF stored <> tbl || '.' || key THEN EXECUTE format('COMMENT ON INDEX %I IS %L', stored, key); END IF;
+END $$;
+CREATE OR REPLACE PROCEDURE mysql.drop_index(tbl text, key text) LANGUAGE plpgsql AS $$
+DECLARE id oid := mysql.key_id(tbl, key); owner text := (SELECT conname FROM pg_constraint WHERE conindid = id AND contype IN ('p', 'u'));
+BEGIN
+  IF owner IS NULL THEN EXECUTE format('DROP INDEX %s', id::regclass);
+  ELSE EXECUTE format('ALTER TABLE %I DROP CONSTRAINT %I', tbl, owner); END IF;
+END $$;
+CREATE OR REPLACE PROCEDURE mysql.rename_index(tbl text, key text, renamed text) LANGUAGE plpgsql AS $$
+DECLARE stored text := mysql.stored_key(tbl, renamed); id oid := mysql.key_id(tbl, key);
+BEGIN
+  EXECUTE format('ALTER INDEX %s RENAME TO %I', id::regclass, stored);
+  EXECUTE format('COMMENT ON INDEX %I IS %s', stored, CASE WHEN stored <> tbl || '.' || renamed THEN quote_literal(renamed) ELSE 'NULL' END);
+END $$;
+CREATE OR REPLACE PROCEDURE mysql.rename_table(tbl text, renamed text) LANGUAGE plpgsql AS $$
+DECLARE k record;
+BEGIN
+  FOR k IN SELECT i.indexrelid AS id, mysql.key_name(tbl, i.indexrelid) AS key FROM pg_index i WHERE i.indrelid = mysql.table_id(tbl) AND NOT i.indisprimary LOOP
+    EXECUTE format('ALTER INDEX %s RENAME TO %I', k.id::regclass, mysql.stored_key(renamed, k.key));
+    EXECUTE format('COMMENT ON INDEX %I IS %s', mysql.stored_key(renamed, k.key), CASE WHEN mysql.stored_key(renamed, k.key) <> renamed || '.' || k.key THEN quote_literal(k.key) ELSE 'NULL' END);
+  END LOOP;
+  EXECUTE format('ALTER TABLE %I RENAME TO %I', tbl, renamed);
+END $$;
+
+-- Columns
+CREATE OR REPLACE FUNCTION mysql.touch() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF to_jsonb(NEW) ->> TG_ARGV[0] IS NOT DISTINCT FROM to_jsonb(OLD) ->> TG_ARGV[0] THEN
+    NEW := jsonb_populate_record(NEW, jsonb_build_object(TG_ARGV[0], mysql.now()));
+  END IF;
+  RETURN NEW;
+END $$;
+CREATE OR REPLACE PROCEDURE mysql.touch_on_update(tbl text, col text) LANGUAGE plpgsql AS $$
+BEGIN
+  EXECUTE format('CREATE OR REPLACE TRIGGER %I BEFORE UPDATE ON %I FOR EACH ROW EXECUTE FUNCTION mysql.touch(%L)', left('mysql_touch.' || col, 63), tbl, col);
+END $$;
+CREATE OR REPLACE PROCEDURE mysql.count_up(tbl text, col text) LANGUAGE plpgsql AS $$
+BEGIN
+  EXECUTE format('CREATE OR REPLACE TRIGGER mysql_insert_id BEFORE INSERT ON %I FOR EACH STATEMENT EXECUTE FUNCTION mysql.forget_insert_id()', tbl);
+  EXECUTE format('CREATE OR REPLACE TRIGGER mysql_auto_increment BEFORE INSERT ON %I FOR EACH ROW EXECUTE FUNCTION mysql.auto_increment(%L)', tbl, col);
+END $$;
+CREATE OR REPLACE PROCEDURE mysql.count_from(tbl text, start bigint) LANGUAGE plpgsql AS $$
+DECLARE col text := (SELECT attname FROM pg_attribute WHERE attrelid = mysql.table_id(tbl) AND attidentity <> ''); top bigint;
+BEGIN
+  IF col IS NULL THEN RETURN; END IF;
+  EXECUTE format('SELECT coalesce(max(%I), 0) + 1 FROM %I', col, tbl) INTO top;
+  PERFORM setval(pg_get_serial_sequence(quote_ident(tbl), col), greatest(start, top), false);
+END $$;
+CREATE OR REPLACE PROCEDURE mysql.rename_column(tbl text, col text, renamed text) LANGUAGE plpgsql AS $$
+DECLARE counts boolean; touched text := left('mysql_touch.' || col, 63);
+BEGIN
+  SELECT attidentity <> '' INTO counts FROM pg_attribute WHERE attrelid = mysql.table_id(tbl) AND attname = col AND NOT attisdropped;
+  IF NOT FOUND THEN RAISE EXCEPTION 'Unknown column ''%'' in ''%''', col, tbl USING ERRCODE = 'undefined_column'; END IF;
+  IF col = renamed THEN RETURN; END IF;
+  EXECUTE format('ALTER TABLE %I RENAME COLUMN %I TO %I', tbl, col, renamed);
+  IF counts THEN CALL mysql.count_up(tbl, renamed); END IF;
+  IF EXISTS (SELECT FROM pg_trigger WHERE tgrelid = mysql.table_id(tbl) AND tgname = touched) THEN
+    EXECUTE format('DROP TRIGGER %I ON %I', touched, tbl);
+    CALL mysql.touch_on_update(tbl, renamed);
+  END IF;
+END $$;
+-- What MODIFY and CHANGE do. Values that do not fit the new type are read the way MySQL reads them.
+CREATE OR REPLACE PROCEDURE mysql.change_column(tbl text, col text, renamed text, kind text, value text, zero text, is_required boolean, counts boolean) LANGUAGE plpgsql AS $$
+DECLARE counted boolean; text_value text := format('%I::text', renamed); is_key boolean;
+BEGIN
+  CALL mysql.rename_column(tbl, col, renamed);
+  EXECUTE format('DROP TRIGGER IF EXISTS %I ON %I', left('mysql_touch.' || renamed, 63), tbl);
+  SELECT attidentity <> '', EXISTS (SELECT FROM pg_index WHERE indrelid = attrelid AND indisprimary AND attnum = ANY (indkey)) INTO counted, is_key
+    FROM pg_attribute WHERE attrelid = mysql.table_id(tbl) AND attname = renamed;
+  IF counted AND counts THEN RETURN; END IF;
+  IF counted THEN
+    EXECUTE format('ALTER TABLE %I ALTER COLUMN %I DROP IDENTITY', tbl, renamed);
+    EXECUTE format('DROP TRIGGER mysql_insert_id ON %I; DROP TRIGGER mysql_auto_increment ON %I', tbl, tbl);
+  ELSE
+    EXECUTE format('ALTER TABLE %I ALTER COLUMN %I DROP DEFAULT', tbl, renamed);
+  END IF;
+  EXECUTE format('ALTER TABLE %I ALTER COLUMN %I TYPE %s USING %s', tbl, renamed, kind, CASE
+    WHEN kind = 'bigint' THEN format('mysql.to_int(%s)', text_value)
+    WHEN kind LIKE 'double%' OR kind LIKE 'numeric%' THEN format('mysql.to_num(%s)::%s', text_value, kind)
+    ELSE format('(%s)::%s', text_value, kind) END);
+  IF is_required OR counts THEN
+    EXECUTE format('UPDATE %I SET %I = %s WHERE %I IS NULL', tbl, renamed, zero, renamed);
+    EXECUTE format('ALTER TABLE %I ALTER COLUMN %I SET NOT NULL', tbl, renamed);
+  ELSIF NOT is_key THEN
+    EXECUTE format('ALTER TABLE %I ALTER COLUMN %I DROP NOT NULL', tbl, renamed);
+  END IF;
+  IF counts THEN
+    EXECUTE format('ALTER TABLE %I ALTER COLUMN %I ADD GENERATED BY DEFAULT AS IDENTITY', tbl, renamed);
+    CALL mysql.count_from(tbl, 1);
+  ELSIF value <> '' OR is_required THEN
+    EXECUTE format('ALTER TABLE %I ALTER COLUMN %I SET DEFAULT %s', tbl, renamed, CASE WHEN value <> '' THEN value ELSE zero END);
+  END IF;
+END $$;
+CREATE OR REPLACE PROCEDURE mysql.change_default(tbl text, col text, value text) LANGUAGE plpgsql AS $$
+DECLARE note text := (SELECT split_part(col_description(attrelid, attnum), E'\n', 1) FROM pg_attribute WHERE attrelid = mysql.table_id(tbl) AND attname = col);
+BEGIN
+  IF value = '' THEN
+    EXECUTE format('ALTER TABLE %I ALTER COLUMN %I DROP DEFAULT', tbl, col);
+  ELSE
+    EXECUTE format('ALTER TABLE %I ALTER COLUMN %I SET DEFAULT %s', tbl, col, value);
+    note := note || E'\n' || trim(BOTH '''' FROM value);
+  END IF;
+  EXECUTE format('COMMENT ON COLUMN %I.%I IS %L', tbl, col, note);
+END $$;
+
 -- The catalogue as DESCRIBE and SHOW print it. A column comment holds its MySQL type, then on a
 -- second line its declared default.
 CREATE OR REPLACE FUNCTION mysql.show_tables(pattern text) RETURNS TABLE ("Tables" text) LANGUAGE sql STABLE AS $$
@@ -137,13 +268,15 @@ CREATE OR REPLACE FUNCTION mysql.show_columns(name text)
 RETURNS TABLE ("Field" text, "Type" text, "Collation" text, "Null" text, "Key" text, "Default" text, "Extra" text, "Privileges" text, "Comment" text) LANGUAGE sql STABLE AS $$
   SELECT a.attname::text,
     split_part(d.note, E'\n', 1),
-    CASE co.collname WHEN 'ci' THEN 'utf8mb4_unicode_520_ci' WHEN 'C' THEN CASE WHEN split_part(d.note, E'\n', 1) ~ '^(date|time)' THEN NULL ELSE 'utf8mb4_bin' END END,
+    CASE co.collname WHEN 'ci' THEN 'utf8mb4_unicode_520_ci' WHEN 'C' THEN CASE WHEN split_part(d.note, E'\n', 1) ~ '^(date|time|binary|varbinary|[a-z]*blob)' THEN NULL ELSE 'utf8mb4_bin' END END,
     CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END,
     coalesce((SELECT CASE WHEN count(*) = 0 THEN '' WHEN bool_or(i.indisprimary) THEN 'PRI' WHEN bool_or(i.indisunique AND i.indnatts = 1) THEN 'UNI' ELSE 'MUL' END
       FROM pg_index i WHERE i.indrelid = a.attrelid AND (i.indkey[0] = a.attnum OR (i.indisprimary AND a.attnum = ANY (i.indkey))
         OR (i.indkey[0] = 0 AND pg_get_indexdef(i.indexrelid, 1, true) LIKE '%left%' AND strpos(pg_get_indexdef(i.indexrelid, 1, true), a.attname) > 0))), ''),
     CASE WHEN strpos(d.note, E'\n') > 0 THEN substr(d.note, strpos(d.note, E'\n') + 1) END,
-    CASE WHEN a.attidentity <> '' THEN 'auto_increment' ELSE '' END,
+    CASE WHEN a.attidentity <> '' THEN 'auto_increment'
+      ELSE concat_ws(' ', CASE WHEN d.note LIKE E'%\nCURRENT_TIMESTAMP' THEN 'DEFAULT_GENERATED' END,
+        CASE WHEN EXISTS (SELECT FROM pg_trigger g WHERE g.tgrelid = a.attrelid AND g.tgname = left('mysql_touch.' || a.attname, 63)) THEN 'on update CURRENT_TIMESTAMP' END) END,
     'select,insert,update,references', ''
   FROM pg_attribute a
   LEFT JOIN pg_collation co ON co.oid = a.attcollation
@@ -154,14 +287,14 @@ RETURNS TABLE ("Field" text, "Type" text, "Collation" text, "Null" text, "Key" t
 CREATE OR REPLACE FUNCTION mysql.show_index(name text)
 RETURNS TABLE ("Table" text, "Non_unique" int, "Key_name" text, "Seq_in_index" int, "Column_name" text, "Sub_part" text, "Index_type" text) LANGUAGE sql STABLE AS $$
   SELECT name, CASE WHEN i.indisunique THEN 0 ELSE 1 END,
-    CASE WHEN i.indisprimary THEN 'PRIMARY' ELSE substr(c.relname, length(name) + 2) END, k.n::int,
+    mysql.key_name(name, i.indexrelid), k.n::int,
     coalesce(a.attname::text, substring(pg_get_indexdef(i.indexrelid, k.n::int, true) from '\((?:\()?"?([A-Za-z0-9_]+)')),
     substring(pg_get_indexdef(i.indexrelid, k.n::int, true) from ', (\d+)\)'), 'BTREE'
   FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
   CROSS JOIN LATERAL unnest(i.indkey::int[]) WITH ORDINALITY AS k (attnum, n)
   LEFT JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum AND k.attnum > 0
   WHERE i.indrelid = mysql.table_id(name)
-  ORDER BY NOT i.indisprimary, i.indexrelid, k.n $$;
+  ORDER BY NOT i.indisprimary, NOT i.indisunique, i.indexrelid, k.n $$;
 
 CREATE OR REPLACE FUNCTION mysql.show_variables(pattern text) RETURNS TABLE ("Variable_name" text, "Value" text) LANGUAGE sql STABLE AS $$
   SELECT * FROM (VALUES ('character_set_database', 'utf8mb4'), ('collation_database', 'utf8mb4_unicode_520_ci'), ('max_allowed_packet', '67108864'), ('sql_mode', '')) AS v (name, value) WHERE name LIKE pattern $$;
@@ -177,3 +310,32 @@ CREATE OR REPLACE VIEW mysql."TABLES" AS
 CREATE OR REPLACE FUNCTION mysql.show_table_status(pattern text)
 RETURNS TABLE ("Name" text, "Engine" text, "Rows" bigint, "Data_length" bigint, "Index_length" bigint, "Collation" text) LANGUAGE sql STABLE AS $$
   SELECT "TABLE_NAME", "ENGINE", "TABLE_ROWS", "DATA_LENGTH", "INDEX_LENGTH", "TABLE_COLLATION" FROM mysql."TABLES" WHERE "TABLE_NAME" LIKE pattern ORDER BY "TABLE_NAME" COLLATE "C" $$;
+
+CREATE OR REPLACE FUNCTION mysql.show_create_table(name text) RETURNS TABLE ("Table" text, "Create Table" text) LANGUAGE sql STABLE AS $$
+  SELECT name, 'CREATE TABLE `' || name || E'` (\n' || (
+    SELECT string_agg(line, E',\n' ORDER BY part, n) FROM (
+      SELECT 1 AS part, c.n, '  `' || "Field" || '` ' || "Type" || coalesce(' COLLATE ' || "Collation", '') || CASE WHEN "Null" = 'NO' THEN ' NOT NULL' ELSE '' END
+        || CASE WHEN "Extra" = 'auto_increment' THEN ' AUTO_INCREMENT' WHEN "Default" = 'CURRENT_TIMESTAMP' THEN ' DEFAULT CURRENT_TIMESTAMP' WHEN "Default" IS NOT NULL THEN ' DEFAULT ''' || "Default" || '''' WHEN "Null" = 'YES' AND "Type" !~ 'text|blob|json' THEN ' DEFAULT NULL' ELSE '' END
+        || CASE WHEN "Extra" LIKE '%on update%' THEN ' ON UPDATE CURRENT_TIMESTAMP' ELSE '' END AS line
+      FROM mysql.show_columns(name) WITH ORDINALITY AS c ("Field", "Type", "Collation", "Null", "Key", "Default", "Extra", "Privileges", "Comment", n)
+      UNION ALL
+      SELECT 2, min(i.n), '  ' || CASE WHEN "Key_name" = 'PRIMARY' THEN 'PRIMARY KEY' ELSE CASE WHEN min("Non_unique") = 0 THEN 'UNIQUE ' ELSE '' END || 'KEY `' || "Key_name" || '`' END
+        || ' (' || string_agg('`' || "Column_name" || '`' || coalesce('(' || "Sub_part" || ')', ''), ',' ORDER BY "Seq_in_index") || ')'
+      FROM mysql.show_index(name) WITH ORDINALITY AS i ("Table", "Non_unique", "Key_name", "Seq_in_index", "Column_name", "Sub_part", "Index_type", n) GROUP BY "Key_name"
+      UNION ALL
+      SELECT 3, oid::bigint, '  CONSTRAINT `' || conname || '` ' || replace(pg_get_constraintdef(oid), '"', '`') FROM pg_constraint WHERE conrelid = mysql.table_id(name) AND contype = 'f'
+    ) lines) || E'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_520_ci' $$;
+
+-- Locks by name, which last until the connection closes
+CREATE OR REPLACE FUNCTION mysql.get_lock(text, numeric) RETURNS int LANGUAGE plpgsql AS $$
+DECLARE until timestamptz := clock_timestamp() + make_interval(secs => greatest($2, 0)::double precision);
+BEGIN
+  LOOP
+    IF pg_try_advisory_lock(hashtextextended($1, 0)) THEN RETURN 1; END IF;
+    IF clock_timestamp() >= until THEN RETURN 0; END IF;
+    PERFORM pg_sleep(0.05);
+  END LOOP;
+END $$;
+CREATE OR REPLACE FUNCTION mysql.release_lock(text) RETURNS int LANGUAGE sql VOLATILE AS $$ SELECT pg_advisory_unlock(hashtextextended($1, 0))::int $$;
+CREATE OR REPLACE FUNCTION mysql.inet_ntoa(numeric) RETURNS text LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$ SELECT host('0.0.0.0'::inet + $1::bigint) $$;
+CREATE OR REPLACE FUNCTION mysql.inet_aton(text) RETURNS bigint LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$ SELECT $1::inet - '0.0.0.0'::inet $$;
