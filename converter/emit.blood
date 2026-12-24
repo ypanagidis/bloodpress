@@ -79,10 +79,18 @@ struct Frame {
     guarded: u64 = 0
     uses_jump: bool = false
     uses_return: bool = false
+    /// Where each variable is in the table `f`, when the function is written in parts
+    slots: Map<str, u64>
+    is_split: bool = false
+    /// Whether this is one of the parts, and which of the enclosing loops are outside it
+    in_part: bool = false
+    outer_loops: u64 = 0
+    /// Whether the statements being written already fit in one part
+    is_whole: bool = false
 }
 
 fn Frame.new() -> Frame {
-    Frame { vars: std.OrderedMap.new(), cells: Set.new(), edited: Set.new(), params: Set.new(), loops: [], labels: [] }
+    Frame { vars: std.OrderedMap.new(), cells: Set.new(), edited: Set.new(), params: Set.new(), loops: [], labels: [], slots: Map.new() }
 }
 
 /// Where an assignment goes: a root, then steps into it.
@@ -192,7 +200,10 @@ fn after_last(name: str) -> str {
 
 fn local(name: str) -> str { mangled("v_", name) }
 
-fn cell(name: str) -> str { mangled("c_", name) }
+/// Where a variable that lives in the heap keeps its reference.
+fn Program.cell(p: Program, name: str) -> str {
+    if p.frame.is_split { "f[${p.frame.slots.lookup(name) ?? 0}]" } else { mangled("c_", name) }
+}
 
 fn Program.temp(mut p: Program, prefix: str) -> str {
     p.temps += 1
@@ -407,25 +418,45 @@ fn Program.scan_compact(mut p: Program, n: bloodpress.parse.Node) {
     }
 }
 
-fn Program.scan_children(mut p: Program, n: bloodpress.parse.Node) {
-    // The fields that hold nodes, and those that hold lists of them.
+/// The nodes directly under `n`, without entering other functions or classes.
+fn Program.children(p: Program, n: bloodpress.parse.Node) -> Vec<u32> {
     let (nodes, lists): ([u32; 4], [u32; 3]) = match n.tag {
-        .Template | .Array | .Isset | .Echo | .Block | .Static | .Declare | .Const => ([0, 0, 0, 0], [n.a, 0, 0])
-        .Index | .Prop | .StaticProp | .ClassConst | .Binary | .InstanceOf | .While | .DoWhile => ([n.a, n.b, 0, 0], [0, 0, 0])
-        .Unary | .Cast | .Empty | .Exit | .Print | .Clone | .Throw | .ExprStmt | .Break | .Continue | .Return | .ConstItem => ([n.a, 0, 0, 0], [0, 0, 0])
+        .Template | .Array | .Isset | .Echo | .Block | .Static | .Declare | .Const | .Global | .Unset => ([0, 0, 0, 0], [n.a, 0, 0])
+        .Index | .Prop | .StaticProp | .ClassConst | .Binary | .InstanceOf | .While | .DoWhile | .Assign | .AssignRef | .Item | .Yield => ([n.a, n.b, 0, 0], [0, 0, 0])
+        .Unary | .Cast | .Empty | .Exit | .Print | .Clone | .Throw | .ExprStmt | .Break | .Continue | .Return | .ConstItem | .Arg | .PreStep | .PostStep | .Include | .YieldFrom | .StaticVar | .VarVar => ([n.a, 0, 0, 0], [0, 0, 0])
         .Ternary | .If => ([n.a, n.b, n.c, 0], [0, 0, 0])
-        .Match | .Switch => ([n.a, 0, 0, 0], [n.b, 0, 0])
+        .Match | .Switch | .Call | .New => ([n.a, 0, 0, 0], [n.b, 0, 0])
         .MatchArm => ([n.b, 0, 0, 0], [n.a, 0, 0])
         .Case => ([n.a, 0, 0, 0], [n.b, 0, 0])
         .For => ([n.d, 0, 0, 0], [n.a, n.b, n.c])
+        .Foreach => ([n.a, n.b, n.c, n.d], [0, 0, 0])
         .Try => ([n.a, n.c, 0, 0], [n.b, 0, 0])
+        .Catch => ([n.b, 0, 0, 0], [0, 0, 0])
         .Namespace => ([0, 0, 0, 0], [n.c, 0, 0])
         _ => ([0, 0, 0, 0], [0, 0, 0])
     }
-    for x in nodes { p.scan(x) }
-    for l in lists {
-        for x in p.list(l) { p.scan(x) }
+    let out: Vec<u32> = []
+    for x in nodes {
+        if x != 0 { out.push(x) }
     }
+    for l in lists {
+        for x in p.list(l) {
+            if x != 0 { out.push(x) }
+        }
+    }
+    out
+}
+
+fn Program.scan_children(mut p: Program, n: bloodpress.parse.Node) {
+    for x in p.children(n) { p.scan(x) }
+}
+
+/// How much code `id` is, in syntax-tree nodes.
+fn Program.weight(p: Program, id: u32) -> u64 {
+    if id == 0 { return 0 }
+    let total: u64 = 1
+    for x in p.children(p.node(id)) { total += p.weight(x) }
+    total
 }
 
 /// The variable at the bottom of `$a['x'][1]`, if that is what `id` is.
@@ -673,7 +704,7 @@ fn float_text(s: str) -> str {
 
 fn Program.refuse(p: Program, tok: u32, what: str) -> str fails { Unsupported } { fail Unsupported { tok: tok, what: what.clone() } }
 
-fn Program.is_cell(p: Program, name: str) -> bool { p.frame.named || p.frame.cells.contains(name) }
+fn Program.is_cell(p: Program, name: str) -> bool { p.frame.named || p.frame.is_split || p.frame.cells.contains(name) }
 
 fn is_superglobal(name: str) -> bool {
     match name {
@@ -686,7 +717,7 @@ fn Program.read_var(mut p: Program, name: str) -> str {
     if name == "this" { return "c.this" }
     if name == "GLOBALS" { return "r.all_globals()" }
     if is_superglobal(name) { return "r.global(${p.span(name)})" }
-    if p.is_cell(name) { "r.get(${cell(name)})" } else { local(name) }
+    if p.is_cell(name) { "r.get(${p.cell(name)})" } else { local(name) }
 }
 
 /// The class whose code this is, plus one, as the runtime's `from`.
@@ -1476,7 +1507,7 @@ fn Program.place(mut p: Program, id: u32, once: bool) -> Place fails { Unsupport
             // `$this` cannot change, but its elements can, and it can be passed by reference.
             if name == "this" { return Place { root: .Loose("c.this"), steps: [], before: "" } }
             let root: Root = if is_superglobal(name) { .Cell("r.global_cell(${p.span(name)})") }
-                else if p.is_cell(name) { .Cell(cell(name)) }
+                else if p.is_cell(name) { .Cell(p.cell(name)) }
                 else { .Local(local(name)) }
             Place { root: move root, steps: [], before: "" }
         }
@@ -1737,7 +1768,7 @@ fn Program.assign_ref(mut p: Program, n: bloodpress.parse.Node) -> str fails { U
 
 /// Makes a variable stand for another reference.
 fn Program.rebind(mut p: Program, name: str, source: str) -> str {
-    let c = cell(name)
+    let c = p.cell(name)
     if p.frame.named { "$c = $source; r.bind_name(scope, ${p.span(name)}, $c)" } else { "$c = $source" }
 }
 
@@ -1758,7 +1789,104 @@ fn Program.sequence(mut p: Program, items: Vec<u32>) {
         p.labelled(items)
         return
     }
+    if p.frame.is_split && !p.frame.is_whole { p.in_parts(items) } else { p.run_of(items) }
+}
+
+fn Program.run_of(mut p: Program, items: Vec<u32>) {
     for x in items { p.statement(x) }
+}
+
+// The compiler's ownership check costs the square of a function's size, and its memory follows. So
+// a PHP function heavier than SPLIT becomes several Blood functions, each no heavier than PART.
+const SPLIT: u64 = 2500
+const PART: u64 = 700
+const SMALL: u64 = 120
+
+/// Writes statements of a split function. Runs of them become parts. A statement too heavy for one
+/// stays here, and the statements inside it are split in turn.
+fn Program.in_parts(mut p: Program, items: Vec<u32>) {
+    let held: Vec<u32> = []
+    let load: u64 = 0
+    for x in items {
+        let w = p.weight(x)
+        if load + w > PART && held.len() > 0 {
+            p.part(held, load)
+            held = []
+            load = 0
+        }
+        if w > PART {
+            p.statement(x)
+        } else {
+            held.push(x)
+            load += w
+        }
+    }
+    if held.len() > 0 { p.part(held, load) }
+}
+
+fn Program.part(mut p: Program, items: Vec<u32>, load: u64) {
+    p.frame.is_whole = true
+    if load < SMALL {
+        // Not worth a function of its own.
+        p.run_of(items)
+        p.frame.is_whole = false
+        return
+    }
+    p.temps += 1
+    let name = "part_${p.temps}"
+    let page = std.mem.replace(mut p.out, std.bytes.Bytes.new())
+    let kept = (p.frame.in_part, p.frame.outer_loops, p.frame.guarded, p.frame.uses_jump, p.frame.uses_return)
+    p.frame.in_part = true
+    p.frame.outer_loops = p.frame.loops.len()
+    p.frame.guarded = 0
+    p.frame.uses_jump = false
+    p.frame.uses_return = false
+    p.run_of(items)
+    p.put("php.Flow.Next")
+    p.put("}")
+    p.put("")
+    let body = std.mem.replace(mut p.out, move page)
+    p.later.push_str("fn $name(mut r: php.Rt, c: php.Ctx, args: [php.Val], mut f: Vec<u32>, scope: u32, made: u32) -> php.Flow needs { php.Code, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { php.Stop } {\n")
+    if p.frame.uses_jump { p.later.push_str("let jump: u64 = 0\n") }
+    if p.frame.uses_return { p.later.push_str("let returned: php.Val = php.Val.Null\n") }
+    p.later.push_bytes(body)
+    p.frame.in_part = kept.0
+    p.frame.outer_loops = kept.1
+    p.frame.guarded = kept.2
+    p.frame.uses_jump = kept.3
+    p.frame.uses_return = kept.4
+    p.frame.is_whole = false
+    p.put("match $name(mut r, c, args, mut f, ${if p.frame.named { "scope" } else { "0" }}, ${if p.frame.is_generator { "made" } else { "0" }})? {")
+    p.put(".Next => {}")
+    p.put(".Return(v) => {")
+    p.put_return("v")
+    p.put("}")
+    match p.innermost() {
+        .Some(id) => {
+            p.frame.uses_jump = true
+            p.put(".Jump(j) => {")
+            p.put("if j == ${id * 2} { break }")
+            p.put("if j == ${id * 2 + 1} { continue }")
+            p.put("jump = j")
+            p.put("break")
+            p.put("}")
+        }
+        .None => p.put(if p.frame.in_part { ".Jump(j) => return php.Flow.Jump(j)" } else { ".Jump(_) => {}" })
+    }
+    p.put("}")
+}
+
+/// Decides whether the current function is written in parts. Its variables must be known.
+fn Program.plan_parts(mut p: Program, weight: u64) {
+    if weight <= SPLIT { return }
+    let at: u64 = 0
+    let names: Vec<str> = []
+    p.frame.vars.for_each({ name, _ => names.push(name.clone()) })
+    for name in names {
+        p.frame.slots.insert(name.clone(), at)
+        at += 1
+    }
+    p.frame.is_split = true
 }
 
 fn Program.body(mut p: Program, id: u32) { if id != 0 { p.statement(id) } }
@@ -1820,13 +1948,7 @@ fn Program.write_statement(mut p: Program, id: u32) fails { Unsupported } {
                 p.put("let _ = $v")
                 v = "r.generator(made)?"
             }
-            if p.frame.guarded > 0 {
-                p.frame.uses_return = true
-                p.put("returned = $v")
-                p.put("fail php.Stop.Return")
-            } else {
-                p.put("return $v")
-            }
+            p.put_return(v)
         }
         .Global => {
             for x in p.list(n.a) {
@@ -1938,6 +2060,16 @@ fn Program.expression_statement(mut p: Program, id: u32) fails { Unsupported } {
     p.put(line)
 }
 
+fn Program.put_return(mut p: Program, v: str) {
+    if p.frame.guarded > 0 {
+        p.frame.uses_return = true
+        p.put("returned = $v")
+        p.put("fail php.Stop.Return")
+    } else {
+        p.put(if p.frame.in_part { "return php.Flow.Return($v)" } else { "return $v" })
+    }
+}
+
 fn Program.start_loop(mut p: Program) { let _ = p.open_loop(false) }
 
 fn Program.open_loop(mut p: Program, is_block: bool) -> u64 {
@@ -1951,7 +2083,11 @@ fn Program.end_loop(mut p: Program) {
     p.put("}")
     p.frame.loops.truncate(p.frame.loops.len() - 1)
     if !p.frame.uses_jump { return }
-    let .Some(outer) = p.innermost() else { return }
+    let .Some(outer) = p.innermost() else {
+        // The jump was meant for a loop around this part.
+        if p.frame.in_part { p.put("if jump != 0 { return php.Flow.Jump(jump) }") }
+        return
+    }
     // `jump` is twice the number of the loop to leave, or that plus one to continue it.
     p.put("if jump == ${outer * 2} {")
     p.put("jump = 0")
@@ -1967,7 +2103,7 @@ fn Program.end_loop(mut p: Program) {
 /// The loop that a Blood `break` would leave here.
 fn Program.innermost(p: Program) -> Option<u64> {
     let at = p.frame.loops.len()
-    while at > 0 {
+    while at > p.frame.outer_loops {
         at -= 1
         if !p.frame.loops[at].is_flat { return .Some(p.frame.loops[at].id) }
     }
@@ -1980,8 +2116,13 @@ fn Program.jump_to(mut p: Program, id: u64, leaves: bool) {
         p.put(if leaves { "break" } else { "continue" })
         return
     }
+    let code = if leaves { id * 2 } else { id * 2 + 1 }
+    if p.innermost() is .None {
+        p.put("return php.Flow.Jump($code)")
+        return
+    }
     p.frame.uses_jump = true
-    p.put("jump = ${if leaves { id * 2 } else { id * 2 + 1 }}")
+    p.put("jump = $code")
     p.put("break")
 }
 
@@ -2277,7 +2418,7 @@ fn Program.try_statement(mut p: Program, n: bloodpress.parse.Node) fails { Unsup
             first = false
             if k.c == 1 {
                 let name = p.var_name(k.tok)
-                p.put(if p.is_cell(name) { "r.set(${cell(name)}, thrown)" } else { "${local(name)} = thrown" })
+                p.put(if p.is_cell(name) { "r.set(${p.cell(name)}, thrown)" } else { "${local(name)} = thrown" })
             }
             p.body(k.b)
         }
@@ -2293,7 +2434,9 @@ fn Program.try_statement(mut p: Program, n: bloodpress.parse.Node) fails { Unsup
         p.body(n.c)
         p.put("if $whole is .Err(stop) {")
         if p.frame.guarded == 0 && p.frame.uses_return {
-            p.put("if stop is .Return { return returned }")
+            p.put("if stop is .Return {")
+            p.put_return("returned")
+            p.put("}")
         }
         p.put("r.again(stop)?")
         p.put("}")
@@ -2355,6 +2498,10 @@ fn Program.write_function(mut p: Program, n: bloodpress.parse.Node, id: u32, cod
         if name != "this" { p.frame.vars.insert(name.clone(), ()) }
     }
     p.scan(n.b)
+    if !is_arrow {
+        let w = p.weight(n.b)
+        p.plan_parts(w)
+    }
     let head = std.mem.replace(mut p.out, std.bytes.Bytes.new())
     // The parameters come first, because their defaults can use only what is already set.
     let at: u64 = 0
@@ -2404,12 +2551,23 @@ fn Program.declare_variables(mut p: Program) {
     if p.frame.named && p.frame.title != "" { p.put("let scope = r.h.new_array()") }
     let names: Vec<str> = []
     p.frame.vars.for_each({ name, _ => names.push(name.clone()) })
+    if p.frame.is_split {
+        p.put("let f: Vec<u32> = r.new_cells(${names.len()})")
+        if p.frame.named {
+            for name in names {
+                if name == "GLOBALS" || is_superglobal(name) { continue }
+                let key = p.span(name)
+                p.put("${p.cell(name)} = r.name_cell(scope, $key)")
+            }
+        }
+        return
+    }
     for name in names {
         if name == "GLOBALS" || is_superglobal(name) { continue }
         if p.frame.named {
-            p.put("let ${cell(name)}: u32 = r.name_cell(scope, ${p.span(name)})")
+            p.put("let ${p.cell(name)}: u32 = r.name_cell(scope, ${p.span(name)})")
         } else if p.frame.cells.contains(name) {
-            p.put("let ${cell(name)}: u32 = r.h.cell(php.Val.Undef)")
+            p.put("let ${p.cell(name)}: u32 = r.h.cell(php.Val.Undef)")
         } else {
             p.put("let ${local(name)}: php.Val = php.Val.Undef")
         }
@@ -2420,7 +2578,7 @@ fn Program.param(mut p: Program, q: bloodpress.parse.Node, at: u64) {
     let name = p.var_name(q.tok)
     if q.c & bloodpress.parse.VARIADIC != 0 {
         let rest = "r.rest(args, $at)"
-        p.put(if p.is_cell(name) { "r.set(${cell(name)}, $rest)" } else { "${local(name)} = $rest" })
+        p.put(if p.is_cell(name) { "r.set(${p.cell(name)}, $rest)" } else { "${local(name)} = $rest" })
         return
     }
     if q.c & bloodpress.parse.REF != 0 {
@@ -2429,7 +2587,7 @@ fn Program.param(mut p: Program, q: bloodpress.parse.Node, at: u64) {
         if q.b != 0 {
             p.put("} else {")
             let v = p.stored(q.b) catch { Unsupported { .. } => "php.Val.Null" }
-            p.put("r.set(${cell(name)}, $v)")
+            p.put("r.set(${p.cell(name)}, $v)")
         }
         p.put("}")
         return
@@ -2442,12 +2600,12 @@ fn Program.param(mut p: Program, q: bloodpress.parse.Node, at: u64) {
     // Only a function that changes the array in place needs it marked as shared.
     let given = if p.is_cell(name) || p.frame.edited.contains(name) { "r.h.hold(args[$at])" } else { "r.h.known(args[$at])" }
     let v = "if args.len() > $at { $given } else { $missing }"
-    p.put(if p.is_cell(name) { "r.set(${cell(name)}, $v)" } else { "${local(name)} = $v" })
+    p.put(if p.is_cell(name) { "r.set(${p.cell(name)}, $v)" } else { "${local(name)} = $v" })
     let kind = p.type_word(q.a)
     if kind.len() > 0 {
         let now = p.read_var(name)
         let fixed = "r.coerce($now, $kind)"
-        p.put(if p.is_cell(name) { "r.set(${cell(name)}, $fixed)" } else { "${local(name)} = $fixed" })
+        p.put(if p.is_cell(name) { "r.set(${p.cell(name)}, $fixed)" } else { "${local(name)} = $fixed" })
     }
     // `public $x` in a constructor's parameters declares and sets the property.
     if q.c & (bloodpress.parse.PUBLIC | bloodpress.parse.PROTECTED | bloodpress.parse.PRIVATE) != 0 {
@@ -2485,7 +2643,7 @@ fn Program.closure(mut p: Program, id: u32, n: bloodpress.parse.Node) -> str fai
     for x in p.list(n.c) {
         let u = p.node(x)
         let name = p.var_name(u.tok)
-        vals.push(if u.a == 1 { "php.Val.Ref(${cell(name)})" } else { "r.h.hold(${p.read_var(name)})" })
+        vals.push(if u.a == 1 { "php.Val.Ref(${p.cell(name)})" } else { "r.h.hold(${p.read_var(name)})" })
     }
     if n.d & bloodpress.parse.ARROW != 0 {
         for name in p.arrow_captures(id) {
@@ -2606,7 +2764,12 @@ fn Program.source(mut p: Program, at: u64) -> str {
     p.frame = Frame.new()
     p.frame.named = true
     let root = p.sources[at].ast.root
-    for x in p.list(root) { p.scan(x) }
+    let load: u64 = 0
+    for x in p.list(root) {
+        p.scan(x)
+        load += p.weight(x)
+    }
+    p.plan_parts(load)
     // PHP defines a file's plain functions before running any of it, and its classes when it can.
     let tops: Vec<u32> = []
     for x in p.list(root) {
@@ -2642,15 +2805,19 @@ fn Program.source(mut p: Program, at: u64) -> str {
         for y in p.list(n.b) { wanted.push(p.span(p.class_name(y))) }
         p.put("if r.can_declare(${p.span(p.class_name_here(n.tok))}, [${std.text.join(wanted, ", ")}]) { declare_$decl(mut r, c)? }")
     }
+    let run: Vec<u32> = []
     for x in tops {
         let n = p.node(x)
         if n.tag == .Func { continue }
         if n.tag == .Class {
+            p.sequence(run)
+            run = []
             if decls.lookup(x) is .Some(decl) { p.put("if r.decl($decl) == 0 { declare_$decl(mut r, c)? }") }
             continue
         }
-        p.statement(x)
+        run.push(x)
     }
+    p.sequence(run)
     p.put("php.Val.Int(1)")
     p.put("}")
     p.put("")

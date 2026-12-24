@@ -514,6 +514,21 @@ pub fn Rt.walk_cell(mut r: Rt, w: Walk) -> u32 {
 
 // Functions
 
+/// How a part of a large function ended.
+@derive(Copy)
+pub enum Flow {
+    Next
+    Return(Val)
+    /// To a loop around the part: twice its number to leave it, or that plus one to continue it
+    Jump(u64)
+}
+
+pub fn Rt.new_cells(mut r: Rt, n: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(r.h.cell(.Undef)) }
+    out
+}
+
 pub fn Rt.rest(mut r: Rt, args: [Val], from: u64) -> Val {
     let vals: Vec<Val> = []
     for i in from..args.len() {
