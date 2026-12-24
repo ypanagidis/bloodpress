@@ -86,8 +86,17 @@ pub struct Obj {
     pub closure: Option<Closure> = .None
 }
 
+/// A magic method that is running for one property of one object.
+@derive(Copy)
+struct Guard {
+    object: u32
+    name: Span
+    kind: u8
+}
+
 pub struct Rt {
     pub h: Heap
+    guards: Vec<Guard>
     /// Output buffers. The first is the response body.
     pub out: Vec<std.bytes.Bytes>
     pub objs: Vec<Obj>
@@ -99,6 +108,16 @@ pub struct Rt {
     pub globals: u32
     /// Files already included, by path
     pub included: u32
+    /// The number of every converted file, by path
+    pub files: u32
+    /// Callables from spl_autoload_register()
+    pub autoloaders: u32
+    /// The class each declaration in the program made, plus one
+    pub decls: Vec<u32>
+    /// The cells of `static` variables
+    pub statics: Vec<u32>
+    /// The folder the program runs in
+    pub root: str
 }
 
 fn table(mut h: Heap) -> u32 {
@@ -108,8 +127,10 @@ fn table(mut h: Heap) -> u32 {
     }
 }
 
-pub fn Rt.new() -> Rt {
+/// A new request. `literals` is the program's own text, which must come first in the heap.
+pub fn Rt.new(literals: [u8], root: str, files: [str], decls: u64, statics: u64) -> Rt {
     let h = Heap.new()
+    h.put(literals)
     // Place something at 0, so that no table has the number that means absent in a struct default.
     let _ = h.array()
     let class_names = table(mut h)
@@ -117,9 +138,24 @@ pub fn Rt.new() -> Rt {
     let consts = table(mut h)
     let globals = table(mut h)
     let included = table(mut h)
+    let paths = table(mut h)
+    let autoloaders = table(mut h)
+    // Cell 0 means that a static variable has none yet.
+    let _ = h.cell(.Null)
+    for i in 0..files.len() {
+        let at = h.begin()
+        h.put_str("$root/${files[i]}")
+        h.set(paths, .Str(h.finish(at)), .Int(i.to_i64()))
+    }
+    for i in 0..BUILTIN_NAMES.len() {
+        let at = h.begin()
+        h.put_str(BUILTIN_NAMES[i])
+        h.set(funcs, .Str(h.finish(at)), .Int(BUILTINS.to_i64() + i.to_i64()))
+    }
     Rt {
-        h: move h, out: [std.bytes.Bytes.new()], objs: [], classes: []
-        class_names: class_names, funcs: funcs, consts: consts, globals: globals, included: included
+        h: move h, guards: [], out: [std.bytes.Bytes.new()], objs: [], classes: []
+        class_names: class_names, funcs: funcs, consts: consts, globals: globals, included: included, files: paths, autoloaders: autoloaders
+        decls: Vec.filled<u32>(decls, 0), statics: Vec.filled<u32>(statics, 0), root: root.clone()
     }
 }
 
@@ -172,10 +208,10 @@ pub fn Rt.call_name(mut r: Rt, name: str, args: [Val]) -> Val needs { Code } fai
 
 // Constants
 
-pub fn Rt.constant(mut r: Rt, name: str) -> Val fails { Stop } {
-    match r.h.find_name(r.consts, name) {
+pub fn Rt.constant(r: Rt, name: Span) -> Val fails { Stop } {
+    match r.h.find(r.consts, .Str(name)) {
         .Some(e) => r.h.val_at(r.consts, e)
-        .None => raise("Error", "Undefined constant \"$name\"")?
+        .None => raise("Error", "Undefined constant \"${r.text(name)}\"")?
     }
 }
 

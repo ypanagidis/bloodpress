@@ -1,0 +1,2356 @@
+namespace bloodpress.emit
+
+// Writes Blood from PHP syntax trees. runtime/rt.blood describes what the output calls.
+
+/// PHP the converter cannot translate. The function that holds it raises an error when it runs.
+pub struct Problem {
+    pub file: str
+    pub line: u64
+    pub what: str
+}
+
+struct Unsupported {
+    tok: u32
+    what: str
+}
+
+/// A function, method or closure of the program.
+struct Func {
+    /// The Blood function that holds its code
+    code: str
+    /// Which parameters are references: bit n for parameter n, and bit 63 for every later one
+    refs: u64
+    /// Whether PHP code defines this name more than once, so that only a lookup finds the right one
+    repeated: bool
+}
+
+struct Source {
+    path: str
+    ast: bloodpress.parse.Ast
+}
+
+/// The class whose code is being written.
+@derive(Copy)
+struct Home {
+    /// Its number among the program's class declarations. A trait's code runs in many classes.
+    decl: u64 = 0
+    is_class: bool = false
+    is_trait: bool = false
+    name: u32 = 0
+    parent: u32 = 0
+}
+
+/// How one PHP function keeps its variables.
+struct Frame {
+    home: Home = Home {}
+    /// Every variable, in order of appearance
+    vars: std.OrderedMap<str, ()>
+    /// Variables that something refers to. They live in the heap.
+    cells: Set<str>
+    /// Variables whose elements change in place
+    edited: Set<str>
+    params: Set<str>
+    /// Whether variables must also be found by name, for include, extract() and the like
+    named: bool = false
+    is_generator: bool = false
+    /// The PHP name, for __FUNCTION__
+    title: str = ""
+    /// Enclosing loops and switches, innermost last
+    loops: Vec<u64>
+    /// How many enclosing `try` blocks have a `finally`
+    guarded: u64 = 0
+    uses_jump: bool = false
+    uses_return: bool = false
+}
+
+fn Frame.new() -> Frame {
+    Frame { vars: std.OrderedMap.new(), cells: Set.new(), edited: Set.new(), params: Set.new(), loops: [] }
+}
+
+/// Where an assignment goes: a root, then steps into it.
+enum Root {
+    Local(str)
+    /// An expression for a reference's number
+    Cell(str)
+    Prop { object: str, name: str }
+    /// A value that is not stored anywhere, such as a call's result
+    Loose(str)
+}
+
+struct Place {
+    root: Root
+    steps: Vec<str>
+    /// Statements to run first
+    before: str
+}
+
+pub struct Program {
+    sources: Vec<Source>
+    file: u64
+    literals: std.bytes.Bytes
+    literal_at: Map<str, u64>
+    funcs: Map<str, Func>
+    /// By-reference parameters by method name, over every class
+    method_refs: Map<str, u64>
+    /// The Blood function behind each number
+    ids: Vec<str>
+    classes: u64
+    statics: u64
+    temps: u64
+    frame: Frame
+    out: std.bytes.Bytes
+    /// Functions met while writing another one, such as closures
+    later: std.bytes.Bytes
+    pub problems: Vec<Problem>
+}
+
+pub fn Program.new() -> Program {
+    Program {
+        sources: [], file: 0, literals: std.bytes.Bytes.new(), literal_at: Map.new(), funcs: Map.new(), method_refs: Map.new()
+        ids: [], classes: 0, statics: 0, temps: 0, frame: Frame.new(), out: std.bytes.Bytes.new(), later: std.bytes.Bytes.new(), problems: []
+    }
+}
+
+pub fn Program.add(mut p: Program, path: str, move ast: bloodpress.parse.Ast) {
+    p.sources.push(Source { path: path.clone(), ast: move ast })
+}
+
+// Reading the tree
+
+fn Program.node(p: Program, id: u32) -> bloodpress.parse.Node { p.sources[p.file].ast.node(id) }
+
+fn Program.list(p: Program, id: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for x in p.sources[p.file].ast.list(id) { out.push(x) }
+    out
+}
+
+fn Program.text(p: Program, tok: u32) -> str { std.text.from_utf8_lossy(p.sources[p.file].ast.text(tok)) }
+
+fn Program.lower(p: Program, tok: u32) -> str { std.text.ascii_lower_str(p.text(tok)).clone() }
+
+fn Program.line(p: Program, tok: u32) -> u64 { p.sources[p.file].ast.toks[tok.to_u64()].line }
+
+/// A variable's name without its `$`.
+fn Program.var_name(p: Program, tok: u32) -> str {
+    let t = p.text(tok)
+    if t.starts_with("$$") { t[1..].clone() } else { t }
+}
+
+/// A name without a leading backslash or its namespace. WordPress's own code has few namespaces,
+/// and their classes keep the full name.
+fn Program.plain_name(p: Program, id: u32) -> str {
+    let t = p.text(p.node(id).tok)
+    if t.starts_with("\\") { t[1..].clone() } else { t }
+}
+
+fn Program.is_word(p: Program, id: u32, word: str) -> bool {
+    p.node(id).tag == .Name && p.lower(p.node(id).tok) == word
+}
+
+// Names in Blood
+
+/// A Blood name for any PHP name. Bytes that Blood does not allow become their number.
+fn mangled(prefix: str, name: str) -> str {
+    let out = prefix.clone()
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' {
+            out.push(name[i..i + 1])
+        } else if c == '\\' {
+            out.push("__")
+        } else {
+            out.push("_x$c")
+        }
+    }
+    out
+}
+
+/// `baz` of `\Foo\bar\baz`
+fn after_last(name: str) -> str {
+    let at = std.text.rfind(name, "\\") catch { _ => return name.clone() }
+    name[at + 1..].clone()
+}
+
+fn local(name: str) -> str { mangled("v_", name) }
+
+fn cell(name: str) -> str { mangled("c_", name) }
+
+fn Program.temp(mut p: Program, prefix: str) -> str {
+    p.temps += 1
+    "$prefix${p.temps}"
+}
+
+/// Places text in the literal block and returns `at, len`.
+fn Program.literal(mut p: Program, s: str) -> str {
+    let at = match p.literal_at.lookup(s) {
+        .Some(at) => at
+        .None => {
+            let at = p.literals.len()
+            p.literals.push_str(s)
+            p.literal_at.insert(s.clone(), at)
+            at
+        }
+    }
+    "$at, ${s.len()}"
+}
+
+fn Program.span(mut p: Program, s: str) -> str { "php.span(${p.literal(s)})" }
+
+fn Program.lit(mut p: Program, s: str) -> str { "php.lit(${p.literal(s)})" }
+
+// Finding every function, before writing any
+
+fn Program.new_id(mut p: Program, code: str) -> u64 {
+    p.ids.push(code.clone())
+    p.ids.len() - 1
+}
+
+fn Program.ref_bits(p: Program, params: u32) -> u64 {
+    let bits: u64 = 0
+    let at: u64 = 0
+    for x in p.list(params) {
+        let n = p.node(x)
+        if n.c & bloodpress.parse.REF != 0 {
+            bits |= if n.c & bloodpress.parse.VARIADIC != 0 { (1u64 << 63) | (1u64 << at) } else { 1u64 << at }
+        }
+        at += 1
+    }
+    bits
+}
+
+fn is_ref(bits: u64, at: u64) -> bool {
+    if at >= 62 { return bits >> 63 == 1 }
+    if (bits >> at) & 1 == 1 { return true }
+    // Past a by-reference variadic, everything is a reference.
+    bits >> 63 == 1 && (bits & ((1u64 << at) - 1)) != 0
+}
+
+/// Records the functions and by-reference methods of every file.
+fn Program.survey(mut p: Program) {
+    for f in 0..p.sources.len() {
+        p.file = f
+        for i in 0..p.sources[f].ast.nodes.len() {
+            let n = p.sources[f].ast.nodes[i]
+            if n.tag == .Func && n.d & bloodpress.parse.CLOSURE == 0 {
+                let bits = p.ref_bits(n.a)
+                let name = p.lower(n.tok)
+                if p.is_method(n) {
+                    let old = p.method_refs.lookup(name) ?? 0
+                    if old | bits != 0 { p.method_refs.insert(name.clone(), old | bits) }
+                } else {
+                    let found = p.funcs.lookup(name)
+                    let code = mangled("f_", name)
+                    if found is .Some(old) {
+                        p.funcs.insert(name.clone(), Func { code: old.code.clone(), refs: old.refs | bits, repeated: true })
+                    } else {
+                        p.funcs.insert(name.clone(), Func { code: move code, refs: bits, repeated: false })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Methods always carry a visibility here: the parser's callers mark them in `mark_methods`.
+fn Program.is_method(p: Program, n: bloodpress.parse.Node) -> bool { n.d & METHOD != 0 }
+
+const METHOD: u32 = 1 << 20
+
+/// Flags the functions that are class members, because a method may have no modifier.
+fn Program.mark_methods(mut p: Program) {
+    for f in 0..p.sources.len() {
+        p.file = f
+        for i in 0..p.sources[f].ast.nodes.len() {
+            let n = p.sources[f].ast.nodes[i]
+            if n.tag != .Class { continue }
+            for m in p.list(n.c) {
+                if p.node(m).tag == .Func { p.sources[f].ast.nodes[m.to_u64()].d |= METHOD }
+            }
+        }
+    }
+}
+
+// Variables
+
+/// Notes how the variables under `id` are used, without entering other functions.
+fn Program.scan(mut p: Program, id: u32) {
+    if id == 0 { return }
+    let n = p.node(id)
+    match n.tag {
+        .Var => {
+            let name = p.var_name(n.tok)
+            if name != "this" { p.frame.vars.insert(name, ()) }
+        }
+        .VarVar => {
+            p.frame.named = true
+            p.scan(n.a)
+        }
+        .Func => {
+            for u in p.list(n.c) {
+                let used = p.node(u)
+                let name = p.var_name(used.tok)
+                p.frame.vars.insert(name.clone(), ())
+                if used.a == 1 { let _ = p.frame.cells.insert(name) }
+            }
+            // An arrow function sees its parent's variables, so they must exist here.
+            if n.d & bloodpress.parse.ARROW != 0 {
+                for name in p.arrow_captures(id) {
+                    if name != "this" { p.frame.vars.insert(name.clone(), ()) }
+                }
+            }
+        }
+        .Class => {}
+        .AssignRef => {
+            p.refer(n.a)
+            p.refer(n.b)
+            p.scan(n.a)
+            p.scan(n.b)
+        }
+        .Assign => {
+            p.edits(n.a)
+            p.scan(n.a)
+            p.scan(n.b)
+        }
+        .PreStep | .PostStep => {
+            p.edits(n.a)
+            p.scan(n.a)
+        }
+        .Unset => {
+            for x in p.list(n.a) {
+                p.edits(x)
+                p.scan(x)
+            }
+        }
+        .Global => {
+            for x in p.list(n.a) {
+                p.refer(x)
+                p.scan(x)
+            }
+        }
+        .StaticVar => {
+            let name = p.var_name(n.tok)
+            p.frame.vars.insert(name.clone(), ())
+            let _ = p.frame.cells.insert(name)
+            p.scan(n.a)
+        }
+        .Catch => {
+            if n.c == 1 { p.frame.vars.insert(p.var_name(n.tok), ()) }
+            p.scan(n.b)
+        }
+        .Foreach => {
+            if n.e == 1 {
+                p.refer(n.c)
+                p.refer(n.a)
+            }
+            p.edits(n.b)
+            p.edits(n.c)
+            for x in [n.a, n.b, n.c, n.d] { p.scan(x) }
+        }
+        .Item => {
+            if n.c == 1 { p.refer(n.b) }
+            p.scan(n.a)
+            p.scan(n.b)
+        }
+        .Include => {
+            p.frame.named = true
+            p.scan(n.a)
+        }
+        .Yield | .YieldFrom => {
+            p.frame.is_generator = true
+            p.scan(n.a)
+            p.scan(n.b)
+        }
+        .Call | .New => {
+            let bits = p.callee_refs(n)
+            let at: u64 = 0
+            for x in p.list(n.b) {
+                if is_ref(bits, at) { p.refer(p.node(x).a) }
+                p.scan(p.node(x).a)
+                at += 1
+            }
+            if n.tag == .Call && p.node(n.a).tag == .Name {
+                let name = p.lower(p.node(n.a).tok)
+                if name == "extract" || name == "get_defined_vars" || name == "parse_str" { p.frame.named = true }
+                if name == "compact" { p.scan_compact(n) }
+            } else {
+                p.scan(n.a)
+            }
+        }
+        _ => p.scan_children(n)
+    }
+}
+
+/// `compact('a', 'b')` uses $a and $b. With any other argument, variables are found by name.
+fn Program.scan_compact(mut p: Program, n: bloodpress.parse.Node) {
+    for x in p.list(n.b) {
+        let v = p.node(p.node(x).a)
+        if v.tag == .Str { p.frame.vars.insert(p.string_value(v.tok), ()) } else { p.frame.named = true }
+    }
+}
+
+fn Program.scan_children(mut p: Program, n: bloodpress.parse.Node) {
+    // The fields that hold nodes, and those that hold lists of them.
+    let (nodes, lists): ([u32; 4], [u32; 3]) = match n.tag {
+        .Template | .Array | .Isset | .Echo | .Block | .Static | .Declare | .Const => ([0, 0, 0, 0], [n.a, 0, 0])
+        .Index | .Prop | .StaticProp | .ClassConst | .Binary | .InstanceOf | .While | .DoWhile => ([n.a, n.b, 0, 0], [0, 0, 0])
+        .Unary | .Cast | .Empty | .Exit | .Print | .Clone | .Throw | .ExprStmt | .Break | .Continue | .Return | .ConstItem => ([n.a, 0, 0, 0], [0, 0, 0])
+        .Ternary | .If => ([n.a, n.b, n.c, 0], [0, 0, 0])
+        .Match | .Switch => ([n.a, 0, 0, 0], [n.b, 0, 0])
+        .MatchArm => ([n.b, 0, 0, 0], [n.a, 0, 0])
+        .Case => ([n.a, 0, 0, 0], [n.b, 0, 0])
+        .For => ([n.d, 0, 0, 0], [n.a, n.b, n.c])
+        .Try => ([n.a, n.c, 0, 0], [n.b, 0, 0])
+        .Namespace => ([0, 0, 0, 0], [n.c, 0, 0])
+        _ => ([0, 0, 0, 0], [0, 0, 0])
+    }
+    for x in nodes { p.scan(x) }
+    for l in lists {
+        for x in p.list(l) { p.scan(x) }
+    }
+}
+
+/// The variable at the bottom of `$a['x'][1]`, if that is what `id` is.
+fn Program.base_var(p: Program, id: u32) -> Option<str> {
+    let n = p.node(id)
+    match n.tag {
+        .Var => {
+            let name = p.var_name(n.tok)
+            if name == "this" { .None } else { .Some(name) }
+        }
+        .Index => p.base_var(n.a)
+        _ => .None
+    }
+}
+
+fn Program.refer(mut p: Program, id: u32) {
+    if p.base_var(id) is .Some(name) {
+        // Only the element of an array becomes a reference, but its variable changes in place.
+        if p.node(id).tag == .Var { let _ = p.frame.cells.insert(name.clone()) }
+        let _ = p.frame.edited.insert(name)
+    }
+}
+
+fn Program.edits(mut p: Program, id: u32) {
+    let n = p.node(id)
+    if n.tag == .Array {
+        for x in p.list(n.a) { p.edits(p.node(x).b) }
+        return
+    }
+    if n.tag == .Index {
+        if p.base_var(id) is .Some(name) { let _ = p.frame.edited.insert(name) }
+    }
+}
+
+/// The by-reference parameters of what `n` calls, as far as its name tells.
+fn Program.callee_refs(p: Program, n: bloodpress.parse.Node) -> u64 {
+    if n.tag == .New { return p.method_refs.lookup("__construct") ?? 0 }
+    let f = p.node(n.a)
+    match f.tag {
+        .Name => {
+            let name = p.lower(f.tok)
+            let bare = if name.starts_with("\\") { name[1..].clone() } else { name }
+            if p.funcs.lookup(bare) is .Some(known) { known.refs } else { php.builtin_refs(bare) }
+        }
+        .Prop | .ClassConst => if p.node(f.b).tag == .Name { p.method_refs.lookup(p.lower(p.node(f.b).tok)) ?? 0 } else { 0 }
+        _ => 0
+    }
+}
+
+/// The variables an arrow function takes from its parent, in order.
+fn Program.arrow_captures(mut p: Program, id: u32) -> Vec<str> {
+    let n = p.node(id)
+    let outer = std.mem.replace(mut p.frame, Frame.new())
+    p.scan(n.b)
+    for x in p.list(n.a) { p.scan(p.node(x).b) }
+    let own: Set<str> = Set.new()
+    for x in p.list(n.a) { let _ = own.insert(p.var_name(p.node(x).tok)) }
+    let inner = std.mem.replace(mut p.frame, move outer)
+    let out: Vec<str> = []
+    inner.vars.for_each({ name, _ =>
+        if !own.contains(name) { out.push(name.clone()) }
+    })
+    out
+}
+
+// Literals
+
+fn hex(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u32()) }
+    if c >= 'a' && c <= 'f' { return .Some((c - 'a').to_u32() + 10) }
+    if c >= 'A' && c <= 'F' { return .Some((c - 'A').to_u32() + 10) }
+    .None
+}
+
+fn octal(c: u8) -> bool { c >= '0' && c <= '7' }
+
+/// Reads PHP's escapes in `s`. `quote` is the quote that a backslash can stand before.
+fn unescaped(s: [u8], flavor: u32, quote: u8) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        if c != '\\' || i + 1 >= s.len() || flavor == bloodpress.parse.NOWDOC {
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        let e = s[i + 1]
+        i += 2
+        match e {
+            'n' => out.push_byte('\n')
+            't' => out.push_byte('\t')
+            'r' => out.push_byte('\r')
+            'v' => out.push_byte(11)
+            'e' => out.push_byte(27)
+            'f' => out.push_byte(12)
+            '\\' | '$' => out.push_byte(e)
+            'x' => {
+                let .Some(a) = hex(bloodpress.lex.peek(s, i)) else {
+                    out.push_str("\\x")
+                    continue
+                }
+                i += 1
+                if hex(bloodpress.lex.peek(s, i)) is .Some(b) {
+                    a = a * 16 + b
+                    i += 1
+                }
+                out.push_byte(a.to_u8())
+            }
+            'u' => {
+                if bloodpress.lex.peek(s, i) != '{' {
+                    out.push_str("\\u")
+                    continue
+                }
+                let code: u32 = 0
+                i += 1
+                while hex(bloodpress.lex.peek(s, i)) is .Some(d) {
+                    code = code * 16 + d
+                    i += 1
+                }
+                i += 1
+                let _ = out.push_scalar(code)
+            }
+            _ => {
+                if octal(e) {
+                    let code = (e - '0').to_u32()
+                    for _ in 0..2 {
+                        if octal(bloodpress.lex.peek(s, i)) {
+                            code = code * 8 + (s[i] - '0').to_u32()
+                            i += 1
+                        }
+                    }
+                    out.push_byte(code.to_u8())
+                } else {
+                    if e != quote { out.push_byte('\\') }
+                    out.push_byte(e)
+                }
+            }
+        }
+    }
+    out
+}
+
+fn Program.string_bytes(p: Program, tok: u32) -> std.bytes.Bytes {
+    let raw = p.sources[p.file].ast.text(tok)
+    let inner = raw[1..raw.len() - 1]
+    if raw[0] == '"' { return unescaped(inner, bloodpress.parse.QUOTED, '"') }
+    let out = std.bytes.Bytes.with_capacity(inner.len())
+    let i: u64 = 0
+    while i < inner.len() {
+        if inner[i] == '\\' && i + 1 < inner.len() && (inner[i + 1] == '\\' || inner[i + 1] == '\'') { i += 1 }
+        out.push_byte(inner[i])
+        i += 1
+    }
+    out
+}
+
+fn Program.string_value(p: Program, tok: u32) -> str { std.text.from_utf8_lossy(p.string_bytes(tok)) }
+
+/// The literal for any bytes, which need not be UTF-8.
+fn Program.lit_bytes(mut p: Program, b: std.bytes.Bytes) -> str {
+    let s = b.to_str() catch {
+        _ => {
+            let at = p.literals.len()
+            p.literals.push_bytes(b)
+            return "php.lit($at, ${b.len()})"
+        }
+    }
+    p.lit(s)
+}
+
+/// The text of one run inside a string, without the heredoc's indent.
+fn Program.run_bytes(p: Program, n: bloodpress.parse.Node) -> std.bytes.Bytes {
+    let src = p.sources[p.file].ast.src.view_of()
+    let from = n.a.to_u64()
+    let to = n.b.to_u64()
+    let kept = std.bytes.Bytes.with_capacity(to - from)
+    let i = from
+    let at_start = n.d > 0 && (from == 0 || src[from - 1] == '\n')
+    while i < to {
+        if at_start {
+            let drop: u32 = 0
+            while drop < n.d && i < to && (src[i] == ' ' || src[i] == '\t') {
+                i += 1
+                drop += 1
+            }
+            at_start = false
+            continue
+        }
+        kept.push_byte(src[i])
+        at_start = n.d > 0 && src[i] == '\n'
+        i += 1
+    }
+    let quote: u8 = if n.c == bloodpress.parse.QUOTED { '"' } else if n.c == bloodpress.parse.COMMAND { '`' } else { 0 }
+    unescaped(kept, n.c, quote)
+}
+
+/// `0x1F`, `017`, `0b11`, `1_000` and `1.5e3` as Blood writes them.
+fn number(text: str) -> str {
+    let digits = std.text.ascii_lower_str(text.replace("_", "")).clone()
+    let base: u64 = 10
+    let from: u64 = 0
+    if digits.starts_with("0x") {
+        base = 16
+        from = 2
+    } else if digits.starts_with("0b") {
+        base = 2
+        from = 2
+    } else if digits.starts_with("0o") {
+        base = 8
+        from = 2
+    } else if digits.contains(".") || digits.contains("e") {
+        return "php.Val.Float(${float_text(digits)})"
+    } else if digits.len() > 1 && digits.starts_with("0") {
+        base = 8
+        from = 1
+    }
+    let n: u64 = 0
+    let as_float: f64 = 0.0
+    let fits = true
+    for i in from..digits.len() {
+        let d = (hex(digits.byte(i)) ?? 0).to_u64()
+        as_float = as_float * base.to_f64() + d.to_f64()
+        if fits {
+            if n > (std.i64.MAX.to_u64() - d) / base { fits = false } else { n = n * base + d }
+        }
+    }
+    if fits { return "php.Val.Int($n)" }
+    if base == 10 { "php.Val.Float($digits.0)" } else { "php.Val.Float(${std.text.fmt_f64_fixed(as_float, 1)})" }
+}
+
+/// Blood wants a digit on both sides of the point.
+fn float_text(s: str) -> str {
+    let out = ""
+    if s.starts_with(".") { out.push("0") }
+    for i in 0..s.len() {
+        out.push(s[i..i + 1])
+        let digit_next = i + 1 < s.len() && s.byte(i + 1) >= '0' && s.byte(i + 1) <= '9'
+        if s.byte(i) == '.' && !digit_next { out.push("0") }
+    }
+    out
+}
+
+// Expressions. `value` writes a php.Val, `cond` a bool and `quiet` a php.Val that may be Undef.
+
+fn Program.refuse(p: Program, tok: u32, what: str) -> str fails { Unsupported } { fail Unsupported { tok: tok, what: what.clone() } }
+
+fn Program.is_cell(p: Program, name: str) -> bool { p.frame.named || p.frame.cells.contains(name) }
+
+fn is_superglobal(name: str) -> bool {
+    match name {
+        "_GET" | "_POST" | "_REQUEST" | "_SERVER" | "_COOKIE" | "_FILES" | "_ENV" | "_SESSION" => true
+        _ => false
+    }
+}
+
+fn Program.read_var(mut p: Program, name: str) -> str {
+    if name == "this" { return "c.this" }
+    if name == "GLOBALS" { return "r.all_globals()" }
+    if is_superglobal(name) { return "r.global(${p.span(name)})" }
+    if p.is_cell(name) { "r.get(${cell(name)})" } else { local(name) }
+}
+
+/// The class whose code this is, plus one, as the runtime's `from`.
+fn Program.from(p: Program) -> str {
+    if !p.frame.home.is_class { return "0" }
+    if p.frame.home.is_trait { "c.class" } else { "r.decl(${p.frame.home.decl})" }
+}
+
+/// Whether a value read from `id` is also held somewhere else, so that storing it shares it.
+fn Program.is_held(p: Program, id: u32) -> bool {
+    match p.node(id).tag {
+        .Var | .VarVar | .Index | .Prop | .StaticProp | .ClassConst | .Name | .Assign | .Ternary | .Match => true
+        .Binary => p.text(p.node(id).tok) == "??"
+        _ => false
+    }
+}
+
+/// A value on its way into a variable, an element or a property.
+fn Program.stored(mut p: Program, id: u32) -> str fails { Unsupported } {
+    let v = p.value(id)?
+    if p.is_held(id) { "r.h.hold($v)" } else { v }
+}
+
+fn Program.values(mut p: Program, list: u32) -> Vec<str> fails { Unsupported } {
+    let out: Vec<str> = []
+    for x in p.list(list) { out.push(p.value(x)?) }
+    out
+}
+
+fn Program.value(mut p: Program, id: u32) -> str fails { Unsupported } {
+    let n = p.node(id)
+    match n.tag {
+        .Var => p.read_var(p.var_name(n.tok))
+        .VarVar => {
+            let name = p.value(n.a)?
+            "r.get(r.named_cell(scope, $name)?)"
+        }
+        .Number => number(p.text(n.tok))
+        .Str => {
+            let b = p.string_bytes(n.tok)
+            p.lit_bytes(b)
+        }
+        .BareKey => p.lit(p.text(n.tok))
+        .Text => {
+            let b = p.run_bytes(n)
+            p.lit_bytes(b)
+        }
+        .Template => p.template(n)?
+        .Name => p.constant(n)?
+        .Array => p.array(n)?
+        .Index => {
+            if n.b == 0 { return p.refuse(n.tok, "[] in a value")? }
+            let key = p.value(n.b)?
+            if p.is_globals(n.a) { return "r.global_named($key)?" }
+            let base = p.value(n.a)?
+            "r.index($base, $key)?"
+        }
+        .Prop => {
+            let object = p.value(n.a)?
+            let name = p.member(n.b)?
+            let from = p.from()
+            if n.c == 1 {
+                let o = p.temp("o")
+                return "({ let $o = $object; if php.is_set($o) { r.prop($from, $o, $name)? } else { php.Val.Null } })"
+            }
+            "r.prop($from, $object, $name)?"
+        }
+        .StaticProp => {
+            let cell = p.static_cell(n)?
+            "r.get($cell)"
+        }
+        .ClassConst => p.class_const(n)?
+        .Call => p.call(n)?
+        .New => p.new_object(n)?
+        .Unary => p.unary(n)?
+        .Cast => p.cast(n)?
+        .Binary => p.binary(n)?
+        .Assign => p.assign(n, true)?
+        .AssignRef => {
+            let line = p.assign_ref(n)?
+            let back = p.value(n.a)?
+            "({ $line; $back })"
+        }
+        .PreStep | .PostStep => p.step(n, true)?
+        .Ternary => {
+            if n.b == 0 {
+                let v = p.temp("t")
+                let first = p.value(n.a)?
+                let other = p.value(n.c)?
+                return "({ let $v = $first; if r.h.to_bool($v) { $v } else { $other } })"
+            }
+            let check = p.cond(n.a)?
+            let yes = p.value(n.b)?
+            let no = p.value(n.c)?
+            "(if $check { $yes } else { $no })"
+        }
+        .InstanceOf | .Isset | .Empty => {
+            let check = p.cond(id)?
+            "php.Val.Bool($check)"
+        }
+        .Exit => {
+            let v = if n.a == 0 { "php.Val.Null" } else { p.value(n.a)? }
+            "r.exit($v)?"
+        }
+        .Print => {
+            let v = p.value(n.a)?
+            "({ r.echo_val($v)?; php.Val.Int(1) })"
+        }
+        .Include => p.include(n)?
+        .Clone => {
+            let v = p.value(n.a)?
+            "r.clone_of($v)?"
+        }
+        .Throw => {
+            let v = p.value(n.a)?
+            "r.throw($v)?"
+        }
+        .Yield => {
+            let v = if n.a == 0 { "php.Val.Null" } else { p.stored(n.a)? }
+            if n.b == 0 { return "r.yield_value(made, $v)" }
+            let k = p.value(n.b)?
+            "r.yield_pair(made, $k, $v)?"
+        }
+        .YieldFrom => {
+            let v = p.value(n.a)?
+            "r.yield_from(made, $v)?"
+        }
+        .Match => p.match_value(n)?
+        .Func => p.closure(id, n)?
+        _ => p.refuse(n.tok, "this expression")?
+    }
+}
+
+fn Program.is_globals(p: Program, id: u32) -> bool { p.node(id).tag == .Var && p.text(p.node(id).tok) == "$$GLOBALS" }
+
+/// A member name: a literal span, or one worked out when it runs.
+fn Program.member(mut p: Program, id: u32) -> str fails { Unsupported } {
+    if p.node(id).tag == .Name { return p.span(p.text(p.node(id).tok)) }
+    let v = p.value(id)?
+    "r.str_of($v)?"
+}
+
+fn Program.template(mut p: Program, n: bloodpress.parse.Node) -> str fails { Unsupported } {
+    if n.b == 1 { return p.refuse(n.tok, "running a shell command")? }
+    let parts = p.list(n.a)
+    if parts.len() == 0 { return p.lit("") }
+    let out = p.value(parts[0])?
+    if parts.len() == 1 { return if p.node(parts[0]).tag == .Text { out } else { "php.Val.Str(r.str_of($out)?)" } }
+    for i in 1..parts.len() {
+        let next = p.value(parts[i])?
+        out = "r.concat($out, $next)?"
+    }
+    out
+}
+
+fn Program.constant(mut p: Program, n: bloodpress.parse.Node) -> str fails { Unsupported } {
+    let name = p.lower(n.tok)
+    if name.starts_with("\\") { name = name[1..].clone() }
+    match name {
+        "true" => return "php.Val.Bool(true)"
+        "false" => return "php.Val.Bool(false)"
+        "null" => return "php.Val.Null"
+        "__line__" => return "php.Val.Int(${p.line(n.tok)})"
+        "__file__" => return "r.path_of(${p.lit(p.sources[p.file].path)})"
+        "__dir__" => return "r.path_of(${p.lit(std.path.parent(p.sources[p.file].path) ?? "")})"
+        "__function__" => return p.lit(p.frame.title)
+        "__namespace__" => return p.lit("")
+        "__class__" => return if p.frame.home.is_class { "r.class_title(${p.from()})" } else { p.lit("") }
+        "__method__" => {
+            if !p.frame.home.is_class { return p.lit(p.frame.title) }
+            let tail = p.lit("::${p.frame.title}")
+            return "r.concat(r.class_title(${p.from()}), $tail)?"
+        }
+        _ => {}
+    }
+    let full = p.text(n.tok)
+    // A constant without its own namespace falls back to the global one.
+    let last = after_last(full)
+    "r.constant(${p.span(last)})?"
+}
+
+fn Program.array(mut p: Program, n: bloodpress.parse.Node) -> str fails { Unsupported } {
+    let items = p.list(n.a)
+    let plain = true
+    for x in items {
+        let item = p.node(x)
+        if item.a != 0 || item.c != 0 { plain = false }
+        if item.b == 0 { return p.refuse(n.tok, "an empty array element")? }
+    }
+    if plain {
+        let vals: Vec<str> = []
+        for x in items { vals.push(p.stored(p.node(x).b)?) }
+        return "r.h.array_with([${std.text.join(vals, ", ")}])"
+    }
+    let a = p.temp("a")
+    let out = "({ let $a = r.h.new_array()"
+    for x in items {
+        let item = p.node(x)
+        if item.c == 2 {
+            let v = p.value(item.b)?
+            out.push("; r.spread_into($a, $v)?")
+            continue
+        }
+        let v = if item.c == 1 {
+            let (before, cell) = p.reference(item.b)?
+            "({ ${before}php.Val.Ref($cell) })"
+        } else { p.stored(item.b)? }
+        if item.a == 0 {
+            out.push("; r.append($a, $v)")
+        } else {
+            let k = p.value(item.a)?
+            out.push("; r.entry($a, $k, $v)?")
+        }
+    }
+    out.push("; php.Val.Arr($a) })")
+    out
+}
+
+/// The number of the class that a name, `self`, `static`, `parent` or a value stands for.
+fn Program.class_id(mut p: Program, id: u32) -> str fails { Unsupported } {
+    let n = p.node(id)
+    if n.tag != .Name {
+        let v = p.value(id)?
+        return "r.class_of_value($v)?"
+    }
+    match p.lower(n.tok) {
+        "self" => "(${p.from()} - 1)"
+        "static" => "r.late_class(c, ${p.from()})"
+        "parent" => "r.parent_class(${p.from()})?"
+        _ => "r.class_id(${p.span(p.class_name(id))})?"
+    }
+}
+
+/// A class name as PHP code writes it, with the file's imports applied.
+fn Program.class_name(p: Program, id: u32) -> str {
+    let full = p.text(p.node(id).tok)
+    if full.starts_with("\\") { return full[1..].clone() }
+    let space = p.namespace_name()
+    let cut = std.text.find(full, "\\") catch { _ => full.len() }
+    let first = full[..cut].clone()
+    if p.import_of(first) is .Some(target) {
+        if first.len() == full.len() { return target }
+        return "$target${full[first.len()..]}"
+    }
+    if space.len() == 0 { full } else { "$space\\$full" }
+}
+
+fn Program.namespace_name(p: Program) -> str {
+    for i in 0..p.sources[p.file].ast.nodes.len() {
+        let n = p.sources[p.file].ast.nodes[i]
+        if n.tag == .Namespace && n.a != 0 { return p.text(p.node(n.a).tok) }
+    }
+    ""
+}
+
+/// What `use Foo\Bar as Baz` makes `Baz` mean in this file.
+fn Program.import_of(p: Program, name: str) -> Option<str> {
+    let wanted = std.text.ascii_lower_str(name)
+    for i in 0..p.sources[p.file].ast.nodes.len() {
+        let n = p.sources[p.file].ast.nodes[i]
+        if n.tag != .Import || n.b != 0 { continue }
+        let target = p.text(n.tok)
+        if n.c != 0 { target = "${p.text(p.node(n.c).tok)}\\$target" }
+        if target.starts_with("\\") { target = target[1..].clone() }
+        let last = after_last(target)
+        let known = if n.a != 0 { p.text(p.node(n.a).tok) } else { last }
+        if std.text.ascii_lower_str(known) == wanted { return .Some(target) }
+    }
+    .None
+}
+
+fn Program.class_const(mut p: Program, n: bloodpress.parse.Node) -> str fails { Unsupported } {
+    if p.is_word(n.b, "class") {
+        if p.node(n.a).tag == .Name {
+            let word = p.lower(p.node(n.a).tok)
+            // Foo::class is only a name. The class need not exist.
+            if word != "self" && word != "static" && word != "parent" { return p.lit(p.class_name(n.a)) }
+        }
+        let class = p.class_id(n.a)?
+        return "r.class_title($class + 1)"
+    }
+    let class = p.class_id(n.a)?
+    let name = p.member(n.b)?
+    "r.class_constant($class, $name)?"
+}
+
+fn Program.static_cell(mut p: Program, n: bloodpress.parse.Node) -> str fails { Unsupported } {
+    let class = p.class_id(n.a)?
+    let name = if p.node(n.b).tag == .Var { p.span(p.var_name(p.node(n.b).tok)) } else {
+        let v = p.value(p.node(n.b).a)?
+        "r.str_of($v)?"
+    }
+    "r.static_cell($class, $name)?"
+}
+
+fn Program.unary(mut p: Program, n: bloodpress.parse.Node) -> str fails { Unsupported } {
+    match p.text(n.tok) {
+        "!" => {
+            let check = p.cond(n.a)?
+            "php.Val.Bool(!$check)"
+        }
+        "-" => {
+            let v = p.value(n.a)?
+            "r.h.neg($v)?"
+        }
+        "+" => {
+            let v = p.value(n.a)?
+            "r.h.mul($v, php.Val.Int(1))?"
+        }
+        "~" => {
+            let v = p.value(n.a)?
+            "r.h.bit_not($v)?"
+        }
+        // The runtime raises no warnings, so there is nothing to silence.
+        _ => p.quiet_value(n.a)?
+    }
+}
+
+fn Program.quiet_value(mut p: Program, id: u32) -> str fails { Unsupported } { p.value(id)? }
+
+fn Program.cast(mut p: Program, n: bloodpress.parse.Node) -> str fails { Unsupported } {
+    let v = p.value(n.a)?
+    let kind = p.lower(n.tok).replace("(", "").replace(")", "").trim().clone()
+    match kind {
+        "int" | "integer" => "php.Val.Int(r.h.to_int($v))"
+        "bool" | "boolean" => "php.Val.Bool(r.h.to_bool($v))"
+        "float" | "double" => "php.Val.Float(r.h.to_float($v))"
+        "string" | "binary" => "php.Val.Str(r.str_of($v)?)"
+        "array" => if p.is_held(n.a) { "r.array_of(r.h.hold($v))" } else { "r.array_of($v)" }
+        "object" => "r.object_of($v)?"
+        _ => "php.Val.Null"
+    }
+}
+
+fn Program.binary(mut p: Program, n: bloodpress.parse.Node) -> str fails { Unsupported } {
+    let op = p.lower(n.tok)
+    match op {
+        "&&" | "||" | "and" | "or" | "xor" | "==" | "!=" | "<>" | "===" | "!==" | "<" | ">" | "<=" | ">=" => {
+            let check = p.compare(op, n)?
+            return "php.Val.Bool($check)"
+        }
+        "??" => {
+            let v = p.temp("t")
+            let first = p.quiet(n.a)?
+            let other = p.value(n.b)?
+            return "({ let $v = $first; if php.is_set($v) { $v } else { $other } })"
+        }
+        _ => {}
+    }
+    let a = p.value(n.a)?
+    let b = p.value(n.b)?
+    p.operate(op, a, b)
+}
+
+/// An arithmetic, text or bit operator on two values.
+fn Program.operate(p: Program, op: str, a: str, b: str) -> str {
+    match op {
+        "+" => "r.h.add($a, $b)?"
+        "-" => "r.h.sub($a, $b)?"
+        "*" => "r.h.mul($a, $b)?"
+        "/" => "r.h.div($a, $b)?"
+        "%" => "r.h.rem($a, $b)?"
+        "**" => "r.h.pow($a, $b)?"
+        "." => "r.concat($a, $b)?"
+        "&" => "r.h.bits(.And, $a, $b)?"
+        "|" => "r.h.bits(.Or, $a, $b)?"
+        "^" => "r.h.bits(.Xor, $a, $b)?"
+        "<<" => "r.h.shift($a, $b, true)?"
+        ">>" => "r.h.shift($a, $b, false)?"
+        _ => "r.spaceship($a, $b)?"
+    }
+}
+
+fn Program.compare(mut p: Program, op: str, n: bloodpress.parse.Node) -> str fails { Unsupported } {
+    match op {
+        "&&" | "and" | "||" | "or" => {
+            let a = p.cond(n.a)?
+            let b = p.cond(n.b)?
+            return if op == "&&" || op == "and" { "($a && $b)" } else { "($a || $b)" }
+        }
+        "xor" => {
+            let a = p.cond(n.a)?
+            let b = p.cond(n.b)?
+            return "($a != $b)"
+        }
+        _ => {}
+    }
+    let a = p.value(n.a)?
+    let b = p.value(n.b)?
+    match op {
+        "===" => "r.h.same($a, $b)"
+        "!==" => "!r.h.same($a, $b)"
+        "==" => "r.equal($a, $b)?"
+        "!=" | "<>" => "!r.equal($a, $b)?"
+        "<" => "r.less($a, $b)?"
+        ">" => "r.less_swapped($a, $b)?"
+        "<=" => "r.at_most($a, $b)?"
+        _ => "r.at_least($a, $b)?"
+    }
+}
+
+fn Program.cond(mut p: Program, id: u32) -> str fails { Unsupported } {
+    let n = p.node(id)
+    match n.tag {
+        .Unary => {
+            if p.text(n.tok) == "!" {
+                let inner = p.cond(n.a)?
+                return "!$inner"
+            }
+        }
+        .Binary => {
+            match p.lower(n.tok) {
+                "&&" | "||" | "and" | "or" | "xor" | "==" | "!=" | "<>" | "===" | "!==" | "<" | ">" | "<=" | ">=" => return p.compare(p.lower(n.tok), n)?
+                _ => {}
+            }
+        }
+        .Name => {
+            if p.is_word(id, "true") { return "true" }
+            if p.is_word(id, "false") { return "false" }
+        }
+        .Isset => {
+            let tests: Vec<str> = []
+            for x in p.list(n.a) { tests.push(p.isset(x)?) }
+            return if tests.len() == 1 { tests[0].clone() } else { "(${std.text.join(tests, " && ")})" }
+        }
+        .Empty => {
+            let v = p.quiet(n.a)?
+            return "!r.h.to_bool($v)"
+        }
+        .InstanceOf => {
+            let v = p.value(n.a)?
+            if p.node(n.b).tag == .Name {
+                let word = p.lower(p.node(n.b).tok)
+                if word != "self" && word != "static" && word != "parent" { return "r.instance_of($v, r.h.bytes(${p.span(p.class_name(n.b))}))" }
+            }
+            let class = p.class_id(n.b)?
+            return "r.instance_of_class($v, $class)"
+        }
+        _ => {}
+    }
+    let v = p.value(id)?
+    "r.h.to_bool($v)"
+}
+
+fn Program.isset(mut p: Program, id: u32) -> str fails { Unsupported } {
+    let n = p.node(id)
+    if n.tag == .Index && n.b != 0 && !p.is_globals(n.a) {
+        let base = p.quiet(n.a)?
+        let key = p.value(n.b)?
+        return "r.has($base, $key)?"
+    }
+    if n.tag == .Prop {
+        let object = p.quiet(n.a)?
+        let name = p.member(n.b)?
+        return "r.has_prop(${p.from()}, $object, $name)?"
+    }
+    let v = p.quiet(id)?
+    "php.is_set($v)"
+}
+
+/// Reads without an error when something on the way is not set.
+fn Program.quiet(mut p: Program, id: u32) -> str fails { Unsupported } {
+    let n = p.node(id)
+    match n.tag {
+        .Index => {
+            if n.b == 0 { return p.refuse(n.tok, "[] in a value")? }
+            let key = p.value(n.b)?
+            if p.is_globals(n.a) { return "r.global_named($key)?" }
+            let base = p.quiet(n.a)?
+            "r.peek($base, $key)?"
+        }
+        .Prop => {
+            let object = p.quiet(n.a)?
+            let name = p.member(n.b)?
+            "r.peek_prop(${p.from()}, $object, $name)?"
+        }
+        .StaticProp => {
+            let class = p.class_id(n.a)?
+            let name = if p.node(n.b).tag == .Var { p.span(p.var_name(p.node(n.b).tok)) } else { return p.value(id)? }
+            "r.peek_static($class, $name)"
+        }
+        _ => p.value(id)?
+    }
+}
+
+// Calls
+
+/// Writes the arguments of a call as a list of values.
+fn Program.args(mut p: Program, list: u32, bits: u64) -> str fails { Unsupported } {
+    let parts: Vec<str> = []
+    let spreads = false
+    let named = false
+    let at: u64 = 0
+    for x in p.list(list) {
+        let n = p.node(x)
+        if n.b == 1 { spreads = true }
+        if n.c == 1 { named = true }
+        parts.push(p.arg(n.a, is_ref(bits, at))?)
+        at += 1
+    }
+    if named { return p.refuse(p.node(p.list(list)[0]).tok, "named arguments")? }
+    if !spreads { return "[${std.text.join(parts, ", ")}]" }
+    let a = p.temp("a")
+    let out = "({ let $a: Vec<php.Val> = []"
+    let k: u64 = 0
+    for x in p.list(list) {
+        let part = parts[k].clone()
+        out.push(if p.node(x).b == 1 { "; r.spread_args(mut $a, $part)?" } else { "; $a.push($part)" })
+        k += 1
+    }
+    out.push("; $a })")
+    out
+}
+
+fn Program.arg(mut p: Program, id: u32, by_ref: bool) -> str fails { Unsupported } {
+    if by_ref {
+        match p.node(id).tag {
+            .Var | .Index | .Prop | .StaticProp | .VarVar => {
+                if p.is_word(id, "this") || p.text(p.node(id).tok) == "$$this" { return "c.this" }
+                let (before, cell) = p.reference(id)?
+                return if before.len() == 0 { "php.Val.Ref($cell)" } else { "({ ${before}php.Val.Ref($cell) })" }
+            }
+            _ => {}
+        }
+    }
+    p.value(id)?
+}
+
+fn Program.call(mut p: Program, n: bloodpress.parse.Node) -> str fails { Unsupported } {
+    let f = p.node(n.a)
+    if n.c == 1 { return p.callable_syntax(n)? }
+    let bits = p.callee_refs(n)
+    if f.tag == .Name { return p.call_named(n, bits)? }
+    if f.tag == .Prop {
+        let object = p.value(f.a)?
+        let from = p.from()
+        if f.c == 1 {
+            let o = p.temp("o")
+            let name = p.member(f.b)?
+            let args = p.args(n.b, bits)?
+            return "({ let $o = $object; if php.is_set($o) { r.method($from, $o, $name, $args)? } else { php.Val.Null } })"
+        }
+        if p.node(f.b).tag != .Name {
+            // The name can be a closure as well as text.
+            let what = p.value(f.b)?
+            let args = p.args(n.b, bits)?
+            return "r.method_value($from, $object, $what, $args)?"
+        }
+        let name = p.member(f.b)?
+        let args = p.args(n.b, bits)?
+        return "r.method($from, $object, $name, $args)?"
+    }
+    if f.tag == .ClassConst {
+        let class = p.class_id(f.a)?
+        let forwards = p.is_word(f.a, "self") || p.is_word(f.a, "static") || p.is_word(f.a, "parent")
+        let name = p.member(f.b)?
+        let args = p.args(n.b, bits)?
+        return "r.static_call(c, $class, $name, $forwards, $args)?"
+    }
+    let callee = p.value(n.a)?
+    let args = p.args(n.b, bits)?
+    "r.call_value($callee, $args)?"
+}
+
+fn Program.call_named(mut p: Program, n: bloodpress.parse.Node, bits: u64) -> str fails { Unsupported } {
+    let name = after_last(p.lower(p.node(n.a).tok))
+    // These read the caller, so they cannot be ordinary functions.
+    match name {
+        "compact" => return p.compact(n)?
+        "extract" => {
+            let args = p.args(n.b, 0)?
+            return "r.extract(scope, $args)?"
+        }
+        "get_defined_vars" => return "r.scope_values(scope)"
+        "func_get_args" => return "r.list_of(args)"
+        "func_num_args" => return "php.Val.Int(args.len().to_i64())"
+        "func_get_arg" => {
+            let args = p.args(n.b, 0)?
+            return "r.nth_arg(args, $args)"
+        }
+        "get_called_class" => return "r.class_title(r.late_class(c, ${p.from()}) + 1)"
+        "get_class" => {
+            if p.list(n.b).len() == 0 { return "r.class_title(${p.from()})" }
+        }
+        "get_object_vars" => {
+            let args = p.args(n.b, 0)?
+            return "r.object_vars(${p.from()}, $args)"
+        }
+        "property_exists" | "method_exists" => {}
+        "eval" | "create_function" => return p.refuse(p.node(n.a).tok, "$name()")?
+        _ => {}
+    }
+    let args = p.args(n.b, bits)?
+    if p.funcs.lookup(name) is .Some(known) {
+        if !known.repeated { return "${known.code}(mut r, php.Ctx {}, $args)?" }
+        return "r.call_name(r.text(${p.span(name)}), $args)?"
+    }
+    if php.is_builtin(name) { return "php.${mangled("f_", name)}(mut r, $args)?" }
+    "r.call_name(r.text(${p.span(name)}), $args)?"
+}
+
+fn Program.compact(mut p: Program, n: bloodpress.parse.Node) -> str fails { Unsupported } {
+    if p.frame.named {
+        let args = p.args(n.b, 0)?
+        return "r.compact(scope, $args)?"
+    }
+    let a = p.temp("a")
+    let out = "({ let $a = r.h.new_array()"
+    for x in p.list(n.b) {
+        let name = p.string_value(p.node(p.node(x).a).tok)
+        let key = p.span(name)
+        let v = p.read_var(name)
+        out.push("; r.entry_if_set($a, $key, $v)")
+    }
+    out.push("; php.Val.Arr($a) })")
+    out
+}
+
+/// `strlen(...)`, `$x->go(...)` and `X::go(...)` make closures.
+fn Program.callable_syntax(mut p: Program, n: bloodpress.parse.Node) -> str fails { Unsupported } {
+    let f = p.node(n.a)
+    let target = match f.tag {
+        .Name => p.lit(p.plain_name(n.a))
+        .Prop => {
+            let object = p.value(f.a)?
+            let name = p.member(f.b)?
+            "r.h.array_with([$object, php.Val.Str($name)])"
+        }
+        .ClassConst => {
+            let class = p.class_id(f.a)?
+            let name = p.member(f.b)?
+            "r.h.array_with([r.class_title($class + 1), php.Val.Str($name)])"
+        }
+        _ => p.value(n.a)?
+    }
+    "r.closure_from($target)?"
+}
+
+fn Program.new_object(mut p: Program, n: bloodpress.parse.Node) -> str fails { Unsupported } {
+    let args = p.args(n.b, p.callee_refs(n))?
+    if p.node(n.a).tag == .Class {
+        let decl = p.class(n.a)?
+        return "({ if r.decl($decl) == 0 { declare_$decl(mut r, c)? }; r.new_object(r.decl($decl) - 1, $args)? })"
+    }
+    let class = p.class_id(n.a)?
+    "r.new_object($class, $args)?"
+}
+
+fn Program.include(mut p: Program, n: bloodpress.parse.Node) -> str fails { Unsupported } {
+    let word = p.lower(n.tok)
+    let path = p.value(n.a)?
+    let here = p.lit(std.path.parent(p.sources[p.file].path) ?? "")
+    "r.include(c, scope, $path, $here, ${word.ends_with("_once")}, ${word.starts_with("require")})?"
+}
+
+fn Program.match_value(mut p: Program, n: bloodpress.parse.Node) -> str fails { Unsupported } {
+    let s = p.temp("m")
+    let subject = p.value(n.a)?
+    let out = "({ let $s = $subject; "
+    let last = "r.unmatched($s)?"
+    for x in p.list(n.b) {
+        let arm = p.node(x)
+        let v = p.value(arm.b)?
+        if arm.a == 0 {
+            last = v
+            continue
+        }
+        let tests: Vec<str> = []
+        for t in p.list(arm.a) {
+            let check = p.value(t)?
+            tests.push("r.h.same($s, $check)")
+        }
+        out.push("if ${std.text.join(tests, " || ")} { $v } else ")
+    }
+    out.push("{ $last } })")
+    out
+}
+
+// Assignment
+
+fn Program.place(mut p: Program, id: u32, once: bool) -> Place fails { Unsupported } {
+    let n = p.node(id)
+    match n.tag {
+        .Var => {
+            let name = p.var_name(n.tok)
+            if name == "this" { let _ = p.refuse(n.tok, "an assignment to $$this")? }
+            let root: Root = if is_superglobal(name) { .Cell("r.global_cell(${p.span(name)})") }
+                else if p.is_cell(name) { .Cell(cell(name)) }
+                else { .Local(local(name)) }
+            Place { root: move root, steps: [], before: "" }
+        }
+        .VarVar => {
+            let name = p.value(n.a)?
+            p.settled("r.named_cell(scope, $name)?", once)
+        }
+        .StaticProp => {
+            let found = p.static_cell(n)?
+            p.settled(found, once)
+        }
+        .Index => {
+            if p.is_globals(n.a) && n.b != 0 {
+                let key = p.value(n.b)?
+                return p.settled("r.named_cell(r.globals, $key)?", once)
+            }
+            let base = p.place(n.a, once)?
+            if n.b == 0 {
+                base.steps.push("php.Step.Push")
+                return base
+            }
+            let key = p.value(n.b)?
+            let simple = p.node(n.b).tag == .Str || p.node(n.b).tag == .Number || p.node(n.b).tag == .Var
+            if once && !simple {
+                let k = p.temp("k")
+                base.before.push("let $k = $key; ")
+                key = k
+            }
+            base.steps.push("php.Step.At($key)")
+            base
+        }
+        .Prop => {
+            let object = p.value(n.a)?
+            let name = p.member(n.b)?
+            let before = ""
+            if once {
+                if p.node(n.a).tag != .Var {
+                    let o = p.temp("o")
+                    before.push("let $o = $object; ")
+                    object = o
+                }
+                if p.node(n.b).tag != .Name {
+                    let k = p.temp("k")
+                    before.push("let $k = $name; ")
+                    name = k
+                }
+            }
+            Place { root: .Prop { object: move object, name: move name }, steps: [], before: move before }
+        }
+        _ => {
+            let v = p.value(id)?
+            Place { root: .Loose(v), steps: [], before: "" }
+        }
+    }
+}
+
+/// A place at a reference, whose number is worked out only once when it is used twice.
+fn Program.settled(mut p: Program, cell: str, once: bool) -> Place {
+    if !once { return Place { root: .Cell(cell.clone()), steps: [], before: "" } }
+    let k = p.temp("k")
+    Place { root: .Cell(k.clone()), steps: [], before: "let $k = $cell; " }
+}
+
+fn path(steps: [str]) -> str { "[${std.text.join(steps.to_vec(), ", ")}]" }
+
+/// A statement that puts `v` in a place. `v` must not change the place's variable by itself.
+fn Program.write(p: Program, place: Place, v: str) -> str {
+    let steps = path(place.steps.view_of())
+    let whole = place.steps.len() == 0
+    match place.root {
+        .Local(name) => if whole { "$name = $v" } else { "$name = r.put($name, $steps, $v)?" }
+        .Cell(c) => if whole { "r.set($c, $v)" } else { "r.put_in($c, $steps, $v)?" }
+        .Prop { object, name } => if whole { "r.set_prop(${p.from()}, $object, $name, $v)?" } else { "r.put_prop(${p.from()}, $object, $name, $steps, $v)?" }
+        .Loose(base) => "let _ = r.put($base, $steps, $v)?"
+    }
+}
+
+/// Reads a place that `place(_, true)` made.
+fn Program.read(p: Program, place: Place, quiet: bool) -> str {
+    let out = match place.root {
+        .Local(name) => name.clone()
+        .Cell(c) => "r.get($c)"
+        .Prop { object, name } => if quiet { "r.peek_prop(${p.from()}, $object, $name)?" } else { "r.prop(${p.from()}, $object, $name)?" }
+        .Loose(base) => base.clone()
+    }
+    for s in place.steps {
+        if s == "php.Step.Push" { return "php.Val.Null" }
+        let key = s[12..s.len() - 1]
+        out = if quiet { "r.peek($out, $key)?" } else { "r.index($out, $key)?" }
+    }
+    out
+}
+
+/// Whether running `id` can change variables, so that it must run before its target is read.
+fn Program.is_calm(p: Program, id: u32) -> bool {
+    match p.node(id).tag {
+        .Var | .Str | .Number | .Name | .Text => true
+        _ => false
+    }
+}
+
+fn Program.assign(mut p: Program, n: bloodpress.parse.Node, wants_value: bool) -> str fails { Unsupported } {
+    let op = p.text(n.tok)
+    if op == "=" {
+        if p.node(n.a).tag == .Array { return p.destructure(n, wants_value)? }
+        let v = p.stored(n.b)?
+        let place = p.place(n.a, false)?
+        if place.steps.len() == 0 && !wants_value { return p.write(place, v) }
+        if p.is_calm(n.b) && !wants_value { return p.write(place, v) }
+        let x = p.temp("x")
+        let line = p.write(place, x)
+        return if wants_value { "({ let $x = $v; $line; $x })" } else { "{ let $x = $v; $line }" }
+    }
+    let place = p.place(n.a, true)?
+    let x = p.temp("x")
+    if op == "??=" {
+        let old = p.read(place, true)
+        let v = p.stored(n.b)?
+        let y = p.temp("y")
+        let line = p.write(place, y)
+        let out = "${place.before}let $x = $old; if php.is_set($x) { $x } else { let $y = $v; $line; $y }"
+        return if wants_value { "({ $out })" } else { "{ let _ = { $out } }" }
+    }
+    let v = p.value(n.b)?
+    let sign = op[..op.len() - 1].clone()
+    let old = p.read(place, false)
+    // The right side runs first when it could change what the left side reads.
+    let y = p.temp("y")
+    let made = p.operate(sign, old, if p.is_calm(n.b) { v } else { y })
+    let first = if p.is_calm(n.b) { "" } else { "let $y = $v; " }
+    let line = p.write(place, x)
+    if wants_value { "({ ${place.before}${first}let $x = $made; $line; $x })" } else { "{ ${place.before}${first}let $x = $made; $line }" }
+}
+
+fn Program.step(mut p: Program, n: bloodpress.parse.Node, wants_value: bool) -> str fails { Unsupported } {
+    let place = p.place(n.a, true)?
+    let op = if p.text(n.tok) == "++" { "inc" } else { "dec" }
+    let x = p.temp("x")
+    let y = p.temp("y")
+    let old = p.read(place, false)
+    let line = p.write(place, y)
+    let steps = "${place.before}let $x = $old; let $y = r.h.$op($x)?; $line"
+    if !wants_value { return "{ $steps }" }
+    let back = if n.tag == .PostStep { "r.h.known($x)" } else { y }
+    "({ $steps; $back })"
+}
+
+/// `[$a, 'k' => $b] = $v`
+fn Program.destructure(mut p: Program, n: bloodpress.parse.Node, wants_value: bool) -> str fails { Unsupported } {
+    let x = p.temp("x")
+    let v = p.stored(n.b)?
+    let out = "let $x = $v"
+    p.unpack(n.a, x, mut out)?
+    if wants_value { "({ $out; $x })" } else { "{ $out }" }
+}
+
+/// Adds the assignments that take the array in `from` apart.
+fn Program.unpack(mut p: Program, pattern: u32, from: str, mut out: str) fails { Unsupported } {
+    let at: u64 = 0
+    for x in p.list(p.node(pattern).a) {
+        let item = p.node(x)
+        if item.b == 0 {
+            at += 1
+            continue
+        }
+        if item.c != 0 { let _ = p.refuse(p.node(pattern).tok, "a reference in list()")? }
+        let key = if item.a == 0 { "php.Val.Int($at)" } else { p.value(item.a)? }
+        at += 1
+        let part = p.temp("p")
+        out.push("; let $part = r.h.hold(r.part($from, $key)?)")
+        if p.node(item.b).tag == .Array {
+            p.unpack(item.b, part, mut out)?
+        } else {
+            let place = p.place(item.b, false)?
+            out.push("; ")
+            out.push(p.write(place, part))
+        }
+    }
+}
+
+/// Statements to run, then the number of the reference to what `id` names.
+fn Program.reference(mut p: Program, id: u32) -> (str, str) fails { Unsupported } {
+    let n = p.node(id)
+    if n.tag == .Call || n.tag == .New || n.tag == .Func {
+        let v = p.value(id)?
+        return ("", "r.ref_to($v)")
+    }
+    let place = p.place(id, true)?
+    let steps = path(place.steps.view_of())
+    let before = place.before.clone()
+    let cell = match place.root {
+        .Local(name) => {
+            let k = p.temp("k")
+            before.push("let $k = r.ref_at($name, $steps)?; $name = $k.root; ")
+            "$k.cell"
+        }
+        .Cell(c) => if place.steps.len() == 0 { c.clone() } else { "r.ref_in($c, $steps)?" }
+        .Prop { object, name } => "r.ref_prop(${p.from()}, $object, $name, $steps)?"
+        .Loose(v) => "r.ref_to($v)"
+    }
+    (before, cell)
+}
+
+/// `$a = &$b`
+fn Program.assign_ref(mut p: Program, n: bloodpress.parse.Node) -> str fails { Unsupported } {
+    let (before, source) = p.reference(n.b)?
+    let target = p.node(n.a)
+    if target.tag == .Var {
+        let name = p.var_name(target.tok)
+        if name == "this" { return p.refuse(target.tok, "an assignment to $$this")? }
+        return "{ $before${p.rebind(name, source)} }"
+    }
+    let place = p.place(n.a, false)?
+    let k = p.temp("k")
+    // The new element replaces a reference that was there, instead of writing through it.
+    let steps = path(place.steps.view_of())
+    let line = match place.root {
+        .Local(name) => "$name = r.bind_at($name, $steps, $k)?"
+        .Cell(c) => if place.steps.len() == 0 { "r.bind_cell($c, $k)" } else { "r.bind_in($c, $steps, $k)?" }
+        .Prop { object, name } => "r.bind_prop(${p.from()}, $object, $name, $steps, $k)?"
+        .Loose(_) => p.refuse(n.tok, "a reference to a temporary value")?
+    }
+    "{ ${before}let $k = $source; $line }"
+}
+
+/// Makes a variable stand for another reference.
+fn Program.rebind(mut p: Program, name: str, source: str) -> str {
+    let c = cell(name)
+    if p.frame.named { "$c = $source; r.bind_name(scope, ${p.span(name)}, $c)" } else { "$c = $source" }
+}
+
+// Statements
+
+fn Program.put(mut p: Program, line: str) {
+    p.out.push_str(line)
+    p.out.push_str("\n")
+}
+
+fn Program.statements(mut p: Program, list: u32) {
+    for x in p.list(list) { p.statement(x) }
+}
+
+fn Program.body(mut p: Program, id: u32) { if id != 0 { p.statement(id) } }
+
+/// Writes a statement. What cannot be translated becomes an error at run time, and is reported.
+fn Program.statement(mut p: Program, id: u32) {
+    let mark = p.out.len()
+    let depth = p.frame.loops.len()
+    try { p.write_statement(id)? } catch {
+        Unsupported { tok, what } => {
+            p.out.truncate(mark)
+            p.frame.loops.truncate(depth)
+            let line = p.line(tok)
+            let file = p.sources[p.file].path.clone()
+            p.put("r.unsupported(${p.span("$what in $file:$line")})?")
+            p.problems.push(Problem { file: move file, line: line, what: what })
+        }
+    }
+}
+
+fn Program.write_statement(mut p: Program, id: u32) fails { Unsupported } {
+    let n = p.node(id)
+    match n.tag {
+        .Block => p.statements(n.a)
+        .ExprStmt => p.expression_statement(n.a)?
+        .Echo => {
+            for x in p.list(n.a) {
+                let v = p.value(x)?
+                p.put(if p.node(x).tag == .Str { "r.echo_val($v)?" } else { "r.echo_val($v)?" })
+            }
+        }
+        .Html => p.put("r.echo(${p.span(p.text(n.tok))})")
+        .If => {
+            let check = p.cond(n.a)?
+            p.put("if $check {")
+            p.body(n.b)
+            if n.c != 0 {
+                p.put("} else {")
+                p.body(n.c)
+            }
+            p.put("}")
+        }
+        .While => {
+            let check = p.cond(n.a)?
+            p.start_loop()
+            p.put(if check == "true" { "while r.goes_on() {" } else { "while $check {" })
+            p.body(n.b)
+            p.end_loop()
+        }
+        .DoWhile => {
+            let check = p.cond(n.b)?
+            let go = p.temp("go")
+            p.start_loop()
+            p.put("let $go = false")
+            p.put("while !$go || $check {")
+            p.put("$go = true")
+            p.body(n.a)
+            p.end_loop()
+        }
+        .For => p.for_loop(n)?
+        .Foreach => p.foreach(n)?
+        .Switch => p.switch(n)?
+        .Break => p.jump(n, true)?
+        .Continue => p.jump(n, false)?
+        .Return => {
+            let v = if n.a == 0 { "php.Val.Null" } else if p.is_held(n.a) { "r.h.hold(${p.value(n.a)?})" } else { p.value(n.a)? }
+            if p.frame.is_generator {
+                p.put("let _ = $v")
+                v = "r.generator(made)?"
+            }
+            if p.frame.guarded > 0 {
+                p.frame.uses_return = true
+                p.put("returned = $v")
+                p.put("fail php.Stop.Return")
+            } else {
+                p.put("return $v")
+            }
+        }
+        .Global => {
+            for x in p.list(n.a) {
+                if p.node(x).tag != .Var { let _ = p.refuse(n.tok, "a computed name after global")? }
+                let name = p.var_name(p.node(x).tok)
+                let source = "r.global_cell(${p.span(name)})"
+                p.put(p.rebind(name, source))
+            }
+        }
+        .Static => {
+            for x in p.list(n.a) {
+                let s = p.node(x)
+                let name = p.var_name(s.tok)
+                p.statics += 1
+                let slot = p.statics
+                p.put("if r.statics[$slot] == 0 {")
+                let first = if s.a == 0 { "php.Val.Null" } else { p.stored(s.a)? }
+                p.put("let first = $first")
+                p.put("r.statics[$slot] = r.h.cell(first)")
+                p.put("}")
+                p.put(p.rebind(name, "r.statics[$slot]"))
+            }
+        }
+        .Unset => {
+            for x in p.list(n.a) { p.unset(x)? }
+        }
+        .Try => p.try_statement(n)?
+        .Class => {
+            let decl = p.class(id)?
+            p.put("if r.decl($decl) == 0 { declare_$decl(mut r, c)? }")
+        }
+        .Func => {
+            // A function inside `if` or another function is only defined when it is reached.
+            let name = p.text(n.tok)
+            let number = p.function(id)
+            p.put("r.define(\"$name\", $number)?")
+        }
+        .Const => {
+            for x in p.list(n.a) {
+                let item = p.node(x)
+                let v = p.stored(item.a)?
+                p.put("let _ = r.set_constant(${p.span(p.text(item.tok))}, $v)")
+            }
+        }
+        .Namespace => p.statements(n.c)
+        .Import | .Declare => {}
+        .Goto | .Label => { let _ = p.refuse(n.tok, "goto")? }
+        _ => { let _ = p.refuse(n.tok, "this statement")? }
+    }
+}
+
+fn Program.expression_statement(mut p: Program, id: u32) fails { Unsupported } {
+    let n = p.node(id)
+    let line = match n.tag {
+        .Assign => p.assign(n, false)?
+        .AssignRef => p.assign_ref(n)?
+        .PreStep | .PostStep => p.step(n, false)?
+        _ => {
+            let v = p.value(id)?
+            "let _ = $v"
+        }
+    }
+    p.put(line)
+}
+
+fn Program.start_loop(mut p: Program) {
+    p.temps += 1
+    p.frame.loops.push(p.temps)
+}
+
+/// Closes a loop, and passes on a jump that was meant for a loop further out.
+fn Program.end_loop(mut p: Program) {
+    p.put("}")
+    p.frame.loops.truncate(p.frame.loops.len() - 1)
+    if !p.frame.uses_jump || p.frame.loops.len() == 0 { return }
+    let outer = p.frame.loops[p.frame.loops.len() - 1]
+    // `jump` is twice the number of the loop to leave, or that plus one to continue it.
+    p.put("if jump == $outer * 2 {")
+    p.put("jump = 0")
+    p.put("break")
+    p.put("}")
+    p.put("if jump == $outer * 2 + 1 {")
+    p.put("jump = 0")
+    p.put("continue")
+    p.put("}")
+    p.put("if jump != 0 { break }")
+}
+
+fn Program.jump(mut p: Program, n: bloodpress.parse.Node, leaves: bool) fails { Unsupported } {
+    let levels: u64 = if n.a == 0 { 1 } else { std.num.parse_u64(p.text(p.node(n.a).tok)) ?? 1 }
+    let depth = p.frame.loops.len()
+    if levels > depth { let _ = p.refuse(n.tok, "a jump out of more loops than there are")? }
+    if levels == 1 {
+        p.put(if leaves { "break" } else { "continue" })
+        return
+    }
+    p.frame.uses_jump = true
+    let target = p.frame.loops[depth - levels]
+    p.put("jump = $target * 2${if leaves { "" } else { " + 1" }}")
+    p.put("break")
+}
+
+fn Program.for_loop(mut p: Program, n: bloodpress.parse.Node) fails { Unsupported } {
+    for x in p.list(n.a) { p.expression_statement(x)? }
+    let started = p.temp("go")
+    p.put("let $started = false")
+    p.start_loop()
+    p.put("while r.goes_on() {")
+    p.put("if $started {")
+    for x in p.list(n.c) { p.expression_statement(x)? }
+    p.put("}")
+    p.put("$started = true")
+    let tests = p.list(n.b)
+    for i in 0..tests.len() {
+        if i + 1 < tests.len() {
+            p.expression_statement(tests[i])?
+        } else {
+            let check = p.cond(tests[i])?
+            p.put("if !$check { break }")
+        }
+    }
+    p.body(n.d)
+    p.end_loop()
+}
+
+fn Program.foreach(mut p: Program, n: bloodpress.parse.Node) fails { Unsupported } {
+    let walk = p.temp("w")
+    if n.e == 1 {
+        let (before, source) = p.reference(n.a)?
+        p.put("${before}let $walk = r.walk_refs($source)")
+    } else {
+        let subject = p.value(n.a)?
+        // The loop goes over the array as it was, so a change inside the loop must copy it.
+        let safe = !p.is_held(n.a) || (p.node(n.a).tag == .Var && !p.is_cell(p.var_name(p.node(n.a).tok)) && !p.frame.edited.contains(p.var_name(p.node(n.a).tok)))
+        p.put(if safe { "let $walk = r.walk($subject)?" } else { "let $walk = r.walk(r.h.hold($subject))?" })
+    }
+    p.start_loop()
+    p.put("while r.advance(mut $walk)? {")
+    if n.b != 0 {
+        let place = p.place(n.b, false)?
+        p.put(p.write(place, "$walk.key"))
+    }
+    if n.e == 1 {
+        let target = p.node(n.c)
+        if target.tag != .Var { let _ = p.refuse(n.tok, "foreach by reference into anything but a variable")? }
+        p.put(p.rebind(p.var_name(target.tok), "r.walk_cell($walk)"))
+    } else if p.node(n.c).tag == .Array {
+        let part = p.temp("p")
+        let out = "let $part = $walk.val"
+        p.unpack(n.c, part, mut out)?
+        p.put("{ $out }")
+    } else {
+        let place = p.place(n.c, false)?
+        p.put(p.write(place, "r.h.hold($walk.val)"))
+    }
+    p.body(n.d)
+    p.end_loop()
+}
+
+fn Program.switch(mut p: Program, n: bloodpress.parse.Node) fails { Unsupported } {
+    let s = p.temp("s")
+    let pick = p.temp("n")
+    let subject = p.value(n.a)?
+    let cases = p.list(n.b)
+    p.put("let $s = $subject")
+    let choice = ""
+    let fallback = cases.len()
+    for i in 0..cases.len() {
+        let check = p.node(cases[i]).a
+        if check == 0 {
+            fallback = i
+            continue
+        }
+        let v = p.value(check)?
+        choice.push("if r.equal($s, $v)? { $i } else ")
+    }
+    p.put("let $pick: u64 = $choice{ $fallback }")
+    // Each case runs when it or an earlier one was picked, until a `break`.
+    p.start_loop()
+    p.put("while r.goes_on() {")
+    for i in 0..cases.len() {
+        p.put("if $pick <= $i {")
+        p.statements(p.node(cases[i]).b)
+        p.put("}")
+    }
+    p.put("break")
+    p.end_loop()
+}
+
+fn Program.unset(mut p: Program, id: u32) fails { Unsupported } {
+    let n = p.node(id)
+    if n.tag == .Var {
+        let name = p.var_name(n.tok)
+        if name == "this" { let _ = p.refuse(n.tok, "unset($$this)")? }
+        if is_superglobal(name) {
+            p.put("r.set(r.global_cell(${p.span(name)}), php.Val.Undef)")
+        } else if p.is_cell(name) {
+            // Only this name lets go. Others keep the reference.
+            p.put(p.rebind(name, "r.h.cell(php.Val.Undef)"))
+        } else {
+            p.put("${local(name)} = php.Val.Undef")
+        }
+        return
+    }
+    if n.tag == .Index && p.is_globals(n.a) && n.b != 0 {
+        let key = p.value(n.b)?
+        p.put("r.unset_global($key)?")
+        return
+    }
+    let place = p.place(id, false)?
+    let steps = path(place.steps.view_of())
+    p.put(match place.root {
+        .Local(name) => "$name = r.unset_at($name, $steps)?"
+        .Cell(c) => if place.steps.len() == 0 { "r.set($c, php.Val.Undef)" } else { "r.unset_in($c, $steps)?" }
+        .Prop { object, name } => "r.unset_prop(${p.from()}, $object, $name, $steps)?"
+        .Loose(v) => "let _ = r.unset_at($v, $steps)?"
+    })
+}
+
+fn Program.try_statement(mut p: Program, n: bloodpress.parse.Node) fails { Unsupported } {
+    let has_finally = n.c != 0
+    let whole = p.temp("all")
+    if has_finally {
+        // `return` inside becomes a failure, so that the last block runs before it goes on.
+        p.frame.guarded += 1
+        p.put("let $whole: Result<(), php.Stop> = try {")
+    }
+    let done = p.temp("done")
+    let catches = p.list(n.b)
+    if catches.len() == 0 {
+        p.body(n.a)
+    } else {
+        p.put("let $done: Result<(), php.Stop> = try {")
+        p.body(n.a)
+        p.put("()")
+        p.put("}")
+        p.put("if $done is .Err(stop) {")
+        p.put("let thrown = r.thrown(stop)?")
+        let first = true
+        for x in catches {
+            let k = p.node(x)
+            let tests: Vec<str> = []
+            for t in p.list(k.a) {
+                let name = p.class_name(t)
+                tests.push(if name == "Throwable" { "true" } else { "r.instance_of(thrown, r.h.bytes(${p.span(name)}))" })
+            }
+            p.put("${if first { "" } else { "} else " }}if ${std.text.join(tests, " || ")} {")
+            first = false
+            if k.c == 1 {
+                let name = p.var_name(k.tok)
+                p.put(if p.is_cell(name) { "r.set(${cell(name)}, thrown)" } else { "${local(name)} = thrown" })
+            }
+            p.body(k.b)
+        }
+        p.put("} else {")
+        p.put("fail php.Stop.Thrown(thrown)")
+        p.put("}")
+        p.put("}")
+    }
+    if has_finally {
+        p.put("()")
+        p.put("}")
+        p.frame.guarded -= 1
+        p.body(n.c)
+        p.put("if $whole is .Err(stop) {")
+        if p.frame.guarded == 0 && p.frame.uses_return {
+            p.put("if stop is .Return { return returned }")
+        }
+        p.put("r.again(stop)?")
+        p.put("}")
+    }
+}
+
+// Functions
+
+const SIGNATURE: str = "(mut r: php.Rt, c: php.Ctx, args: [php.Val]) -> php.Val needs { php.Code, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { php.Stop } {"
+
+/// Writes the function at `id` after the current one and returns its number.
+fn Program.function(mut p: Program, id: u32) -> u64 {
+    let n = p.node(id)
+    let name = p.lower(n.tok)
+    let title = p.text(n.tok)
+    let code = ""
+    if n.d & METHOD != 0 {
+        code = mangled("m_${p.frame.home.decl}_", name)
+    } else if n.d & bloodpress.parse.CLOSURE != 0 {
+        code = "l_${p.ids.len()}"
+        title = "{closure}"
+    } else {
+        code = mangled("f_", name)
+        let repeated = if p.funcs.get_view(name) is .Some(known) { known.repeated } else { false }
+        if repeated { code = "${code}_${p.ids.len()}" }
+    }
+    let number = p.new_id(code)
+    let home = p.frame.home
+    let outer = std.mem.replace(mut p.frame, Frame.new())
+    let page = std.mem.replace(mut p.out, std.bytes.Bytes.new())
+    p.frame.home = home
+    p.frame.title = move title
+    p.write_function(n, id, code)
+    let made = std.mem.replace(mut p.out, move page)
+    p.frame = move outer
+    p.later.push_bytes(made)
+    number
+}
+
+fn Program.write_function(mut p: Program, n: bloodpress.parse.Node, id: u32, code: str) {
+    let is_arrow = n.d & bloodpress.parse.ARROW != 0
+    let params = p.list(n.a)
+    let captures: Vec<str> = if is_arrow { p.arrow_captures(id) } else { [] }
+    for x in params {
+        let q = p.node(x)
+        let name = p.var_name(q.tok)
+        p.frame.vars.insert(name.clone(), ())
+        let _ = p.frame.params.insert(name.clone())
+        if q.c & bloodpress.parse.REF != 0 { let _ = p.frame.cells.insert(name) }
+        p.scan(q.b)
+    }
+    for x in p.list(n.c) {
+        let u = p.node(x)
+        let name = p.var_name(u.tok)
+        p.frame.vars.insert(name.clone(), ())
+        if u.a == 1 { let _ = p.frame.cells.insert(name) }
+    }
+    for name in captures {
+        if name != "this" { p.frame.vars.insert(name.clone(), ()) }
+    }
+    p.scan(n.b)
+    let head = std.mem.replace(mut p.out, std.bytes.Bytes.new())
+    // The parameters come first, because their defaults can use only what is already set.
+    let at: u64 = 0
+    for x in params {
+        p.param(p.node(x), at)
+        at += 1
+    }
+    at = 0
+    for x in p.list(n.c) {
+        let u = p.node(x)
+        p.capture(p.var_name(u.tok), at)
+        at += 1
+    }
+    for name in captures {
+        if name == "this" { continue }
+        p.capture(name, at)
+        at += 1
+    }
+    if p.frame.is_generator { p.put("let made = r.h.new_array()") }
+    if is_arrow {
+        let v = p.value(n.b) catch {
+            Unsupported { tok, what } => {
+                let line = p.line(tok)
+                let file = p.sources[p.file].path.clone()
+                let text = p.span("$what in $file:$line")
+                p.problems.push(Problem { file: move file, line: line, what: what })
+                "({ r.unsupported($text)?; php.Val.Null })"
+            }
+        }
+        p.put(if p.is_held(n.b) { "r.h.hold($v)" } else { v })
+    } else {
+        p.body(n.b)
+        p.put(if p.frame.is_generator { "r.generator(made)?" } else { "php.Val.Null" })
+    }
+    p.put("}")
+    p.put("")
+    let body = std.mem.replace(mut p.out, move head)
+    p.put("fn $code$SIGNATURE")
+    p.declare_variables()
+    p.out.push_bytes(body)
+}
+
+/// Declares every variable of the current function, after its body is known.
+fn Program.declare_variables(mut p: Program) {
+    if p.frame.uses_jump { p.put("let jump: u64 = 0") }
+    if p.frame.uses_return { p.put("let returned: php.Val = php.Val.Null") }
+    if p.frame.named && p.frame.title != "" { p.put("let scope = r.h.new_array()") }
+    let names: Vec<str> = []
+    p.frame.vars.for_each({ name, _ => names.push(name.clone()) })
+    for name in names {
+        if name == "GLOBALS" || is_superglobal(name) { continue }
+        if p.frame.named {
+            p.put("let ${cell(name)}: u32 = r.name_cell(scope, ${p.span(name)})")
+        } else if p.frame.cells.contains(name) {
+            p.put("let ${cell(name)}: u32 = r.h.cell(php.Val.Undef)")
+        } else {
+            p.put("let ${local(name)}: php.Val = php.Val.Undef")
+        }
+    }
+}
+
+fn Program.param(mut p: Program, q: bloodpress.parse.Node, at: u64) {
+    let name = p.var_name(q.tok)
+    if q.c & bloodpress.parse.VARIADIC != 0 {
+        let rest = "r.rest(args, $at)"
+        p.put(if p.is_cell(name) { "r.set(${cell(name)}, $rest)" } else { "${local(name)} = $rest" })
+        return
+    }
+    if q.c & bloodpress.parse.REF != 0 {
+        p.put("if args.len() > $at {")
+        p.put(p.rebind(name, "r.ref_to(args[$at])"))
+        if q.b != 0 {
+            p.put("} else {")
+            let v = p.stored(q.b) catch { Unsupported { .. } => "php.Val.Null" }
+            p.put("r.set(${cell(name)}, $v)")
+        }
+        p.put("}")
+        return
+    }
+    let missing = if q.b != 0 {
+        p.stored(q.b) catch { Unsupported { .. } => "php.Val.Null" }
+    } else {
+        "r.missing(${p.span(p.frame.title)}, args.len(), $at)?"
+    }
+    // Only a function that changes the array in place needs it marked as shared.
+    let given = if p.is_cell(name) || p.frame.edited.contains(name) { "r.h.hold(args[$at])" } else { "r.h.known(args[$at])" }
+    let v = "if args.len() > $at { $given } else { $missing }"
+    p.put(if p.is_cell(name) { "r.set(${cell(name)}, $v)" } else { "${local(name)} = $v" })
+    let kind = p.type_word(q.a)
+    if kind.len() > 0 {
+        let now = p.read_var(name)
+        let fixed = "r.coerce($now, $kind)"
+        p.put(if p.is_cell(name) { "r.set(${cell(name)}, $fixed)" } else { "${local(name)} = $fixed" })
+    }
+    // `public $x` in a constructor's parameters declares and sets the property.
+    if q.c & (bloodpress.parse.PUBLIC | bloodpress.parse.PROTECTED | bloodpress.parse.PRIVATE) != 0 {
+        let now = p.read_var(name)
+        p.put("r.set_prop(${p.from()}, c.this, ${p.span(name)}, r.h.hold($now))?")
+    }
+}
+
+/// The scalar type a parameter converts to, or "" when it takes any value as it is.
+fn Program.type_word(p: Program, id: u32) -> str {
+    if id == 0 { return "" }
+    let n = p.node(id)
+    let nullable = p.text(n.tok) == "?"
+    let first = if nullable { n.tok + 1 } else { n.tok }
+    if first + 1 != n.a { return "" }
+    match p.lower(first) {
+        "int" => ".Int"
+        "float" => ".Float"
+        "string" => ".Str"
+        "bool" => ".Bool"
+        _ => ""
+    }
+}
+
+fn Program.capture(mut p: Program, name: str, at: u64) {
+    if p.is_cell(name) {
+        p.put(p.rebind(name, "r.captured_cell(c, $at)"))
+    } else {
+        p.put("${local(name)} = r.captured(c, $at)")
+    }
+}
+
+fn Program.closure(mut p: Program, id: u32, n: bloodpress.parse.Node) -> str fails { Unsupported } {
+    let vals: Vec<str> = []
+    for x in p.list(n.c) {
+        let u = p.node(x)
+        let name = p.var_name(u.tok)
+        vals.push(if u.a == 1 { "php.Val.Ref(${cell(name)})" } else { "r.h.hold(${p.read_var(name)})" })
+    }
+    if n.d & bloodpress.parse.ARROW != 0 {
+        for name in p.arrow_captures(id) {
+            if name != "this" { vals.push("r.h.hold(${p.read_var(name)})") }
+        }
+    }
+    let number = p.function(id)
+    let context = if n.d & bloodpress.parse.STATIC != 0 { "php.Ctx { class: c.class }" } else { "c" }
+    "r.closure($number, $context, [${std.text.join(vals, ", ")}])"
+}
+
+// Classes
+
+/// Writes a class's methods and the function that declares it. Returns its number.
+fn Program.class(mut p: Program, id: u32) -> u64 fails { Unsupported } {
+    let n = p.node(id)
+    p.classes += 1
+    let decl = p.classes
+    let anonymous = p.lower(n.tok) == "class"
+    let parents = p.list(n.a)
+    let is_interface = n.d & bloodpress.parse.INTERFACE != 0
+    let outer = p.frame.home
+    p.frame.home = Home { decl: decl, is_class: true, is_trait: n.d & bloodpress.parse.TRAIT != 0, name: n.tok }
+    let page = std.mem.replace(mut p.out, std.bytes.Bytes.new())
+    let result = try { p.write_class(n, decl, anonymous, parents, is_interface)? }
+    let made = std.mem.replace(mut p.out, move page)
+    p.frame.home = outer
+    if result is .Err(e) { fail Unsupported { tok: e.tok, what: e.what.clone() } }
+    p.later.push_bytes(made)
+    decl
+}
+
+fn Program.write_class(mut p: Program, n: bloodpress.parse.Node, decl: u64, anonymous: bool, parents: Vec<u32>, is_interface: bool) fails { Unsupported } {
+    let space = p.namespace_name()
+    let word = if anonymous { "class@anonymous$decl" } else { p.text(n.tok) }
+    let title = if space.len() > 0 { "$space\\$word" } else { word }
+    let parent = if parents.len() > 0 && !is_interface { p.class_name(parents[0]) } else { "" }
+    let contracts: Vec<str> = []
+    for x in p.list(n.b) { contracts.push(p.span(p.class_name(x))) }
+    if is_interface {
+        for x in parents { contracts.push(p.span(p.class_name(x))) }
+    }
+    p.put("fn declare_$decl(mut r: php.Rt, c: php.Ctx) needs { php.Code, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { php.Stop } {")
+    p.put("let k = r.start_class($decl, ${p.span(title)}, ${p.span(parent)}, [${std.text.join(contracts, ", ")}], ${n.d & 0xffff})?")
+    let members = p.list(n.c)
+    // Traits first, so that the class's own members replace theirs.
+    for x in members {
+        let m = p.node(x)
+        if m.tag != .TraitUse { continue }
+        for t in p.list(m.a) { p.put("r.use_trait(k, ${p.span(p.class_name(t))})?") }
+        for t in p.list(m.b) {
+            let rule = p.node(t)
+            let method = p.span(p.text(rule.tok))
+            let owner = if rule.a == 0 { p.span("") } else { p.span(p.class_name(rule.a)) }
+            if rule.b != 0 {
+                p.put("r.prefer_trait(k, $owner, $method)?")
+            } else {
+                let alias = if rule.c == 0 { method.clone() } else { p.span(p.text(p.node(rule.c).tok)) }
+                p.put("r.alias_trait(k, $owner, $method, $alias, ${rule.d})?")
+            }
+        }
+    }
+    for x in members {
+        let m = p.node(x)
+        if m.tag == .Func {
+            let number = p.function(x)
+            let flags = (m.d & 0xffff) | (if m.b == 0 { bloodpress.parse.ABSTRACT } else { 0 })
+            p.put("r.add_method(k, \"${p.text(m.tok)}\", $number, $flags)")
+        }
+    }
+    for x in members {
+        let m = p.node(x)
+        if m.tag == .Const {
+            for i in p.list(m.a) {
+                let item = p.node(i)
+                let v = p.value(item.a)?
+                p.put("{ let v = $v; r.add_const(k, \"${p.text(item.tok)}\", v) }")
+            }
+        }
+        if m.tag == .EnumCase { let _ = p.refuse(m.tok, "an enum")? }
+    }
+    for x in members {
+        let m = p.node(x)
+        if m.tag == .Func && p.lower(m.tok) == "__construct" {
+            for q in p.list(m.a) {
+                let param = p.node(q)
+                let seen = param.c & (bloodpress.parse.PUBLIC | bloodpress.parse.PROTECTED | bloodpress.parse.PRIVATE)
+                if seen != 0 { p.put("r.add_prop(k, \"${p.var_name(param.tok)}\", php.Val.Null, $seen)") }
+            }
+        }
+        if m.tag != .PropDecl { continue }
+        for i in p.list(m.a) {
+            let item = p.node(i)
+            if item.b != 0 { let _ = p.refuse(item.tok, "a property hook")? }
+            // A typed property without a value is not set until something assigns it.
+            let v = if item.a != 0 { p.value(item.a)? } else if m.c != 0 { "php.Val.Undef" } else { "php.Val.Null" }
+            p.put("{ let v = $v; r.add_prop(k, \"${p.var_name(item.tok)}\", v, ${m.b & 0xffff}) }")
+        }
+    }
+    p.put("r.finish_class(k)")
+    p.put("}")
+    p.put("")
+}
+
+// The program
+
+/// The finished Blood files, as name and contents.
+pub struct Output {
+    pub files: Vec<(str, str)>
+    pub literals: Vec<u8>
+}
+
+/// Writes one PHP file: a function for its top level, then everything declared in it.
+fn Program.source(mut p: Program, at: u64) -> str {
+    p.file = at
+    p.out.clear()
+    p.later.clear()
+    p.frame = Frame.new()
+    p.frame.named = true
+    let root = p.sources[at].ast.root
+    for x in p.list(root) { p.scan(x) }
+    // PHP defines a file's plain functions before running any of it, and its classes when it can.
+    let tops: Vec<u32> = []
+    for x in p.list(root) {
+        if p.node(x).tag == .Namespace && p.node(x).b == 1 {
+            for y in p.list(p.node(x).c) { tops.push(y) }
+        } else {
+            tops.push(x)
+        }
+    }
+    let body = std.mem.replace(mut p.out, std.bytes.Bytes.new())
+    for x in tops {
+        let n = p.node(x)
+        if n.tag == .Func {
+            let number = p.function(x)
+            p.put("r.define(\"${p.text(n.tok)}\", $number)?")
+        }
+    }
+    let decls: Map<u32, u64> = Map.new()
+    for x in tops {
+        let n = p.node(x)
+        if n.tag != .Class { continue }
+        let decl = p.class(x) catch {
+            Unsupported { tok, what } => {
+                let line = p.line(tok)
+                let file = p.sources[p.file].path.clone()
+                p.problems.push(Problem { file: move file, line: line, what: what })
+                continue
+            }
+        }
+        decls.insert(x, decl)
+        let wanted: Vec<str> = []
+        for y in p.list(n.a) { wanted.push(p.span(p.class_name(y))) }
+        for y in p.list(n.b) { wanted.push(p.span(p.class_name(y))) }
+        p.put("if r.can_declare(${p.span(p.class_name_here(n.tok))}, [${std.text.join(wanted, ", ")}]) { declare_$decl(mut r, c)? }")
+    }
+    for x in tops {
+        let n = p.node(x)
+        if n.tag == .Func { continue }
+        if n.tag == .Class {
+            if decls.lookup(x) is .Some(decl) { p.put("if r.decl($decl) == 0 { declare_$decl(mut r, c)? }") }
+            continue
+        }
+        p.statement(x)
+    }
+    p.put("php.Val.Int(1)")
+    p.put("}")
+    p.put("")
+    let top = std.mem.replace(mut p.out, move body)
+    p.put("namespace site")
+    p.put("")
+    p.put("// Converted from ${p.sources[at].path}. Change that file, not this one.")
+    p.put("")
+    p.put("fn file_$at(mut r: php.Rt, c: php.Ctx, scope: u32) -> php.Val needs { php.Code, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { php.Stop } {")
+    p.put("let args: [php.Val] = []")
+    p.declare_variables()
+    p.out.push_bytes(top)
+    p.out.push_bytes(p.later)
+    std.text.from_utf8_lossy(p.out)
+}
+
+fn Program.class_name_here(p: Program, tok: u32) -> str {
+    let space = p.namespace_name()
+    let word = p.text(tok)
+    if space.len() > 0 { "$space\\$word" } else { word }
+}
+
+const GROUP: u64 = 100
+
+pub fn Program.finish(mut p: Program) -> Output {
+    p.mark_methods()
+    p.survey()
+    let files: Vec<(str, str)> = []
+    for i in 0..p.sources.len() {
+        let text = p.source(i)
+        files.push(("file_$i.blood", move text))
+    }
+    // One `match` over every function, in groups so that each stays small.
+    let out = std.bytes.Bytes.new()
+    out.push_str("namespace site\n\n// Calls by number. php.Code explains why.\n\n")
+    let groups = (p.ids.len() + GROUP - 1) / GROUP
+    for g in 0..groups {
+        out.push_str("fn group_$g(mut r: php.Rt, id: u32, c: php.Ctx, args: [php.Val]) -> php.Val needs { php.Code, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { php.Stop } {\nmatch id {\n")
+        for i in g * GROUP..std.num.min<u64>(p.ids.len(), (g + 1) * GROUP) { out.push_str("$i => ${p.ids[i]}(mut r, c, args)?\n") }
+        out.push_str("_ => php.Val.Null\n}\n}\n\n")
+    }
+    out.push_str("fn dispatch(mut r: php.Rt, id: u32, c: php.Ctx, args: [php.Val]) -> php.Val needs { php.Code, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { php.Stop } {\n")
+    out.push_str("if id >= php.BUILTINS { return php.call_builtin(mut r, id - php.BUILTINS, args)? }\nmatch id / $GROUP {\n")
+    for g in 0..groups { out.push_str("$g => group_$g(mut r, id, c, args)?\n") }
+    out.push_str("_ => php.Val.Null\n}\n}\n\n")
+    out.push_str("fn dispatch_file(mut r: php.Rt, file: u32, c: php.Ctx, scope: u32) -> php.Val needs { php.Code, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { php.Stop } {\nmatch file {\n")
+    for i in 0..p.sources.len() { out.push_str("$i => file_$i(mut r, c, scope)?\n") }
+    out.push_str("_ => php.Val.Null\n}\n}\n\n")
+    out.push_str("fn files() -> Vec<str> {\n[\n")
+    for s in p.sources { out.push_str("r\"${s.path}\"\n") }
+    out.push_str("]\n}\n\nconst STATICS: u64 = ${p.statics + 1}\nconst CLASSES: u64 = ${p.classes + 1}\n")
+    files.push(("dispatch.blood", std.text.from_utf8_lossy(out)))
+    let literals: Vec<u8> = []
+    for c in p.literals.view_of() { literals.push(c) }
+    Output { files: move files, literals: move literals }
+}

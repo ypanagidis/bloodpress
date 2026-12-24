@@ -1,0 +1,46 @@
+namespace site
+
+// Runs one converted PHP file from the command line and prints its output.
+
+/// The converted program, as the runtime calls it.
+layer Site: php.Code needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn call(mut r: php.Rt, id: u32, c: php.Ctx, args: [php.Val]) -> php.Val fails { php.Stop } {
+        provide { Site } { dispatch(mut r, id, c, args)? }
+    }
+    fn include(mut r: php.Rt, file: u32, c: php.Ctx, scope: u32) -> php.Val fails { php.Stop } {
+        provide { Site } { dispatch_file(mut r, file, c, scope)? }
+    }
+}
+
+fn run(mut r: php.Rt, path: str) -> u8 needs { php.Code, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let globals = r.globals
+    let entry = r.h.str(path)
+    let done: Result<php.Val, php.Stop> = try {
+        let _ = php.Code.include(mut r, 0, php.Ctx {}, globals)?
+        r.include(php.Ctx {}, globals, entry, entry, false, true)?
+    }
+    if done is .Err(stop) {
+        match r.report(stop) {
+            .Some(message) => {
+                r.echo_str("PHP Fatal error:  Uncaught $message\n")
+                return 255
+            }
+            .None => {}
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, Site } {
+        let args = std.os.args()
+        if args.len() != 1 {
+            std.sys.Stdio.eprintln("usage: site FILE.php")
+            return 2
+        }
+        let r = php.Rt.new(literals(), "/site", files(), CLASSES, STATICS)
+        let status = run(mut r, "/site/${args[0]}")
+        for buffer in r.out { std.sys.Stdio.write_out(buffer)? }
+        status
+    }
+}

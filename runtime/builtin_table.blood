@@ -1,0 +1,35 @@
+namespace php
+
+// Written by tools/builtins.mjs. Do not edit.
+
+/// The name of each built-in, by number
+pub const BUILTIN_NAMES: [str; 3] = [
+    "count",
+    "gettype",
+    "strlen"
+]
+
+pub fn builtin_number(name: str) -> Option<u32> {
+    match name {
+        "count" => .Some(0)
+        "gettype" => .Some(1)
+        "strlen" => .Some(2)
+        _ => .None
+    }
+}
+
+fn builtin_group_0(mut r: Rt, id: u32, args: [Val]) -> Val needs { Code, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Stop } {
+    match id {
+        0 => f_count(mut r, args)?
+        1 => f_gettype(mut r, args)?
+        2 => f_strlen(mut r, args)?
+        _ => .Null
+    }
+}
+
+pub fn call_builtin(mut r: Rt, id: u32, args: [Val]) -> Val needs { Code, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Stop } {
+    match id / 100 {
+        0 => builtin_group_0(mut r, id, args)?
+        _ => .Null
+    }
+}

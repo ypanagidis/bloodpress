@@ -94,6 +94,77 @@ fn translate_queries(queries: str, keys: str) needs { std.sys.Stdio } fails { st
     std.sys.Stdio.write_out(std.json.encode(out))?
 }
 
+/// Every PHP file under `dir`, as paths relative to `root`, in order.
+fn php_files(root: str, dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let here = if dir.len() == 0 { root.clone() } else { "$root/$dir" }
+    let names: Vec<(str, bool)> = []
+    for e in std.sys.Fs.list(here)? { names.push((e.name.clone(), e.kind == .Dir)) }
+    names.sort_by { a, b => a.0.cmp(b.0) }
+    for (name, is_dir) in names {
+        let path = if dir.len() == 0 { name.clone() } else { "$dir/$name" }
+        if is_dir {
+            if !name.starts_with(".") { php_files(root, path, mut out)? }
+        } else if name.ends_with(".php") {
+            out.push(path)
+        }
+    }
+}
+
+/// Text as Blood byte literals, in pieces that stay readable to the compiler.
+fn literal_file(text: [u8]) -> std.bytes.Bytes {
+    let size: u64 = 4000
+    let out = std.bytes.Bytes.with_capacity(text.len() * 2)
+    let pieces = (text.len() + size - 1) / size
+    out.push_str("namespace site\n\n// The text of every literal in the program.\n\n")
+    for k in 0..pieces {
+        let piece = text[k * size..std.num.min<u64>(text.len(), (k + 1) * size)]
+        out.push_str("const TEXT_$k: [u8; ${piece.len()}] = b\"")
+        for c in piece {
+            if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == ' ' || c == '_' {
+                out.push_byte(c)
+            } else {
+                out.push_str("\\x")
+                out.push_hex(c.to_u64(), 2, .Lower)
+            }
+        }
+        out.push_str("\"\n")
+    }
+    out.push_str("\nfn literals() -> std.bytes.Bytes {\n    let out = std.bytes.Bytes.with_capacity(${text.len()})\n")
+    for k in 0..pieces { out.push_str("    out.push_bytes(TEXT_$k)\n") }
+    out.push_str("    out\n}\n")
+    out
+}
+
+/// Converts a folder of PHP into a Blood package. `prelude` holds PHP's built-in classes.
+fn convert(source: str, target: str, prelude: str) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let program = emit.Program.new()
+    let paths: Vec<str> = []
+    php_files(source, "", mut paths)?
+    let failed: u64 = 0
+    // The prelude is file 0, which the program runs first.
+    let wanted: Vec<(str, str)> = [(prelude.clone(), "prelude.php")]
+    for path in paths { wanted.push(("$source/$path", path.clone())) }
+    for (from, path) in wanted {
+        let src = std.sys.Fs.read(from)?
+        let ast = parse.file(move src) catch {
+            parse.Error { line, what } => {
+                std.sys.Stdio.write_out("$path:$line: $what\n")?
+                failed += 1
+                continue
+            }
+        }
+        program.add(path, move ast)
+    }
+    let made = program.finish()
+    std.sys.Fs.make_dir_all(target)?
+    for (name, text) in made.files { std.sys.write_text("$target/$name", text)? }
+    let text = literal_file(made.literals)
+    std.sys.Fs.write("$target/literals.blood", std.bytes.Bytes.into_vec(move text))?
+    for q in program.problems { std.sys.Stdio.write_out("${q.file}:${q.line}: not supported: ${q.what}\n")? }
+    std.sys.Stdio.write_out("${wanted.len()} files converted, ${program.problems.len()} problems\n")?
+    failed
+}
+
 pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     provide { std.sys.Host } {
         let args = std.os.args()
@@ -114,7 +185,11 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.json.Bad } {
             translate_queries(std.sys.Fs.read_text(args[1])?, std.sys.Fs.read_text(args[2])?)?
             return 0
         }
-        std.sys.Stdio.eprintln("usage: bloodpress tokens|check|tree FILE_LIST")
+        if args.len() == 4 && args[0] == "convert" {
+            return if convert(args[1], args[2], args[3])? == 0 { 0 } else { 1 }
+        }
+        std.sys.Stdio.eprintln("usage: bloodpress convert SOURCE_DIR OUT_DIR PRELUDE.php")
+        std.sys.Stdio.eprintln("       bloodpress tokens|check|tree FILE_LIST")
         std.sys.Stdio.eprintln("       bloodpress sql QUERIES.json KEYS.json")
         2
     }

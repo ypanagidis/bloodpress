@@ -1,0 +1,860 @@
+namespace php
+
+// What converted code calls for everything that is not a value, an operator or an access path:
+// variables found by name, loops, classes being declared, includes and errors.
+
+/// Text from the program's literals, which every request's heap starts with.
+@inline
+pub fn lit(at: u32, len: u32) -> Val { .Str(Span { at: at, len: len }) }
+
+@inline
+pub fn span(at: u32, len: u32) -> Span { Span { at: at, len: len } }
+
+// Values on the move
+
+/// A value about to be stored a second time.
+pub fn Heap.hold(mut h: Heap, v: Val) -> Val {
+    match v {
+        .Undef => .Null
+        .Ref(c) => {
+            let inner = h.refs[c.to_u64()]
+            h.hold(inner)
+        }
+        .Arr(a) => {
+            h.arrs[a.to_u64()].shared = true
+            v
+        }
+        _ => v
+    }
+}
+
+/// A value as PHP code sees it: never a reference, and null when it is not set.
+pub fn Heap.known(h: Heap, v: Val) -> Val {
+    match v {
+        .Undef => .Null
+        .Ref(c) => h.known(h.refs[c.to_u64()])
+        _ => v
+    }
+}
+
+pub fn Heap.new_array(mut h: Heap) -> u32 { table(mut h) }
+
+pub fn Rt.get(r: Rt, c: u32) -> Val { r.h.refs[c.to_u64()] }
+
+pub fn Rt.set(mut r: Rt, c: u32, v: Val) { r.h.refs[c.to_u64()] = v }
+
+pub fn Rt.put_in(mut r: Rt, c: u32, path: [Step], v: Val) needs { Code } fails { Stop } {
+    let made = r.put(r.h.refs[c.to_u64()], path, v)?
+    r.h.refs[c.to_u64()] = made
+}
+
+pub fn Rt.ref_in(mut r: Rt, c: u32, path: [Step]) -> u32 needs { Code } fails { Stop } {
+    let placed = r.ref_at(r.h.refs[c.to_u64()], path)?
+    r.h.refs[c.to_u64()] = placed.root
+    placed.cell
+}
+
+pub fn Rt.unset_in(mut r: Rt, c: u32, path: [Step]) needs { Code } fails { Stop } {
+    let made = r.unset_at(r.h.refs[c.to_u64()], path)?
+    r.h.refs[c.to_u64()] = made
+}
+
+/// The cell of a reference, or a new one that holds a plain value.
+pub fn Rt.ref_to(mut r: Rt, v: Val) -> u32 {
+    if v is .Ref(c) { return c }
+    let held = r.h.hold(v)
+    r.h.cell(held)
+}
+
+/// Makes the element at the end of `path` stand for cell `k`, whatever it held before.
+pub fn Rt.bind_at(mut r: Rt, root: Val, path: [Step], k: u32) -> Val needs { Code } fails { Stop } {
+    // Clear the element first, so that nothing is written through an old reference.
+    let last = path.len() - 1
+    let cleared = if path[last] is .At(_) { r.unset_at(root, path)? } else { root }
+    r.put(if cleared is .Undef { root } else { cleared }, path, .Ref(k))?
+}
+
+pub fn Rt.bind_in(mut r: Rt, c: u32, path: [Step], k: u32) needs { Code } fails { Stop } {
+    let made = r.bind_at(r.h.refs[c.to_u64()], path, k)?
+    r.h.refs[c.to_u64()] = made
+}
+
+/// `Foo::$x = &$y`. The property's own cell cannot change, so it takes the value.
+pub fn Rt.bind_cell(mut r: Rt, c: u32, k: u32) { r.h.refs[c.to_u64()] = r.h.refs[k.to_u64()] }
+
+pub fn Rt.bind_prop(mut r: Rt, from: u32, v: Val, name: Span, path: [Step], k: u32) needs { Code } fails { Stop } {
+    let .Obj(o) = r.h.deref(v) else { return }
+    if path.len() > 0 {
+        let whole = r.ref_prop(from, v, name, [])?
+        r.bind_in(whole, path, k)?
+        return
+    }
+    let props = r.objs[o.to_u64()].props
+    r.h.set(props, .Str(name), .Ref(k))
+}
+
+// Variables found by name
+
+/// The cell of variable `name` in a scope, made when it is missing.
+pub fn Rt.name_cell(mut r: Rt, scope: u32, name: Span) -> u32 {
+    let key: Key = .Str(name)
+    if r.h.find(scope, key) is .Some(e) {
+        if r.h.arrs[scope.to_u64()].vals[e] is .Ref(c) { return c }
+    }
+    let c = r.h.cell(.Undef)
+    r.h.set(scope, key, .Ref(c))
+    c
+}
+
+pub fn Rt.named_cell(mut r: Rt, scope: u32, name: Val) -> u32 needs { Code } fails { Stop } {
+    let s = r.str_of(name)?
+    r.name_cell(scope, s)
+}
+
+pub fn Rt.bind_name(mut r: Rt, scope: u32, name: Span, c: u32) { r.h.set(scope, .Str(name), .Ref(c)) }
+
+pub fn Rt.global_cell(mut r: Rt, name: Span) -> u32 { r.name_cell(r.globals, name) }
+
+pub fn Rt.global(mut r: Rt, name: Span) -> Val {
+    let c = r.global_cell(name)
+    r.get(c)
+}
+
+/// `$GLOBALS[$name]`
+pub fn Rt.global_named(mut r: Rt, name: Val) -> Val needs { Code } fails { Stop } {
+    let s = r.str_of(name)?
+    match r.h.find(r.globals, .Str(s)) {
+        .Some(e) => r.h.val_at(r.globals, e)
+        .None => .Undef
+    }
+}
+
+pub fn Rt.unset_global(mut r: Rt, name: Val) needs { Code } fails { Stop } {
+    let s = r.str_of(name)?
+    // Files that are running keep their cell, so it must read as not set.
+    let c = r.name_cell(r.globals, s)
+    r.set(c, .Undef)
+}
+
+/// `$GLOBALS` as a whole
+pub fn Rt.all_globals(mut r: Rt) -> Val { r.scope_values(r.globals) }
+
+/// get_defined_vars()
+pub fn Rt.scope_values(mut r: Rt, scope: u32) -> Val {
+    let out = r.h.new_array()
+    let e: u64 = 0
+    while r.h.entry_from(scope, e) is .Some(at) {
+        let v = r.h.val_at(scope, at)
+        if !(v is .Undef) {
+            let held = r.h.hold(v)
+            r.h.set(out, r.h.key_at(scope, at), held)
+        }
+        e = at + 1
+    }
+    .Arr(out)
+}
+
+pub fn Rt.compact(mut r: Rt, scope: u32, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let out = r.h.new_array()
+    r.compact_into(scope, out, args)?
+    .Arr(out)
+}
+
+fn Rt.compact_into(mut r: Rt, scope: u32, out: u32, names: [Val]) needs { Code } fails { Stop } {
+    for n in names {
+        let name = r.h.known(n)
+        if name is .Arr(list) {
+            let inner = r.vals_of(list)
+            r.compact_into(scope, out, inner)?
+            continue
+        }
+        let s = r.str_of(name)?
+        if r.h.find(scope, .Str(s)) is .Some(e) {
+            let v = r.h.val_at(scope, e)
+            r.entry_if_set(out, s, v)
+        }
+    }
+}
+
+const EXTR_SKIP: i64 = 1
+
+/// extract($array, $flags)
+pub fn Rt.extract(mut r: Rt, scope: u32, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let .Arr(from) = r.h.known(args[0]) else { return .Int(0) }
+    let flags = if args.len() > 1 { r.h.to_int(args[1]) } else { 0 }
+    let count: i64 = 0
+    let e: u64 = 0
+    while r.h.entry_from(from, e) is .Some(at) {
+        e = at + 1
+        let .Str(name) = r.h.key_at(from, at) else { continue }
+        if !is_name(r.h.bytes(name)) || r.h.bytes(name).eq(b"this") { continue }
+        let c = r.name_cell(scope, name)
+        if flags == EXTR_SKIP && !(r.get(c) is .Undef) { continue }
+        let v = r.h.hold(r.h.val_at(from, at))
+        r.set(c, v)
+        count += 1
+    }
+    .Int(count)
+}
+
+fn is_name(s: [u8]) -> bool {
+    if s.len() == 0 || (s[0] >= '0' && s[0] <= '9') { return false }
+    for c in s {
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 128) { return false }
+    }
+    true
+}
+
+// Building arrays
+
+pub fn Rt.vals_of(r: Rt, a: u32) -> Vec<Val> {
+    let out: Vec<Val> = Vec.with_capacity(r.h.count(a))
+    let e: u64 = 0
+    while r.h.entry_from(a, e) is .Some(at) {
+        out.push(r.h.val_at(a, at))
+        e = at + 1
+    }
+    out
+}
+
+pub fn Rt.append(mut r: Rt, a: u32, v: Val) { r.h.push(a, v) }
+
+pub fn Rt.entry(mut r: Rt, a: u32, k: Val, v: Val) fails { Stop } {
+    let key = r.h.to_key(k)?
+    r.h.set(a, key, v)
+}
+
+pub fn Rt.entry_if_set(mut r: Rt, a: u32, name: Span, v: Val) {
+    let x = r.h.deref(v)
+    if x is .Undef { return }
+    let held = r.h.hold(x)
+    r.h.set(a, .Str(name), held)
+}
+
+/// `[...$v]`
+pub fn Rt.spread_into(mut r: Rt, a: u32, v: Val) needs { Code } fails { Stop } {
+    let w = r.walk(v)?
+    while r.advance(mut w)? {
+        let held = r.h.hold(w.val)
+        if w.key is .Str(s) { r.h.set(a, .Str(s), held) } else { r.h.push(a, held) }
+    }
+}
+
+/// `f(...$v)`
+pub fn Rt.spread_args(mut r: Rt, mut out: Vec<Val>, v: Val) needs { Code } fails { Stop } {
+    if r.h.known(v) is .Arr(a) {
+        // A reference in the array is passed on as one.
+        let e: u64 = 0
+        while r.h.entry_from(a, e) is .Some(at) {
+            out.push(r.h.arrs[a.to_u64()].vals[at])
+            e = at + 1
+        }
+        return
+    }
+    let w = r.walk(v)?
+    while r.advance(mut w)? { out.push(w.val) }
+}
+
+/// One element for `[$a, $b] = $v`. Anything but an array gives null.
+pub fn Rt.part(mut r: Rt, v: Val, key: Val) -> Val needs { Code } fails { Stop } {
+    match r.h.known(v) {
+        .Arr(_) | .Obj(_) => r.index(v, key)?
+        _ => .Null
+    }
+}
+
+pub fn Rt.array_of(mut r: Rt, v: Val) -> Val {
+    let x = r.h.known(v)
+    let .Obj(o) = x else { return r.h.to_array(x) }
+    if r.objs[o.to_u64()].closure is .Some(_) { return r.h.array_with([x]) }
+    let out = r.h.new_array()
+    let props = r.objs[o.to_u64()].props
+    let e: u64 = 0
+    while r.h.entry_from(props, e) is .Some(at) {
+        let k: Key = match r.h.key_at(props, at) {
+            .Str(s) => r.h.text_key(s)
+            .Int(n) => .Int(n)
+        }
+        let held = r.h.hold(r.h.val_at(props, at))
+        r.h.set(out, k, held)
+        e = at + 1
+    }
+    .Arr(out)
+}
+
+pub fn Rt.object_of(mut r: Rt, v: Val) -> Val needs { Code } fails { Stop } {
+    let x = r.h.known(v)
+    if x is .Obj(_) { return x }
+    let made = r.new_named("stdClass", [])?
+    let .Obj(o) = made else { return made }
+    let props = r.objs[o.to_u64()].props
+    if x is .Arr(a) {
+        let e: u64 = 0
+        while r.h.entry_from(a, e) is .Some(at) {
+            let k = r.h.to_span(key_val(r.h.key_at(a, at)))
+            let held = r.h.hold(r.h.val_at(a, at))
+            r.h.set(props, .Str(k), held)
+            e = at + 1
+        }
+    } else if !(x is .Null) {
+        let at = r.h.begin()
+        r.h.put_str("scalar")
+        r.h.set(props, .Str(r.h.finish(at)), x)
+    }
+    made
+}
+
+/// get_object_vars(): what code in class `from` can see
+pub fn Rt.object_vars(mut r: Rt, from: u32, args: [Val]) -> Val {
+    let .Obj(o) = r.h.known(args[0]) else { return .Null }
+    let out = r.h.new_array()
+    let props = r.objs[o.to_u64()].props
+    let class = r.objs[o.to_u64()].class
+    let e: u64 = 0
+    while r.h.entry_from(props, e) is .Some(at) {
+        e = at + 1
+        let k = r.h.key_at(props, at)
+        if k is .Str(s) {
+            if !r.can_see(from, class, s) { continue }
+        }
+        let held = r.h.hold(r.h.val_at(props, at))
+        r.h.set(out, k, held)
+    }
+    .Arr(out)
+}
+
+// Comparison with objects
+
+fn Rt.compare(mut r: Rt, x: Val, y: Val) -> Order needs { Code } fails { Stop } {
+    let a = r.h.known(x)
+    let b = r.h.known(y)
+    if a is .Obj(p) {
+        if b is .Obj(q) { return r.compare_objects(p, q)? }
+        if b is .Str(s) {
+            if r.classes[r.objs[p.to_u64()].class.to_u64()].to_string != 0 {
+                let t = r.str_of(a)?
+                return order_bytes(r.h.bytes(t), r.h.bytes(s))
+            }
+            return .Greater
+        }
+        if b is .Null | .Bool(_) { return r.h.order(.Bool(true), b) }
+        return if b is .Arr(_) { .Greater } else { r.h.order(.Int(1), b) }
+    }
+    if b is .Obj(_) { return r.compare(b, a)?.flip() }
+    if a is .Arr(p) {
+        if b is .Arr(q) { return r.compare_arrays(p, q)? }
+    }
+    r.h.order(a, b)
+}
+
+fn Rt.compare_arrays(mut r: Rt, a: u32, b: u32) -> Order needs { Code } fails { Stop } {
+    if a == b { return .Equal }
+    let m = r.h.count(a)
+    let n = r.h.count(b)
+    if m != n { return if m < n { .Less } else { .Greater } }
+    let e: u64 = 0
+    while r.h.entry_from(a, e) is .Some(at) {
+        let .Some(other) = r.h.find(b, r.h.key_at(a, at)) else { return .Unordered }
+        let found = r.compare(r.h.val_at(a, at), r.h.val_at(b, other))?
+        if found != .Equal { return found }
+        e = at + 1
+    }
+    .Equal
+}
+
+fn Rt.compare_objects(mut r: Rt, p: u32, q: u32) -> Order needs { Code } fails { Stop } {
+    if p == q { return .Equal }
+    if r.objs[p.to_u64()].class != r.objs[q.to_u64()].class { return .Unordered }
+    if r.objs[p.to_u64()].closure is .Some(_) { return .Unordered }
+    r.compare_arrays(r.objs[p.to_u64()].props, r.objs[q.to_u64()].props)?
+}
+
+pub fn Rt.equal(mut r: Rt, a: Val, b: Val) -> bool needs { Code } fails { Stop } { r.compare(a, b)? == .Equal }
+
+pub fn Rt.less(mut r: Rt, a: Val, b: Val) -> bool needs { Code } fails { Stop } { r.compare(a, b)? == .Less }
+
+/// `$a > $b`, which PHP runs as `$b < $a`
+pub fn Rt.less_swapped(mut r: Rt, a: Val, b: Val) -> bool needs { Code } fails { Stop } { r.compare(b, a)? == .Less }
+
+pub fn Rt.at_most(mut r: Rt, a: Val, b: Val) -> bool needs { Code } fails { Stop } {
+    let o = r.compare(a, b)?
+    o == .Less || o == .Equal
+}
+
+pub fn Rt.at_least(mut r: Rt, a: Val, b: Val) -> bool needs { Code } fails { Stop } { r.at_most(b, a)? }
+
+pub fn Rt.spaceship(mut r: Rt, a: Val, b: Val) -> Val needs { Code } fails { Stop } {
+    .Int(match r.compare(a, b)? {
+        .Less => -1
+        .Equal => 0
+        _ => 1
+    })
+}
+
+// Loops
+
+/// Always true. Blood wants a loop that ends only by `break` to have a condition.
+@inline
+pub fn Rt.goes_on(r: Rt) -> bool { r.out.len() > 0 }
+
+/// A `foreach` in progress.
+@derive(Copy)
+pub struct Walk {
+    pub key: Val
+    pub val: Val
+    kind: Walking
+    entry: u64
+}
+
+@derive(Copy)
+enum Walking {
+    Array(u32)
+    /// The cell whose array gets a reference to each element
+    Refs(u32)
+    Iterator { object: Val, started: bool }
+    Done
+}
+
+pub fn Rt.walk(mut r: Rt, v: Val) -> Walk needs { Code } fails { Stop } {
+    let kind: Walking = match r.h.known(v) {
+        .Arr(a) => .Array(a)
+        .Obj(o) => {
+            let it: Val = .Obj(o)
+            while r.instance_of(it, b"IteratorAggregate") { it = r.method_of(it, "getIterator", [])? }
+            if r.instance_of(it, b"Iterator") {
+                let _ = r.method_of(it, "rewind", [])?
+                .Iterator { object: it, started: false }
+            } else {
+                match r.object_vars(0, [it]) {
+                    .Arr(a) => .Array(a)
+                    _ => .Done
+                }
+            }
+        }
+        _ => .Done
+    }
+    Walk { key: .Null, val: .Null, kind: kind, entry: 0 }
+}
+
+pub fn Rt.walk_refs(mut r: Rt, c: u32) -> Walk {
+    // The loop changes the array in place, so take a copy of a shared one now.
+    if r.h.refs[c.to_u64()] is .Arr(a) {
+        let own = r.h.owned(a)
+        r.h.refs[c.to_u64()] = .Arr(own)
+        return Walk { key: .Null, val: .Null, kind: .Refs(c), entry: 0 }
+    }
+    if r.h.refs[c.to_u64()] is .Obj(o) {
+        let inner = r.h.cell(.Arr(r.objs[o.to_u64()].props))
+        return Walk { key: .Null, val: .Null, kind: .Refs(inner), entry: 0 }
+    }
+    Walk { key: .Null, val: .Null, kind: .Done, entry: 0 }
+}
+
+pub fn Rt.advance(mut r: Rt, mut w: Walk) -> bool needs { Code } fails { Stop } {
+    match w.kind {
+        .Array(a) => {
+            let .Some(at) = r.h.entry_from(a, w.entry) else { return false }
+            w.key = key_val(r.h.key_at(a, at))
+            w.val = r.h.val_at(a, at)
+            w.entry = at + 1
+            true
+        }
+        .Refs(c) => {
+            let .Arr(a) = r.h.refs[c.to_u64()] else { return false }
+            let .Some(at) = r.h.entry_from(a, w.entry) else { return false }
+            w.key = key_val(r.h.key_at(a, at))
+            w.entry = at + 1
+            true
+        }
+        .Iterator { object, started } => {
+            if started { let _ = r.method_of(object, "next", [])? }
+            w.kind = .Iterator { object: object, started: true }
+            let more = r.method_of(object, "valid", [])?
+            if !r.h.to_bool(more) { return false }
+            w.val = r.method_of(object, "current", [])?
+            w.key = r.method_of(object, "key", [])?
+            true
+        }
+        .Done => false
+    }
+}
+
+/// The cell of the element that a by-reference `foreach` is at.
+pub fn Rt.walk_cell(mut r: Rt, w: Walk) -> u32 {
+    let .Refs(c) = w.kind else { return r.h.cell(.Null) }
+    let .Arr(a) = r.h.refs[c.to_u64()] else { return r.h.cell(.Null) }
+    let own = r.h.owned(a)
+    r.h.refs[c.to_u64()] = .Arr(own)
+    let e = w.entry - 1
+    let v = r.h.arrs[own.to_u64()].vals[e]
+    if v is .Ref(k) { return k }
+    let k = r.h.cell(v)
+    r.h.arrs[own.to_u64()].vals[e] = .Ref(k)
+    k
+}
+
+// Functions
+
+pub fn Rt.rest(mut r: Rt, args: [Val], from: u64) -> Val {
+    let vals: Vec<Val> = []
+    for i in from..args.len() {
+        // A by-reference variadic keeps its references.
+        vals.push(if args[i] is .Ref(_) { args[i] } else { r.h.hold(args[i]) })
+    }
+    r.h.array_with(move vals)
+}
+
+pub fn Rt.missing(r: Rt, name: Span, given: u64, at: u64) -> Val fails { Stop } {
+    raise("ArgumentCountError", "Too few arguments to function ${r.text(name)}(), $given passed and at least ${at + 1} expected")?
+}
+
+@derive(Copy, Eq)
+pub enum Scalar { Int, Float, Str, Bool }
+
+/// Converts a scalar to the type a parameter declares, as PHP does outside strict mode.
+pub fn Rt.coerce(mut r: Rt, v: Val, to: Scalar) -> Val {
+    match v {
+        .Int(_) | .Float(_) | .Str(_) | .Bool(_) => match to {
+            .Int => .Int(r.h.to_int(v))
+            .Float => .Float(r.h.to_float(v))
+            .Str => .Str(r.h.to_span(v))
+            .Bool => .Bool(r.h.to_bool(v))
+        }
+        _ => v
+    }
+}
+
+pub fn Rt.captured(r: Rt, c: Ctx, at: u64) -> Val {
+    if c.captured == 0 { return .Null }
+    r.h.known(r.h.arrs[(c.captured - 1).to_u64()].vals[at])
+}
+
+pub fn Rt.captured_cell(mut r: Rt, c: Ctx, at: u64) -> u32 {
+    if c.captured == 0 { return r.h.cell(.Undef) }
+    r.ref_to(r.h.arrs[(c.captured - 1).to_u64()].vals[at])
+}
+
+pub fn Rt.nth_arg(r: Rt, args: [Val], which: [Val]) -> Val {
+    let i = r.h.to_int(which[0])
+    if i < 0 || i.to_u64() >= args.len() { .Null } else { r.h.known(args[i.to_u64()]) }
+}
+
+pub fn Rt.closure_from(mut r: Rt, v: Val) -> Val needs { Code } fails { Stop } {
+    if r.instance_of(v, b"Closure") { return r.h.known(v) }
+    match r.callable(v) {
+        .Some(t) => {
+            let made = r.closure(t.id, t.c, [])
+            made
+        }
+        .None => raise("TypeError", "Failed to create closure from callable")?
+    }
+}
+
+pub fn Rt.method_value(mut r: Rt, from: u32, object: Val, what: Val, args: [Val]) -> Val needs { Code } fails { Stop } {
+    if r.h.known(what) is .Str(name) { return r.method(from, object, name, args)? }
+    r.call_value(what, args)?
+}
+
+// Generators run to their end at once, and hand out what they collected.
+
+pub fn Rt.yield_value(mut r: Rt, made: u32, v: Val) -> Val {
+    r.h.push(made, v)
+    .Null
+}
+
+pub fn Rt.yield_pair(mut r: Rt, made: u32, k: Val, v: Val) -> Val fails { Stop } {
+    let key = r.h.to_key(k)?
+    r.h.set(made, key, v)
+    .Null
+}
+
+pub fn Rt.yield_from(mut r: Rt, made: u32, v: Val) -> Val needs { Code } fails { Stop } {
+    let w = r.walk(v)?
+    while r.advance(mut w)? {
+        let held = r.h.hold(w.val)
+        r.h.push(made, held)
+    }
+    .Null
+}
+
+pub fn Rt.generator(mut r: Rt, made: u32) -> Val needs { Code } fails { Stop } { r.new_named("Generator", [.Arr(made)])? }
+
+// Errors
+
+pub fn Rt.throw(mut r: Rt, v: Val) -> Val fails { Stop } {
+    let x = r.h.known(v)
+    if !(x is .Obj(_)) { return raise("Error", "Can only throw objects")? }
+    fail .Thrown(x)
+}
+
+pub fn Rt.exit(mut r: Rt, v: Val) -> Val needs { Code } fails { Stop } {
+    // Text is a last message, and a number is the exit status.
+    if r.h.known(v) is .Str(s) { r.echo(s) }
+    fail .Exit
+}
+
+/// The object that `catch` compares. `exit` and `return` go on past every catch.
+pub fn Rt.thrown(mut r: Rt, stop: Stop) -> Val needs { Code } fails { Stop } {
+    match stop {
+        .Thrown(v) => v
+        .Raised { class, message } => r.caught(class, message)?
+        .Exit => fail .Exit
+        .Return => fail .Return
+    }
+}
+
+pub fn Rt.again(r: Rt, stop: Stop) fails { Stop } {
+    match stop {
+        .Thrown(v) => fail .Thrown(v)
+        .Raised { class, message } => fail .Raised { class: class.clone(), message: message.clone() }
+        .Exit => fail .Exit
+        .Return => fail .Return
+    }
+}
+
+pub fn Rt.unsupported(r: Rt, what: Span) fails { Stop } {
+    let _ = raise("Error", "BloodPress cannot run ${r.text(what)}")?
+}
+
+pub fn Rt.unmatched(mut r: Rt, v: Val) -> Val fails { Stop } {
+    let x = r.h.known(v)
+    let shown = match x {
+        .Str(s) => "'${r.text(s)}'"
+        .Arr(_) | .Obj(_) => "of type ${type_name(x)}"
+        _ => {
+            let s = r.h.to_span(x)
+            r.text(s)
+        }
+    }
+    raise("UnhandledMatchError", "Unhandled match case $shown")?
+}
+
+pub fn Rt.clone_of(mut r: Rt, v: Val) -> Val needs { Code } fails { Stop } {
+    let .Obj(o) = r.h.known(v) else { return raise("Error", "__clone method called on non-object")? }
+    let made = r.copy_object(o)
+    let class = r.objs[o.to_u64()].class
+    if r.method_named(class, b"__clone") is .Some(m) { let _ = Code.call(mut r, m.id, Ctx { this: made, class: class + 1 }, [])? }
+    made
+}
+
+// Classes
+
+/// The class that declaration `n` of the program made, plus one, or 0 before it has run.
+pub fn Rt.decl(r: Rt, n: u64) -> u32 { r.decls[n] }
+
+pub fn Rt.start_class(mut r: Rt, decl: u64, name: Span, parent: Span, contracts: [Span], flags: u32) -> u32 needs { Code } fails { Stop } {
+    // Autoloading can declare the parent, so ask for it first.
+    let title = r.text(name)
+    let up = r.text(parent)
+    if parent.len > 0 { let _ = r.class_id(parent)? }
+    let wanted: Vec<str> = []
+    for s in contracts {
+        let _ = r.class_id(s)?
+        wanted.push(r.text(s))
+    }
+    let k = r.class(title, up, wanted, flags)?
+    r.decls[decl] = k + 1
+    k
+}
+
+/// Whether everything a class builds on exists, so that it can be declared before its line runs.
+pub fn Rt.can_declare(r: Rt, name: Span, wanted: [Span]) -> bool {
+    if r.class_named(r.h.bytes(name)) is .Some(_) { return false }
+    for s in wanted {
+        if r.class_named(r.h.bytes(s)) is .None { return false }
+    }
+    true
+}
+
+/// Finds a class, and asks the autoloaders for one that is missing.
+pub fn Rt.class_id(mut r: Rt, name: Span) -> u32 needs { Code } fails { Stop } {
+    match r.find_class(name)? {
+        .Some(k) => k
+        .None => {
+            let _ = raise("Error", "Class \"${r.text(name)}\" not found")?
+            0
+        }
+    }
+}
+
+pub fn Rt.find_class(mut r: Rt, name: Span) -> Option<u32> needs { Code } fails { Stop } {
+    if r.class_named(r.h.bytes(name)) is .Some(k) { return .Some(k) }
+    let loaders = r.vals_of(r.autoloaders)
+    for f in loaders {
+        let _ = r.call_value(f, [.Str(name)])?
+        if r.class_named(r.h.bytes(name)) is .Some(k) { return .Some(k) }
+    }
+    .None
+}
+
+pub fn Rt.class_of_value(mut r: Rt, v: Val) -> u32 needs { Code } fails { Stop } {
+    match r.h.known(v) {
+        .Obj(o) => r.objs[o.to_u64()].class
+        .Str(s) => r.class_id(s)?
+        _ => {
+            let _ = raise("Error", "Cannot use value of type ${type_name(r.h.known(v))} as class name")?
+            0
+        }
+    }
+}
+
+/// The class that `static::` means.
+pub fn Rt.late_class(r: Rt, c: Ctx, from: u32) -> u32 {
+    if c.class != 0 { return c.class - 1 }
+    if from == 0 { 0 } else { from - 1 }
+}
+
+pub fn Rt.parent_class(r: Rt, from: u32) -> u32 fails { Stop } {
+    let up = if from == 0 { 0 } else { r.classes[(from - 1).to_u64()].parent }
+    if up == 0 {
+        let _ = raise("Error", "Cannot use \"parent\" when current class scope has no parent")?
+    }
+    up - 1
+}
+
+/// The name of class `plus_one - 1`
+pub fn Rt.class_title(r: Rt, plus_one: u32) -> Val { if plus_one == 0 { .Bool(false) } else { .Str(r.classes[(plus_one - 1).to_u64()].name) } }
+
+pub fn Rt.instance_of_class(r: Rt, v: Val, class: u32) -> bool {
+    let .Obj(o) = r.h.known(v) else { return false }
+    r.is_a(r.objs[o.to_u64()].class, class)
+}
+
+pub fn Rt.class_constant(mut r: Rt, class: u32, name: Span) -> Val fails { Stop } {
+    let consts = r.classes[class.to_u64()].consts
+    match r.h.find(consts, .Str(name)) {
+        .Some(e) => r.h.val_at(consts, e)
+        .None => raise("Error", "Undefined constant ${r.text(r.classes[class.to_u64()].name)}::${r.text(name)}")?
+    }
+}
+
+pub fn Rt.static_cell(mut r: Rt, class: u32, name: Span) -> u32 fails { Stop } {
+    let statics = r.classes[class.to_u64()].statics
+    if r.h.find(statics, .Str(name)) is .Some(e) {
+        if r.h.arrs[statics.to_u64()].vals[e] is .Ref(c) { return c }
+    }
+    let _ = raise("Error", "Access to undeclared static property ${r.text(r.classes[class.to_u64()].name)}::$$${r.text(name)}")?
+    0
+}
+
+pub fn Rt.peek_static(r: Rt, class: u32, name: Span) -> Val {
+    let statics = r.classes[class.to_u64()].statics
+    match r.h.find(statics, .Str(name)) {
+        .Some(e) => r.h.val_at(statics, e)
+        .None => .Undef
+    }
+}
+
+/// Copies a trait's members into a class.
+pub fn Rt.use_trait(mut r: Rt, class: u32, name: Span) needs { Code } fails { Stop } {
+    let t = r.class_id(name)?.to_u64()
+    let i = class.to_u64()
+    for at in 0..r.classes[t].method_list.len() {
+        let m = r.classes[t].method_list[at]
+        let title = r.text(m.name)
+        r.add_method(class, title, m.id, m.flags)
+    }
+    let e: u64 = 0
+    let props = r.classes[t].props
+    while r.h.entry_from(props, e) is .Some(at) {
+        let held = r.h.hold(r.h.val_at(props, at))
+        r.h.set(r.classes[i].props, r.h.key_at(props, at), held)
+        e = at + 1
+    }
+    // Every class that uses a trait has its own copy of the static properties.
+    e = 0
+    let statics = r.classes[t].statics
+    while r.h.entry_from(statics, e) is .Some(at) {
+        let held = r.h.hold(r.h.val_at(statics, at))
+        let c = r.h.cell(held)
+        r.h.set(r.classes[i].statics, r.h.key_at(statics, at), .Ref(c))
+        e = at + 1
+    }
+    e = 0
+    let guarded = r.classes[t].guarded
+    while r.h.entry_from(guarded, e) is .Some(at) {
+        if r.h.val_at(guarded, at) is .Int(packed) {
+            r.h.set(r.classes[i].guarded, r.h.key_at(guarded, at), .Int(packed / 4294967296 * 4294967296 + class.to_i64()))
+        }
+        e = at + 1
+    }
+    e = 0
+    let consts = r.classes[t].consts
+    while r.h.entry_from(consts, e) is .Some(at) {
+        r.h.set(r.classes[i].consts, r.h.key_at(consts, at), r.h.val_at(consts, at))
+        e = at + 1
+    }
+}
+
+/// `use A, B { A::go insteadof B; }`
+pub fn Rt.prefer_trait(mut r: Rt, class: u32, owner: Span, method: Span) needs { Code } fails { Stop } {
+    let t = r.class_id(owner)?
+    if r.method_named(t, r.h.bytes(method)) is .Some(m) { r.add_method(class, r.text(method), m.id, m.flags) }
+}
+
+/// `use A { go as protected walk; }`
+pub fn Rt.alias_trait(mut r: Rt, class: u32, owner: Span, method: Span, alias: Span, flags: u32) needs { Code } fails { Stop } {
+    let t = if owner.len > 0 { r.class_id(owner)? } else { class }
+    let .Some(m) = r.method_named(t, r.h.bytes(method)) else { return }
+    let seen = if flags == 0 { m.flags } else { (m.flags & ~(PUBLIC | PROTECTED | PRIVATE)) | flags }
+    r.add_method(class, r.text(alias), m.id, seen)
+}
+
+// Files
+
+/// A path as the program sees it: the folder it was converted from becomes the folder it runs in.
+pub fn Rt.path_of(mut r: Rt, v: Val) -> Val {
+    let .Str(s) = v else { return v }
+    if r.h.bytes(s).starts_with(b"/") { return v }
+    let at = r.h.begin()
+    r.h.put_str(r.root)
+    if s.len > 0 {
+        r.h.put_byte('/')
+        r.h.put_span(s)
+    }
+    .Str(r.h.finish(at))
+}
+
+/// Removes `.` and `..` and doubled slashes from an absolute path.
+pub fn tidy(path: str) -> str {
+    let parts: Vec<str> = []
+    for part in path.split("/") {
+        if part.len() == 0 || part == "." { continue }
+        if part == ".." { parts.truncate(if parts.len() == 0 { 0 } else { parts.len() - 1 }) } else { parts.push(part.clone()) }
+    }
+    "/${std.text.join(parts, "/")}"
+}
+
+/// `include $path` and the three like it. `here` is the folder of the file that asks.
+pub fn Rt.include(mut r: Rt, c: Ctx, scope: u32, path: Val, here: Val, once: bool, required: bool) -> Val needs { Code } fails { Stop } {
+    let wanted = r.str_of(path)?
+    let name = r.text(wanted)
+    let full = if name.starts_with("/") { tidy(name) } else {
+        let base = r.path_of(here)
+        let folder = r.str_of(base)?
+        tidy("${r.text(folder)}/$name")
+    }
+    let at = r.h.begin()
+    r.h.put_str(full)
+    let key: Key = .Str(r.h.finish(at))
+    if once && r.h.find(r.included, key) is .Some(_) { return .Bool(true) }
+    let .Some(e) = r.h.find(r.files, key) else {
+        if required { return raise("Error", "Failed opening required '$name'")? }
+        return .Bool(false)
+    }
+    r.h.set(r.included, key, .Bool(true))
+    let .Int(file) = r.h.val_at(r.files, e) else { return .Bool(false) }
+    Code.include(mut r, file.to_u32(), c, scope)?
+}
+
+/// What to say about something nothing caught, or `.None` for a plain `exit`.
+pub fn Rt.report(mut r: Rt, stop: Stop) -> Option<str> needs { Code } {
+    match stop {
+        .Exit | .Return => .None
+        .Raised { class, message } => .Some("$class: $message")
+        .Thrown(v) => {
+            let text = r.method_of(v, "__toString", []) catch { _ => return .Some("an exception") }
+            if text is .Str(s) { .Some(r.text(s)) } else { .Some("an exception") }
+        }
+    }
+}
