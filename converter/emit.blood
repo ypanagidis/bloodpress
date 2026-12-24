@@ -1824,11 +1824,29 @@ fn Program.in_parts(mut p: Program, items: Vec<u32>) {
     if held.len() > 0 { p.part(held, load) }
 }
 
+/// What a part holds: statements, or some of the cases of a `switch`.
+enum Content {
+    Run(Vec<u32>)
+    Cases { pick: str, from: u64, bodies: Vec<(Vec<u32>, bool)> }
+}
+
+fn Program.write_content(mut p: Program, content: Content) {
+    match content {
+        .Run(items) => p.run_of(items)
+        .Cases { pick, from, bodies } => p.write_cases(pick, from, bodies)
+    }
+}
+
 fn Program.part(mut p: Program, items: Vec<u32>, load: u64) {
+    let content = Content.Run(items.clone())
+    p.part_of(content, load)
+}
+
+fn Program.part_of(mut p: Program, content: Content, load: u64) {
     p.frame.is_whole = true
     if load < SMALL {
         // Not worth a function of its own.
-        p.run_of(items)
+        p.write_content(content)
         p.frame.is_whole = false
         return
     }
@@ -1841,12 +1859,17 @@ fn Program.part(mut p: Program, items: Vec<u32>, load: u64) {
     p.frame.guarded = 0
     p.frame.uses_jump = false
     p.frame.uses_return = false
-    p.run_of(items)
+    let picked = ""
+    if content is .Cases { pick, .. } {
+        picked = pick.clone()
+        p.put("let $picked: u64 = pick")
+    }
+    p.write_content(content)
     p.put("php.Flow.Next")
     p.put("}")
     p.put("")
     let body = std.mem.replace(mut p.out, move page)
-    p.later.push_str("fn $name(mut r: php.Rt, c: php.Ctx, args: [php.Val], mut f: Vec<u32>, scope: u32, made: u32) -> php.Flow needs { php.Code, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { php.Stop } {\n")
+    p.later.push_str("fn $name(mut r: php.Rt, c: php.Ctx, args: [php.Val], mut f: Vec<u32>, scope: u32, made: u32, pick: u64) -> php.Flow needs { php.Code, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { php.Stop } {\n")
     if p.frame.uses_jump { p.later.push_str("let jump: u64 = 0\n") }
     if p.frame.uses_return { p.later.push_str("let returned: php.Val = php.Val.Null\n") }
     p.later.push_bytes(body)
@@ -1856,7 +1879,7 @@ fn Program.part(mut p: Program, items: Vec<u32>, load: u64) {
     p.frame.uses_jump = kept.3
     p.frame.uses_return = kept.4
     p.frame.is_whole = false
-    p.put("match $name(mut r, c, args, mut f, ${if p.frame.named { "scope" } else { "0" }}, ${if p.frame.is_generator { "made" } else { "0" }})? {")
+    p.put("match $name(mut r, c, args, mut f, ${if p.frame.named { "scope" } else { "0" }}, ${if p.frame.is_generator { "made" } else { "0" }}, ${if picked.len() > 0 { picked } else { "0" }})? {")
     p.put(".Next => {}")
     p.put(".Return(v) => {")
     p.put_return("v")
@@ -2315,15 +2338,23 @@ fn Program.switch(mut p: Program, n: bloodpress.parse.Node) fails { Unsupported 
     // No loops here: the compiler's ownership check gets slower with each loop inside another.
     p.put("let $pick: u64 = $none")
     let fallback = none
+    // Labels without side effects can be worked out ahead and compared in one call.
+    let plain = for x in cases {
+        let check = p.node(x).a
+        if check != 0 && p.node(check).tag != .Str && p.node(check).tag != .Number { break false }
+    } else { true }
+    let labels: Vec<str> = []
     for i in 0..cases.len() {
         let check = p.node(cases[i]).a
         if check == 0 {
             fallback = i
+            if plain { labels.push("php.Val.Undef") }
             continue
         }
         let v = p.value(check)?
-        p.put("if $pick == $none && r.equal($s, $v)? { $pick = $i }")
+        if plain { labels.push(move v) } else { p.put("if $pick == $none && r.equal($s, $v)? { $pick = $i }") }
     }
+    if plain && labels.len() > 0 { p.put("$pick = r.pick_case($s, [${std.text.join(labels, ", ")}])?") }
     if fallback != none { p.put("if $pick == $none { $pick = $fallback }") }
     let bodies: Vec<(Vec<u32>, bool)> = []
     let needs_loop = false
@@ -2341,19 +2372,59 @@ fn Program.switch(mut p: Program, n: bloodpress.parse.Node) fails { Unsupported 
         p.temps += 1
         p.frame.loops.push(Loop { id: p.temps, is_block: false, is_flat: true })
     }
-    for i in 0..cases.len() {
-        let items = bodies[i].0.clone()
-        let runs_on = bodies[i].1 && i + 1 < cases.len()
-        p.put("if $pick == $i {")
-        p.sequence(items)
-        if runs_on { p.put("$pick = ${i + 1}") }
-        p.put("}")
+    if bodies.len() > 0 {
+        // Nothing follows the last case for it to run into.
+        let last = bodies.len() - 1
+        bodies[last].1 = false
+    }
+    if p.frame.is_split && !p.frame.is_whole {
+        p.cases_in_parts(pick, bodies)
+    } else {
+        p.write_cases(pick, 0, bodies)
     }
     if needs_loop {
         p.put("break")
         p.end_loop()
     } else {
         p.frame.loops.truncate(p.frame.loops.len() - 1)
+    }
+}
+
+/// Writes cases from number `from` on. One that runs into the next picks it at its end.
+fn Program.write_cases(mut p: Program, pick: str, from: u64, bodies: Vec<(Vec<u32>, bool)>) {
+    for k in 0..bodies.len() {
+        let i = from + k
+        let items = bodies[k].0.clone()
+        if items.len() == 0 && !bodies[k].1 { continue }
+        p.put("if $pick == $i {")
+        p.sequence(items)
+        if bodies[k].1 { p.put("$pick = ${i + 1}") }
+        p.put("}")
+    }
+}
+
+/// Groups the cases of a large `switch` into parts. A group ends only after a case that does not
+/// run into the next, because each part has its own copy of the picked number.
+fn Program.cases_in_parts(mut p: Program, pick: str, bodies: Vec<(Vec<u32>, bool)>) {
+    let from: u64 = 0
+    let load: u64 = 0
+    let held: Vec<(Vec<u32>, bool)> = []
+    for k in 0..bodies.len() {
+        let w: u64 = 5
+        for x in bodies[k].0 { w += p.weight(x) }
+        held.push((bodies[k].0.clone(), bodies[k].1))
+        load += w
+        if bodies[k].1 || (load < PART && k + 1 < bodies.len()) { continue }
+        if held.len() == 1 && w > PART {
+            // One heavy case: its own statements are split in turn.
+            p.write_cases(pick, from, held)
+        } else {
+            let content = Content.Cases { pick: pick.clone(), from: from, bodies: held.clone() }
+            p.part_of(content, load)
+        }
+        held = []
+        load = 0
+        from = k + 1
     }
 }
 
