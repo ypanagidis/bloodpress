@@ -28,12 +28,13 @@ capped() {
   fi
 }
 
-# One folder for each site, so that a second build only compiles what changed.
+# One folder for each site, which stays for a look at the converted code.
 work=$repo/build/sites/$(printf '%s' "$site" | cksum | cut -d' ' -f1)
 mkdir -p "$work"
 (cd "$repo" && capped blood build bloodpress.main -o "$repo/build/bloodpress")
-# With the cache of an older build, blood 0.0.22 can stay busy for many minutes in a release build.
-if [ "$kind" = --release ]; then rm -rf "$work/.blood"; fi
+# A conversion numbers everything anew, so an older cache helps little, and with one blood 0.0.22 can
+# stay busy for many minutes.
+rm -rf "$work/.blood"
 rm -rf "$work/site" "$work/runtime" "$work/server" "$work/mysql" "$work/syntax"
 "$repo/build/bloodpress" convert "$site" "$work/site" "$repo/runtime/prelude" | tee "$work/convert.log"
 grep ', first in wp-content/' "$work/site/missing.txt" > "$work/missing.log" || true
