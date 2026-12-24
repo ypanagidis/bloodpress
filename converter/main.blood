@@ -110,12 +110,18 @@ fn php_files(root: str, dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails 
     }
 }
 
-/// Text as Blood byte literals, in pieces that stay readable to the compiler.
-fn literal_file(text: [u8], name: str, prefix: str) -> std.bytes.Bytes {
+/// The most a file with byte literals may hold. Blood refuses source files over 16 MiB.
+const FILE_SIZE: u64 = 8000000
+
+/// Writes text as Blood byte literals, in pieces that stay readable to the compiler: `name.blood`,
+/// with the function that joins them, and more files next to it when there is much of it.
+fn write_literals(text: [u8], target: str, name: str, prefix: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let size: u64 = 4000
-    let out = std.bytes.Bytes.with_capacity(text.len() * 2)
+    let head = "namespace site\n\n// The $name of the program.\n\n"
+    let out = std.bytes.Bytes.with_capacity(FILE_SIZE + 20000)
     let pieces = (text.len() + size - 1) / size
-    out.push_str("namespace site\n\n// The $name of the program.\n\n")
+    let more: u64 = 0
+    out.push_str(head)
     for k in 0..pieces {
         let piece = text[k * size..std.num.min<u64>(text.len(), (k + 1) * size)]
         out.push_str("const ${prefix}_$k: [u8; ${piece.len()}] = b\"")
@@ -128,11 +134,17 @@ fn literal_file(text: [u8], name: str, prefix: str) -> std.bytes.Bytes {
             }
         }
         out.push_str("\"\n")
+        if out.len() > FILE_SIZE {
+            more += 1
+            let full = std.mem.replace(mut out, std.bytes.Bytes.with_capacity(FILE_SIZE + 20000))
+            std.sys.Fs.write("$target/${name}_$more.blood", std.bytes.Bytes.into_vec(move full))?
+            out.push_str(head)
+        }
     }
     out.push_str("\nfn $name() -> std.bytes.Bytes {\n    let out = std.bytes.Bytes.with_capacity(${text.len()})\n")
     for k in 0..pieces { out.push_str("    out.push_bytes(${prefix}_$k)\n") }
     out.push_str("    out\n}\n")
-    out
+    std.sys.Fs.write("$target/$name.blood", std.bytes.Bytes.into_vec(move out))?
 }
 
 /// Converts a folder of PHP into a Blood package. `prelude` is the folder with the parts of PHP
@@ -161,10 +173,8 @@ fn convert(source: str, target: str, prelude: str) -> u64 needs { std.sys.Fs, st
     let made = program.finish(parts.len())
     std.sys.Fs.make_dir_all(target)?
     for (name, text) in made.files { std.sys.write_text("$target/$name", text)? }
-    let text = literal_file(made.literals, "literals", "TEXT")
-    std.sys.Fs.write("$target/literals.blood", std.bytes.Bytes.into_vec(move text))?
-    let known = literal_file(made.facts, "facts", "FACT")
-    std.sys.Fs.write("$target/facts.blood", std.bytes.Bytes.into_vec(move known))?
+    write_literals(made.literals, target, "literals", "TEXT")?
+    write_literals(made.facts, target, "facts", "FACT")?
     for q in program.problems { std.sys.Stdio.write_out("${q.file}:${q.line}: not supported: ${q.what}\n")? }
     let missing = program.missing()
     let note = ""
