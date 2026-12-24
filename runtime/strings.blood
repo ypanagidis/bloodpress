@@ -1126,3 +1126,19 @@ pub fn f_number_format(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Sto
     }
     .Str(r.h.finish(at))
 }
+
+// Digests of text
+
+pub fn f_md5(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let s = r.bytes_arg(args, 0)?
+    let sum = std.crypto.md5(s)
+    r.digest(sum, r.bool_arg(args, 1))
+}
+
+/// A digest as hexadecimal, or as its own bytes
+pub fn Rt.digest(mut r: Rt, sum: [u8], raw: bool) -> Val {
+    if raw { return r.h.str_of(sum) }
+    let out = std.bytes.Bytes.with_capacity(sum.len() * 2)
+    put_hex(mut out, sum)
+    r.h.str_of(out)
+}

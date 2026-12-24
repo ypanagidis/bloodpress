@@ -1,0 +1,427 @@
+namespace php
+
+// The preg_ functions, over the engine in pcre.blood.
+
+const ORDER_PATTERN: i64 = 1
+const ORDER_SET: i64 = 2
+const OFFSETS: i64 = 256
+const NULLS: i64 = 512
+const SPLIT_NO_EMPTY: i64 = 1
+const SPLIT_DELIMITERS: i64 = 2
+const SPLIT_OFFSETS: i64 = 4
+
+/// The compiled form of a pattern. Each is compiled once in a request.
+fn Rt.regex(mut r: Rt, pattern: Span) -> Option<u64> {
+    let text = r.taken(pattern)
+    let key = std.text.from_utf8_lossy(text)
+    if r.patterns.lookup(key) is .Some(at) { return .Some(at) }
+    let made = pcre.compile(text) catch {
+        pcre.Error { what } => {
+            r.last_error = 1
+            let _ = what
+            return .None
+        }
+    }
+    r.regexes.push(move made)
+    let at = r.regexes.len() - 1
+    r.patterns.insert(move key, at)
+    .Some(at)
+}
+
+fn is_utf8(s: [u8]) -> bool { std.bytes.is_valid_utf8(s) }
+
+/// Searches `s` and notes why when it cannot.
+fn Rt.seek(mut r: Rt, re: u64, s: std.bytes.Bytes, from: u64, allows_empty: bool) -> bool {
+    let found = r.regexes[re].search(mut r.work, s, from, allows_empty)
+    if r.work.gave_up { r.last_error = 2 }
+    found
+}
+
+/// Whether a subject can be searched. With `u` it must be UTF-8.
+fn Rt.accepts(mut r: Rt, re: u64, s: std.bytes.Bytes) -> bool {
+    r.last_error = 0
+    if r.regexes[re].is_utf8 && !is_utf8(s) {
+        r.last_error = 4
+        return false
+    }
+    true
+}
+
+/// Group `n` of the last match, as the flags ask for it.
+fn Rt.group_val(mut r: Rt, s: Span, n: u32, flags: i64) -> Val {
+    let found = r.work.group(n)
+    let text: Val = match found {
+        .Some((a, b)) => .Str(sub(s, a, b - a))
+        .None => if flags & NULLS != 0 { .Null } else { .Str(Span { at: 0, len: 0 }) }
+    }
+    if flags & OFFSETS == 0 { return text }
+    let at: i64 = match found {
+        .Some((a, _)) => a.to_i64()
+        .None => -1
+    }
+    r.h.array_with([text, .Int(at)])
+}
+
+/// The groups of the last match, with names beside numbers.
+fn Rt.groups(mut r: Rt, re: u64, s: Span, flags: i64, keeps_all: bool) -> Val {
+    let count = r.regexes[re].groups
+    // Groups at the end that took no part are left out, unless they were asked for as null.
+    while !keeps_all && flags & NULLS == 0 && count > 0 && r.work.group(count) is .None { count -= 1 }
+    let out = r.h.new_array()
+    for n in 0..=count {
+        let v = r.group_val(s, n, flags)
+        if r.group_name(re, n) is .Some(name) {
+            let held = r.h.hold(v)
+            r.h.set(out, name, held)
+        }
+        r.h.set(out, .Int(n.to_i64()), v)
+    }
+    .Arr(out)
+}
+
+fn Rt.group_name(mut r: Rt, re: u64, n: u32) -> Option<Key> {
+    for i in 0..r.regexes[re].names.len() {
+        if r.regexes[re].names[i].1 == n {
+            let name = r.regexes[re].names[i].0.clone()
+            let at = r.h.begin()
+            r.h.put_str(name)
+            return .Some(.Str(r.h.finish(at)))
+        }
+    }
+    .None
+}
+
+fn Rt.set_ref(mut r: Rt, args: [Val], i: u64, v: Val) {
+    if i < args.len() {
+        if args[i] is .Ref(c) { r.set_deep(c, v) }
+    }
+}
+
+fn start_at(n: u64, offset: i64) -> Option<u64> {
+    if offset < 0 { return .Some(if (-offset).to_u64() > n { 0 } else { n - (-offset).to_u64() }) }
+    if offset.to_u64() > n { .None } else { .Some(offset.to_u64()) }
+}
+
+pub fn f_preg_match(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let pattern = r.span_arg(args, 0)?
+    let s = r.span_arg(args, 1)?
+    let flags = r.int_arg(args, 3, 0)
+    let .Some(re) = r.regex(pattern) else { return .Bool(false) }
+    let text = r.taken(s)
+    let start = start_at(text.len(), r.int_arg(args, 4, 0))
+    if start is .None || !r.accepts(re, text) {
+        if start is .None { r.last_error = 1 }
+        let none = r.h.array()
+        r.set_ref(args, 2, none)
+        return .Bool(false)
+    }
+    let found = r.seek(re, text, start ?? 0, true)
+    if args.len() > 2 {
+        let got = if found { r.groups(re, s, flags, false) } else { r.h.array() }
+        r.set_ref(args, 2, got)
+    }
+    if !found && r.last_error != 0 { return .Bool(false) }
+    .Int(if found { 1 } else { 0 })
+}
+
+/// Finds the next match from `at` and moves on past it. An empty match is not taken twice.
+fn Rt.next_match(mut r: Rt, re: u64, text: std.bytes.Bytes, mut at: u64, mut allows_empty: bool) -> bool {
+    if at > text.len() || !r.seek(re, text, at, allows_empty) { return false }
+    let (from, end) = r.work.group(0) ?? (at, at)
+    allows_empty = end != from
+    at = end
+    true
+}
+
+pub fn f_preg_match_all(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let pattern = r.span_arg(args, 0)?
+    let s = r.span_arg(args, 1)?
+    let flags = r.int_arg(args, 3, 0)
+    let by_set = flags & ORDER_SET != 0
+    let .Some(re) = r.regex(pattern) else { return .Bool(false) }
+    let text = r.taken(s)
+    let .Some(at) = start_at(text.len(), r.int_arg(args, 4, 0)) else { return .Bool(false) }
+    let fits = r.accepts(re, text)
+    let out = r.h.new_array()
+    let groups = r.regexes[re].groups
+    let columns: Vec<u32> = []
+    if !by_set {
+        for _ in 0..=groups { columns.push(r.h.new_array()) }
+    }
+    let count: i64 = 0
+    let allows_empty = true
+    while fits && r.next_match(re, text, mut at, mut allows_empty) {
+        count += 1
+        if by_set {
+            let one = r.groups(re, s, flags, false)
+            r.h.push(out, one)
+        } else {
+            for n in 0..=groups {
+                let v = r.group_val(s, n, flags)
+                r.h.push(columns[n.to_u64()], v)
+            }
+        }
+    }
+    for n in 0..columns.len() {
+        if r.group_name(re, n.to_u32()) is .Some(name) {
+            let held = r.h.share(.Arr(columns[n]))
+            r.h.set(out, name, held)
+        }
+        r.h.set(out, .Int(n.to_i64()), .Arr(columns[n]))
+    }
+    r.set_ref(args, 2, .Arr(out))
+    if r.last_error != 0 { .Bool(false) } else { .Int(count) }
+}
+
+/// Adds a replacement to `out`, with `$1`, `${1}` and `\1` filled in from the last match.
+fn Rt.expand(r: Rt, with: [u8], text: std.bytes.Bytes, groups: u32, mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    while i < with.len() {
+        let c = with[i]
+        if (c == '$' || c == '\\') && i + 1 < with.len() {
+            if c == '\\' && (with[i + 1] == '\\' || with[i + 1] == '$') {
+                out.push_byte(with[i + 1])
+                i += 2
+                continue
+            }
+            let k = i + 1
+            let braced = c == '$' && with[k] == '{'
+            if braced { k += 1 }
+            let from = k
+            let n: u32 = 0
+            while k < with.len() && k < from + 2 && digit(with, k) {
+                n = n * 10 + (with[k] - '0').to_u32()
+                k += 1
+            }
+            let ok = k > from && (!braced || (k < with.len() && with[k] == '}'))
+            if ok {
+                if braced { k += 1 }
+                if n <= groups {
+                    if r.work.group(n) is .Some((a, b)) { out.push_bytes(text.view_of()[a..b]) }
+                }
+                i = k
+                continue
+            }
+        }
+        out.push_byte(c)
+        i += 1
+    }
+}
+
+/// What a match is replaced with
+@derive(Copy)
+enum With {
+    Text(Span)
+    Call { f: Val, flags: i64 }
+}
+
+/// Replaces matches in one subject. `.None` when the search failed.
+fn Rt.replace_one(mut r: Rt, pattern: Span, with: With, subject: Span, limit: i64, mut count: i64) -> Option<Span> needs { Code } fails { Stop } {
+    let .Some(re) = r.regex(pattern) else { return .None }
+    let text = r.taken(subject)
+    if !r.accepts(re, text) { return .None }
+    let out = std.bytes.Bytes.new()
+    let copied: u64 = 0
+    let at: u64 = 0
+    let allows_empty = true
+    let done: i64 = 0
+    let groups = r.regexes[re].groups
+    let plain = if with is .Text(s) { r.taken(s) } else { std.bytes.Bytes.new() }
+    while done != limit && r.next_match(re, text, mut at, mut allows_empty) {
+        done += 1
+        let (from, end) = r.work.group(0) ?? (at, at)
+        out.push_bytes(text.view_of()[copied..from])
+        match with {
+            .Text(_) => r.expand(plain, text, groups, mut out)
+            .Call { f, flags } => {
+                let found = r.groups(re, subject, flags, false)
+                let made = r.call_value(f, [found])?
+                let s = r.str_of(made)?
+                out.push_bytes(r.h.bytes(s))
+            }
+        }
+        copied = end
+    }
+    if r.last_error != 0 { return .None }
+    count += done
+    if done == 0 { return .Some(subject) }
+    out.push_bytes(text.view_of()[copied..])
+    let at_end = r.h.begin()
+    r.h.put(out)
+    .Some(r.h.finish(at_end))
+}
+
+/// Applies each pattern in turn to one subject.
+fn Rt.replace_each(mut r: Rt, patterns: [Val], withs: [With], subject: Val, limit: i64, mut count: i64) -> Option<Span> needs { Code } fails { Stop } {
+    let s = r.str_of(subject)?
+    for i in 0..patterns.len() {
+        let pattern = r.str_of(patterns[i])?
+        let .Some(next) = r.replace_one(pattern, withs[i], s, limit, mut count)? else { return .None }
+        s = next
+    }
+    .Some(s)
+}
+
+/// Runs a replacement over one subject or an array of them.
+fn Rt.replace_over(mut r: Rt, patterns: [Val], withs: [With], subject: Val, limit: i64, mut count: i64, only_changed: bool) -> Val needs { Code } fails { Stop } {
+    let .Arr(a) = subject else {
+        let before = count
+        return match r.replace_each(patterns, withs, subject, limit, mut count)? {
+            .Some(s) => if only_changed && count == before { .Null } else { .Str(s) }
+            .None => .Null
+        }
+    }
+    let out = r.h.new_array()
+    for (k, v) in r.entries(a) {
+        let before = count
+        if r.replace_each(patterns, withs, v, limit, mut count)? is .Some(s) {
+            if !only_changed || count > before { r.h.set(out, k, .Str(s)) }
+        }
+    }
+    .Arr(out)
+}
+
+fn Rt.text_patterns(mut r: Rt, args: [Val]) -> (Vec<Val>, Vec<With>) needs { Code } fails { Stop } {
+    let pattern = r.arg(args, 0)
+    let with = r.arg(args, 1)
+    let .Arr(a) = pattern else { return ([pattern], [.Text(r.str_of(with)?)]) }
+    let patterns = r.vals_of(a)
+    let texts: Vec<Val> = if with is .Arr(b) { r.vals_of(b) } else { [] }
+    let withs: Vec<With> = []
+    for i in 0..patterns.len() {
+        let v: Val = if with is .Arr(_) { if i < texts.len() { texts[i] } else { .Null } } else { with }
+        withs.push(.Text(r.str_of(v)?))
+    }
+    (move patterns, move withs)
+}
+
+pub fn f_preg_replace(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let (patterns, withs) = r.text_patterns(args)?
+    let count: i64 = 0
+    let made = r.replace_over(patterns, withs, r.arg(args, 2), r.int_arg(args, 3, -1), mut count, false)?
+    r.set_ref(args, 4, .Int(count))
+    made
+}
+
+pub fn f_preg_filter(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let (patterns, withs) = r.text_patterns(args)?
+    let count: i64 = 0
+    let made = r.replace_over(patterns, withs, r.arg(args, 2), r.int_arg(args, 3, -1), mut count, true)?
+    r.set_ref(args, 4, .Int(count))
+    made
+}
+
+pub fn f_preg_replace_callback(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let f = r.arg(args, 1)
+    if r.callable(f) is .None { return raise("TypeError", "preg_replace_callback(): Argument #2 ($$callback) must be a valid callback, ${r.why_not(f)}")? }
+    let pattern = r.arg(args, 0)
+    let patterns: Vec<Val> = if pattern is .Arr(a) { r.vals_of(a) } else { [pattern] }
+    let withs: Vec<With> = []
+    for _ in patterns { withs.push(.Call { f: f, flags: r.int_arg(args, 5, 0) }) }
+    let count: i64 = 0
+    let made = r.replace_over(patterns, withs, r.arg(args, 2), r.int_arg(args, 3, -1), mut count, false)?
+    r.set_ref(args, 4, .Int(count))
+    made
+}
+
+pub fn f_preg_replace_callback_array(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let a = r.array_arg(args, 0, "preg_replace_callback_array")?
+    let patterns: Vec<Val> = []
+    let withs: Vec<With> = []
+    for (k, v) in r.entries(a) {
+        patterns.push(key_val(k))
+        withs.push(.Call { f: r.h.known(v), flags: r.int_arg(args, 4, 0) })
+    }
+    let count: i64 = 0
+    let made = r.replace_over(patterns, withs, r.arg(args, 1), r.int_arg(args, 2, -1), mut count, false)?
+    r.set_ref(args, 3, .Int(count))
+    made
+}
+
+pub fn f_preg_split(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let pattern = r.span_arg(args, 0)?
+    let s = r.span_arg(args, 1)?
+    let limit = r.int_arg(args, 2, -1)
+    if limit == 0 { limit = -1 }
+    let flags = r.int_arg(args, 3, 0)
+    let .Some(re) = r.regex(pattern) else { return .Bool(false) }
+    let text = r.taken(s)
+    if !r.accepts(re, text) { return .Bool(false) }
+    let out = r.h.new_array()
+    let last: u64 = 0
+    let at: u64 = 0
+    let allows_empty = true
+    let left = limit
+    while left != 1 && r.next_match(re, text, mut at, mut allows_empty) {
+        let (from, end) = r.work.group(0) ?? (at, at)
+        if flags & SPLIT_NO_EMPTY == 0 || from > last {
+            r.add_piece(out, sub(s, last, from - last), last, flags)
+            if left > 0 { left -= 1 }
+        }
+        if flags & SPLIT_DELIMITERS != 0 {
+            // A group that took no part counts as empty text, unless it is among the last ones.
+            let most = r.regexes[re].groups
+            while most > 0 && r.work.group(most) is .None { most -= 1 }
+            for n in 1..=most {
+                let (a, b) = r.work.group(n) ?? (0, 0)
+                if flags & SPLIT_NO_EMPTY == 0 || b > a { r.add_piece(out, sub(s, a, b - a), a, flags) }
+            }
+        }
+        last = end
+    }
+    if r.last_error != 0 { return .Bool(false) }
+    let n = text.len()
+    if flags & SPLIT_NO_EMPTY == 0 || last < n { r.add_piece(out, sub(s, last, n - last), last, flags) }
+    .Arr(out)
+}
+
+fn Rt.add_piece(mut r: Rt, out: u32, piece: Span, at: u64, flags: i64) {
+    let v: Val = if flags & SPLIT_OFFSETS != 0 { r.h.array_with([.Str(piece), .Int(at.to_i64())]) } else { .Str(piece) }
+    r.h.push(out, v)
+}
+
+pub fn f_preg_grep(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let pattern = r.span_arg(args, 0)?
+    let a = r.array_arg(args, 1, "preg_grep")?
+    let inverts = r.int_arg(args, 2, 0) & 1 != 0
+    let .Some(re) = r.regex(pattern) else { return .Bool(false) }
+    let out = r.h.new_array()
+    for (k, v) in r.entries(a) {
+        let s = r.str_of(v)?
+        let text = r.taken(s)
+        if r.accepts(re, text) && r.seek(re, text, 0, true) != inverts { r.h.set(out, k, r.h.hold(v)) }
+    }
+    .Arr(out)
+}
+
+pub fn f_preg_quote(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let s = r.bytes_arg(args, 0)?
+    let extra: Option<u8> = .None
+    if !(r.arg(args, 1) is .Null) {
+        let d = r.bytes_arg(args, 1)?
+        if d.len() > 0 { extra = .Some(d.byte(0)) }
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    for c in s.view_of() {
+        if c == 0 {
+            out.push_str("\\000")
+            continue
+        }
+        if find_in(b".\\+*?[^]$(){}=!<>|:-#", [c], 0) is .Some(_) || extra == .Some(c) { out.push_byte('\\') }
+        out.push_byte(c)
+    }
+    r.h.str_of(out)
+}
+
+pub fn f_preg_last_error(mut r: Rt, args: [Val]) -> Val { .Int(r.last_error) }
+
+pub fn f_preg_last_error_msg(mut r: Rt, args: [Val]) -> Val {
+    r.h.str(match r.last_error {
+        0 => "No error"
+        1 => "Internal error"
+        2 => "Backtrack limit exhausted"
+        3 => "Recursion limit exhausted"
+        4 => "Malformed UTF-8 characters, possibly incorrectly encoded"
+        _ => "Unknown error"
+    })
+}

@@ -122,6 +122,12 @@ pub struct Rt {
     pub at_exit: u32
     /// The folder the program runs in
     pub root: str
+    /// Compiled regular expressions, and the number of each pattern
+    regexes: Vec<pcre.Regex>
+    patterns: Map<str, u64>
+    work: pcre.Work
+    /// What preg_last_error() answers
+    last_error: i64
     /// Constant arrays that have been read, by where their data starts
     data: Map<u32, Val>
 }
@@ -163,7 +169,7 @@ pub fn Rt.new(literals: [u8], root: str, files: [str], decls: u64, statics: u64)
     Rt {
         h: move h, guards: [], out: [std.bytes.Bytes.new()], objs: [], classes: []
         class_names: class_names, funcs: funcs, consts: consts, globals: globals, included: included, files: paths, autoloaders: autoloaders
-        decls: Vec.filled<u32>(decls, 0), statics: Vec.filled<u32>(statics, 0), out_filters: out_filters, at_exit: at_exit, root: root.clone(), data: Map.new()
+        decls: Vec.filled<u32>(decls, 0), statics: Vec.filled<u32>(statics, 0), out_filters: out_filters, at_exit: at_exit, root: root.clone(), regexes: [], patterns: Map.new(), work: pcre.Work.new(), last_error: 0, data: Map.new()
     }
 }
 

@@ -3,7 +3,7 @@ namespace php
 // Written by tools/builtins.mjs. Do not edit.
 
 /// The name of each built-in, by number
-pub const BUILTIN_NAMES: [str; 198] = [
+pub const BUILTIN_NAMES: [str; 210] = [
     "addcslashes",
     "addslashes",
     "array_change_key_case",
@@ -119,6 +119,7 @@ pub const BUILTIN_NAMES: [str; 198] = [
     "lcfirst",
     "ltrim",
     "max",
+    "md5",
     "method_exists",
     "min",
     "natcasesort",
@@ -140,6 +141,17 @@ pub const BUILTIN_NAMES: [str; 198] = [
     "octdec",
     "ord",
     "pos",
+    "preg_filter",
+    "preg_grep",
+    "preg_last_error",
+    "preg_last_error_msg",
+    "preg_match",
+    "preg_match_all",
+    "preg_quote",
+    "preg_replace",
+    "preg_replace_callback",
+    "preg_replace_callback_array",
+    "preg_split",
     "prev",
     "printf",
     "property_exists",
@@ -240,6 +252,8 @@ pub fn builtin_fails(name: str) -> bool {
         "ob_implicit_flush" => false
         "ob_start" => false
         "pos" => false
+        "preg_last_error" => false
+        "preg_last_error_msg" => false
         "prev" => false
         "register_shutdown_function" => false
         "reset" => false
@@ -367,89 +381,101 @@ pub fn builtin_number(name: str) -> Option<u32> {
         "lcfirst" => .Some(112)
         "ltrim" => .Some(113)
         "max" => .Some(114)
-        "method_exists" => .Some(115)
-        "min" => .Some(116)
-        "natcasesort" => .Some(117)
-        "natsort" => .Some(118)
-        "next" => .Some(119)
-        "nl2br" => .Some(120)
-        "number_format" => .Some(121)
-        "ob_clean" => .Some(122)
-        "ob_end_clean" => .Some(123)
-        "ob_end_flush" => .Some(124)
-        "ob_flush" => .Some(125)
-        "ob_get_clean" => .Some(126)
-        "ob_get_contents" => .Some(127)
-        "ob_get_flush" => .Some(128)
-        "ob_get_length" => .Some(129)
-        "ob_get_level" => .Some(130)
-        "ob_implicit_flush" => .Some(131)
-        "ob_start" => .Some(132)
-        "octdec" => .Some(133)
-        "ord" => .Some(134)
-        "pos" => .Some(135)
-        "prev" => .Some(136)
-        "printf" => .Some(137)
-        "property_exists" => .Some(138)
-        "quotemeta" => .Some(139)
-        "range" => .Some(140)
-        "register_shutdown_function" => .Some(141)
-        "reset" => .Some(142)
-        "rsort" => .Some(143)
-        "rtrim" => .Some(144)
-        "settype" => .Some(145)
-        "sizeof" => .Some(146)
-        "sort" => .Some(147)
-        "spl_autoload_register" => .Some(148)
-        "spl_object_hash" => .Some(149)
-        "spl_object_id" => .Some(150)
-        "sprintf" => .Some(151)
-        "str_contains" => .Some(152)
-        "str_ends_with" => .Some(153)
-        "str_ireplace" => .Some(154)
-        "str_pad" => .Some(155)
-        "str_repeat" => .Some(156)
-        "str_replace" => .Some(157)
-        "str_split" => .Some(158)
-        "str_starts_with" => .Some(159)
-        "strcasecmp" => .Some(160)
-        "strcmp" => .Some(161)
-        "strcoll" => .Some(162)
-        "strcspn" => .Some(163)
-        "stripos" => .Some(164)
-        "stripslashes" => .Some(165)
-        "stristr" => .Some(166)
-        "strlen" => .Some(167)
-        "strnatcasecmp" => .Some(168)
-        "strnatcmp" => .Some(169)
-        "strncasecmp" => .Some(170)
-        "strncmp" => .Some(171)
-        "strpbrk" => .Some(172)
-        "strpos" => .Some(173)
-        "strrchr" => .Some(174)
-        "strrev" => .Some(175)
-        "strripos" => .Some(176)
-        "strrpos" => .Some(177)
-        "strspn" => .Some(178)
-        "strstr" => .Some(179)
-        "strtolower" => .Some(180)
-        "strtoupper" => .Some(181)
-        "strtr" => .Some(182)
-        "strval" => .Some(183)
-        "substr" => .Some(184)
-        "substr_compare" => .Some(185)
-        "substr_count" => .Some(186)
-        "substr_replace" => .Some(187)
-        "trait_exists" => .Some(188)
-        "trim" => .Some(189)
-        "uasort" => .Some(190)
-        "ucfirst" => .Some(191)
-        "ucwords" => .Some(192)
-        "uksort" => .Some(193)
-        "usort" => .Some(194)
-        "vprintf" => .Some(195)
-        "vsprintf" => .Some(196)
-        "wordwrap" => .Some(197)
+        "md5" => .Some(115)
+        "method_exists" => .Some(116)
+        "min" => .Some(117)
+        "natcasesort" => .Some(118)
+        "natsort" => .Some(119)
+        "next" => .Some(120)
+        "nl2br" => .Some(121)
+        "number_format" => .Some(122)
+        "ob_clean" => .Some(123)
+        "ob_end_clean" => .Some(124)
+        "ob_end_flush" => .Some(125)
+        "ob_flush" => .Some(126)
+        "ob_get_clean" => .Some(127)
+        "ob_get_contents" => .Some(128)
+        "ob_get_flush" => .Some(129)
+        "ob_get_length" => .Some(130)
+        "ob_get_level" => .Some(131)
+        "ob_implicit_flush" => .Some(132)
+        "ob_start" => .Some(133)
+        "octdec" => .Some(134)
+        "ord" => .Some(135)
+        "pos" => .Some(136)
+        "preg_filter" => .Some(137)
+        "preg_grep" => .Some(138)
+        "preg_last_error" => .Some(139)
+        "preg_last_error_msg" => .Some(140)
+        "preg_match" => .Some(141)
+        "preg_match_all" => .Some(142)
+        "preg_quote" => .Some(143)
+        "preg_replace" => .Some(144)
+        "preg_replace_callback" => .Some(145)
+        "preg_replace_callback_array" => .Some(146)
+        "preg_split" => .Some(147)
+        "prev" => .Some(148)
+        "printf" => .Some(149)
+        "property_exists" => .Some(150)
+        "quotemeta" => .Some(151)
+        "range" => .Some(152)
+        "register_shutdown_function" => .Some(153)
+        "reset" => .Some(154)
+        "rsort" => .Some(155)
+        "rtrim" => .Some(156)
+        "settype" => .Some(157)
+        "sizeof" => .Some(158)
+        "sort" => .Some(159)
+        "spl_autoload_register" => .Some(160)
+        "spl_object_hash" => .Some(161)
+        "spl_object_id" => .Some(162)
+        "sprintf" => .Some(163)
+        "str_contains" => .Some(164)
+        "str_ends_with" => .Some(165)
+        "str_ireplace" => .Some(166)
+        "str_pad" => .Some(167)
+        "str_repeat" => .Some(168)
+        "str_replace" => .Some(169)
+        "str_split" => .Some(170)
+        "str_starts_with" => .Some(171)
+        "strcasecmp" => .Some(172)
+        "strcmp" => .Some(173)
+        "strcoll" => .Some(174)
+        "strcspn" => .Some(175)
+        "stripos" => .Some(176)
+        "stripslashes" => .Some(177)
+        "stristr" => .Some(178)
+        "strlen" => .Some(179)
+        "strnatcasecmp" => .Some(180)
+        "strnatcmp" => .Some(181)
+        "strncasecmp" => .Some(182)
+        "strncmp" => .Some(183)
+        "strpbrk" => .Some(184)
+        "strpos" => .Some(185)
+        "strrchr" => .Some(186)
+        "strrev" => .Some(187)
+        "strripos" => .Some(188)
+        "strrpos" => .Some(189)
+        "strspn" => .Some(190)
+        "strstr" => .Some(191)
+        "strtolower" => .Some(192)
+        "strtoupper" => .Some(193)
+        "strtr" => .Some(194)
+        "strval" => .Some(195)
+        "substr" => .Some(196)
+        "substr_compare" => .Some(197)
+        "substr_count" => .Some(198)
+        "substr_replace" => .Some(199)
+        "trait_exists" => .Some(200)
+        "trim" => .Some(201)
+        "uasort" => .Some(202)
+        "ucfirst" => .Some(203)
+        "ucwords" => .Some(204)
+        "uksort" => .Some(205)
+        "usort" => .Some(206)
+        "vprintf" => .Some(207)
+        "vsprintf" => .Some(208)
+        "wordwrap" => .Some(209)
         _ => .None
     }
 }
@@ -577,89 +603,107 @@ fn builtin_group_1(mut r: Rt, id: u32, args: [Val]) -> Val needs { Code, std.sys
         112 => f_lcfirst(mut r, args)?
         113 => f_ltrim(mut r, args)?
         114 => f_max(mut r, args)?
-        115 => f_method_exists(mut r, args)?
-        116 => f_min(mut r, args)?
-        117 => f_natcasesort(mut r, args)?
-        118 => f_natsort(mut r, args)?
-        119 => f_next(mut r, args)
-        120 => f_nl2br(mut r, args)?
-        121 => f_number_format(mut r, args)?
-        122 => f_ob_clean(mut r, args)
-        123 => f_ob_end_clean(mut r, args)?
-        124 => f_ob_end_flush(mut r, args)?
-        125 => f_ob_flush(mut r, args)
-        126 => f_ob_get_clean(mut r, args)?
-        127 => f_ob_get_contents(mut r, args)
-        128 => f_ob_get_flush(mut r, args)?
-        129 => f_ob_get_length(mut r, args)
-        130 => f_ob_get_level(mut r, args)
-        131 => f_ob_implicit_flush(mut r, args)
-        132 => f_ob_start(mut r, args)
-        133 => f_octdec(mut r, args)?
-        134 => f_ord(mut r, args)?
-        135 => f_pos(mut r, args)
-        136 => f_prev(mut r, args)
-        137 => f_printf(mut r, args)?
-        138 => f_property_exists(mut r, args)?
-        139 => f_quotemeta(mut r, args)?
-        140 => f_range(mut r, args)?
-        141 => f_register_shutdown_function(mut r, args)
-        142 => f_reset(mut r, args)
-        143 => f_rsort(mut r, args)?
-        144 => f_rtrim(mut r, args)?
-        145 => f_settype(mut r, args)?
-        146 => f_sizeof(mut r, args)?
-        147 => f_sort(mut r, args)?
-        148 => f_spl_autoload_register(mut r, args)
-        149 => f_spl_object_hash(mut r, args)
-        150 => f_spl_object_id(mut r, args)
-        151 => f_sprintf(mut r, args)?
-        152 => f_str_contains(mut r, args)?
-        153 => f_str_ends_with(mut r, args)?
-        154 => f_str_ireplace(mut r, args)?
-        155 => f_str_pad(mut r, args)?
-        156 => f_str_repeat(mut r, args)?
-        157 => f_str_replace(mut r, args)?
-        158 => f_str_split(mut r, args)?
-        159 => f_str_starts_with(mut r, args)?
-        160 => f_strcasecmp(mut r, args)?
-        161 => f_strcmp(mut r, args)?
-        162 => f_strcoll(mut r, args)?
-        163 => f_strcspn(mut r, args)?
-        164 => f_stripos(mut r, args)?
-        165 => f_stripslashes(mut r, args)?
-        166 => f_stristr(mut r, args)?
-        167 => f_strlen(mut r, args)?
-        168 => f_strnatcasecmp(mut r, args)?
-        169 => f_strnatcmp(mut r, args)?
-        170 => f_strncasecmp(mut r, args)?
-        171 => f_strncmp(mut r, args)?
-        172 => f_strpbrk(mut r, args)?
-        173 => f_strpos(mut r, args)?
-        174 => f_strrchr(mut r, args)?
-        175 => f_strrev(mut r, args)?
-        176 => f_strripos(mut r, args)?
-        177 => f_strrpos(mut r, args)?
-        178 => f_strspn(mut r, args)?
-        179 => f_strstr(mut r, args)?
-        180 => f_strtolower(mut r, args)?
-        181 => f_strtoupper(mut r, args)?
-        182 => f_strtr(mut r, args)?
-        183 => f_strval(mut r, args)?
-        184 => f_substr(mut r, args)?
-        185 => f_substr_compare(mut r, args)?
-        186 => f_substr_count(mut r, args)?
-        187 => f_substr_replace(mut r, args)?
-        188 => f_trait_exists(mut r, args)?
-        189 => f_trim(mut r, args)?
-        190 => f_uasort(mut r, args)?
-        191 => f_ucfirst(mut r, args)?
-        192 => f_ucwords(mut r, args)?
-        193 => f_uksort(mut r, args)?
-        194 => f_usort(mut r, args)?
-        195 => f_vprintf(mut r, args)?
-        196 => f_vsprintf(mut r, args)?
-        197 => f_wordwrap(mut r, args)?
+        115 => f_md5(mut r, args)?
+        116 => f_method_exists(mut r, args)?
+        117 => f_min(mut r, args)?
+        118 => f_natcasesort(mut r, args)?
+        119 => f_natsort(mut r, args)?
+        120 => f_next(mut r, args)
+        121 => f_nl2br(mut r, args)?
+        122 => f_number_format(mut r, args)?
+        123 => f_ob_clean(mut r, args)
+        124 => f_ob_end_clean(mut r, args)?
+        125 => f_ob_end_flush(mut r, args)?
+        126 => f_ob_flush(mut r, args)
+        127 => f_ob_get_clean(mut r, args)?
+        128 => f_ob_get_contents(mut r, args)
+        129 => f_ob_get_flush(mut r, args)?
+        130 => f_ob_get_length(mut r, args)
+        131 => f_ob_get_level(mut r, args)
+        132 => f_ob_implicit_flush(mut r, args)
+        133 => f_ob_start(mut r, args)
+        134 => f_octdec(mut r, args)?
+        135 => f_ord(mut r, args)?
+        136 => f_pos(mut r, args)
+        137 => f_preg_filter(mut r, args)?
+        138 => f_preg_grep(mut r, args)?
+        139 => f_preg_last_error(mut r, args)
+        140 => f_preg_last_error_msg(mut r, args)
+        141 => f_preg_match(mut r, args)?
+        142 => f_preg_match_all(mut r, args)?
+        143 => f_preg_quote(mut r, args)?
+        144 => f_preg_replace(mut r, args)?
+        145 => f_preg_replace_callback(mut r, args)?
+        146 => f_preg_replace_callback_array(mut r, args)?
+        147 => f_preg_split(mut r, args)?
+        148 => f_prev(mut r, args)
+        149 => f_printf(mut r, args)?
+        150 => f_property_exists(mut r, args)?
+        151 => f_quotemeta(mut r, args)?
+        152 => f_range(mut r, args)?
+        153 => f_register_shutdown_function(mut r, args)
+        154 => f_reset(mut r, args)
+        155 => f_rsort(mut r, args)?
+        156 => f_rtrim(mut r, args)?
+        157 => f_settype(mut r, args)?
+        158 => f_sizeof(mut r, args)?
+        159 => f_sort(mut r, args)?
+        160 => f_spl_autoload_register(mut r, args)
+        161 => f_spl_object_hash(mut r, args)
+        162 => f_spl_object_id(mut r, args)
+        163 => f_sprintf(mut r, args)?
+        164 => f_str_contains(mut r, args)?
+        165 => f_str_ends_with(mut r, args)?
+        166 => f_str_ireplace(mut r, args)?
+        167 => f_str_pad(mut r, args)?
+        168 => f_str_repeat(mut r, args)?
+        169 => f_str_replace(mut r, args)?
+        170 => f_str_split(mut r, args)?
+        171 => f_str_starts_with(mut r, args)?
+        172 => f_strcasecmp(mut r, args)?
+        173 => f_strcmp(mut r, args)?
+        174 => f_strcoll(mut r, args)?
+        175 => f_strcspn(mut r, args)?
+        176 => f_stripos(mut r, args)?
+        177 => f_stripslashes(mut r, args)?
+        178 => f_stristr(mut r, args)?
+        179 => f_strlen(mut r, args)?
+        180 => f_strnatcasecmp(mut r, args)?
+        181 => f_strnatcmp(mut r, args)?
+        182 => f_strncasecmp(mut r, args)?
+        183 => f_strncmp(mut r, args)?
+        184 => f_strpbrk(mut r, args)?
+        185 => f_strpos(mut r, args)?
+        186 => f_strrchr(mut r, args)?
+        187 => f_strrev(mut r, args)?
+        188 => f_strripos(mut r, args)?
+        189 => f_strrpos(mut r, args)?
+        190 => f_strspn(mut r, args)?
+        191 => f_strstr(mut r, args)?
+        192 => f_strtolower(mut r, args)?
+        193 => f_strtoupper(mut r, args)?
+        194 => f_strtr(mut r, args)?
+        195 => f_strval(mut r, args)?
+        196 => f_substr(mut r, args)?
+        197 => f_substr_compare(mut r, args)?
+        198 => f_substr_count(mut r, args)?
+        199 => f_substr_replace(mut r, args)?
+        _ => .Null
+    }
+}
+
+fn builtin_group_2(mut r: Rt, id: u32, args: [Val]) -> Val needs { Code, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Stop } {
+    match id {
+        200 => f_trait_exists(mut r, args)?
+        201 => f_trim(mut r, args)?
+        202 => f_uasort(mut r, args)?
+        203 => f_ucfirst(mut r, args)?
+        204 => f_ucwords(mut r, args)?
+        205 => f_uksort(mut r, args)?
+        206 => f_usort(mut r, args)?
+        207 => f_vprintf(mut r, args)?
+        208 => f_vsprintf(mut r, args)?
+        209 => f_wordwrap(mut r, args)?
         _ => .Null
     }
 }
@@ -668,6 +712,7 @@ pub fn call_builtin(mut r: Rt, id: u32, args: [Val]) -> Val needs { Code, std.sy
     match id / 100 {
         0 => builtin_group_0(mut r, id, args)?
         1 => builtin_group_1(mut r, id, args)?
+        2 => builtin_group_2(mut r, id, args)?
         _ => .Null
     }
 }

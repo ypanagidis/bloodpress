@@ -1,0 +1,300 @@
+namespace php
+
+// Mathematics, random numbers, digests and encodings of bytes.
+
+fn Rt.num_arg(r: Rt, args: [Val], i: u64) -> Val { number_in(r, r.arg(args, i)) }
+
+pub fn f_abs(mut r: Rt, args: [Val]) -> Val {
+    match r.num_arg(args, 0) {
+        .Int(n) => if n == std.i64.MIN { .Float(9223372036854775808.0) } else { .Int(n.abs()) }
+        v => .Float(as_float(v).abs())
+    }
+}
+
+pub fn f_floor(mut r: Rt, args: [Val]) -> Val { .Float(as_float(r.num_arg(args, 0)).floor()) }
+pub fn f_ceil(mut r: Rt, args: [Val]) -> Val { .Float(as_float(r.num_arg(args, 0)).ceil()) }
+
+pub fn f_round(mut r: Rt, args: [Val]) -> Val {
+    let places = r.int_arg(args, 1, 0)
+    let v = r.num_arg(args, 0)
+    if v is .Int(_) && places >= 0 { return .Float(as_float(v)) }
+    .Float(round_to(as_float(v), places))
+}
+
+pub fn f_sqrt(mut r: Rt, args: [Val]) -> Val { .Float(as_float(r.num_arg(args, 0)).sqrt()) }
+pub fn f_pow(mut r: Rt, args: [Val]) -> Val fails { Stop } { r.h.pow(r.arg(args, 0), r.arg(args, 1))? }
+
+pub fn f_intdiv(mut r: Rt, args: [Val]) -> Val fails { Stop } {
+    let a = r.int_arg(args, 0, 0)
+    let b = r.int_arg(args, 1, 0)
+    if b == 0 { return raise("DivisionByZeroError", "Division by zero")? }
+    if a == std.i64.MIN && b == -1 { return raise("ArithmeticError", "Division of PHP_INT_MIN by -1 is not an integer")? }
+    .Int(a / b)
+}
+
+pub fn f_fmod(mut r: Rt, args: [Val]) -> Val { .Float(as_float(r.num_arg(args, 0)) % as_float(r.num_arg(args, 1))) }
+
+pub fn f_log(mut r: Rt, args: [Val]) -> Val {
+    let x = std.f64.ln(as_float(r.num_arg(args, 0)))
+    if args.len() > 1 { .Float(x / std.f64.ln(as_float(r.num_arg(args, 1)))) } else { .Float(x) }
+}
+
+pub fn f_log10(mut r: Rt, args: [Val]) -> Val { .Float(std.f64.log10(as_float(r.num_arg(args, 0)))) }
+pub fn f_log2(mut r: Rt, args: [Val]) -> Val { .Float(std.f64.log2(as_float(r.num_arg(args, 0)))) }
+pub fn f_exp(mut r: Rt, args: [Val]) -> Val { .Float(std.f64.exp(as_float(r.num_arg(args, 0)))) }
+pub fn f_sin(mut r: Rt, args: [Val]) -> Val { .Float(std.f64.sin(as_float(r.num_arg(args, 0)))) }
+pub fn f_cos(mut r: Rt, args: [Val]) -> Val { .Float(std.f64.cos(as_float(r.num_arg(args, 0)))) }
+pub fn f_tan(mut r: Rt, args: [Val]) -> Val { .Float(std.f64.tan(as_float(r.num_arg(args, 0)))) }
+pub fn f_atan(mut r: Rt, args: [Val]) -> Val { .Float(std.f64.atan(as_float(r.num_arg(args, 0)))) }
+pub fn f_atan2(mut r: Rt, args: [Val]) -> Val { .Float(std.f64.atan2(as_float(r.num_arg(args, 0)), as_float(r.num_arg(args, 1)))) }
+pub fn f_pi(mut r: Rt, args: [Val]) -> Val { .Float(3.141592653589793) }
+pub fn f_deg2rad(mut r: Rt, args: [Val]) -> Val { .Float(as_float(r.num_arg(args, 0)) / 180.0 * 3.141592653589793) }
+pub fn f_rad2deg(mut r: Rt, args: [Val]) -> Val { .Float(as_float(r.num_arg(args, 0)) / 3.141592653589793 * 180.0) }
+pub fn f_is_nan(mut r: Rt, args: [Val]) -> Val { .Bool(as_float(r.num_arg(args, 0)).is_nan()) }
+pub fn f_is_finite(mut r: Rt, args: [Val]) -> Val { .Bool(as_float(r.num_arg(args, 0)).is_finite()) }
+pub fn f_is_infinite(mut r: Rt, args: [Val]) -> Val { .Bool(as_float(r.num_arg(args, 0)).is_infinite()) }
+
+// Random numbers. All of them come from the system, so none can be guessed.
+
+pub fn Rt.random_bytes(mut r: Rt, n: u64) -> std.bytes.Bytes needs { std.sys.Random } fails { Stop } {
+    let out = std.bytes.Bytes.new()
+    out.resize(n, 0)
+    std.sys.Random.fill(out.slice_mut(0, n)) catch {
+        _ => {
+            let _ = raise("Random\\RandomException", "Could not gather sufficient random data")?
+        }
+    }
+    out
+}
+
+/// A number from `low` to `high`, each as likely as the others
+pub fn Rt.random_between(mut r: Rt, low: i64, high: i64) -> i64 needs { std.sys.Random } fails { Stop } {
+    let size = high.to_u64().wrapping_sub(low.to_u64())
+    loop {
+        let b = r.random_bytes(8)?
+        let x: u64 = 0
+        for c in b.view_of() { x = (x << 8) | c.to_u64() }
+        if size == std.u64.MAX { return x.to_i64() }
+        // Numbers past the last whole multiple would favour the low ones.
+        let n = size + 1
+        let limit = std.u64.MAX - std.u64.MAX % n
+        if x < limit { return low.wrapping_add((x % n).to_i64()) }
+    }
+}
+
+pub fn f_random_bytes(mut r: Rt, args: [Val]) -> Val needs { std.sys.Random } fails { Stop } {
+    let n = r.int_arg(args, 0, 0)
+    if n < 1 { return raise("ValueError", "random_bytes(): Argument #1 ($$length) must be greater than 0")? }
+    let made = r.random_bytes(n.to_u64())?
+    r.h.str_of(made)
+}
+
+pub fn f_openssl_random_pseudo_bytes(mut r: Rt, args: [Val]) -> Val needs { std.sys.Random } fails { Stop } { f_random_bytes(mut r, args)? }
+
+pub fn f_random_int(mut r: Rt, args: [Val]) -> Val needs { std.sys.Random } fails { Stop } {
+    let low = r.int_arg(args, 0, 0)
+    let high = r.int_arg(args, 1, 0)
+    if low > high { return raise("ValueError", "random_int(): Argument #1 ($$min) must be less than or equal to argument #2 ($$max)")? }
+    .Int(r.random_between(low, high)?)
+}
+
+pub fn f_mt_rand(mut r: Rt, args: [Val]) -> Val needs { std.sys.Random } fails { Stop } {
+    if args.len() < 2 { return .Int(r.random_between(0, 2147483647)?) }
+    let low = r.int_arg(args, 0, 0)
+    let high = r.int_arg(args, 1, 0)
+    if high < low { return raise("ValueError", "mt_rand(): Argument #2 ($$max) must be greater than or equal to argument #1 ($$min)")? }
+    .Int(r.random_between(low, high)?)
+}
+
+pub fn f_rand(mut r: Rt, args: [Val]) -> Val needs { std.sys.Random } fails { Stop } {
+    if args.len() < 2 { return .Int(r.random_between(0, 2147483647)?) }
+    let low = r.int_arg(args, 0, 0)
+    let high = r.int_arg(args, 1, 0)
+    .Int(if high < low { r.random_between(high, low)? } else { r.random_between(low, high)? })
+}
+
+pub fn f_mt_getrandmax(mut r: Rt, args: [Val]) -> Val { .Int(2147483647) }
+pub fn f_getrandmax(mut r: Rt, args: [Val]) -> Val { .Int(2147483647) }
+pub fn f_mt_srand(mut r: Rt, args: [Val]) -> Val { .Null }
+pub fn f_srand(mut r: Rt, args: [Val]) -> Val { .Null }
+pub fn f_lcg_value(mut r: Rt, args: [Val]) -> Val needs { std.sys.Random } fails { Stop } { .Float(r.random_between(0, 9007199254740991)?.to_f64() / 9007199254740992.0) }
+
+pub fn f_shuffle(mut r: Rt, args: [Val]) -> Val needs { std.sys.Random } fails { Stop } {
+    let vals = r.vals_of(r.array_arg(args, 0, "shuffle")?)
+    let i = vals.len()
+    while i > 1 {
+        i -= 1
+        let k = r.random_between(0, i.to_i64())?.to_u64()
+        let x = vals[i]
+        vals[i] = vals[k]
+        vals[k] = x
+    }
+    let made = r.list_of(vals)
+    r.set_ref(args, 0, made)
+    .Bool(true)
+}
+
+pub fn f_str_shuffle(mut r: Rt, args: [Val]) -> Val needs { Code, std.sys.Random } fails { Stop } {
+    let s = r.bytes_arg(args, 0)?
+    let i = s.len()
+    while i > 1 {
+        i -= 1
+        let k = r.random_between(0, i.to_i64())?.to_u64()
+        let x = s.byte(i)
+        s.set(i, s.byte(k))
+        s.set(k, x)
+    }
+    r.h.str_of(s)
+}
+
+pub fn f_array_rand(mut r: Rt, args: [Val]) -> Val needs { std.sys.Random } fails { Stop } {
+    let all = r.entries(r.array_arg(args, 0, "array_rand")?)
+    let n = r.int_arg(args, 1, 1)
+    if all.len() == 0 { return raise("ValueError", "array_rand(): Argument #1 ($$array) must not be empty")? }
+    if n < 1 || n.to_u64() > all.len() { return raise("ValueError", "array_rand(): Argument #2 ($$num) must be between 1 and the number of elements in argument #1 ($$array)")? }
+    if n == 1 { return key_val(all[r.random_between(0, all.len().to_i64() - 1)?.to_u64()].0) }
+    // Takes each key with the chance that leaves just enough.
+    let out: Vec<Val> = []
+    let wanted = n
+    for i in 0..all.len() {
+        let left = (all.len() - i).to_i64()
+        if r.random_between(1, left)? <= wanted {
+            out.push(key_val(all[i].0))
+            wanted -= 1
+        }
+    }
+    r.h.array_with(move out)
+}
+
+// Digests
+
+/// The digest of `s`, or `.None` for a name PHP has but this does not.
+fn digest_of(name: str, s: [u8]) -> Option<std.bytes.Bytes> {
+    let out = std.bytes.Bytes.new()
+    match name {
+        "md5" => out.push_bytes(std.crypto.md5(s))
+        "sha1" => out.push_bytes(std.crypto.sha1(s))
+        "sha256" => out.push_bytes(std.crypto.sha256(s))
+        "sha384" => out.push_bytes(std.crypto.sha384(s))
+        "sha512" => out.push_bytes(std.crypto.sha512(s))
+        "crc32b" => out.push_u32_be(std.hash.crc32(s))
+        "adler32" => out.push_u32_be(std.compress.flate.adler32(s))
+        _ => return .None
+    }
+    .Some(out)
+}
+
+fn block_size(name: str) -> u64 { if name == "sha384" || name == "sha512" { 128 } else { 64 } }
+
+fn hmac(name: str, key: [u8], s: [u8]) -> Option<std.bytes.Bytes> {
+    let size = block_size(name)
+    let k = std.bytes.Bytes.new()
+    if key.len() > size { k.push_bytes(digest_of(name, key) ?? return .None) } else { k.push_bytes(key) }
+    k.resize(size, 0)
+    let inner = std.bytes.Bytes.with_capacity(size + s.len())
+    let outer = std.bytes.Bytes.new()
+    for c in k.view_of() {
+        inner.push_byte(c ^ 0x36)
+        outer.push_byte(c ^ 0x5c)
+    }
+    inner.push_bytes(s)
+    outer.push_bytes(digest_of(name, inner) ?? return .None)
+    digest_of(name, outer)
+}
+
+pub fn f_sha1(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let s = r.bytes_arg(args, 0)?
+    r.digest(std.crypto.sha1(s), r.bool_arg(args, 1))
+}
+
+pub fn f_crc32(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let s = r.bytes_arg(args, 0)?
+    .Int(std.hash.crc32(s).to_i64())
+}
+
+fn Rt.algorithm(mut r: Rt, args: [Val], i: u64) -> str needs { Code } fails { Stop } {
+    let s = r.span_arg(args, i)?
+    std.text.ascii_lower_str(r.text(s)).clone()
+}
+
+pub fn f_hash(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let name = r.algorithm(args, 0)?
+    let s = r.bytes_arg(args, 1)?
+    let .Some(sum) = digest_of(name, s) else { return raise("ValueError", "hash(): Argument #1 ($$algo) must be a valid hashing algorithm")? }
+    r.digest(sum, r.bool_arg(args, 2))
+}
+
+pub fn f_hash_hmac(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let name = r.algorithm(args, 0)?
+    let s = r.bytes_arg(args, 1)?
+    let key = r.bytes_arg(args, 2)?
+    let made: Option<std.bytes.Bytes> = if name == "crc32b" || name == "adler32" { .None } else { hmac(name, key, s) }
+    let .Some(sum) = made else { return raise("ValueError", "hash_hmac(): Argument #1 ($$algo) must be a valid cryptographic hashing algorithm")? }
+    r.digest(sum, r.bool_arg(args, 3))
+}
+
+const ALGORITHMS: [str; 7] = ["md5", "sha1", "sha256", "sha384", "sha512", "adler32", "crc32b"]
+
+pub fn f_hash_algos(mut r: Rt, args: [Val]) -> Val {
+    let out: Vec<Val> = []
+    for name in ALGORITHMS { out.push(r.h.str(name)) }
+    r.h.array_with(move out)
+}
+
+pub fn f_hash_hmac_algos(mut r: Rt, args: [Val]) -> Val {
+    let out: Vec<Val> = []
+    for i in 0..5 { out.push(r.h.str(ALGORITHMS[i])) }
+    r.h.array_with(move out)
+}
+
+/// Takes the same time whatever differs, so that a secret cannot be guessed byte by byte.
+pub fn f_hash_equals(mut r: Rt, args: [Val]) -> Val fails { Stop } {
+    for i in 0..2 {
+        let v = r.arg(args, i)
+        if !(v is .Str(_)) { return raise("TypeError", "hash_equals(): Argument #${i + 1} ($$${if i == 0 { "known_string" } else { "user_string" }}) must be of type string, ${type_name(v)} given")? }
+    }
+    let .Str(a) = r.arg(args, 0) else { return .Bool(false) }
+    let .Str(b) = r.arg(args, 1) else { return .Bool(false) }
+    if a.len != b.len { return .Bool(false) }
+    let different: u8 = 0
+    for i in 0..a.len.to_u64() { different |= r.h.bytes(a)[i] ^ r.h.bytes(b)[i] }
+    .Bool(different == 0)
+}
+
+// Bytes as text
+
+pub fn f_base64_encode(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let s = r.bytes_arg(args, 0)?
+    r.h.str(std.enc.base64_str(s, .Standard))
+}
+
+pub fn f_base64_decode(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let s = r.bytes_arg(args, 0)?
+    let strict = r.bool_arg(args, 1)
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let held: u32 = 0
+    let bits: u64 = 0
+    let count: u64 = 0
+    let padding: u64 = 0
+    for c in s.view_of() {
+        if c == '=' {
+            padding += 1
+            continue
+        }
+        let v: u32 = if c >= 'A' && c <= 'Z' { (c - 'A').to_u32() } else if c >= 'a' && c <= 'z' { (c - 'a').to_u32() + 26 } else if c >= '0' && c <= '9' { (c - '0').to_u32() + 52 } else if c == '+' { 62 } else if c == '/' { 63 } else {
+            // Blanks never matter. Anything else does when asked to be strict.
+            if strict && !is_blank(c) { return .Bool(false) }
+            continue
+        }
+        if strict && padding > 0 { return .Bool(false) }
+        held = ((held << 6) | v) & 0xffffff
+        bits += 6
+        count += 1
+        if bits >= 8 {
+            bits -= 8
+            out.push_byte(((held >> bits.to_u32()) & 255).to_u8())
+        }
+    }
+    if strict && (count % 4 == 1 || (padding > 0 && (padding > 2 || (count + padding) % 4 != 0))) { return .Bool(false) }
+    r.h.str_of(out)
+}
