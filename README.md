@@ -59,7 +59,7 @@ Plugins are compiled into the program. To add, update or remove one, change the 
 - Reading or writing AVIF and HEIC images.
 - Backtraces are empty.
 - `ALTER TABLE ... ADD ... AFTER` adds the column at the end of the table.
-- An error inside the runtime can stop the whole server. Run it under something that starts it again, such as systemd.
+- PHP that recurses without end, or an error inside the runtime, crashes the server. It starts itself again within a second or so, but the requests it was answering are lost.
 
 ## How it is checked
 

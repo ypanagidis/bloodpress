@@ -17,26 +17,61 @@ layer Site: php.Code needs { php.Database, php.Web, std.sys.Fs, std.sys.Clock, s
     fn fetch(q: php.Fetch) -> php.Fetched { php.Web.fetch(q) }
 }
 
+/// The number of the process that started this one, as Linux tells it, or nothing elsewhere
+fn parent() -> str needs { std.sys.Fs } {
+    let line = std.text.from_utf8_lossy(std.sys.Fs.read("/proc/self/stat") catch { _ => return "" })
+    // `12 (name) S 34 ...`, where the name can hold anything.
+    let parts = line.split(") ")
+    let after = parts[parts.len() - 1].split(" ")
+    if after.len() > 1 { after[1].clone() } else { "" }
+}
+
+const CHILD: str = "BLOODPRESS_CHILD"
+
+/// Runs this program again as the real server, and starts a new one when it crashes. A server that
+/// loses its watcher stops, so that stopping either one stops both.
+fn watch(args: [str]) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = std.sys.command(std.sys.Process.self_path()?)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let env: Vec<str> = ["$CHILD=1"]
+    for (name, value) in std.sys.Env.vars() { env.push("$name=$value") }
+    cmd.env = .Some(move env)
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    loop {
+        let ended = std.sys.Process.run_status(cmd)?
+        match ended.status {
+            .Code { code } => return code
+            // Someone stopped it: SIGINT or SIGTERM
+            .Signal { number } => if number == 2 || number == 15 { return 0 }
+            .Unknown => {}
+        }
+        std.sys.Stdio.eprintln("the server crashed: ${ended.status}. Starting it again")
+        // One that crashes at once must not keep the machine busy.
+        if ended.elapsed_ms < 5000 { std.sys.Clock.sleep(std.time.seconds(1)) }
+    }
+}
+
 /// Answers requests one after another, with a database connection of its own. It takes a connection
 /// only when it is free, so that a request the site makes to itself reaches another worker.
-fn work(listener: std.os.Fd, program: bloodpress.server.Program) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio } {
-    let options = http.ServeOptions { max_conns: 1, config: http.Config { max_body: program.max_body, max_requests: 1, queue_at_cap: true } }
+fn work(listener: std.os.Fd, program: bloodpress.server.Program, watcher: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio } {
+    let options = http.ServeOptions { max_conns: 1, tick_ms: .Some(1000), config: http.Config { max_body: program.max_body, max_requests: 1, queue_at_cap: true } }
     provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), bloodpress.server.Postgres, bloodpress.server.Outgoing, Site, bloodpress.server.Web(program) } {
-        http.serve_on(listener, options, |_ms: u64| -> http.TickAction { .Continue }) catch {
+        http.serve_on(listener, options, |_ms: u64| -> http.TickAction { if parent() == watcher { .Continue } else { .Stop } }) catch {
             std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("a worker stopped: $kind")
             _ => {}
         }
     }
 }
 
-fn work_together(listener: std.os.Fd, program: bloodpress.server.Program, workers: u64) needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio } {
+fn work_together(listener: std.os.Fd, program: bloodpress.server.Program, workers: u64, watcher: str) needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio } {
     if workers <= 1 {
-        work(listener, program)
+        work(listener, program, watcher)
         return
     }
     scope {
-        let one = fork { work(listener, program) }
-        work_together(listener, program, workers - 1)
+        let one = fork { work(listener, program, watcher) }
+        work_together(listener, program, workers - 1, watcher)
         let _ = std.tasks.Task.join(move one)
     }
 }
@@ -49,6 +84,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             std.sys.Stdio.eprintln("usage: site SITE_FOLDER PORT")
             return 2
         }
+        if (std.os.env(CHILD) ?? "") == "" { return watch(args)? }
         let literal_bytes = std.bytes.Bytes.new()
         literal_bytes.push_bytes(literals())
         let names: Vec<str> = []
@@ -61,7 +97,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         let listener = http.listen(at)?
         defer { std.sys.Net.close_quiet(move listener) }
         std.sys.Stdio.eprintln("http://localhost:$at/ with $workers workers")
-        provide { std.tasks.PoolTasks } { work_together(listener, program, workers) }
+        provide { std.tasks.PoolTasks } { work_together(listener, program, workers, parent()) }
         0
     }
 }

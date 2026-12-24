@@ -27,6 +27,9 @@ SELECT slug, amount FROM t WHERE slug = 'SEVEN'
 ALTER TABLE t ENGINE = InnoDB
 CREATE TABLE IF NOT EXISTS t (id int, KEY id (id))
 CREATE TABLE IF NOT EXISTS u (id bigint NOT NULL, t_id bigint, note varchar(50), changed datetime DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, PRIMARY KEY (id))
+CREATE TABLE IF NOT EXISTS w (id int(11) unsigned NOT NULL AUTO_INCREMENT, url mediumtext NOT NULL, state enum('on','off') NOT NULL DEFAULT 'on', PRIMARY KEY (id), KEY url (url(191)), KEY state (state))
+SHOW INDEX FROM w
+DROP TABLE w
 DESCRIBE u
 INSERT INTO u SET id = 1, t_id = 2, note = 'for two'
 INSERT INTO u (id, t_id, note, changed) VALUES (2, 3, 'for three', '2001-02-03 04:05:06'), (3, 99, 'for none', '2001-02-03 04:05:06')

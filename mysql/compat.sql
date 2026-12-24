@@ -120,8 +120,9 @@ BEGIN
   RETURN NULL;
 END $$;
 
--- WordPress's installer asks for tables that may not exist and expects this error.
-CREATE OR REPLACE FUNCTION mysql.table_id(name text) RETURNS oid LANGUAGE plpgsql STABLE AS $$
+-- WordPress's installer asks for tables that may not exist and expects this error. It is volatile so
+-- that it sees a table which the same block has just created.
+CREATE OR REPLACE FUNCTION mysql.table_id(name text) RETURNS oid LANGUAGE plpgsql VOLATILE AS $$
 DECLARE id oid := (SELECT c.oid FROM pg_class c WHERE c.relname = table_id.name AND c.relnamespace = 'public'::regnamespace AND c.relkind = 'r');
 BEGIN
   IF id IS NULL THEN RAISE EXCEPTION 'Table ''%.%'' doesn''t exist', current_database(), name USING ERRCODE = 'undefined_table'; END IF;
@@ -130,10 +131,10 @@ END $$;
 
 -- Indexes. Their names are unique to a table in MySQL and to a schema in PostgreSQL, which also cuts
 -- names after 63 bytes. A key is called table.key, or a hash of that with the key in a comment.
-CREATE OR REPLACE FUNCTION mysql.key_name(tbl text, id oid) RETURNS text LANGUAGE sql STABLE AS $$
+CREATE OR REPLACE FUNCTION mysql.key_name(tbl text, id oid) RETURNS text LANGUAGE sql VOLATILE AS $$
   SELECT CASE WHEN i.indisprimary THEN 'PRIMARY' ELSE coalesce(obj_description(id, 'pg_class'), substr(c.relname, length(tbl) + 2)) END
   FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indexrelid = id $$;
-CREATE OR REPLACE FUNCTION mysql.key_id(tbl text, key text) RETURNS oid LANGUAGE plpgsql STABLE AS $$
+CREATE OR REPLACE FUNCTION mysql.key_id(tbl text, key text) RETURNS oid LANGUAGE plpgsql VOLATILE AS $$
 DECLARE id oid := (SELECT i.indexrelid FROM pg_index i WHERE i.indrelid = mysql.table_id(tbl) AND lower(mysql.key_name(tbl, i.indexrelid)) = lower(key));
 BEGIN
   IF id IS NULL THEN RAISE EXCEPTION 'Can''t DROP ''%''; check that column/key exists', key USING ERRCODE = 'undefined_object'; END IF;
