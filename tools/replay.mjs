@@ -1,5 +1,5 @@
 // Runs captured MySQL queries on MySQL, and their translations on PostgreSQL, and compares each result.
-// usage: node replay.mjs MODULES_DIR BLOODPRESS_BINARY QUERIES.b64 COMPAT.sql MYSQL_URL POSTGRES_URL
+// usage: node replay.mjs MODULES_DIR BLOODPRESS_BINARY QUERIES.b64 mysql/compat.sql MYSQL_URL POSTGRES_URL
 // Both servers must be throwaway ones: it drops and creates a database named bloodpress_replay.
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";

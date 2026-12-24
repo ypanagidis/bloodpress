@@ -1,0 +1,491 @@
+namespace php
+
+// The memory of one request. PHP values are small and copyable: text, arrays, objects and
+// references are numbers that point into the heap. Nothing is freed until the request ends.
+
+/// A run of bytes in the heap's text.
+@derive(Copy)
+pub struct Span {
+    pub at: u32
+    pub len: u32
+}
+
+@derive(Copy)
+pub enum Val {
+    /// A variable or array slot that is not set. PHP code never sees it.
+    Undef
+    Null
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    Str(Span)
+    Arr(u32)
+    Obj(u32)
+    /// A shared cell, for variables and array slots that are references.
+    Ref(u32)
+}
+
+@derive(Copy)
+pub enum Key {
+    Int(i64)
+    Str(Span)
+}
+
+/// An ordered array. While its keys are 0, 1, 2 and so on, `keys`, `hashes` and `slots` stay empty.
+pub struct Arr {
+    pub vals: Vec<Val>
+    keys: Vec<Key>
+    hashes: Vec<u32>
+    /// An open-addressing table from hash to entry number plus one. 0 is free.
+    slots: Vec<u32>
+    /// How many entries are set. Removed ones stay in `vals` as Undef.
+    live: u64
+    /// The key the next `$a[] = x` takes.
+    next: i64
+    /// Two names may hold this array, so whoever writes first makes a copy.
+    shared: bool
+    /// The internal pointer that current() and next() use.
+    pub at: u64
+}
+
+/// Spare room after a long text, so that appending to it again does not copy it.
+@derive(Copy)
+struct Room {
+    /// Where the text ends now, and where its room ends.
+    used: u64
+    end: u64
+}
+
+const ROOMS: u64 = 8
+
+pub struct Heap {
+    text: std.bytes.Bytes
+    rooms: Vec<Room>
+    next_room: u64
+    pub arrs: Vec<Arr>
+    pub refs: Vec<Val>
+}
+
+pub fn Heap.new() -> Heap {
+    Heap { text: std.bytes.Bytes.new(), rooms: [], next_room: 0, arrs: [], refs: [] }
+}
+
+// Text
+
+pub fn Heap.bytes(h: Heap, s: Span) -> [u8] { h.text.view_range(s.at.to_u64(), s.at.to_u64() + s.len.to_u64()) }
+
+/// Starts a new text. Write it with the `put` functions, then call `finish`.
+pub fn Heap.begin(h: Heap) -> u64 { h.text.len() }
+
+pub fn Heap.finish(h: Heap, start: u64) -> Span {
+    Span { at: start.to_u32(), len: (h.text.len() - start).to_u32() }
+}
+
+pub fn Heap.put(mut h: Heap, s: [u8]) { h.text.push_bytes(s) }
+
+pub fn Heap.put_str(mut h: Heap, s: str) { h.text.push_str(s) }
+
+pub fn Heap.put_byte(mut h: Heap, c: u8) { h.text.push_byte(c) }
+
+pub fn Heap.put_int(mut h: Heap, n: i64) { h.text.push_i64(n) }
+
+/// Copies text that is already in the heap to its end.
+pub fn Heap.put_span(mut h: Heap, s: Span) {
+    let n = s.len.to_u64()
+    if n == 0 { return }
+    let end = h.text.len()
+    h.text.resize(end + n, 0)
+    h.text.copy_within(end, s.at.to_u64(), n)
+}
+
+pub fn Heap.str(mut h: Heap, s: str) -> Val {
+    let at = h.begin()
+    h.put_str(s)
+    .Str(h.finish(at))
+}
+
+pub fn Heap.str_of(mut h: Heap, s: [u8]) -> Val {
+    let at = h.begin()
+    h.put(s)
+    .Str(h.finish(at))
+}
+
+/// Joins two texts. Appending to the newest text, or to one with room after it, copies only `b`.
+pub fn Heap.join(mut h: Heap, a: Span, b: Span) -> Span {
+    if b.len == 0 { return a }
+    if a.len == 0 { return b }
+    let a_end = a.at.to_u64() + a.len.to_u64()
+    let size = b.len.to_u64()
+    let joined = Span { at: a.at, len: a.len + b.len }
+    if a_end == h.text.len() {
+        h.put_span(b)
+        return joined
+    }
+    for i in 0..h.rooms.len() {
+        if h.rooms[i].used == a_end && a_end + size <= h.rooms[i].end {
+            h.text.copy_within(a_end, b.at.to_u64(), size)
+            h.rooms[i].used = a_end + size
+            return joined
+        }
+    }
+    let at = h.begin()
+    h.put_span(a)
+    h.put_span(b)
+    let whole = h.finish(at)
+    let len = whole.len.to_u64()
+    if len >= 256 {
+        // A text being built in a loop moves here once, then grows in place.
+        let used = h.text.len()
+        h.text.resize(used + len, 0)
+        let room = Room { used: used, end: used + len }
+        if h.rooms.len() < ROOMS { h.rooms.push(room) } else { h.rooms[h.next_room % ROOMS] = room }
+        h.next_room += 1
+    }
+    whole
+}
+
+// Arrays
+
+pub fn Heap.array(mut h: Heap) -> Val { h.array_with([]) }
+
+/// A list of `vals`, with keys from 0.
+pub fn Heap.array_with(mut h: Heap, move vals: Vec<Val>) -> Val {
+    let n = vals.len()
+    h.arrs.push(Arr { vals: move vals, keys: [], hashes: [], slots: [], live: n, next: n.to_i64(), shared: false, at: 0 })
+    .Arr((h.arrs.len() - 1).to_u32())
+}
+
+/// Marks an array as held twice. The next write through either holder copies it.
+pub fn Heap.share(mut h: Heap, v: Val) -> Val {
+    if v is .Arr(a) { h.arrs[a.to_u64()].shared = true }
+    v
+}
+
+/// The array to write to when a variable holds array `a`: itself, or a copy when it is shared.
+pub fn Heap.owned(mut h: Heap, a: u32) -> u32 {
+    let i = a.to_u64()
+    if !h.arrs[i].shared { return a }
+    // Nested arrays are now held by both copies.
+    for k in 0..h.arrs[i].vals.len() {
+        if h.arrs[i].vals[k] is .Arr(inner) { h.arrs[inner.to_u64()].shared = true }
+    }
+    let old = h.arrs[i]
+    let copy = Arr {
+        vals: old.vals.clone()
+        keys: old.keys.clone()
+        hashes: old.hashes.clone()
+        slots: old.slots.clone()
+        live: old.live
+        next: old.next
+        shared: false
+        at: old.at
+    }
+    h.arrs.push(move copy)
+    (h.arrs.len() - 1).to_u32()
+}
+
+pub fn Heap.count(h: Heap, a: u32) -> u64 { h.arrs[a.to_u64()].live }
+
+pub fn Heap.next_key(h: Heap, a: u32) -> i64 { h.arrs[a.to_u64()].next }
+
+fn is_packed(a: Arr) -> bool { a.keys.len() == 0 }
+
+@overflow(wrap)
+fn hash_bytes(s: [u8]) -> u32 {
+    let x: u64 = 0xcbf2_9ce4_8422_2325
+    for c in s { x = (x ^ c.to_u64()) * 0x0000_0100_0000_01b3 }
+    (x ^ (x >> 32)).to_u32()
+}
+
+@overflow(wrap)
+fn hash_int(n: i64) -> u32 {
+    let x = n.to_u64() * 0x9e37_79b9_7f4a_7c15
+    (x ^ (x >> 32)).to_u32()
+}
+
+fn Heap.hash(h: Heap, k: Key) -> u32 {
+    match k {
+        .Int(n) => hash_int(n)
+        .Str(s) => hash_bytes(h.bytes(s))
+    }
+}
+
+fn Heap.same_key(h: Heap, a: Key, b: Key) -> bool {
+    match a {
+        .Int(x) => match b {
+            .Int(y) => x == y
+            .Str(_) => false
+        }
+        .Str(x) => match b {
+            .Int(_) => false
+            .Str(y) => (x.at == y.at && x.len == y.len) || (x.len == y.len && h.bytes(x).eq(h.bytes(y)))
+        }
+    }
+}
+
+/// The entry that holds `k`.
+pub fn Heap.find(h: Heap, a: u32, k: Key) -> Option<u64> {
+    let i = a.to_u64()
+    if is_packed(h.arrs[i]) {
+        if k is .Int(n) {
+            if n >= 0 && n.to_u64() < h.arrs[i].vals.len() { return .Some(n.to_u64()) }
+        }
+        return .None
+    }
+    let hash = h.hash(k)
+    let mask = h.arrs[i].slots.len() - 1
+    let slot = hash.to_u64() & mask
+    loop {
+        let entry = h.arrs[i].slots[slot]
+        if entry == 0 { return .None }
+        let e = (entry - 1).to_u64()
+        // A removed entry keeps its slot, so that later ones are still found.
+        if h.arrs[i].hashes[e] == hash && !(h.arrs[i].vals[e] is .Undef) && h.same_key(h.arrs[i].keys[e], k) { return .Some(e) }
+        slot = (slot + 1) & mask
+    }
+}
+
+/// Finds a text key that is not in the heap.
+pub fn Heap.find_name(h: Heap, a: u32, name: [u8]) -> Option<u64> {
+    let i = a.to_u64()
+    if is_packed(h.arrs[i]) { return .None }
+    let hash = hash_bytes(name)
+    let mask = h.arrs[i].slots.len() - 1
+    let slot = hash.to_u64() & mask
+    loop {
+        let entry = h.arrs[i].slots[slot]
+        if entry == 0 { return .None }
+        let e = (entry - 1).to_u64()
+        if h.arrs[i].hashes[e] == hash && !(h.arrs[i].vals[e] is .Undef) {
+            if h.arrs[i].keys[e] is .Str(s) {
+                if h.bytes(s).eq(name) { return .Some(e) }
+            }
+        }
+        slot = (slot + 1) & mask
+    }
+}
+
+fn Heap.place(mut h: Heap, i: u64, hash: u32, e: u64) {
+    let mask = h.arrs[i].slots.len() - 1
+    let slot = hash.to_u64() & mask
+    while h.arrs[i].slots[slot] != 0 { slot = (slot + 1) & mask }
+    h.arrs[i].slots[slot] = (e + 1).to_u32()
+}
+
+/// Drops removed entries and rebuilds the table with room for as many again.
+fn Heap.rebuild(mut h: Heap, i: u64) {
+    let n = h.arrs[i].vals.len()
+    let packed = is_packed(h.arrs[i])
+    let vals: Vec<Val> = Vec.with_capacity(n + 1)
+    let keys: Vec<Key> = Vec.with_capacity(n + 1)
+    let hashes: Vec<u32> = Vec.with_capacity(n + 1)
+    let at: u64 = 0
+    for e in 0..n {
+        if e == h.arrs[i].at { at = vals.len() }
+        let v = h.arrs[i].vals[e]
+        if v is .Undef { continue }
+        let k: Key = if packed { .Int(e.to_i64()) } else { h.arrs[i].keys[e] }
+        hashes.push(if packed { hash_int(e.to_i64()) } else { h.arrs[i].hashes[e] })
+        vals.push(v)
+        keys.push(k)
+    }
+    if h.arrs[i].at >= n { at = vals.len() }
+    let size: u64 = 8
+    while size < vals.len() * 2 + 2 { size *= 2 }
+    h.arrs[i].slots = Vec.filled<u32>(size, 0)
+    let live = vals.len()
+    h.arrs[i].vals = move vals
+    h.arrs[i].keys = move keys
+    h.arrs[i].hashes = move hashes
+    h.arrs[i].at = at
+    for e in 0..live { h.place(i, h.arrs[i].hashes[e], e) }
+}
+
+/// Sets `k` in an array that is not shared.
+pub fn Heap.set(mut h: Heap, a: u32, k: Key, v: Val) {
+    let i = a.to_u64()
+    if h.find(a, k) is .Some(e) {
+        h.arrs[i].vals[e] = v
+        return
+    }
+    if k is .Int(n) {
+        if is_packed(h.arrs[i]) && n >= 0 && n.to_u64() == h.arrs[i].vals.len() && n == h.arrs[i].next {
+            h.arrs[i].vals.push(v)
+            h.arrs[i].live += 1
+            h.arrs[i].next = n + 1
+            return
+        }
+        // PHP 8.3 counts on from a negative first key too.
+        if n >= h.arrs[i].next || (n < 0 && h.arrs[i].live == 0 && h.arrs[i].next == 0) {
+            h.arrs[i].next = if n == std.i64.MAX { n } else { n + 1 }
+        }
+    }
+    let used = h.arrs[i].vals.len()
+    if h.arrs[i].slots.len() == 0 || (used + 1) * 4 > h.arrs[i].slots.len() * 3 { h.rebuild(i) }
+    let e = h.arrs[i].vals.len()
+    let hash = h.hash(k)
+    h.arrs[i].vals.push(v)
+    h.arrs[i].keys.push(k)
+    h.arrs[i].hashes.push(hash)
+    h.arrs[i].live += 1
+    h.place(i, hash, e)
+}
+
+pub fn Heap.push(mut h: Heap, a: u32, v: Val) { h.set(a, .Int(h.arrs[a.to_u64()].next), v) }
+
+/// Removes `k` from an array that is not shared.
+pub fn Heap.remove(mut h: Heap, a: u32, k: Key) {
+    let i = a.to_u64()
+    let .Some(e) = h.find(a, k) else { return }
+    if is_packed(h.arrs[i]) {
+        if e + 1 == h.arrs[i].vals.len() {
+            // The next key does not go back, so the keys only stay 0..n while nothing is appended.
+            h.arrs[i].vals.truncate(e)
+            h.arrs[i].live -= 1
+            return
+        }
+        h.rebuild(i)
+    }
+    h.arrs[i].vals[e] = .Undef
+    h.arrs[i].live -= 1
+}
+
+/// The first entry at or after `e` that is set.
+pub fn Heap.entry_from(h: Heap, a: u32, e: u64) -> Option<u64> {
+    let i = a.to_u64()
+    let k = e
+    while k < h.arrs[i].vals.len() {
+        if !(h.arrs[i].vals[k] is .Undef) { return .Some(k) }
+        k += 1
+    }
+    .None
+}
+
+pub fn Heap.key_at(h: Heap, a: u32, e: u64) -> Key {
+    let i = a.to_u64()
+    if is_packed(h.arrs[i]) { .Int(e.to_i64()) } else { h.arrs[i].keys[e] }
+}
+
+/// The value of entry `e`, looking through a reference.
+pub fn Heap.val_at(h: Heap, a: u32, e: u64) -> Val { h.deref(h.arrs[a.to_u64()].vals[e]) }
+
+// References
+
+pub fn Heap.cell(mut h: Heap, v: Val) -> u32 {
+    h.refs.push(v)
+    (h.refs.len() - 1).to_u32()
+}
+
+pub fn Heap.deref(h: Heap, v: Val) -> Val { if v is .Ref(c) { h.refs[c.to_u64()] } else { v } }
+
+pub fn key_val(k: Key) -> Val {
+    match k {
+        .Int(n) => .Int(n)
+        .Str(s) => .Str(s)
+    }
+}
+
+// Tests
+
+priv fn word(mut h: Heap, s: str) -> Key {
+    match h.str(s) {
+        .Str(x) => .Str(x)
+        _ => .Int(-1)
+    }
+}
+
+priv fn ints(h: Heap, a: u32) -> str {
+    let out = ""
+    let e: u64 = 0
+    while h.entry_from(a, e) is .Some(at) {
+        if out.len() > 0 { out.push(" ") }
+        match h.key_at(a, at) {
+            .Int(n) => out.push("$n")
+            .Str(s) => out.push(std.text.from_utf8_lossy(h.bytes(s)))
+        }
+        if h.val_at(a, at) is .Int(n) { out.push("=$n") }
+        e = at + 1
+    }
+    out
+}
+
+priv fn new_array(mut h: Heap) -> u32 {
+    match h.array() {
+        .Arr(a) => a
+        _ => 0
+    }
+}
+
+test "an array keeps insertion order through mixed keys and removals" {
+    let h = Heap.new()
+    let a = new_array(mut h)
+    h.push(a, .Int(10))
+    h.push(a, .Int(11))
+    h.set(a, word(mut h, "x"), .Int(12))
+    h.push(a, .Int(13))
+    h.remove(a, .Int(0))
+    h.set(a, .Int(0), .Int(14))
+    assert ints(h, a) == "1=11 x=12 2=13 0=14"
+    assert h.count(a) == 4
+}
+
+test "removing the last entry does not free its key" {
+    let h = Heap.new()
+    let a = new_array(mut h)
+    h.push(a, .Int(1))
+    h.push(a, .Int(2))
+    h.remove(a, .Int(1))
+    h.push(a, .Int(3))
+    assert ints(h, a) == "0=1 2=3"
+}
+
+test "a shared array is copied on write, and so are the arrays inside it" {
+    let h = Heap.new()
+    let inner = new_array(mut h)
+    h.push(inner, .Int(1))
+    let a = new_array(mut h)
+    h.push(a, .Arr(inner))
+    let _ = h.share(.Arr(a))
+    let b = h.owned(a)
+    assert b != a
+    assert h.owned(b) == b
+    assert h.owned(inner) != inner
+}
+
+test "many keys stay findable while entries come and go" (seed: u64, mut random: std.Tape) {
+    let h = Heap.new()
+    let a = new_array(mut h)
+    let model: std.OrderedMap<i64, i64> = std.OrderedMap.new()
+    for step in 0..200 {
+        let k = random.pick(40).to_i64() - 5
+        if random.pick(3) == 0 {
+            h.remove(a, .Int(k))
+            let _ = model.remove(k)
+        } else {
+            h.set(a, .Int(k), .Int(step.to_i64()))
+            model.insert(k, step.to_i64())
+        }
+    }
+    assert h.count(a) == model.len()
+    let out = ""
+    model.for_each({ k, v =>
+        if out.len() > 0 { out.push(" ") }
+        out.push("$k=$v")
+    })
+    assert ints(h, a) == out
+}
+
+test "a text built in a loop beside other text grows in place" {
+    let h = Heap.new()
+    let empty = Span { at: 0, len: 0 }
+    let built = empty
+    for i in 0..2000 {
+        let at = h.begin()
+        h.put_str("item $i, ")
+        built = h.join(built, h.finish(at))
+    }
+    assert built.len == 20890
+    assert h.bytes(built)[0..16].eq(b"item 0, item 1, ")
+    // Copying the whole text each time would take about 20 million bytes.
+    assert h.text.len() < 200_000
+}
