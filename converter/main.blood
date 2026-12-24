@@ -161,6 +161,11 @@ fn convert(source: str, target: str, prelude: str) -> u64 needs { std.sys.Fs, st
     let text = literal_file(made.literals)
     std.sys.Fs.write("$target/literals.blood", std.bytes.Bytes.into_vec(move text))?
     for q in program.problems { std.sys.Stdio.write_out("${q.file}:${q.line}: not supported: ${q.what}\n")? }
+    let missing = program.missing()
+    let note = ""
+    for line in missing { note.push("$line\n") }
+    std.sys.write_text("$target/missing.txt", note)?
+    std.sys.Stdio.write_out("${missing.len()} functions and classes are missing, see $target/missing.txt\n")?
     std.sys.Stdio.write_out("${wanted.len()} files converted, ${program.problems.len()} problems\n")?
     failed
 }

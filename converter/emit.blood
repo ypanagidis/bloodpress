@@ -130,12 +130,24 @@ pub struct Program {
     /// Functions met while writing another one, such as closures
     later: std.bytes.Bytes
     pub problems: Vec<Problem>
+    /// Class declarations of the file being surveyed
+    classes_here: Vec<u32>
+    /// Every class the program declares, in lower case
+    declared: Set<str>
+    /// Functions and classes the program uses, that neither it nor the runtime has: how often, and
+    /// where first
+    used: Map<str, Use>
+}
+
+struct Use {
+    count: u64
+    place: str
 }
 
 pub fn Program.new() -> Program {
     Program {
         sources: [], file: 0, literals: std.bytes.Bytes.new(), literal_at: Map.new(), funcs: Map.new(), spaces: [], method_refs: Map.new()
-        ids: [], classes: 0, statics: 0, temps: 0, frame: Frame.new(), out: std.bytes.Bytes.new(), later: std.bytes.Bytes.new(), problems: []
+        ids: [], classes: 0, statics: 0, temps: 0, frame: Frame.new(), out: std.bytes.Bytes.new(), later: std.bytes.Bytes.new(), problems: [], classes_here: [], declared: Set.new(), used: Map.new()
     }
 }
 
@@ -264,9 +276,11 @@ fn Program.survey(mut p: Program) {
         let spaces: Vec<(u32, str)> = []
         for i in 0..p.sources[f].ast.nodes.len() {
             let n = p.sources[f].ast.nodes[i]
+            if n.tag == .Class { p.classes_here.push(n.tok) }
             if n.tag == .Namespace { spaces.push((n.tok, if n.a == 0 { "" } else { p.text(p.node(n.a).tok) })) }
         }
         p.spaces.push(move spaces)
+        for tok in std.mem.replace(mut p.classes_here, []) { let _ = p.declared.insert(std.text.ascii_lower_str(p.declared_name(tok)).clone()) }
         for i in 0..p.sources[f].ast.nodes.len() {
             let n = p.sources[f].ast.nodes[i]
             if n.tag == .Func && n.d & bloodpress.parse.CLOSURE == 0 {
@@ -1047,7 +1061,11 @@ fn Program.class_id(mut p: Program, id: u32) -> str fails { Unsupported } {
         "self" => "(${p.from()} - 1)"
         "static" => "r.late_class(c, ${p.from()})"
         "parent" => "r.parent_class(${p.from()})?"
-        _ => "r.class_id(${p.span(p.class_name(id))})?"
+        _ => {
+            let name = p.class_name(id)
+            p.note_use("class $name", p.node(id).tok)
+            "r.class_id(${p.span(name)})?"
+        }
     }
 }
 
@@ -1055,6 +1073,24 @@ fn Program.class_id(mut p: Program, id: u32) -> str fails { Unsupported } {
 fn Program.class_name(p: Program, id: u32) -> str {
     let tok = p.node(id).tok
     p.resolved(tok, p.text(tok))
+}
+
+/// Notes a function or class that may not exist, for the converter's report.
+fn Program.note_use(mut p: Program, what: str, tok: u32) {
+    let old = p.used.get(what) ?? Use { count: 0, place: "${p.sources[p.file].path}:${p.line(tok)}" }
+    old.count += 1
+    p.used.insert(what.clone(), move old)
+}
+
+/// What the program uses and nothing provides, as `function name`, how often, and where first
+pub fn Program.missing(p: Program) -> Vec<str> {
+    let out: Vec<str> = []
+    p.used.for_each({ what, use =>
+        let is_known = what.starts_with("class ") && p.declared.contains(std.text.ascii_lower_str(what[6..].clone()))
+        if !is_known { out.push("$what, used ${use.count} times, first in ${use.place}") }
+    })
+    out.sort()
+    out
 }
 
 /// What a class name, or any name with a backslash in it, stands for where it is written
@@ -1474,6 +1510,7 @@ fn Program.call_named(mut p: Program, n: bloodpress.parse.Node, bits: u64) -> st
         if !known.repeated { return "${known.code}(mut r, php.Ctx {}, $args)?" }
         return "r.call_name(r.text(${p.span(p.function_title(p.node(n.a).tok))}), $args)?"
     }
+    p.note_use("function $name", p.node(n.a).tok)
     "r.call_name(r.text(${p.span(p.function_title(p.node(n.a).tok))}), $args)?"
 }
 
@@ -2925,6 +2962,8 @@ fn Program.write_class(mut p: Program, n: bloodpress.parse.Node, decl: u64, anon
     let word = if anonymous { "class@anonymous$decl" } else { p.text(n.tok) }
     let title = if space.len() > 0 { "$space\\$word" } else { word }
     let parent = if parents.len() > 0 && !is_interface { p.class_name(parents[0]) } else { "" }
+    for x in parents { p.note_use("class ${p.class_name(x)}", p.node(x).tok) }
+    for x in p.list(n.b) { p.note_use("class ${p.class_name(x)}", p.node(x).tok) }
     let contracts: Vec<str> = []
     for x in p.list(n.b) { contracts.push(p.span(p.class_name(x))) }
     if is_interface {
