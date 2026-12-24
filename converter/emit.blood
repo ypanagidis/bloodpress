@@ -1467,7 +1467,7 @@ fn Program.write(p: Program, place: Place, v: str) -> str {
         .Local(name) => if whole { "$name = $v" } else { "$name = r.put($name, $steps, $v)?" }
         .Cell(c) => if whole { "r.set($c, $v)" } else { "r.put_in($c, $steps, $v)?" }
         .Prop { object, name } => if whole { "r.set_prop(${p.from()}, $object, $name, $v)?" } else { "r.put_prop(${p.from()}, $object, $name, $steps, $v)?" }
-        .Loose(base) => "let _ = r.put($base, $steps, $v)?"
+        .Loose(base) => "php.done(r.put($base, $steps, $v)?)"
     }
 }
 
@@ -1515,7 +1515,7 @@ fn Program.assign(mut p: Program, n: bloodpress.parse.Node, wants_value: bool) -
         let y = p.temp("y")
         let line = p.write(place, y)
         let out = "${place.before}let $x = $old; if php.is_set($x) { $x } else { let $y = $v; $line; $y }"
-        return if wants_value { "({ $out })" } else { "{ let _ = { $out } }" }
+        return if wants_value { "({ $out })" } else { "{ php.done({ $out }) }" }
     }
     let v = p.value(n.b)?
     let sign = op[..op.len() - 1].clone()
@@ -1751,7 +1751,7 @@ fn Program.write_statement(mut p: Program, id: u32) fails { Unsupported } {
             for x in p.list(n.a) {
                 let item = p.node(x)
                 let v = p.stored(item.a)?
-                p.put("let _ = r.set_constant(${p.span(p.text(item.tok))}, $v)")
+                p.put("php.done(php.Val.Bool(r.set_constant(${p.span(p.text(item.tok))}, $v)))")
             }
         }
         .Namespace => p.statements(n.c)
@@ -1813,8 +1813,9 @@ fn Program.expression_statement(mut p: Program, id: u32) fails { Unsupported } {
         .AssignRef => p.assign_ref(n)?
         .PreStep | .PostStep => p.step(n, false)?
         _ => {
+            // Not `let _ = ..`: the compiler nests one level deeper for every `let` in a function.
             let v = p.value(id)?
-            "let _ = $v"
+            "php.done($v)"
         }
     }
     p.put(line)
@@ -2047,7 +2048,7 @@ fn Program.unset(mut p: Program, id: u32) fails { Unsupported } {
         .Local(name) => "$name = r.unset_at($name, $steps)?"
         .Cell(c) => if place.steps.len() == 0 { "r.set($c, php.Val.Undef)" } else { "r.unset_in($c, $steps)?" }
         .Prop { object, name } => "r.unset_prop(${p.from()}, $object, $name, $steps)?"
-        .Loose(v) => "let _ = r.unset_at($v, $steps)?"
+        .Loose(v) => "php.done(r.unset_at($v, $steps)?)"
     })
 }
 
