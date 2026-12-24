@@ -22,8 +22,10 @@ pub struct Program {
     pub seen: Seen
 }
 
-/// What a worker knows about the site's PHP files on disk
+/// What a worker keeps between requests: mostly, what it knows about the site's PHP files on disk
 pub struct Seen {
+    /// Memory for text that starts with the program's literals, or nothing
+    text: std.bytes.Bytes = std.bytes.Bytes.new()
     /// When it looked last
     at: u64 = 0
     /// The time and the length of each file, and whether it differs from what was built in
@@ -191,7 +193,9 @@ fn Program.answer(p: Program, mut seen: Seen, req: http.Request) -> http.Respons
         host: if colon > 0 { host[..colon].clone() } else { p.host.clone() }, port: p.port.to_i64(), remote: "127.0.0.1", is_secure: forwarded == "https"
     }
     p.look(mut seen)
-    let r = php.Rt.new(p.literals, p.root, p.files, p.classes, p.statics)
+    let text = std.mem.replace(mut seen.text, std.bytes.Bytes.new())
+    if text.len() == 0 { text.push_bytes(p.literals) }
+    let r = php.Rt.new(move text, p.root, p.files, p.classes, p.statics)
     for i in 0..p.files.len() {
         if seen.changed[i] { r.forget_file(p.files[i]) }
     }
@@ -202,7 +206,9 @@ fn Program.answer(p: Program, mut seen: Seen, req: http.Request) -> http.Respons
     }
     run(mut r, q, p.preludes)
     for line in r.log { std.sys.Stdio.eprintln(line) }
-    response_of(mut r)
+    let made = response_of(mut r)
+    seen.text = r.give_text()
+    made
 }
 
 fn response_of(mut r: php.Rt) -> http.Response {

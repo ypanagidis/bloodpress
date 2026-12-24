@@ -278,10 +278,21 @@ pub fn Rt.newer(r: Rt, name: Span) -> Option<u32> {
     }
 }
 
-pub fn Rt.new(literals: [u8], root: str, files: [str], decls: u64, statics: u64) -> Rt {
+/// Takes the memory for text out, with only the literals in it, so that the next request can start with
+/// it. They are some megabytes, which are not copied again that way.
+pub fn Rt.give_text(mut r: Rt) -> std.bytes.Bytes {
+    let text = std.mem.replace(mut r.h.text, std.bytes.Bytes.new())
+    // One request that needed a lot must not make the worker hold on to that much.
+    if text.len() > r.h.literals.to_u64() + 67108864 { return std.bytes.Bytes.new() }
+    text.truncate(r.h.literals.to_u64())
+    text
+}
+
+/// `text` holds the literals of the program.
+pub fn Rt.new(move text: std.bytes.Bytes, root: str, files: [str], decls: u64, statics: u64) -> Rt {
     let h = Heap.new()
-    h.put(literals)
-    h.literals = literals.len().to_u32()
+    h.literals = text.len().to_u32()
+    h.text = move text
     // Place something at 0, so that no table has the number that means absent in a struct default.
     let _ = h.array()
     let class_names = table(mut h)
