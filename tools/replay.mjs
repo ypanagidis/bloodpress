@@ -77,13 +77,22 @@ const onMySql = async (q) => {
     return { error: e.message };
   }
 };
+let inTransaction = false;
 const onPostgres = async (q) => {
+  // The server does the same: a query that fails must not end the transaction it is in.
+  const word = q.trim().split(/\W/)[0].toUpperCase();
+  const guarded = inTransaction && !["COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE", "BEGIN"].includes(word);
   try {
+    if (guarded) await post.query("SAVEPOINT replay_query");
     const r = await post.query({ text: q, rowMode: "array" });
+    if (guarded) await post.query("RELEASE replay_query");
+    if (word === "BEGIN") inTransaction = true;
+    if (word === "COMMIT" || (word === "ROLLBACK" && !/^\s*ROLLBACK\s+TO/i.test(q))) inTransaction = false;
     if (Array.isArray(r)) return {};
     if (r.command !== "SELECT") return { changed: r.rowCount };
     return { names: r.fields.map((f) => f.name), rows: r.rows };
   } catch (e) {
+    if (guarded) await post.query("ROLLBACK TO replay_query; RELEASE replay_query");
     return { error: e.message };
   }
 };

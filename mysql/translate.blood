@@ -337,9 +337,32 @@ fn Rewriter.range(mut r: Rewriter, from: u64, to: u64) fails { Error } {
     let start = r.out.len()
     while i < to {
         if !r.is(i, ".") && !(i > from && r.is(i - 1, ".")) { start = r.out.len() }
+        if r.is(i, "join") && r.lacks_on(i, to) is .Some(stop) {
+            let _ = r.piece(i, to)?
+            r.range(i + 1, stop)?
+            r.put("ON TRUE")
+            i = stop
+            continue
+        }
         i = r.piece(i, to)?
         while r.is_any(i, ["+", "-"]) && r.is(i + 1, "interval") && i < to { i = r.shifted(start, i, to)? }
     }
+}
+
+/// Where the table of the JOIN at `i` ends, when no condition follows. MySQL joins every row then.
+fn Rewriter.lacks_on(r: Rewriter, i: u64, to: u64) -> Option<u64> {
+    if i > 0 && r.is_any(i - 1, ["cross", "natural", "left", "right", "outer"]) { return .None }
+    let k = i + 1
+    while k < to {
+        if r.is(k, "(") {
+            k = r.after_group(k) catch { _ => return .None }
+            continue
+        }
+        if r.is_any(k, ["on", "using"]) { return .None }
+        if r.is_any(k, ["join", "inner", "left", "right", "cross", "natural", "straight_join", "where", "group", "order", "limit", "having", "set", "union", "for", ")", ","]) { return .Some(k) }
+        k += 1
+    }
+    .Some(to)
 }
 
 /// `x + INTERVAL n unit`, where `x` is already written from `start` on.
@@ -1461,6 +1484,11 @@ test "any value will do for what stands beside a sum" {
 test "a number beside text takes its type" {
     assert pg("SELECT COALESCE(MAX(v), 0) AS a, IFNULL(NULL, 1) AS b FROM t") == "SELECT coalesce(max(\"v\"), '0') AS \"a\", mysql.\"ifnull\"(NULL, 1) AS \"b\" FROM \"t\""
     assert pg("SELECT round(a) 'x', b FROM t") == "SELECT round(\"a\") AS \"x\", \"b\" FROM \"t\""
+}
+
+test "a join may have no condition" {
+    assert pg("SELECT a.x FROM t a INNER JOIN u b WHERE a.x = b.x") == "SELECT \"a\".\"x\" FROM \"t\" \"a\" INNER JOIN \"u\" \"b\" ON TRUE WHERE \"a\".\"x\" = \"b\".\"x\""
+    assert pg("SELECT 1 AS n FROM t JOIN u JOIN v ON v.a = u.a").ends_with("FROM \"t\" JOIN \"u\" ON TRUE JOIN \"v\" ON \"v\".\"a\" = \"u\".\"a\"")
 }
 
 test "HAVING knows aliases, and filters rows when nothing is grouped" {
