@@ -966,3 +966,30 @@ fn Rt.unpack(mut r: Rt, at: u64) -> (Val, u64) {
         _ => (.Null, at + 1)
     }
 }
+
+/// Prints what nothing caught. Returns whether there was anything.
+pub fn Rt.tell(mut r: Rt, ended: Result<Val, Stop>) -> bool needs { Code } {
+    let .Err(stop) = ended else { return false }
+    let .Some(message) = r.report(stop) else { return false }
+    r.echo_str("PHP Fatal error:  Uncaught $message\n")
+    true
+}
+
+/// Takes the next shutdown function with its arguments.
+pub fn Rt.next_at_exit(mut r: Rt) -> Option<(Val, Vec<Val>)> {
+    let .Some(e) = r.h.entry_from(r.at_exit, 0) else { return .None }
+    let k = r.h.key_at(r.at_exit, e)
+    let .Arr(list) = r.h.val_at(r.at_exit, e) else { return .None }
+    r.h.remove(r.at_exit, k)
+    let all = r.vals_of(list)
+    let rest: Vec<Val> = []
+    for i in 1..all.len() { rest.push(all[i]) }
+    .Some((all[0], move rest))
+}
+
+/// Flushes the buffers that are still open, as PHP does at the end of a request.
+pub fn Rt.close_all(mut r: Rt) needs { Code } {
+    while r.out.len() > 1 {
+        let _ = f_ob_end_flush(mut r, []) catch { _ => return }
+    }
+}

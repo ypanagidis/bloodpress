@@ -1,0 +1,1128 @@
+namespace php
+
+// Text functions. PHP text is bytes, so none of these assume UTF-8 except where PHP does.
+
+// Arguments
+
+pub fn Rt.span_arg(mut r: Rt, args: [Val], i: u64) -> Span needs { Code } fails { Stop } { r.str_of(r.arg(args, i))? }
+
+pub fn Rt.int_arg(r: Rt, args: [Val], i: u64, default: i64) -> i64 {
+    match r.arg(args, i) {
+        .Null => default
+        _ => r.h.to_int(args[i])
+    }
+}
+
+pub fn Rt.bool_arg(r: Rt, args: [Val], i: u64) -> bool { r.h.to_bool(r.arg(args, i)) }
+
+/// A copy of some text, for code that builds new text from it.
+pub fn Rt.taken(r: Rt, s: Span) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(s.len.to_u64())
+    out.push_bytes(r.h.bytes(s))
+    out
+}
+
+pub fn Rt.bytes_arg(mut r: Rt, args: [Val], i: u64) -> std.bytes.Bytes needs { Code } fails { Stop } {
+    let s = r.span_arg(args, i)?
+    r.taken(s)
+}
+
+fn sub(s: Span, from: u64, len: u64) -> Span { Span { at: s.at + from.to_u32(), len: len.to_u32() } }
+
+/// Where a PHP offset and length fall in something `n` long. Negative ones count from the end.
+pub fn window(n: u64, start: i64, len: Option<i64>) -> (u64, u64) {
+    let size = n.to_i64()
+    let from = if start < 0 { std.num.max<i64>(0, start + size) } else { std.num.min<i64>(start, size) }
+    let to = match len {
+        .None => size
+        .Some(l) => if l < 0 { size + l } else { std.num.min<i64>(size, from.checked_add(l) ?? size) }
+    }
+    if to <= from { (from.to_u64(), 0) } else { (from.to_u64(), (to - from).to_u64()) }
+}
+
+pub fn f_strlen(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } { .Int(r.span_arg(args, 0)?.len.to_i64()) }
+
+// Searching
+
+pub fn find_in(s: [u8], needle: [u8], from: u64) -> Option<u64> {
+    if needle.len() == 0 { return if from <= s.len() { .Some(from) } else { .None } }
+    let i = from
+    while i + needle.len() <= s.len() {
+        if s[i] == needle[0] && s[i..i + needle.len()].eq(needle) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn rfind_in(s: [u8], needle: [u8], from: u64, last: u64) -> Option<u64> {
+    if needle.len() > s.len() { return .None }
+    let i = std.num.min<u64>(s.len() - needle.len(), last) + 1
+    while i > from {
+        i -= 1
+        if s[i..i + needle.len()].eq(needle) { return .Some(i) }
+    }
+    .None
+}
+
+pub fn lower_of(s: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for c in s { out.push_byte(std.text.ascii_lower(c)) }
+    out
+}
+
+fn position(found: Option<u64>) -> Val { match found { .Some(at) => .Int(at.to_i64()), .None => .Bool(false) } }
+
+fn Rt.search(mut r: Rt, args: [Val], name: str, folds: bool, backwards: bool) -> Val needs { Code } fails { Stop } {
+    let s = r.bytes_arg(args, 0)?
+    let needle = r.bytes_arg(args, 1)?
+    if folds {
+        s = lower_of(s)
+        needle = lower_of(needle)
+    }
+    let offset = r.int_arg(args, 2, 0)
+    let n = s.len().to_i64()
+    if offset > n || offset < -n { return raise("ValueError", "$name(): Argument #3 ($$offset) must be contained in argument #1 ($$haystack)")? }
+    if !backwards { return position(find_in(s, needle, (if offset < 0 { offset + n } else { offset }).to_u64())) }
+    if offset >= 0 { return position(rfind_in(s, needle, offset.to_u64(), s.len())) }
+    position(rfind_in(s, needle, 0, (n + offset).to_u64()))
+}
+
+pub fn f_strpos(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } { r.search(args, "strpos", false, false)? }
+pub fn f_stripos(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } { r.search(args, "stripos", true, false)? }
+pub fn f_strrpos(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } { r.search(args, "strrpos", false, true)? }
+pub fn f_strripos(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } { r.search(args, "strripos", true, true)? }
+
+pub fn f_str_contains(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let s = r.span_arg(args, 0)?
+    let needle = r.span_arg(args, 1)?
+    .Bool(find_in(r.h.bytes(s), r.h.bytes(needle), 0) is .Some(_))
+}
+
+pub fn f_str_starts_with(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let s = r.span_arg(args, 0)?
+    let needle = r.span_arg(args, 1)?
+    .Bool(needle.len <= s.len && r.h.bytes(sub(s, 0, needle.len.to_u64())).eq(r.h.bytes(needle)))
+}
+
+pub fn f_str_ends_with(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let s = r.span_arg(args, 0)?
+    let needle = r.span_arg(args, 1)?
+    .Bool(needle.len <= s.len && r.h.bytes(sub(s, (s.len - needle.len).to_u64(), needle.len.to_u64())).eq(r.h.bytes(needle)))
+}
+
+fn Rt.from_needle(mut r: Rt, args: [Val], folds: bool) -> Val needs { Code } fails { Stop } {
+    let s = r.span_arg(args, 0)?
+    let needle = r.span_arg(args, 1)?
+    let found = if folds { find_in(lower_of(r.h.bytes(s)), lower_of(r.h.bytes(needle)), 0) } else { find_in(r.h.bytes(s), r.h.bytes(needle), 0) }
+    let .Some(at) = found else { return .Bool(false) }
+    if r.bool_arg(args, 2) { .Str(sub(s, 0, at)) } else { .Str(sub(s, at, s.len.to_u64() - at)) }
+}
+
+pub fn f_strstr(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } { r.from_needle(args, false)? }
+pub fn f_stristr(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } { r.from_needle(args, true)? }
+
+pub fn f_strrchr(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let s = r.span_arg(args, 0)?
+    let needle = r.span_arg(args, 1)?
+    let first = if needle.len == 0 { 0 } else { r.h.bytes(needle)[0] }
+    let .Some(at) = rfind_in(r.h.bytes(s), [first], 0, s.len.to_u64()) else { return .Bool(false) }
+    .Str(sub(s, at, s.len.to_u64() - at))
+}
+
+pub fn f_strpbrk(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let s = r.span_arg(args, 0)?
+    let set = r.bytes_arg(args, 1)?
+    for i in 0..s.len.to_u64() {
+        if find_in(set, [r.h.bytes(s)[i]], 0) is .Some(_) { return .Str(sub(s, i, s.len.to_u64() - i)) }
+    }
+    .Bool(false)
+}
+
+pub fn f_substr_count(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let s = r.bytes_arg(args, 0)?
+    let needle = r.bytes_arg(args, 1)?
+    if needle.len() == 0 { return raise("ValueError", "substr_count(): Argument #2 ($$needle) must not be empty")? }
+    let (from, len) = window(s.len(), r.int_arg(args, 2, 0), if r.arg(args, 3) is .Null { .None } else { .Some(r.int_arg(args, 3, 0)) })
+    let hay = s.view_of()[from..from + len]
+    let count: i64 = 0
+    let at: u64 = 0
+    while find_in(hay, needle, at) is .Some(i) {
+        count += 1
+        at = i + needle.len()
+    }
+    .Int(count)
+}
+
+fn Rt.run_length(mut r: Rt, args: [Val], inside: bool) -> Val needs { Code } fails { Stop } {
+    let s = r.bytes_arg(args, 0)?
+    let set = r.bytes_arg(args, 1)?
+    let (from, len) = window(s.len(), r.int_arg(args, 2, 0), if r.arg(args, 3) is .Null { .None } else { .Some(r.int_arg(args, 3, 0)) })
+    let known = Vec.filled<bool>(256, false)
+    for c in set.view_of() { known[c.to_u64()] = true }
+    let n: u64 = 0
+    while n < len && known[s.byte(from + n).to_u64()] == inside { n += 1 }
+    .Int(n.to_i64())
+}
+
+pub fn f_strspn(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } { r.run_length(args, true)? }
+pub fn f_strcspn(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } { r.run_length(args, false)? }
+
+// Pieces
+
+pub fn f_substr(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let s = r.span_arg(args, 0)?
+    let len: Option<i64> = if r.arg(args, 2) is .Null { .None } else { .Some(r.int_arg(args, 2, 0)) }
+    let (from, n) = window(s.len.to_u64(), r.int_arg(args, 1, 0), len)
+    .Str(sub(s, from, n))
+}
+
+pub fn f_substr_replace(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let v = r.arg(args, 0)
+    if v is .Arr(a) {
+        let out = r.h.new_array()
+        let e: u64 = 0
+        while r.h.entry_from(a, e) is .Some(at) {
+            let one = f_substr_replace(mut r, [r.h.val_at(a, at), r.arg(args, 1), r.arg(args, 2), r.arg(args, 3)])?
+            r.h.set(out, r.h.key_at(a, at), one)
+            e = at + 1
+        }
+        return .Arr(out)
+    }
+    let s = r.span_arg(args, 0)?
+    let with = r.span_arg(args, 1)?
+    let len: Option<i64> = if r.arg(args, 3) is .Null { .None } else { .Some(r.int_arg(args, 3, 0)) }
+    let (from, n) = window(s.len.to_u64(), r.int_arg(args, 2, 0), len)
+    let at = r.h.begin()
+    r.h.put_span(sub(s, 0, from))
+    r.h.put_span(with)
+    r.h.put_span(sub(s, from + n, s.len.to_u64() - from - n))
+    .Str(r.h.finish(at))
+}
+
+/// The set a trim() character list names. `a..z` is a range.
+fn char_set(list: [u8]) -> Vec<bool> {
+    let set = Vec.filled<bool>(256, false)
+    let i: u64 = 0
+    while i < list.len() {
+        if i + 3 < list.len() && list[i + 1] == '.' && list[i + 2] == '.' && list[i + 3] >= list[i] {
+            for c in list[i].to_u64()..=list[i + 3].to_u64() { set[c] = true }
+            i += 4
+            continue
+        }
+        set[list[i].to_u64()] = true
+        i += 1
+    }
+    set
+}
+
+fn Rt.trimmed(mut r: Rt, args: [Val], left: bool, right: bool) -> Val needs { Code } fails { Stop } {
+    let s = r.span_arg(args, 0)?
+    let set = if args.len() > 1 {
+        let list = r.bytes_arg(args, 1)?
+        char_set(list)
+    } else { char_set(b" \n\r\t\x0b\x00") }
+    let b = r.h.bytes(s)
+    let from: u64 = 0
+    let to = b.len()
+    while left && from < to && set[b[from].to_u64()] { from += 1 }
+    while right && to > from && set[b[to - 1].to_u64()] { to -= 1 }
+    .Str(sub(s, from, to - from))
+}
+
+pub fn f_trim(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } { r.trimmed(args, true, true)? }
+pub fn f_ltrim(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } { r.trimmed(args, true, false)? }
+pub fn f_rtrim(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } { r.trimmed(args, false, true)? }
+pub fn f_chop(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } { r.trimmed(args, false, true)? }
+
+pub fn f_explode(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let by = r.span_arg(args, 0)?
+    let s = r.span_arg(args, 1)?
+    if by.len == 0 { return raise("ValueError", "explode(): Argument #1 ($$separator) must not be empty")? }
+    let limit = r.int_arg(args, 2, std.i64.MAX)
+    let parts: Vec<Val> = []
+    let at: u64 = 0
+    while limit < 0 || parts.len().to_i64() + 1 < limit {
+        let .Some(i) = find_in(r.h.bytes(s), r.h.bytes(by), at) else { break }
+        parts.push(.Str(sub(s, at, i - at)))
+        at = i + by.len.to_u64()
+    }
+    parts.push(.Str(sub(s, at, s.len.to_u64() - at)))
+    if limit < 0 {
+        let drop = (-limit).to_u64()
+        parts.truncate(if drop >= parts.len() { 0 } else { parts.len() - drop })
+    }
+    r.h.array_with(move parts)
+}
+
+pub fn f_implode(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let first = r.arg(args, 0)
+    let list = if first is .Arr(_) { first } else { r.arg(args, 1) }
+    let .Arr(a) = list else { return raise("TypeError", "implode(): Argument #2 ($$array) must be of type ?array, ${type_name(list)} given")? }
+    let glue_val: Val = if first is .Arr(_) { r.arg(args, 1) } else { first }
+    let glue = r.str_of(glue_val)?
+    let spans: Vec<Span> = []
+    for v in r.vals_of(a) { spans.push(r.str_of(v)?) }
+    if spans.len() == 1 { return .Str(spans[0]) }
+    let at = r.h.begin()
+    for i in 0..spans.len() {
+        if i > 0 { r.h.put_span(glue) }
+        r.h.put_span(spans[i])
+    }
+    .Str(r.h.finish(at))
+}
+
+pub fn f_join(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } { f_implode(mut r, args)? }
+
+pub fn f_str_split(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let s = r.span_arg(args, 0)?
+    let size = r.int_arg(args, 1, 1)
+    if size < 1 { return raise("ValueError", "str_split(): Argument #2 ($$length) must be greater than 0")? }
+    let parts: Vec<Val> = []
+    let at: u64 = 0
+    while at < s.len.to_u64() {
+        let n = std.num.min<u64>(size.to_u64(), s.len.to_u64() - at)
+        parts.push(.Str(sub(s, at, n)))
+        at += n
+    }
+    r.h.array_with(move parts)
+}
+
+pub fn f_chunk_split(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let s = r.span_arg(args, 0)?
+    let size = std.num.max<i64>(1, r.int_arg(args, 1, 76)).to_u64()
+    let end = if args.len() > 2 { r.span_arg(args, 2)? } else {
+        let at = r.h.begin()
+        r.h.put_str("\r\n")
+        r.h.finish(at)
+    }
+    let at = r.h.begin()
+    let i: u64 = 0
+    while i < s.len.to_u64() {
+        let n = std.num.min<u64>(size, s.len.to_u64() - i)
+        r.h.put_span(sub(s, i, n))
+        r.h.put_span(end)
+        i += n
+    }
+    .Str(r.h.finish(at))
+}
+
+// Replacing
+
+/// Replaces every `from` in `s`, and adds how many there were to `count`.
+fn replaced(s: [u8], from: [u8], to: [u8], folds: bool, mut count: i64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    if from.len() == 0 {
+        out.push_bytes(s)
+        return out
+    }
+    let hay = if folds { lower_of(s) } else { std.bytes.Bytes.new() }
+    let needle = if folds { lower_of(from) } else { std.bytes.Bytes.new() }
+    let at: u64 = 0
+    loop {
+        let found = if folds { find_in(hay, needle, at) } else { find_in(s, from, at) }
+        let .Some(i) = found else { break }
+        out.push_bytes(s[at..i])
+        out.push_bytes(to)
+        count += 1
+        at = i + from.len()
+    }
+    out.push_bytes(s[at..])
+    out
+}
+
+fn Rt.replace_in(mut r: Rt, search: Val, with: Val, subject: Val, folds: bool, mut count: i64) -> Val needs { Code } fails { Stop } {
+    let s = r.str_of(subject)?
+    let text = r.taken(s)
+    let before = count
+    if search is .Arr(list) {
+        let froms = r.vals_of(list)
+        let tos: Vec<Val> = if with is .Arr(b) { r.vals_of(b) } else { [] }
+        for i in 0..froms.len() {
+            let from = r.str_of(froms[i])?
+            let to: Val = if with is .Arr(_) { if i < tos.len() { tos[i] } else { .Null } } else { with }
+            let t = r.str_of(to)?
+            text = replaced(text, r.h.bytes(from), r.h.bytes(t), folds, mut count)
+        }
+    } else {
+        let from = r.str_of(search)?
+        let t = r.str_of(with)?
+        text = replaced(text, r.h.bytes(from), r.h.bytes(t), folds, mut count)
+    }
+    // Text that did not change is not copied.
+    if count == before { .Str(s) } else { r.h.str_of(text) }
+}
+
+fn Rt.replace_all(mut r: Rt, args: [Val], folds: bool) -> Val needs { Code } fails { Stop } {
+    let count: i64 = 0
+    let search = r.arg(args, 0)
+    let with = r.arg(args, 1)
+    let subject = r.arg(args, 2)
+    if with is .Arr(_) && !(search is .Arr(_)) {
+        return raise("TypeError", "${if folds { "str_ireplace" } else { "str_replace" }}(): Argument #2 ($$replace) must be of type string when argument #1 ($$search) is a string")?
+    }
+    let made: Val = .Null
+    if subject is .Arr(a) {
+        let out = r.h.new_array()
+        let e: u64 = 0
+        while r.h.entry_from(a, e) is .Some(at) {
+            let v = r.h.val_at(a, at)
+            let one = if v is .Arr(_) | .Obj(_) { r.h.hold(v) } else { r.replace_in(search, with, v, folds, mut count)? }
+            r.h.set(out, r.h.key_at(a, at), one)
+            e = at + 1
+        }
+        made = .Arr(out)
+    } else {
+        made = r.replace_in(search, with, subject, folds, mut count)?
+    }
+    if args.len() > 3 && args[3] is .Ref(c) { r.set(c, .Int(count)) }
+    made
+}
+
+pub fn f_str_replace(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } { r.replace_all(args, false)? }
+pub fn f_str_ireplace(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } { r.replace_all(args, true)? }
+
+pub fn f_strtr(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let s = r.bytes_arg(args, 0)?
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    if args.len() > 2 {
+        let from = r.bytes_arg(args, 1)?
+        let to = r.bytes_arg(args, 2)?
+        let n = std.num.min<u64>(from.len(), to.len())
+        let map: Vec<u8> = []
+        for c in 0..256 { map.push(c.to_u8()) }
+        for i in 0..n { map[from.byte(i).to_u64()] = to.byte(i) }
+        for c in s.view_of() { out.push_byte(map[c.to_u64()]) }
+        return r.h.str_of(out)
+    }
+    let .Arr(pairs) = r.arg(args, 1) else { return raise("TypeError", "strtr(): Argument #2 ($$from) must be of type array, string given")? }
+    let froms: Vec<std.bytes.Bytes> = []
+    let tos: Vec<std.bytes.Bytes> = []
+    let longest: u64 = 0
+    // Which first bytes can start a match, so that most positions need one look.
+    let starts = Vec.filled<bool>(256, false)
+    let e: u64 = 0
+    while r.h.entry_from(pairs, e) is .Some(at) {
+        e = at + 1
+        let k = r.h.to_span(key_val(r.h.key_at(pairs, at)))
+        if k.len == 0 { continue }
+        let v = r.str_of(r.h.val_at(pairs, at))?
+        let from = r.taken(k)
+        starts[from.byte(0).to_u64()] = true
+        longest = std.num.max<u64>(longest, from.len())
+        froms.push(move from)
+        tos.push(r.taken(v))
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        if !starts[s.byte(i).to_u64()] {
+            out.push_byte(s.byte(i))
+            i += 1
+            continue
+        }
+        // The longest match wins, and replaced text is not looked at again.
+        let best: Option<u64> = .None
+        let size: u64 = 0
+        for k in 0..froms.len() {
+            let n = froms[k].len()
+            if n > size && i + n <= s.len() && s.view_of()[i..i + n].eq(froms[k]) {
+                best = .Some(k)
+                size = n
+            }
+        }
+        match best {
+            .Some(k) => {
+                out.push_bytes(tos[k])
+                i += size
+            }
+            .None => {
+                out.push_byte(s.byte(i))
+                i += 1
+            }
+        }
+    }
+    r.h.str_of(out)
+}
+
+// Case
+
+fn Rt.mapped(mut r: Rt, args: [Val], upper: bool) -> Val needs { Code } fails { Stop } {
+    let s = r.span_arg(args, 0)?
+    let at = r.h.begin()
+    r.h.put_span(s)
+    for i in at..at + s.len.to_u64() {
+        let c = r.h.text.byte(i)
+        r.h.text.set(i, if upper { std.text.ascii_upper(c) } else { std.text.ascii_lower(c) })
+    }
+    .Str(r.h.finish(at))
+}
+
+pub fn f_strtolower(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } { r.mapped(args, false)? }
+pub fn f_strtoupper(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } { r.mapped(args, true)? }
+
+fn Rt.first_mapped(mut r: Rt, args: [Val], upper: bool) -> Val needs { Code } fails { Stop } {
+    let s = r.bytes_arg(args, 0)?
+    if s.len() > 0 { s.set(0, if upper { std.text.ascii_upper(s.byte(0)) } else { std.text.ascii_lower(s.byte(0)) }) }
+    r.h.str_of(s)
+}
+
+pub fn f_ucfirst(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } { r.first_mapped(args, true)? }
+pub fn f_lcfirst(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } { r.first_mapped(args, false)? }
+
+pub fn f_ucwords(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let s = r.bytes_arg(args, 0)?
+    let ends = Vec.filled<bool>(256, false)
+    let marks = std.bytes.Bytes.new()
+    if args.len() > 1 { marks = r.bytes_arg(args, 1)? } else { marks.push_bytes(b" \t\r\n\x0c\x0b") }
+    for c in marks.view_of() { ends[c.to_u64()] = true }
+    for i in 0..s.len() {
+        if i == 0 || ends[s.byte(i - 1).to_u64()] { s.set(i, std.text.ascii_upper(s.byte(i))) }
+    }
+    r.h.str_of(s)
+}
+
+// Building
+
+pub fn f_str_repeat(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let s = r.span_arg(args, 0)?
+    let n = r.int_arg(args, 1, 0)
+    if n < 0 { return raise("ValueError", "str_repeat(): Argument #2 ($$times) must be greater than or equal to 0")? }
+    let at = r.h.begin()
+    for _ in 0..n { r.h.put_span(s) }
+    .Str(r.h.finish(at))
+}
+
+pub fn f_strrev(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let s = r.bytes_arg(args, 0)?
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() { out.push_byte(s.byte(s.len() - 1 - i)) }
+    r.h.str_of(out)
+}
+
+pub fn f_str_pad(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let s = r.span_arg(args, 0)?
+    let want = r.int_arg(args, 1, 0)
+    let fill = std.bytes.Bytes.new()
+    if args.len() > 2 { fill = r.bytes_arg(args, 2)? } else { fill.push_byte(' ') }
+    if fill.len() == 0 { return raise("ValueError", "str_pad(): Argument #3 ($$pad_string) must not be empty")? }
+    let how = r.int_arg(args, 3, 1)
+    let missing = want - s.len.to_i64()
+    if missing <= 0 { return .Str(s) }
+    let total = missing.to_u64()
+    // 0 pads on the left, 1 on the right, 2 on both sides
+    let left: u64 = if how == 0 { total } else if how == 2 { total / 2 } else { 0 }
+    let at = r.h.begin()
+    for i in 0..left { r.h.put_byte(fill.byte(i % fill.len())) }
+    r.h.put_span(s)
+    for i in 0..total - left { r.h.put_byte(fill.byte(i % fill.len())) }
+    .Str(r.h.finish(at))
+}
+
+pub fn f_wordwrap(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let s = r.bytes_arg(args, 0)?
+    let width = r.int_arg(args, 1, 75)
+    let brk = std.bytes.Bytes.new()
+    if args.len() > 2 { brk = r.bytes_arg(args, 2)? } else { brk.push_byte('\n') }
+    let cut = r.bool_arg(args, 3)
+    if brk.len() == 0 { return raise("ValueError", "wordwrap(): Argument #3 ($$break) must not be empty")? }
+    if width == 0 && cut { return raise("ValueError", "wordwrap(): Argument #4 ($$cut_long_words) cannot be true when argument #2 ($$width) is 0")? }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let last_start: u64 = 0
+    let last_space: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        let column = i.to_i64() - last_start.to_i64()
+        if c == brk.byte(0) && i + brk.len() < s.len() && s.view_of()[i..i + brk.len()].eq(brk) {
+            out.push_bytes(s.view_of()[last_start..i + brk.len()])
+            i += brk.len() - 1
+            last_start = i + 1
+            last_space = last_start
+        } else if c == ' ' {
+            if column >= width {
+                out.push_bytes(s.view_of()[last_start..i])
+                out.push_bytes(brk)
+                last_start = i + 1
+            }
+            last_space = i
+        } else if column >= width && cut && last_start >= last_space {
+            out.push_bytes(s.view_of()[last_start..i])
+            out.push_bytes(brk)
+            last_start = i
+            last_space = i
+        } else if column >= width && last_start < last_space {
+            out.push_bytes(s.view_of()[last_start..last_space])
+            out.push_bytes(brk)
+            last_space += 1
+            last_start = last_space
+        }
+        i += 1
+    }
+    if last_start < s.len() { out.push_bytes(s.view_of()[last_start..]) }
+    r.h.str_of(out)
+}
+
+pub fn f_nl2br(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let s = r.bytes_arg(args, 0)?
+    let tag = if args.len() > 1 && !r.bool_arg(args, 1) { "<br>" } else { "<br />" }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '\n' || c == '\r' {
+            out.push_str(tag)
+            // "\r\n" and "\n\r" are one line break.
+            if i + 1 < s.len() && (s.byte(i + 1) == '\n' || s.byte(i + 1) == '\r') && s.byte(i + 1) != c {
+                out.push_byte(c)
+                i += 1
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    r.h.str_of(out)
+}
+
+pub fn f_addslashes(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let s = r.bytes_arg(args, 0)?
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    for c in s.view_of() {
+        if c == 0 {
+            out.push_str("\\0")
+            continue
+        }
+        if c == '\'' || c == '"' || c == '\\' { out.push_byte('\\') }
+        out.push_byte(c)
+    }
+    r.h.str_of(out)
+}
+
+pub fn f_stripslashes(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let s = r.bytes_arg(args, 0)?
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '\\' {
+            i += 1
+            if i >= s.len() { break }
+            out.push_byte(if s.byte(i) == '0' { 0 } else { s.byte(i) })
+        } else {
+            out.push_byte(s.byte(i))
+        }
+        i += 1
+    }
+    r.h.str_of(out)
+}
+
+pub fn f_addcslashes(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let s = r.bytes_arg(args, 0)?
+    let list = r.bytes_arg(args, 1)?
+    let set = char_set(list)
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    for c in s.view_of() {
+        if !set[c.to_u64()] {
+            out.push_byte(c)
+            continue
+        }
+        out.push_byte('\\')
+        if c >= 32 && c < 127 {
+            out.push_byte(c)
+            continue
+        }
+        match c {
+            '\n' => out.push_byte('n')
+            '\t' => out.push_byte('t')
+            '\r' => out.push_byte('r')
+            7 => out.push_byte('a')
+            11 => out.push_byte('v')
+            8 => out.push_byte('b')
+            12 => out.push_byte('f')
+            _ => {
+                out.push_byte('0' + c / 64)
+                out.push_byte('0' + c / 8 % 8)
+                out.push_byte('0' + c % 8)
+            }
+        }
+    }
+    r.h.str_of(out)
+}
+
+pub fn f_quotemeta(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let s = r.bytes_arg(args, 0)?
+    if s.len() == 0 { return .Bool(false) }
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    for c in s.view_of() {
+        if find_in(b".\\+*?[^]$()", [c], 0) is .Some(_) { out.push_byte('\\') }
+        out.push_byte(c)
+    }
+    r.h.str_of(out)
+}
+
+// Comparing
+
+fn sign_of(o: Order) -> Val {
+    match o {
+        .Less => .Int(-1)
+        .Equal => .Int(0)
+        _ => .Int(1)
+    }
+}
+
+fn Rt.compared(mut r: Rt, args: [Val], folds: bool, limit_at: Option<u64>) -> Val needs { Code } fails { Stop } {
+    let a = r.bytes_arg(args, 0)?
+    let b = r.bytes_arg(args, 1)?
+    if folds {
+        a = lower_of(a)
+        b = lower_of(b)
+    }
+    if limit_at is .Some(i) {
+        let n = r.int_arg(args, i, 0)
+        if n < 0 { return raise("ValueError", "strncmp(): Argument #3 ($$length) must be greater than or equal to 0")? }
+        a.truncate(n.to_u64())
+        b.truncate(n.to_u64())
+    }
+    sign_of(order_bytes(a, b))
+}
+
+pub fn f_strcmp(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } { r.compared(args, false, .None)? }
+pub fn f_strcasecmp(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } { r.compared(args, true, .None)? }
+pub fn f_strncmp(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } { r.compared(args, false, .Some(2))? }
+pub fn f_strncasecmp(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } { r.compared(args, true, .Some(2))? }
+pub fn f_strcoll(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } { r.compared(args, false, .None)? }
+
+pub fn f_substr_compare(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let s = r.span_arg(args, 0)?
+    let t = r.span_arg(args, 1)?
+    let offset = r.int_arg(args, 2, 0)
+    if offset > s.len.to_i64() { return raise("ValueError", "substr_compare(): Argument #3 ($$offset) must be contained in argument #1 ($$haystack)")? }
+    let (from, n) = window(s.len.to_u64(), offset, .None)
+    let a: Val = .Str(sub(s, from, n))
+    let folds = r.bool_arg(args, 4)
+    if r.arg(args, 3) is .Null { return r.compared([a, .Str(t)], folds, .None)? }
+    r.compared([a, .Str(t), r.arg(args, 3)], folds, .Some(2))?
+}
+
+/// Compares with runs of digits as numbers, so that "img12" comes after "img2".
+pub fn order_natural(a: [u8], b: [u8], folds: bool) -> Order {
+    let i: u64 = 0
+    let j: u64 = 0
+    // Leading zeros count for nothing.
+    while i + 1 < a.len() && a[i] == '0' && digit(a, i + 1) { i += 1 }
+    while j + 1 < b.len() && b[j] == '0' && digit(b, j + 1) { j += 1 }
+    loop {
+        while i < a.len() && is_blank(a[i]) { i += 1 }
+        while j < b.len() && is_blank(b[j]) { j += 1 }
+        if i >= a.len() || j >= b.len() { return order_int(a.len().to_i64() - i.to_i64(), b.len().to_i64() - j.to_i64()) }
+        if digit(a, i) && digit(b, j) {
+            let fraction = a[i] == '0' || b[j] == '0'
+            if fraction {
+                // After a zero, digits compare from the left, as after a decimal point.
+                loop {
+                    let p = digit(a, i)
+                    let q = digit(b, j)
+                    if !p && !q { break }
+                    if !p { return .Less }
+                    if !q { return .Greater }
+                    if a[i] != b[j] { return if a[i] < b[j] { .Less } else { .Greater } }
+                    i += 1
+                    j += 1
+                }
+            } else {
+                let bias: Order = .Equal
+                loop {
+                    let p = digit(a, i)
+                    let q = digit(b, j)
+                    if !p && !q { break }
+                    if !p { return .Less }
+                    if !q { return .Greater }
+                    if bias == .Equal && a[i] != b[j] { bias = if a[i] < b[j] { .Less } else { .Greater } }
+                    i += 1
+                    j += 1
+                }
+                if bias != .Equal { return bias }
+            }
+            continue
+        }
+        let x = if folds { std.text.ascii_upper(a[i]) } else { a[i] }
+        let y = if folds { std.text.ascii_upper(b[j]) } else { b[j] }
+        if x != y { return if x < y { .Less } else { .Greater } }
+        i += 1
+        j += 1
+    }
+}
+
+pub fn f_strnatcmp(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let a = r.bytes_arg(args, 0)?
+    let b = r.bytes_arg(args, 1)?
+    sign_of(order_natural(a, b, false))
+}
+
+pub fn f_strnatcasecmp(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let a = r.bytes_arg(args, 0)?
+    let b = r.bytes_arg(args, 1)?
+    sign_of(order_natural(a, b, true))
+}
+
+// Characters and number bases
+
+pub fn f_ord(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let s = r.span_arg(args, 0)?
+    .Int(if s.len == 0 { 0 } else { r.h.bytes(s)[0].to_i64() })
+}
+
+pub fn f_chr(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let n = r.int_arg(args, 0, 0) % 256
+    let at = r.h.begin()
+    r.h.put_byte((if n < 0 { n + 256 } else { n }).to_u8())
+    .Str(r.h.finish(at))
+}
+
+pub fn put_hex(mut out: std.bytes.Bytes, b: [u8]) {
+    for c in b { out.push_hex(c.to_u64(), 2, .Lower) }
+}
+
+pub fn f_bin2hex(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let s = r.bytes_arg(args, 0)?
+    let out = std.bytes.Bytes.with_capacity(s.len() * 2)
+    put_hex(mut out, s)
+    r.h.str_of(out)
+}
+
+fn digit_value(c: u8) -> u64 {
+    if c >= '0' && c <= '9' { return (c - '0').to_u64() }
+    if c >= 'a' && c <= 'z' { return (c - 'a').to_u64() + 10 }
+    if c >= 'A' && c <= 'Z' { return (c - 'A').to_u64() + 10 }
+    99
+}
+
+pub fn f_hex2bin(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let s = r.bytes_arg(args, 0)?
+    if s.len() % 2 != 0 { return .Bool(false) }
+    let out = std.bytes.Bytes.with_capacity(s.len() / 2)
+    for i in 0..s.len() / 2 {
+        let a = digit_value(s.byte(i * 2))
+        let b = digit_value(s.byte(i * 2 + 1))
+        if a > 15 || b > 15 { return .Bool(false) }
+        out.push_byte((a * 16 + b).to_u8())
+    }
+    r.h.str_of(out)
+}
+
+/// Reads digits of a base and skips anything else. A value past the range becomes a float.
+fn Rt.from_base(mut r: Rt, args: [Val], base: u64) -> Val needs { Code } fails { Stop } {
+    let s = r.bytes_arg(args, 0)?
+    let n: u64 = 0
+    let wide: f64 = 0.0
+    let fits = true
+    for c in s.view_of() {
+        let d = digit_value(c)
+        if d >= base { continue }
+        wide = wide * base.to_f64() + d.to_f64()
+        if fits {
+            if n > (std.i64.MAX.to_u64() - d) / base { fits = false } else { n = n * base + d }
+        }
+    }
+    if fits { .Int(n.to_i64()) } else { .Float(wide) }
+}
+
+pub fn f_hexdec(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } { r.from_base(args, 16)? }
+pub fn f_octdec(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } { r.from_base(args, 8)? }
+pub fn f_bindec(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } { r.from_base(args, 2)? }
+
+fn Rt.in_base(mut r: Rt, n: u64, base: u64) -> Val {
+    let digits: [u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz"
+    let out = std.bytes.Bytes.new()
+    let x = n
+    loop {
+        out.push_byte(digits[x % base])
+        x /= base
+        if x == 0 { break }
+    }
+    let at = r.h.begin()
+    for i in 0..out.len() { r.h.put_byte(out.byte(out.len() - 1 - i)) }
+    .Str(r.h.finish(at))
+}
+
+pub fn f_dechex(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } { r.in_base(r.int_arg(args, 0, 0).to_u64(), 16) }
+pub fn f_decoct(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } { r.in_base(r.int_arg(args, 0, 0).to_u64(), 8) }
+pub fn f_decbin(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } { r.in_base(r.int_arg(args, 0, 0).to_u64(), 2) }
+
+pub fn f_base_convert(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let from = r.int_arg(args, 1, 10)
+    let to = r.int_arg(args, 2, 10)
+    if from < 2 || from > 36 { return raise("ValueError", "base_convert(): Argument #2 ($$from_base) must be between 2 and 36 (inclusive)")? }
+    if to < 2 || to > 36 { return raise("ValueError", "base_convert(): Argument #3 ($$to_base) must be between 2 and 36 (inclusive)")? }
+    match r.from_base(args, from.to_u64())? {
+        .Int(n) => r.in_base(n.to_u64(), to.to_u64())
+        .Float(x) => {
+            let digits: [u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz"
+            let out = std.bytes.Bytes.new()
+            let rest = x
+            let base = to.to_f64()
+            while rest >= 1.0 {
+                out.push_byte(digits[(rest % base).to_u64()])
+                rest = (rest / base).floor()
+            }
+            let at = r.h.begin()
+            for i in 0..out.len() { r.h.put_byte(out.byte(out.len() - 1 - i)) }
+            .Str(r.h.finish(at))
+        }
+        _ => .Null
+    }
+}
+
+// Formatting
+
+/// round(): half away from zero at `places` decimals. A value that is a half as written, such as
+/// 1.005, counts as one although its float is a little less.
+pub fn round_to(x: f64, places: i64) -> f64 {
+    if !x.is_finite() || x == 0.0 { return x }
+    if places > 300 { return x }
+    let scale = std.f64.pow(10.0, places.abs().to_f64())
+    let scaled = if places >= 0 { x * scale } else { x / scale }
+    if !scaled.is_finite() || scaled.abs() >= 1e15 { return x }
+    let whole = if scaled >= 0.0 { (scaled + 0.5).floor() } else { (scaled - 0.5).ceil() }
+    // See whether the number one below was meant: it is, if it does not come from the same digits.
+    let below = if scaled >= 0.0 { whole - 1.0 } else { whole + 1.0 }
+    let near = if (scaled - below).abs() < 0.5 { below } else { whole }
+    let next = if scaled >= 0.0 { near + 1.0 } else { near - 1.0 }
+    let half = if scaled >= 0.0 { near + 0.5 } else { near - 0.5 }
+    let half_back = if places >= 0 { half / scale } else { half * scale }
+    let made = if half_back == x { next } else { near }
+    if places >= 0 { made / scale } else { made * scale }
+}
+
+/// One `%` conversion of printf().
+struct Directive {
+    left: bool = false
+    plus: bool = false
+    pad: u8 = ' '
+    width: u64 = 0
+    precision: Option<u64> = .None
+}
+
+pub fn Rt.format(mut r: Rt, name: str, form: [u8], vals: [Val]) -> std.bytes.Bytes needs { Code } fails { Stop } {
+    let out = std.bytes.Bytes.with_capacity(form.len() + 32)
+    let next: u64 = 0
+    let i: u64 = 0
+    while i < form.len() {
+        if form[i] != '%' {
+            out.push_byte(form[i])
+            i += 1
+            continue
+        }
+        i += 1
+        if i >= form.len() {
+            let _ = raise("ValueError", "Missing format specifier at end of string")?
+        }
+        if form[i] == '%' {
+            out.push_byte('%')
+            i += 1
+            continue
+        }
+        // `%2$s` names its argument.
+        let which: Option<u64> = .None
+        let k = i
+        let n: u64 = 0
+        while digit(form, k) {
+            n = n * 10 + (form[k] - '0').to_u64()
+            k += 1
+        }
+        if k > i && k < form.len() && form[k] == '$' {
+            if n == 0 {
+                let _ = raise("ValueError", "Argument number specifier must be greater than zero and less than 2147483647")?
+            }
+            which = .Some(n - 1)
+            i = k + 1
+        }
+        let d = Directive {}
+        while i < form.len() {
+            match form[i] {
+                '-' => d.left = true
+                '+' => d.plus = true
+                '0' => d.pad = '0'
+                ' ' => d.pad = ' '
+                '\'' => {
+                    i += 1
+                    if i < form.len() { d.pad = form[i] }
+                }
+                _ => break
+            }
+            i += 1
+        }
+        while digit(form, i) {
+            d.width = d.width * 10 + (form[i] - '0').to_u64()
+            i += 1
+        }
+        if i < form.len() && form[i] == '.' {
+            i += 1
+            let p: u64 = 0
+            while digit(form, i) {
+                p = p * 10 + (form[i] - '0').to_u64()
+                i += 1
+            }
+            d.precision = .Some(p)
+        }
+        if i < form.len() && form[i] == 'l' { i += 1 }
+        if i >= form.len() {
+            let _ = raise("ValueError", "Missing format specifier at end of string")?
+        }
+        let at = match which {
+            .Some(w) => w
+            .None => {
+                next += 1
+                next - 1
+            }
+        }
+        if at >= vals.len() {
+            let extra: u64 = if name == "vsprintf" || name == "vprintf" { 0 } else { 1 }
+            let needed = at + 1 + extra
+            let _ = if extra == 0 { raise("ValueError", "The arguments array must contain ${at + 1} items, ${vals.len()} given")? } else { raise("ArgumentCountError", "$needed arguments are required, ${vals.len() + extra} given")? }
+        }
+        let v = r.h.known(vals[at])
+        r.put_directive(mut out, d, form[i], v)?
+        i += 1
+    }
+    out
+}
+
+fn Rt.put_directive(mut r: Rt, mut out: std.bytes.Bytes, d: Directive, kind: u8, v: Val) needs { Code } fails { Stop } {
+    let text = std.bytes.Bytes.new()
+    let is_number = false
+    match kind {
+        's' => {
+            let s = r.str_of(v)?
+            text.push_bytes(r.h.bytes(s))
+            if d.precision is .Some(p) { text.truncate(std.num.min<u64>(p, text.len())) }
+        }
+        'd' | 'i' => {
+            let n = r.h.to_int(v)
+            if d.plus && n >= 0 { text.push_byte('+') }
+            text.push_i64(n)
+            is_number = true
+        }
+        'u' => {
+            text.push_u64(r.h.to_int(v).to_u64())
+            is_number = true
+        }
+        'f' | 'F' => {
+            let x = r.h.to_float(v)
+            if d.plus && x >= 0.0 { text.push_byte('+') }
+            if x.is_finite() { text.push_str(std.text.fmt_f64_fixed_ties_even(x, d.precision ?? 6)) } else { text.push_str(if x.is_nan() { "nan" } else if x > 0.0 { "inf" } else { "-inf" }) }
+            is_number = true
+        }
+        'e' | 'E' => {
+            let x = r.h.to_float(v)
+            if d.plus && x >= 0.0 { text.push_byte('+') }
+            let raw = std.bytes.of_str(std.text.fmt_f64_sci(x, d.precision ?? 6))
+            // PHP writes the exponent with a sign and without leading zeros.
+            let k: u64 = 0
+            while k < raw.len() && raw[k] != 'e' {
+                text.push_byte(raw[k])
+                k += 1
+            }
+            text.push_byte(kind)
+            k += 1
+            if k < raw.len() && raw[k] == '-' {
+                text.push_byte('-')
+                k += 1
+            } else {
+                text.push_byte('+')
+                if k < raw.len() && raw[k] == '+' { k += 1 }
+            }
+            while k + 1 < raw.len() && raw[k] == '0' { k += 1 }
+            while k < raw.len() {
+                text.push_byte(raw[k])
+                k += 1
+            }
+            is_number = true
+        }
+        'g' | 'G' => {
+            let at = r.h.begin()
+            r.h.put_float(r.h.to_float(v), std.num.max<u64>(1, d.precision ?? 6))
+            let s = r.h.finish(at)
+            for c in r.h.bytes(s) { text.push_byte(if kind == 'g' && c == 'E' { 'e' } else { c }) }
+            is_number = true
+        }
+        'x' | 'X' | 'o' | 'b' => {
+            let base: u64 = if kind == 'o' { 8 } else if kind == 'b' { 2 } else { 16 }
+            let made = r.in_base(r.h.to_int(v).to_u64(), base)
+            let s = r.h.to_span(made)
+            for c in r.h.bytes(s) { text.push_byte(if kind == 'X' { std.text.ascii_upper(c) } else { c }) }
+        }
+        'c' => {
+            out.push_byte((r.h.to_int(v) & 255).to_u8())
+            return
+        }
+        _ => {
+            let shown = std.bytes.Bytes.new()
+            shown.push_byte(kind)
+            let _ = raise("ValueError", "Unknown format specifier \"${std.text.from_utf8_lossy(shown)}\"")?
+        }
+    }
+    let missing = if d.width > text.len() { d.width - text.len() } else { 0 }
+    if d.left {
+        out.push_bytes(text)
+        // Zeros after a number would change it, but PHP adds them all the same.
+        for _ in 0..missing { out.push_byte(d.pad) }
+        return
+    }
+    let from: u64 = 0
+    if d.pad == '0' && is_number && text.len() > 0 && (text.byte(0) == '-' || text.byte(0) == '+') {
+        out.push_byte(text.byte(0))
+        from = 1
+    }
+    for _ in 0..missing { out.push_byte(d.pad) }
+    out.push_bytes(text.view_of()[from..])
+}
+
+pub fn f_sprintf(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let form = r.bytes_arg(args, 0)?
+    let made = r.format("sprintf", form, args[1..])?
+    r.h.str_of(made)
+}
+
+pub fn f_printf(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let made = f_sprintf(mut r, args)?
+    r.echo_val(made)?
+    if made is .Str(s) { .Int(s.len.to_i64()) } else { .Int(0) }
+}
+
+pub fn f_vsprintf(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let form = r.bytes_arg(args, 0)?
+    let vals: Vec<Val> = if r.arg(args, 1) is .Arr(a) { r.vals_of(a) } else { [r.arg(args, 1)] }
+    let made = r.format("vsprintf", form, vals)?
+    r.h.str_of(made)
+}
+
+pub fn f_vprintf(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let made = f_vsprintf(mut r, args)?
+    r.echo_val(made)?
+    if made is .Str(s) { .Int(s.len.to_i64()) } else { .Int(0) }
+}
+
+pub fn f_number_format(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let places = r.int_arg(args, 1, 0)
+    let x = round_to(r.h.to_float(r.arg(args, 0)), places)
+    let point = std.bytes.Bytes.new()
+    if args.len() > 2 && !(r.arg(args, 2) is .Null) { point = r.bytes_arg(args, 2)? } else { point.push_byte('.') }
+    let comma = std.bytes.Bytes.new()
+    if args.len() > 3 && !(r.arg(args, 3) is .Null) { comma = r.bytes_arg(args, 3)? } else { comma.push_byte(',') }
+    let decimals = std.num.max<i64>(0, places).to_u64()
+    let digits = std.bytes.of_str(std.text.fmt_f64_fixed(x.abs(), decimals))
+    let whole = if decimals > 0 { digits.len() - decimals - 1 } else { digits.len() }
+    let at = r.h.begin()
+    // -0.4 shown without decimals is 0, not -0.
+    let is_zero = for c in digits {
+        if c != '0' && c != '.' { break false }
+    } else { true }
+    if x < 0.0 && !is_zero { r.h.put_byte('-') }
+    for i in 0..whole {
+        if i > 0 && (whole - i) % 3 == 0 { r.h.put(comma) }
+        r.h.put_byte(digits[i])
+    }
+    if decimals > 0 {
+        r.h.put(point)
+        r.h.put(digits.view_of()[whole + 1..])
+    }
+    .Str(r.h.finish(at))
+}

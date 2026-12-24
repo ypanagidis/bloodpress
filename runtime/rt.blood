@@ -116,6 +116,10 @@ pub struct Rt {
     pub decls: Vec<u32>
     /// The cells of `static` variables
     pub statics: Vec<u32>
+    /// The callback of each output buffer that PHP code opened
+    out_filters: u32
+    /// What register_shutdown_function() was given: lists of a callback and its arguments
+    pub at_exit: u32
     /// The folder the program runs in
     pub root: str
     /// Constant arrays that have been read, by where their data starts
@@ -142,6 +146,8 @@ pub fn Rt.new(literals: [u8], root: str, files: [str], decls: u64, statics: u64)
     let included = table(mut h)
     let paths = table(mut h)
     let autoloaders = table(mut h)
+    let out_filters = table(mut h)
+    let at_exit = table(mut h)
     // Cell 0 means that a static variable has none yet.
     let _ = h.cell(.Null)
     for i in 0..files.len() {
@@ -157,7 +163,7 @@ pub fn Rt.new(literals: [u8], root: str, files: [str], decls: u64, statics: u64)
     Rt {
         h: move h, guards: [], out: [std.bytes.Bytes.new()], objs: [], classes: []
         class_names: class_names, funcs: funcs, consts: consts, globals: globals, included: included, files: paths, autoloaders: autoloaders
-        decls: Vec.filled<u32>(decls, 0), statics: Vec.filled<u32>(statics, 0), root: root.clone(), data: Map.new()
+        decls: Vec.filled<u32>(decls, 0), statics: Vec.filled<u32>(statics, 0), out_filters: out_filters, at_exit: at_exit, root: root.clone(), data: Map.new()
     }
 }
 
@@ -210,16 +216,24 @@ pub fn Rt.call_name(mut r: Rt, name: str, args: [Val]) -> Val needs { Code } fai
 
 // Constants
 
-pub fn Rt.constant(r: Rt, name: Span) -> Val fails { Stop } {
-    match r.h.find(r.consts, .Str(name)) {
-        .Some(e) => r.h.val_at(r.consts, e)
-        .None => raise("Error", "Undefined constant \"${r.text(name)}\"")?
-    }
+pub fn Rt.constant(mut r: Rt, name: Span) -> Val fails { Stop } {
+    let v = r.known_constant(name)
+    if v is .Undef { raise("Error", "Undefined constant \"${r.text(name)}\"")? } else { v }
+}
+
+/// A constant the program defined or one of PHP's own, or Undef.
+pub fn Rt.known_constant(mut r: Rt, name: Span) -> Val {
+    if r.h.find(r.consts, .Str(name)) is .Some(e) { return r.h.val_at(r.consts, e) }
+    let title = r.text(name)
+    let v = r.h.own_constant(title)
+    // Remember it, so that the next look is one step.
+    if !(v is .Undef) { r.h.set(r.consts, .Str(name), v) }
+    v
 }
 
 /// Returns false, as define() does, when the constant exists.
 pub fn Rt.set_constant(mut r: Rt, name: Span, v: Val) -> bool {
-    if r.h.find(r.consts, .Str(name)) is .Some(_) { return false }
+    if !(r.known_constant(name) is .Undef) { return false }
     let held = r.h.share(v)
     r.h.set(r.consts, .Str(name), held)
     true

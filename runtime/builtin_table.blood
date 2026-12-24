@@ -3,26 +3,663 @@ namespace php
 // Written by tools/builtins.mjs. Do not edit.
 
 /// The name of each built-in, by number
-pub const BUILTIN_NAMES: [str; 3] = [
+pub const BUILTIN_NAMES: [str; 198] = [
+    "addcslashes",
+    "addslashes",
+    "array_change_key_case",
+    "array_chunk",
+    "array_column",
+    "array_combine",
+    "array_count_values",
+    "array_diff",
+    "array_diff_assoc",
+    "array_diff_key",
+    "array_diff_ukey",
+    "array_fill",
+    "array_fill_keys",
+    "array_filter",
+    "array_flip",
+    "array_intersect",
+    "array_intersect_assoc",
+    "array_intersect_key",
+    "array_intersect_ukey",
+    "array_is_list",
+    "array_key_exists",
+    "array_key_first",
+    "array_key_last",
+    "array_keys",
+    "array_map",
+    "array_merge",
+    "array_merge_recursive",
+    "array_multisort",
+    "array_pad",
+    "array_pop",
+    "array_product",
+    "array_push",
+    "array_reduce",
+    "array_replace",
+    "array_replace_recursive",
+    "array_reverse",
+    "array_search",
+    "array_shift",
+    "array_slice",
+    "array_splice",
+    "array_sum",
+    "array_udiff",
+    "array_uintersect",
+    "array_unique",
+    "array_unshift",
+    "array_values",
+    "array_walk",
+    "array_walk_recursive",
+    "arsort",
+    "asort",
+    "base_convert",
+    "bin2hex",
+    "bindec",
+    "boolval",
+    "call_user_func",
+    "call_user_func_array",
+    "chop",
+    "chr",
+    "chunk_split",
+    "class_alias",
+    "class_exists",
+    "class_implements",
+    "constant",
     "count",
+    "current",
+    "decbin",
+    "dechex",
+    "decoct",
+    "define",
+    "defined",
+    "doubleval",
+    "end",
+    "explode",
+    "floatval",
+    "flush",
+    "function_exists",
+    "get_class",
+    "get_class_methods",
+    "get_class_vars",
+    "get_debug_type",
+    "get_object_vars",
+    "get_parent_class",
     "gettype",
-    "strlen"
+    "hex2bin",
+    "hexdec",
+    "implode",
+    "in_array",
+    "interface_exists",
+    "intval",
+    "is_a",
+    "is_array",
+    "is_bool",
+    "is_callable",
+    "is_countable",
+    "is_double",
+    "is_float",
+    "is_int",
+    "is_integer",
+    "is_iterable",
+    "is_long",
+    "is_null",
+    "is_numeric",
+    "is_object",
+    "is_scalar",
+    "is_string",
+    "is_subclass_of",
+    "iterator_to_array",
+    "join",
+    "key",
+    "key_exists",
+    "krsort",
+    "ksort",
+    "lcfirst",
+    "ltrim",
+    "max",
+    "method_exists",
+    "min",
+    "natcasesort",
+    "natsort",
+    "next",
+    "nl2br",
+    "number_format",
+    "ob_clean",
+    "ob_end_clean",
+    "ob_end_flush",
+    "ob_flush",
+    "ob_get_clean",
+    "ob_get_contents",
+    "ob_get_flush",
+    "ob_get_length",
+    "ob_get_level",
+    "ob_implicit_flush",
+    "ob_start",
+    "octdec",
+    "ord",
+    "pos",
+    "prev",
+    "printf",
+    "property_exists",
+    "quotemeta",
+    "range",
+    "register_shutdown_function",
+    "reset",
+    "rsort",
+    "rtrim",
+    "settype",
+    "sizeof",
+    "sort",
+    "spl_autoload_register",
+    "spl_object_hash",
+    "spl_object_id",
+    "sprintf",
+    "str_contains",
+    "str_ends_with",
+    "str_ireplace",
+    "str_pad",
+    "str_repeat",
+    "str_replace",
+    "str_split",
+    "str_starts_with",
+    "strcasecmp",
+    "strcmp",
+    "strcoll",
+    "strcspn",
+    "stripos",
+    "stripslashes",
+    "stristr",
+    "strlen",
+    "strnatcasecmp",
+    "strnatcmp",
+    "strncasecmp",
+    "strncmp",
+    "strpbrk",
+    "strpos",
+    "strrchr",
+    "strrev",
+    "strripos",
+    "strrpos",
+    "strspn",
+    "strstr",
+    "strtolower",
+    "strtoupper",
+    "strtr",
+    "strval",
+    "substr",
+    "substr_compare",
+    "substr_count",
+    "substr_replace",
+    "trait_exists",
+    "trim",
+    "uasort",
+    "ucfirst",
+    "ucwords",
+    "uksort",
+    "usort",
+    "vprintf",
+    "vsprintf",
+    "wordwrap"
 ]
+
+/// Whether a built-in can fail, so that a call to it needs a `?`
+pub fn builtin_fails(name: str) -> bool {
+    match name {
+        "boolval" => false
+        "current" => false
+        "doubleval" => false
+        "end" => false
+        "floatval" => false
+        "flush" => false
+        "get_debug_type" => false
+        "get_object_vars" => false
+        "gettype" => false
+        "is_array" => false
+        "is_bool" => false
+        "is_countable" => false
+        "is_double" => false
+        "is_float" => false
+        "is_int" => false
+        "is_integer" => false
+        "is_iterable" => false
+        "is_long" => false
+        "is_null" => false
+        "is_numeric" => false
+        "is_object" => false
+        "is_scalar" => false
+        "is_string" => false
+        "key" => false
+        "next" => false
+        "ob_clean" => false
+        "ob_flush" => false
+        "ob_get_contents" => false
+        "ob_get_length" => false
+        "ob_get_level" => false
+        "ob_implicit_flush" => false
+        "ob_start" => false
+        "pos" => false
+        "prev" => false
+        "register_shutdown_function" => false
+        "reset" => false
+        "spl_autoload_register" => false
+        "spl_object_hash" => false
+        "spl_object_id" => false
+        _ => true
+    }
+}
 
 pub fn builtin_number(name: str) -> Option<u32> {
     match name {
-        "count" => .Some(0)
-        "gettype" => .Some(1)
-        "strlen" => .Some(2)
+        "addcslashes" => .Some(0)
+        "addslashes" => .Some(1)
+        "array_change_key_case" => .Some(2)
+        "array_chunk" => .Some(3)
+        "array_column" => .Some(4)
+        "array_combine" => .Some(5)
+        "array_count_values" => .Some(6)
+        "array_diff" => .Some(7)
+        "array_diff_assoc" => .Some(8)
+        "array_diff_key" => .Some(9)
+        "array_diff_ukey" => .Some(10)
+        "array_fill" => .Some(11)
+        "array_fill_keys" => .Some(12)
+        "array_filter" => .Some(13)
+        "array_flip" => .Some(14)
+        "array_intersect" => .Some(15)
+        "array_intersect_assoc" => .Some(16)
+        "array_intersect_key" => .Some(17)
+        "array_intersect_ukey" => .Some(18)
+        "array_is_list" => .Some(19)
+        "array_key_exists" => .Some(20)
+        "array_key_first" => .Some(21)
+        "array_key_last" => .Some(22)
+        "array_keys" => .Some(23)
+        "array_map" => .Some(24)
+        "array_merge" => .Some(25)
+        "array_merge_recursive" => .Some(26)
+        "array_multisort" => .Some(27)
+        "array_pad" => .Some(28)
+        "array_pop" => .Some(29)
+        "array_product" => .Some(30)
+        "array_push" => .Some(31)
+        "array_reduce" => .Some(32)
+        "array_replace" => .Some(33)
+        "array_replace_recursive" => .Some(34)
+        "array_reverse" => .Some(35)
+        "array_search" => .Some(36)
+        "array_shift" => .Some(37)
+        "array_slice" => .Some(38)
+        "array_splice" => .Some(39)
+        "array_sum" => .Some(40)
+        "array_udiff" => .Some(41)
+        "array_uintersect" => .Some(42)
+        "array_unique" => .Some(43)
+        "array_unshift" => .Some(44)
+        "array_values" => .Some(45)
+        "array_walk" => .Some(46)
+        "array_walk_recursive" => .Some(47)
+        "arsort" => .Some(48)
+        "asort" => .Some(49)
+        "base_convert" => .Some(50)
+        "bin2hex" => .Some(51)
+        "bindec" => .Some(52)
+        "boolval" => .Some(53)
+        "call_user_func" => .Some(54)
+        "call_user_func_array" => .Some(55)
+        "chop" => .Some(56)
+        "chr" => .Some(57)
+        "chunk_split" => .Some(58)
+        "class_alias" => .Some(59)
+        "class_exists" => .Some(60)
+        "class_implements" => .Some(61)
+        "constant" => .Some(62)
+        "count" => .Some(63)
+        "current" => .Some(64)
+        "decbin" => .Some(65)
+        "dechex" => .Some(66)
+        "decoct" => .Some(67)
+        "define" => .Some(68)
+        "defined" => .Some(69)
+        "doubleval" => .Some(70)
+        "end" => .Some(71)
+        "explode" => .Some(72)
+        "floatval" => .Some(73)
+        "flush" => .Some(74)
+        "function_exists" => .Some(75)
+        "get_class" => .Some(76)
+        "get_class_methods" => .Some(77)
+        "get_class_vars" => .Some(78)
+        "get_debug_type" => .Some(79)
+        "get_object_vars" => .Some(80)
+        "get_parent_class" => .Some(81)
+        "gettype" => .Some(82)
+        "hex2bin" => .Some(83)
+        "hexdec" => .Some(84)
+        "implode" => .Some(85)
+        "in_array" => .Some(86)
+        "interface_exists" => .Some(87)
+        "intval" => .Some(88)
+        "is_a" => .Some(89)
+        "is_array" => .Some(90)
+        "is_bool" => .Some(91)
+        "is_callable" => .Some(92)
+        "is_countable" => .Some(93)
+        "is_double" => .Some(94)
+        "is_float" => .Some(95)
+        "is_int" => .Some(96)
+        "is_integer" => .Some(97)
+        "is_iterable" => .Some(98)
+        "is_long" => .Some(99)
+        "is_null" => .Some(100)
+        "is_numeric" => .Some(101)
+        "is_object" => .Some(102)
+        "is_scalar" => .Some(103)
+        "is_string" => .Some(104)
+        "is_subclass_of" => .Some(105)
+        "iterator_to_array" => .Some(106)
+        "join" => .Some(107)
+        "key" => .Some(108)
+        "key_exists" => .Some(109)
+        "krsort" => .Some(110)
+        "ksort" => .Some(111)
+        "lcfirst" => .Some(112)
+        "ltrim" => .Some(113)
+        "max" => .Some(114)
+        "method_exists" => .Some(115)
+        "min" => .Some(116)
+        "natcasesort" => .Some(117)
+        "natsort" => .Some(118)
+        "next" => .Some(119)
+        "nl2br" => .Some(120)
+        "number_format" => .Some(121)
+        "ob_clean" => .Some(122)
+        "ob_end_clean" => .Some(123)
+        "ob_end_flush" => .Some(124)
+        "ob_flush" => .Some(125)
+        "ob_get_clean" => .Some(126)
+        "ob_get_contents" => .Some(127)
+        "ob_get_flush" => .Some(128)
+        "ob_get_length" => .Some(129)
+        "ob_get_level" => .Some(130)
+        "ob_implicit_flush" => .Some(131)
+        "ob_start" => .Some(132)
+        "octdec" => .Some(133)
+        "ord" => .Some(134)
+        "pos" => .Some(135)
+        "prev" => .Some(136)
+        "printf" => .Some(137)
+        "property_exists" => .Some(138)
+        "quotemeta" => .Some(139)
+        "range" => .Some(140)
+        "register_shutdown_function" => .Some(141)
+        "reset" => .Some(142)
+        "rsort" => .Some(143)
+        "rtrim" => .Some(144)
+        "settype" => .Some(145)
+        "sizeof" => .Some(146)
+        "sort" => .Some(147)
+        "spl_autoload_register" => .Some(148)
+        "spl_object_hash" => .Some(149)
+        "spl_object_id" => .Some(150)
+        "sprintf" => .Some(151)
+        "str_contains" => .Some(152)
+        "str_ends_with" => .Some(153)
+        "str_ireplace" => .Some(154)
+        "str_pad" => .Some(155)
+        "str_repeat" => .Some(156)
+        "str_replace" => .Some(157)
+        "str_split" => .Some(158)
+        "str_starts_with" => .Some(159)
+        "strcasecmp" => .Some(160)
+        "strcmp" => .Some(161)
+        "strcoll" => .Some(162)
+        "strcspn" => .Some(163)
+        "stripos" => .Some(164)
+        "stripslashes" => .Some(165)
+        "stristr" => .Some(166)
+        "strlen" => .Some(167)
+        "strnatcasecmp" => .Some(168)
+        "strnatcmp" => .Some(169)
+        "strncasecmp" => .Some(170)
+        "strncmp" => .Some(171)
+        "strpbrk" => .Some(172)
+        "strpos" => .Some(173)
+        "strrchr" => .Some(174)
+        "strrev" => .Some(175)
+        "strripos" => .Some(176)
+        "strrpos" => .Some(177)
+        "strspn" => .Some(178)
+        "strstr" => .Some(179)
+        "strtolower" => .Some(180)
+        "strtoupper" => .Some(181)
+        "strtr" => .Some(182)
+        "strval" => .Some(183)
+        "substr" => .Some(184)
+        "substr_compare" => .Some(185)
+        "substr_count" => .Some(186)
+        "substr_replace" => .Some(187)
+        "trait_exists" => .Some(188)
+        "trim" => .Some(189)
+        "uasort" => .Some(190)
+        "ucfirst" => .Some(191)
+        "ucwords" => .Some(192)
+        "uksort" => .Some(193)
+        "usort" => .Some(194)
+        "vprintf" => .Some(195)
+        "vsprintf" => .Some(196)
+        "wordwrap" => .Some(197)
         _ => .None
     }
 }
 
 fn builtin_group_0(mut r: Rt, id: u32, args: [Val]) -> Val needs { Code, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Stop } {
     match id {
-        0 => f_count(mut r, args)?
-        1 => f_gettype(mut r, args)?
-        2 => f_strlen(mut r, args)?
+        0 => f_addcslashes(mut r, args)?
+        1 => f_addslashes(mut r, args)?
+        2 => f_array_change_key_case(mut r, args)?
+        3 => f_array_chunk(mut r, args)?
+        4 => f_array_column(mut r, args)?
+        5 => f_array_combine(mut r, args)?
+        6 => f_array_count_values(mut r, args)?
+        7 => f_array_diff(mut r, args)?
+        8 => f_array_diff_assoc(mut r, args)?
+        9 => f_array_diff_key(mut r, args)?
+        10 => f_array_diff_ukey(mut r, args)?
+        11 => f_array_fill(mut r, args)?
+        12 => f_array_fill_keys(mut r, args)?
+        13 => f_array_filter(mut r, args)?
+        14 => f_array_flip(mut r, args)?
+        15 => f_array_intersect(mut r, args)?
+        16 => f_array_intersect_assoc(mut r, args)?
+        17 => f_array_intersect_key(mut r, args)?
+        18 => f_array_intersect_ukey(mut r, args)?
+        19 => f_array_is_list(mut r, args)?
+        20 => f_array_key_exists(mut r, args)?
+        21 => f_array_key_first(mut r, args)?
+        22 => f_array_key_last(mut r, args)?
+        23 => f_array_keys(mut r, args)?
+        24 => f_array_map(mut r, args)?
+        25 => f_array_merge(mut r, args)?
+        26 => f_array_merge_recursive(mut r, args)?
+        27 => f_array_multisort(mut r, args)?
+        28 => f_array_pad(mut r, args)?
+        29 => f_array_pop(mut r, args)?
+        30 => f_array_product(mut r, args)?
+        31 => f_array_push(mut r, args)?
+        32 => f_array_reduce(mut r, args)?
+        33 => f_array_replace(mut r, args)?
+        34 => f_array_replace_recursive(mut r, args)?
+        35 => f_array_reverse(mut r, args)?
+        36 => f_array_search(mut r, args)?
+        37 => f_array_shift(mut r, args)?
+        38 => f_array_slice(mut r, args)?
+        39 => f_array_splice(mut r, args)?
+        40 => f_array_sum(mut r, args)?
+        41 => f_array_udiff(mut r, args)?
+        42 => f_array_uintersect(mut r, args)?
+        43 => f_array_unique(mut r, args)?
+        44 => f_array_unshift(mut r, args)?
+        45 => f_array_values(mut r, args)?
+        46 => f_array_walk(mut r, args)?
+        47 => f_array_walk_recursive(mut r, args)?
+        48 => f_arsort(mut r, args)?
+        49 => f_asort(mut r, args)?
+        50 => f_base_convert(mut r, args)?
+        51 => f_bin2hex(mut r, args)?
+        52 => f_bindec(mut r, args)?
+        53 => f_boolval(mut r, args)
+        54 => f_call_user_func(mut r, args)?
+        55 => f_call_user_func_array(mut r, args)?
+        56 => f_chop(mut r, args)?
+        57 => f_chr(mut r, args)?
+        58 => f_chunk_split(mut r, args)?
+        59 => f_class_alias(mut r, args)?
+        60 => f_class_exists(mut r, args)?
+        61 => f_class_implements(mut r, args)?
+        62 => f_constant(mut r, args)?
+        63 => f_count(mut r, args)?
+        64 => f_current(mut r, args)
+        65 => f_decbin(mut r, args)?
+        66 => f_dechex(mut r, args)?
+        67 => f_decoct(mut r, args)?
+        68 => f_define(mut r, args)?
+        69 => f_defined(mut r, args)?
+        70 => f_doubleval(mut r, args)
+        71 => f_end(mut r, args)
+        72 => f_explode(mut r, args)?
+        73 => f_floatval(mut r, args)
+        74 => f_flush(mut r, args)
+        75 => f_function_exists(mut r, args)?
+        76 => f_get_class(mut r, args)?
+        77 => f_get_class_methods(mut r, args)?
+        78 => f_get_class_vars(mut r, args)?
+        79 => f_get_debug_type(mut r, args)
+        80 => f_get_object_vars(mut r, args)
+        81 => f_get_parent_class(mut r, args)?
+        82 => f_gettype(mut r, args)
+        83 => f_hex2bin(mut r, args)?
+        84 => f_hexdec(mut r, args)?
+        85 => f_implode(mut r, args)?
+        86 => f_in_array(mut r, args)?
+        87 => f_interface_exists(mut r, args)?
+        88 => f_intval(mut r, args)?
+        89 => f_is_a(mut r, args)?
+        90 => f_is_array(mut r, args)
+        91 => f_is_bool(mut r, args)
+        92 => f_is_callable(mut r, args)?
+        93 => f_is_countable(mut r, args)
+        94 => f_is_double(mut r, args)
+        95 => f_is_float(mut r, args)
+        96 => f_is_int(mut r, args)
+        97 => f_is_integer(mut r, args)
+        98 => f_is_iterable(mut r, args)
+        99 => f_is_long(mut r, args)
+        _ => .Null
+    }
+}
+
+fn builtin_group_1(mut r: Rt, id: u32, args: [Val]) -> Val needs { Code, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Stop } {
+    match id {
+        100 => f_is_null(mut r, args)
+        101 => f_is_numeric(mut r, args)
+        102 => f_is_object(mut r, args)
+        103 => f_is_scalar(mut r, args)
+        104 => f_is_string(mut r, args)
+        105 => f_is_subclass_of(mut r, args)?
+        106 => f_iterator_to_array(mut r, args)?
+        107 => f_join(mut r, args)?
+        108 => f_key(mut r, args)
+        109 => f_key_exists(mut r, args)?
+        110 => f_krsort(mut r, args)?
+        111 => f_ksort(mut r, args)?
+        112 => f_lcfirst(mut r, args)?
+        113 => f_ltrim(mut r, args)?
+        114 => f_max(mut r, args)?
+        115 => f_method_exists(mut r, args)?
+        116 => f_min(mut r, args)?
+        117 => f_natcasesort(mut r, args)?
+        118 => f_natsort(mut r, args)?
+        119 => f_next(mut r, args)
+        120 => f_nl2br(mut r, args)?
+        121 => f_number_format(mut r, args)?
+        122 => f_ob_clean(mut r, args)
+        123 => f_ob_end_clean(mut r, args)?
+        124 => f_ob_end_flush(mut r, args)?
+        125 => f_ob_flush(mut r, args)
+        126 => f_ob_get_clean(mut r, args)?
+        127 => f_ob_get_contents(mut r, args)
+        128 => f_ob_get_flush(mut r, args)?
+        129 => f_ob_get_length(mut r, args)
+        130 => f_ob_get_level(mut r, args)
+        131 => f_ob_implicit_flush(mut r, args)
+        132 => f_ob_start(mut r, args)
+        133 => f_octdec(mut r, args)?
+        134 => f_ord(mut r, args)?
+        135 => f_pos(mut r, args)
+        136 => f_prev(mut r, args)
+        137 => f_printf(mut r, args)?
+        138 => f_property_exists(mut r, args)?
+        139 => f_quotemeta(mut r, args)?
+        140 => f_range(mut r, args)?
+        141 => f_register_shutdown_function(mut r, args)
+        142 => f_reset(mut r, args)
+        143 => f_rsort(mut r, args)?
+        144 => f_rtrim(mut r, args)?
+        145 => f_settype(mut r, args)?
+        146 => f_sizeof(mut r, args)?
+        147 => f_sort(mut r, args)?
+        148 => f_spl_autoload_register(mut r, args)
+        149 => f_spl_object_hash(mut r, args)
+        150 => f_spl_object_id(mut r, args)
+        151 => f_sprintf(mut r, args)?
+        152 => f_str_contains(mut r, args)?
+        153 => f_str_ends_with(mut r, args)?
+        154 => f_str_ireplace(mut r, args)?
+        155 => f_str_pad(mut r, args)?
+        156 => f_str_repeat(mut r, args)?
+        157 => f_str_replace(mut r, args)?
+        158 => f_str_split(mut r, args)?
+        159 => f_str_starts_with(mut r, args)?
+        160 => f_strcasecmp(mut r, args)?
+        161 => f_strcmp(mut r, args)?
+        162 => f_strcoll(mut r, args)?
+        163 => f_strcspn(mut r, args)?
+        164 => f_stripos(mut r, args)?
+        165 => f_stripslashes(mut r, args)?
+        166 => f_stristr(mut r, args)?
+        167 => f_strlen(mut r, args)?
+        168 => f_strnatcasecmp(mut r, args)?
+        169 => f_strnatcmp(mut r, args)?
+        170 => f_strncasecmp(mut r, args)?
+        171 => f_strncmp(mut r, args)?
+        172 => f_strpbrk(mut r, args)?
+        173 => f_strpos(mut r, args)?
+        174 => f_strrchr(mut r, args)?
+        175 => f_strrev(mut r, args)?
+        176 => f_strripos(mut r, args)?
+        177 => f_strrpos(mut r, args)?
+        178 => f_strspn(mut r, args)?
+        179 => f_strstr(mut r, args)?
+        180 => f_strtolower(mut r, args)?
+        181 => f_strtoupper(mut r, args)?
+        182 => f_strtr(mut r, args)?
+        183 => f_strval(mut r, args)?
+        184 => f_substr(mut r, args)?
+        185 => f_substr_compare(mut r, args)?
+        186 => f_substr_count(mut r, args)?
+        187 => f_substr_replace(mut r, args)?
+        188 => f_trait_exists(mut r, args)?
+        189 => f_trim(mut r, args)?
+        190 => f_uasort(mut r, args)?
+        191 => f_ucfirst(mut r, args)?
+        192 => f_ucwords(mut r, args)?
+        193 => f_uksort(mut r, args)?
+        194 => f_usort(mut r, args)?
+        195 => f_vprintf(mut r, args)?
+        196 => f_vsprintf(mut r, args)?
+        197 => f_wordwrap(mut r, args)?
         _ => .Null
     }
 }
@@ -30,6 +667,7 @@ fn builtin_group_0(mut r: Rt, id: u32, args: [Val]) -> Val needs { Code, std.sys
 pub fn call_builtin(mut r: Rt, id: u32, args: [Val]) -> Val needs { Code, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Stop } {
     match id / 100 {
         0 => builtin_group_0(mut r, id, args)?
+        1 => builtin_group_1(mut r, id, args)?
         _ => .Null
     }
 }

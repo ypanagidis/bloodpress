@@ -3,9 +3,13 @@
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 
 const dir = new URL("../runtime/", import.meta.url);
+const fails = new Set();
 const names = readdirSync(dir)
   .filter((f) => f.endsWith(".blood") && f !== "builtin_table.blood")
-  .flatMap((f) => [...readFileSync(new URL(f, dir), "utf8").matchAll(/^pub fn f_(\w+)\(/gm)].map((m) => m[1]))
+  .flatMap((f) => [...readFileSync(new URL(f, dir), "utf8").matchAll(/^pub fn f_(\w+)\(([^\n]*)/gm)].map((m) => {
+    if (/ fails \{/.test(m[2])) fails.add(m[1]);
+    return m[1];
+  }))
   .sort();
 const twice = names.filter((n, i) => names[i - 1] === n);
 if (twice.length) throw new Error(`defined twice: ${twice.join(", ")}`);
@@ -21,6 +25,14 @@ pub const BUILTIN_NAMES: [str; ${names.length}] = [
 ${names.map((n) => `    "${n}"`).join(",\n")}
 ]
 
+/// Whether a built-in can fail, so that a call to it needs a \`?\`
+pub fn builtin_fails(name: str) -> bool {
+    match name {
+${names.filter((n) => !fails.has(n)).map((n) => `        "${n}" => false`).join("\n")}
+        _ => true
+    }
+}
+
 pub fn builtin_number(name: str) -> Option<u32> {
     match name {
 ${names.map((n, i) => `        "${n}" => .Some(${i})`).join("\n")}
@@ -30,7 +42,7 @@ ${names.map((n, i) => `        "${n}" => .Some(${i})`).join("\n")}
 
 ${groups.map((g, k) => `fn builtin_group_${k}(mut r: Rt, id: u32, args: [Val]) -> Val ${NEEDS} {
     match id {
-${g.map((n, i) => `        ${k * 100 + i} => f_${n}(mut r, args)?`).join("\n")}
+${g.map((n, i) => `        ${k * 100 + i} => f_${n}(mut r, args)${fails.has(n) ? "?" : ""}`).join("\n")}
         _ => .Null
     }
 }

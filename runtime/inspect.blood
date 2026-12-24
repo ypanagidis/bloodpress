@@ -1,0 +1,416 @@
+namespace php
+
+// Types, functions, classes, constants and output buffers, as PHP code asks about them.
+
+/// Argument `i` as PHP code sees it, or null.
+pub fn Rt.arg(r: Rt, args: [Val], i: u64) -> Val { if i < args.len() { r.h.known(args[i]) } else { .Null } }
+
+// Types
+
+pub fn f_gettype(mut r: Rt, args: [Val]) -> Val {
+    r.h.str(match r.arg(args, 0) {
+        .Bool(_) => "boolean"
+        .Int(_) => "integer"
+        .Float(_) => "double"
+        .Str(_) => "string"
+        .Arr(_) => "array"
+        .Obj(_) => "object"
+        _ => "NULL"
+    })
+}
+
+pub fn f_get_debug_type(mut r: Rt, args: [Val]) -> Val {
+    let v = r.arg(args, 0)
+    if v is .Obj(o) { return .Str(r.classes[r.objs[o.to_u64()].class.to_u64()].name) }
+    r.h.str(type_name(v))
+}
+
+pub fn f_is_array(mut r: Rt, args: [Val]) -> Val { .Bool(r.arg(args, 0) is .Arr(_)) }
+pub fn f_is_string(mut r: Rt, args: [Val]) -> Val { .Bool(r.arg(args, 0) is .Str(_)) }
+pub fn f_is_int(mut r: Rt, args: [Val]) -> Val { .Bool(r.arg(args, 0) is .Int(_)) }
+pub fn f_is_integer(mut r: Rt, args: [Val]) -> Val { .Bool(r.arg(args, 0) is .Int(_)) }
+pub fn f_is_long(mut r: Rt, args: [Val]) -> Val { .Bool(r.arg(args, 0) is .Int(_)) }
+pub fn f_is_float(mut r: Rt, args: [Val]) -> Val { .Bool(r.arg(args, 0) is .Float(_)) }
+pub fn f_is_double(mut r: Rt, args: [Val]) -> Val { .Bool(r.arg(args, 0) is .Float(_)) }
+pub fn f_is_bool(mut r: Rt, args: [Val]) -> Val { .Bool(r.arg(args, 0) is .Bool(_)) }
+pub fn f_is_null(mut r: Rt, args: [Val]) -> Val { .Bool(r.arg(args, 0) is .Null) }
+pub fn f_is_object(mut r: Rt, args: [Val]) -> Val { .Bool(r.arg(args, 0) is .Obj(_)) }
+pub fn f_is_scalar(mut r: Rt, args: [Val]) -> Val { .Bool(r.arg(args, 0) is .Int(_) | .Float(_) | .Str(_) | .Bool(_)) }
+
+pub fn f_is_numeric(mut r: Rt, args: [Val]) -> Val {
+    match r.arg(args, 0) {
+        .Int(_) | .Float(_) => .Bool(true)
+        .Str(s) => .Bool(parse_number(r.h.bytes(s)).0 == .Whole)
+        _ => .Bool(false)
+    }
+}
+
+pub fn f_is_countable(mut r: Rt, args: [Val]) -> Val {
+    let v = r.arg(args, 0)
+    .Bool(v is .Arr(_) || r.instance_of(v, b"Countable"))
+}
+
+pub fn f_is_iterable(mut r: Rt, args: [Val]) -> Val {
+    let v = r.arg(args, 0)
+    .Bool(v is .Arr(_) || r.instance_of(v, b"Traversable"))
+}
+
+pub fn f_is_callable(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let v = r.arg(args, 0)
+    // Naming a class can load it.
+    if v is .Arr(a) {
+        if r.h.find(a, .Int(0)) is .Some(e) {
+            if r.h.val_at(a, e) is .Str(s) { let _ = r.find_class(s)? }
+        }
+    }
+    .Bool(r.callable(v) is .Some(_))
+}
+
+pub fn f_intval(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let v = r.arg(args, 0)
+    let base = r.int_arg(args, 1, 10)
+    let .Str(s) = v else { return .Int(r.h.to_int(v)) }
+    if base == 10 { return .Int(r.h.to_int(v)) }
+    let b = r.taken(s)
+    let i: u64 = 0
+    while i < b.len() && is_blank(b.byte(i)) { i += 1 }
+    let negative = i < b.len() && b.byte(i) == '-'
+    if i < b.len() && (b.byte(i) == '-' || b.byte(i) == '+') { i += 1 }
+    let by = base
+    if i + 1 < b.len() && b.byte(i) == '0' {
+        let mark = std.text.ascii_lower(b.byte(i + 1))
+        if mark == 'x' && (by == 16 || by == 0) {
+            by = 16
+            i += 2
+        } else if mark == 'b' && (by == 2 || by == 0) {
+            by = 2
+            i += 2
+        } else if mark == 'o' && (by == 8 || by == 0) {
+            by = 8
+            i += 2
+        } else if by == 0 { by = 8 }
+    }
+    if by == 0 { by = 10 }
+    let n: i64 = 0
+    while i < b.len() && digit_value(b.byte(i)).to_i64() < by {
+        n = n.checked_mul(by) catch { _ => return .Int(if negative { std.i64.MIN } else { std.i64.MAX }) }
+        n = n.checked_add(digit_value(b.byte(i)).to_i64()) catch { _ => return .Int(if negative { std.i64.MIN } else { std.i64.MAX }) }
+        i += 1
+    }
+    .Int(if negative { -n } else { n })
+}
+
+pub fn f_floatval(mut r: Rt, args: [Val]) -> Val { .Float(r.h.to_float(r.arg(args, 0))) }
+pub fn f_doubleval(mut r: Rt, args: [Val]) -> Val { .Float(r.h.to_float(r.arg(args, 0))) }
+pub fn f_boolval(mut r: Rt, args: [Val]) -> Val { .Bool(r.h.to_bool(r.arg(args, 0))) }
+pub fn f_strval(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } { .Str(r.str_of(r.arg(args, 0))?) }
+
+pub fn f_settype(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let v = r.arg(args, 0)
+    let kind = r.span_arg(args, 1)?
+    let made: Val = match std.text.ascii_lower_str(r.text(kind)) {
+        "int" | "integer" => .Int(r.h.to_int(v))
+        "float" | "double" => .Float(r.h.to_float(v))
+        "string" => .Str(r.str_of(v)?)
+        "bool" | "boolean" => .Bool(r.h.to_bool(v))
+        "array" => r.array_of(v)
+        "object" => r.object_of(v)?
+        "null" => .Null
+        _ => return raise("ValueError", "settype(): Argument #2 ($$type) must be a valid type")?
+    }
+    if args[0] is .Ref(c) { r.set_deep(c, made) }
+    .Bool(true)
+}
+
+// Functions
+
+pub fn f_function_exists(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let s = r.span_arg(args, 0)?
+    .Bool(r.func_named(r.h.bytes(s)) is .Some(_))
+}
+
+pub fn f_call_user_func(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let f = r.arg(args, 0)
+    if r.callable(f) is .None { return raise("TypeError", "call_user_func(): Argument #1 ($$callback) must be a valid callback, ${r.why_not(f)}")? }
+    // Unlike a direct call, this never passes references.
+    let vals: Vec<Val> = []
+    for i in 1..args.len() { vals.push(r.h.known(args[i])) }
+    r.h.known(r.call_value(f, vals)?)
+}
+
+pub fn f_call_user_func_array(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let f = r.arg(args, 0)
+    if r.callable(f) is .None { return raise("TypeError", "call_user_func_array(): Argument #1 ($$callback) must be a valid callback, ${r.why_not(f)}")? }
+    let a = r.array_arg(args, 1, "call_user_func_array")?
+    // References in the array reach the function as references.
+    let vals: Vec<Val> = []
+    for (_, v) in r.entries(a) { vals.push(v) }
+    r.h.known(r.call_value(f, vals)?)
+}
+
+pub fn f_register_shutdown_function(mut r: Rt, args: [Val]) -> Val {
+    let list = r.list_of(args)
+    r.h.push(r.at_exit, list)
+    .Null
+}
+
+pub fn f_spl_autoload_register(mut r: Rt, args: [Val]) -> Val {
+    let f = r.h.hold(r.arg(args, 0))
+    if r.bool_arg(args, 2) {
+        let all: Vec<Val> = [f]
+        for v in r.vals_of(r.autoloaders) { all.push(v) }
+        if r.h.array_with(move all) is .Arr(a) { r.autoloaders = a }
+    } else {
+        r.h.push(r.autoloaders, f)
+    }
+    .Bool(true)
+}
+
+// Constants
+
+pub fn f_define(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let name = r.span_arg(args, 0)?
+    .Bool(r.set_constant(name, r.arg(args, 1)))
+}
+
+pub fn f_defined(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let name = r.span_arg(args, 0)?
+    .Bool(r.constant_named(name)? is .Some(_))
+}
+
+pub fn f_constant(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let name = r.span_arg(args, 0)?
+    match r.constant_named(name)? {
+        .Some(v) => v
+        .None => raise("Error", "Undefined constant \"${r.text(name)}\"")?
+    }
+}
+
+/// "NAME" or "Class::NAME"
+fn Rt.constant_named(mut r: Rt, name: Span) -> Option<Val> needs { Code } fails { Stop } {
+    if find_in(r.h.bytes(name), b"::", 0) is .Some(at) {
+        let .Some(class) = r.find_class(sub(name, 0, at))? else { return .None }
+        let consts = r.classes[class.to_u64()].consts
+        return match r.h.find(consts, .Str(sub(name, at + 2, name.len.to_u64() - at - 2))) {
+            .Some(e) => .Some(r.h.val_at(consts, e))
+            .None => .None
+        }
+    }
+    let v = r.known_constant(name)
+    if v is .Undef { .None } else { .Some(v) }
+}
+
+// Classes
+
+fn Rt.kind_exists(mut r: Rt, args: [Val], kind: u32) -> Val needs { Code } fails { Stop } {
+    let name = r.span_arg(args, 0)?
+    let loads = args.len() < 2 || r.bool_arg(args, 1)
+    let found = if loads { r.find_class(name)? } else { r.class_named(r.h.bytes(name)) }
+    match found {
+        .Some(k) => .Bool(r.classes[k.to_u64()].flags & (INTERFACE | TRAIT) == kind)
+        .None => .Bool(false)
+    }
+}
+
+pub fn f_class_exists(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } { r.kind_exists(args, 0)? }
+pub fn f_interface_exists(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } { r.kind_exists(args, INTERFACE)? }
+pub fn f_trait_exists(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } { r.kind_exists(args, TRAIT)? }
+
+pub fn f_class_alias(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let name = r.span_arg(args, 0)?
+    let alias = r.taken(r.span_arg(args, 1)?)
+    let .Some(k) = r.find_class(name)? else { return .Bool(false) }
+    if r.class_named(alias) is .Some(_) { return .Bool(false) }
+    let key = r.name_key(alias)
+    r.h.set(r.class_names, key, .Int(k.to_i64()))
+    .Bool(true)
+}
+
+/// The class of an object, or of a name when `names` allows it
+fn Rt.class_arg(mut r: Rt, v: Val) -> Option<u32> needs { Code } fails { Stop } {
+    match r.h.known(v) {
+        .Obj(o) => .Some(r.objs[o.to_u64()].class)
+        .Str(s) => r.find_class(s)?
+        _ => .None
+    }
+}
+
+pub fn f_get_class(mut r: Rt, args: [Val]) -> Val fails { Stop } {
+    let v = r.arg(args, 0)
+    let .Obj(o) = v else { return raise("TypeError", "get_class(): Argument #1 ($$object) must be of type object, ${type_name(v)} given")? }
+    .Str(r.classes[r.objs[o.to_u64()].class.to_u64()].name)
+}
+
+pub fn f_get_parent_class(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let .Some(k) = r.class_arg(r.arg(args, 0))? else { return .Bool(false) }
+    r.class_title(r.classes[k.to_u64()].parent)
+}
+
+pub fn f_is_a(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let v = r.arg(args, 0)
+    if !(v is .Obj(_)) && !r.bool_arg(args, 2) { return .Bool(false) }
+    let .Some(k) = r.class_arg(v)? else { return .Bool(false) }
+    let name = r.span_arg(args, 1)?
+    let .Some(wanted) = r.class_named(r.h.bytes(name)) else { return .Bool(false) }
+    .Bool(r.is_a(k, wanted))
+}
+
+pub fn f_is_subclass_of(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let .Some(k) = r.class_arg(r.arg(args, 0))? else { return .Bool(false) }
+    let name = r.span_arg(args, 1)?
+    let .Some(wanted) = r.class_named(r.h.bytes(name)) else { return .Bool(false) }
+    .Bool(k != wanted && r.is_a(k, wanted))
+}
+
+pub fn f_method_exists(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let .Some(k) = r.class_arg(r.arg(args, 0))? else { return .Bool(false) }
+    let name = r.span_arg(args, 1)?
+    .Bool(r.method_named(k, r.h.bytes(name)) is .Some(_))
+}
+
+pub fn f_property_exists(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let v = r.arg(args, 0)
+    let .Some(k) = r.class_arg(v)? else { return .Bool(false) }
+    let name = r.span_arg(args, 1)?
+    if v is .Obj(o) {
+        if r.h.find(r.objs[o.to_u64()].props, .Str(name)) is .Some(_) { return .Bool(true) }
+    }
+    let i = k.to_u64()
+    // A typed property without a value is declared all the same.
+    for e in 0..r.h.arrs[r.classes[i].props.to_u64()].vals.len() {
+        if r.h.key_at(r.classes[i].props, e) is .Str(s) {
+            if r.h.bytes(s).eq(r.h.bytes(name)) { return .Bool(true) }
+        }
+    }
+    .Bool(r.h.find(r.classes[i].statics, .Str(name)) is .Some(_))
+}
+
+pub fn f_get_class_methods(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let .Some(k) = r.class_arg(r.arg(args, 0))? else { return raise("TypeError", "get_class_methods(): Argument #1 ($$object_or_class) must be an object or a valid class name, string given")? }
+    let out: Vec<Val> = []
+    // A class's own methods come first, then its parent's.
+    let c = k + 1
+    while c != 0 {
+        for m in r.classes[k.to_u64()].method_list {
+            if m.class == c - 1 && m.flags & (PRIVATE | PROTECTED) == 0 { out.push(.Str(m.name)) }
+        }
+        c = r.classes[(c - 1).to_u64()].parent
+    }
+    r.h.array_with(move out)
+}
+
+pub fn f_get_class_vars(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let .Some(k) = r.class_arg(r.arg(args, 0))? else { return .Bool(false) }
+    let out = r.h.new_array()
+    for table in [r.classes[k.to_u64()].props, r.classes[k.to_u64()].statics] {
+        for (key, v) in r.entries(table) {
+            if key is .Str(s) {
+                if !r.can_see(0, k, s) { continue }
+            }
+            r.h.set(out, key, r.h.hold(v))
+        }
+    }
+    .Arr(out)
+}
+
+/// Only for calls by name. A direct call knows which class asks, and Rt.object_vars answers it.
+pub fn f_get_object_vars(mut r: Rt, args: [Val]) -> Val { r.object_vars(0, args) }
+
+pub fn f_class_implements(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let .Some(k) = r.class_arg(r.arg(args, 0))? else { return .Bool(false) }
+    let out = r.h.new_array()
+    for f in r.classes[k.to_u64()].interfaces.clone() {
+        let name = r.classes[f.to_u64()].name
+        r.h.set(out, .Str(name), .Str(name))
+    }
+    .Arr(out)
+}
+
+pub fn f_spl_object_id(mut r: Rt, args: [Val]) -> Val { if r.arg(args, 0) is .Obj(o) { .Int(o.to_i64() + 1) } else { .Int(0) } }
+
+pub fn f_spl_object_hash(mut r: Rt, args: [Val]) -> Val {
+    let .Obj(o) = r.arg(args, 0) else { return .Null }
+    let at = r.h.begin()
+    let id = std.text.fmt_hex_u64_upper(o.to_u64() + 1, 32)
+    for c in std.bytes.of_str(id) { r.h.put_byte(std.text.ascii_lower(c)) }
+    .Str(r.h.finish(at))
+}
+
+// Output buffers. An entry of `r.out` past the first is a buffer that PHP code opened.
+
+pub fn f_ob_start(mut r: Rt, args: [Val]) -> Val {
+    r.out.push(std.bytes.Bytes.new())
+    r.h.push(r.out_filters, r.h.hold(r.arg(args, 0)))
+    .Bool(true)
+}
+
+/// Closes the newest buffer and returns its text, after its callback has seen it.
+fn Rt.close_buffer(mut r: Rt, runs_filter: bool) -> Option<Span> needs { Code } fails { Stop } {
+    if r.out.len() < 2 { return .None }
+    let last = r.out.len() - 1
+    let at = r.h.begin()
+    r.h.put(r.out[last])
+    let text = r.h.finish(at)
+    r.out.truncate(last)
+    let filter = f_array_pop(mut r, [.Arr(r.out_filters)])?
+    if !runs_filter || filter is .Null { return .Some(text) }
+    // 8 says that this is the last call.
+    let made = r.h.known(r.call_value(filter, [.Str(text), .Int(8)])?)
+    if made is .Bool(false) { return .Some(text) }
+    .Some(r.str_of(made)?)
+}
+
+fn Rt.buffer_text(mut r: Rt) -> Val {
+    if r.out.len() < 2 { return .Bool(false) }
+    let at = r.h.begin()
+    r.h.put(r.out[r.out.len() - 1])
+    .Str(r.h.finish(at))
+}
+
+pub fn f_ob_get_contents(mut r: Rt, args: [Val]) -> Val { r.buffer_text() }
+
+pub fn f_ob_get_clean(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let text = r.buffer_text()
+    let _ = r.close_buffer(true)?
+    text
+}
+
+pub fn f_ob_end_clean(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } { .Bool(r.close_buffer(true)? is .Some(_)) }
+
+pub fn f_ob_end_flush(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let .Some(text) = r.close_buffer(true)? else { return .Bool(false) }
+    r.echo(text)
+    .Bool(true)
+}
+
+pub fn f_ob_get_flush(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let text = r.buffer_text()
+    let _ = f_ob_end_flush(mut r, args)?
+    text
+}
+
+pub fn f_ob_clean(mut r: Rt, args: [Val]) -> Val {
+    if r.out.len() < 2 { return .Bool(false) }
+    let last = r.out.len() - 1
+    r.out[last].clear()
+    .Bool(true)
+}
+
+pub fn f_ob_flush(mut r: Rt, args: [Val]) -> Val {
+    let text = r.buffer_text()
+    let .Str(s) = text else { return .Bool(false) }
+    let last = r.out.len() - 1
+    r.out[last].clear()
+    let bytes = r.taken(s)
+    r.out[last - 1].push_bytes(bytes)
+    .Bool(true)
+}
+
+pub fn f_ob_get_level(mut r: Rt, args: [Val]) -> Val { .Int(r.out.len().to_i64() - 1) }
+
+pub fn f_ob_get_length(mut r: Rt, args: [Val]) -> Val {
+    if r.out.len() < 2 { .Bool(false) } else { .Int(r.out[r.out.len() - 1].len().to_i64()) }
+}
+
+pub fn f_ob_implicit_flush(mut r: Rt, args: [Val]) -> Val { .Null }
+pub fn f_flush(mut r: Rt, args: [Val]) -> Val { .Null }
