@@ -61,7 +61,7 @@ await admin.end();
 const target = new URL(pgUrl);
 target.pathname = `/${NAME}`;
 // Every value stays the text the server sent, as wpdb sees it.
-const post = new pg.Client({ connectionString: target.href, types: { getTypeParser: () => (v) => v } });
+const post = new pg.Client({ connectionString: target.href, types: { getTypeParser: (oid) => (v) => (oid === 16 ? (v === "t" ? "1" : "0") : v.replaceAll("\uFDD0", "\0")) } });
 post.on("notice", () => {});
 await post.connect();
 await post.query(readFileSync(compatFile, "utf8"));

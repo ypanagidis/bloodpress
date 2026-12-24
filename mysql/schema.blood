@@ -155,7 +155,7 @@ fn Rewriter.column(mut r: Rewriter, at: u64, stop: u64) -> Column fails { Error 
     while r.is_any(i, ["unsigned", "zerofill", "signed"]) { i += 1 }
     let declared = r.source(at + 1, i)
     // MySQL 8 no longer prints the display width of whole numbers, except for tinyint(1).
-    if storage(kind, size, false)?.sql == "bigint" && size != "(1)" { declared = declared.replace(size, "").clone() }
+    if storage(kind, size, false)?.sql == "bigint" && !(kind == "tinyint" && size == "(1)") { declared = declared.replace(size, "").clone() }
     let is_binary = false
     let c = Column { name: move name, sql: "", zero: "", default: "", note: "" }
     while i < stop {
@@ -386,6 +386,20 @@ fn Rewriter.rename(r: Rewriter, end: u64) -> Query fails { Error } {
     script(steps)
 }
 
+/// The WHERE of a SHOW. MySQL ignores the case of the names of its columns.
+fn Rewriter.filter_show(mut r: Rewriter, from: u64, end: u64) fails { Error } {
+    for k in from..end {
+        let title = if r.is_kind(k, .Word) || r.is_kind(k, .Ident) { std.text.ascii_lower_str(r.name(k)?).clone() } else { "" }
+        match title {
+            "field" | "type" | "null" | "key" | "default" | "extra" | "value" | "variable_name" | "table" | "key_name" | "non_unique" | "column_name" | "seq_in_index" => {
+                // NULL and DEFAULT are also words of their own.
+                if title == "null" && r.is_any(k - 1, ["is", "not"]) { r.put("NULL") } else { r.put("\"${upper(title[..1])}${title[1..]}\"") }
+            }
+            _ => if title.starts_with("tables_in_") { r.put("\"Tables\"") } else { r.range(k, k + 1)? }
+        }
+    }
+}
+
 /// DESCRIBE and SHOW read the catalogue through functions in compat.sql.
 fn Rewriter.show(mut r: Rewriter, end: u64) -> Query fails { Error } {
     if r.is(0, "describe") || r.is(0, "desc") {
@@ -393,6 +407,13 @@ fn Rewriter.show(mut r: Rewriter, end: u64) -> Query fails { Error } {
         return Query { sql: "SELECT \"Field\", \"Type\", \"Null\", \"Key\", \"Default\", \"Extra\" FROM mysql.show_columns($table)" }
     }
     if r.is(1, "create") && r.is(2, "table") { return Query { sql: "SELECT * FROM mysql.show_create_table(${literal(r.name(3)?)})" } }
+    if r.find(2, end, ["where"]) < end && r.is_any(1, ["full", "columns", "fields", "tables"]) {
+        let is_tables = r.is(1, "tables")
+        let filter = r.find(2, end, ["where"])
+        r.put(if is_tables { "SELECT * FROM mysql.show_tables('%')" } else { "SELECT * FROM mysql.show_columns(${literal(r.name(filter - 1)?)})" })
+        r.filter_show(filter, end)?
+        return Query { sql: r.done()? }
+    }
     let i: u64 = 1
     let full = r.is(i, "full")
     if full { i += 1 }
@@ -425,16 +446,13 @@ fn Rewriter.show(mut r: Rewriter, end: u64) -> Query fails { Error } {
     if r.is_any(i, ["index", "indexes", "keys"]) && r.is(i + 1, "from") {
         let table = literal(r.name(i + 2)?)
         r.put("SELECT * FROM mysql.show_index($table)")
-        if i + 3 < end { r.range(i + 3, end)? }
+        r.filter_show(i + 3, end)?
         return Query { sql: r.done()? }
     }
     if r.is_any(i, ["global", "session"]) { i += 1 }
     if r.is(i, "variables") && !r.is(i + 1, "like") {
         r.put("SELECT * FROM mysql.show_variables('%')")
-        // Column names ignore case in MySQL.
-        for k in i + 1..end {
-            if r.is_any(k, ["variable_name", "value"]) { r.put(if r.is(k, "value") { "\"Value\"" } else { "\"Variable_name\"" }) } else { r.range(k, k + 1)? }
-        }
+        r.filter_show(i + 1, end)?
         return Query { sql: r.done()? }
     }
     if r.is(i, "variables") && r.is(i + 1, "like") {

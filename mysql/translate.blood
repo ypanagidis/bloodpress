@@ -13,6 +13,8 @@ pub enum Error {
 /// The unique keys of each table, as lists of column names. PostgreSQL needs one for an upsert.
 pub struct Schema {
     pub uniques: Map<str, Vec<Vec<str>>>
+    /// Whether the keys were read just now. An insert that sets none of them then cannot collide.
+    pub is_fresh: bool = false
 }
 
 pub struct Query {
@@ -422,6 +424,10 @@ fn Rewriter.word_piece(mut r: Rewriter, i: u64, to: u64) -> u64 fails { Error } 
             r.put("COLLATE \"C\"")
             return next
         }
+        "from" => {
+            // DUAL stands for no table.
+            if r.is(i + 1, "dual") { return i + 2 }
+        }
         "div" => {
             r.put("/")
             return i + 1
@@ -766,6 +772,12 @@ fn Rewriter.select_list(mut r: Rewriter, end: u64) fails { Error } {
     }
     let having = r.find(from, end, ["having"])
     if having < end && r.find(from, end, ["union"]) == end { return r.filtered(items, groups, from, end)? }
+    if group == end && order < end && r.find(from, end, ["union"]) == end && !regroups && r.is_total(first, from) {
+        // A sum over everything is one row, which MySQL lets a query sort anyway.
+        r.range(from, order)?
+        r.range(limit, end)?
+        return
+    }
     if !regroups {
         if group == end || order == end {
             r.range(from, end)?
@@ -799,7 +811,7 @@ fn Rewriter.filtered(mut r: Rewriter, items: [(u64, u64)], groups: [(u64, u64)],
     let stop = std.num.min<u64>(order, limit)
     let mine: Vec<(u64, u64)> = []
     for x in items { mine.push(x) }
-    let by_rows = groups.len() == 0 && !r.has_aggregate(1, stop)
+    let by_rows = groups.len() == 0 && !r.is_total(1, stop)
     if by_rows {
         let filter = r.find(from, having, ["where"])
         r.range(from, filter)?
@@ -850,6 +862,23 @@ fn Rewriter.has_aggregate(r: Rewriter, from: u64, to: u64) -> bool {
         if r.is_any(k, ["count", "sum", "max", "min", "avg", "group_concat", "rand"]) && r.is(k + 1, "(") { return true }
     }
     to - from == 1 && r.is_kind(from, .Number)
+}
+
+/// Whether `from..to` sums over rows itself, not in a query inside it or in a window.
+fn Rewriter.is_total(r: Rewriter, from: u64, to: u64) -> bool {
+    let k = from
+    while k < to {
+        if r.is(k, "(") && r.is(k + 1, "select") {
+            k = r.after_group(k) catch { _ => return false }
+            continue
+        }
+        if r.is_any(k, ["count", "sum", "max", "min", "avg", "group_concat"]) && r.is(k + 1, "(") {
+            let after = r.after_group(k + 1) catch { _ => return false }
+            if !r.is(after, "over") { return true }
+        }
+        k += 1
+    }
+    false
 }
 
 /// Whether the ORDER BY expression `a..b` is one of the select items, by text or alias.
@@ -939,7 +968,10 @@ fn Rewriter.update_joined(mut r: Rewriter, first: u64, set: u64, filter: u64, en
     for (a, b) in r.split(set + 1, filter) {
         let sign = r.find(a, b, ["="])
         if sign == b { fail .Syntax("SET without =") }
-        let owner = if sign - a == 3 { r.name(a)? } else { r.name(first)? }
+        // A bare column belongs to the first table, under its alias when it has one.
+        let after = if r.is(first + 1, "as") { first + 2 } else { first + 1 }
+        let named = after < set && !r.is_any(after, ["join", "inner", "left", "right", "cross", "straight_join", ",", "natural"])
+        let owner = if sign - a == 3 { r.name(a)? } else { r.name(if named { after } else { first })? }
         let from = r.table_of(owner, first, set)?
         if table.len() > 0 && from != table { fail .Unsupported("UPDATE that changes several tables") }
         table = move from
@@ -967,7 +999,7 @@ fn Rewriter.update_joined(mut r: Rewriter, first: u64, set: u64, filter: u64, en
 }
 
 /// The columns of the unique key an insert can collide with: the first key it sets in full.
-fn conflict_key(schema: Schema, table: str, columns: [str]) -> Vec<str> fails { Error } {
+fn conflict_key(schema: Schema, table: str, columns: [str]) -> Option<Vec<str>> fails { Error } {
     let .Some(keys) = schema.uniques.get_view(table) else { fail .Unsupported("an upsert into $table, whose keys are unknown") }
     for key in keys.view_of() {
         let covered = true
@@ -978,8 +1010,9 @@ fn conflict_key(schema: Schema, table: str, columns: [str]) -> Vec<str> fails { 
             }
             if !found { covered = false }
         }
-        if covered { return key.clone() }
+        if covered { return .Some(key.clone()) }
     }
+    if schema.is_fresh { return .None }
     fail .Unsupported("an upsert into $table that sets no unique key")
 }
 
@@ -1042,7 +1075,7 @@ fn Rewriter.insert(mut r: Rewriter, schema: Schema) fails { Error } {
         return
     }
     if !replaces && upsert == end { return }
-    let key = conflict_key(schema, table, columns)?
+    let .Some(key) = conflict_key(schema, table, columns)? else { return }
     let names = listed(key)
     r.put("ON CONFLICT ($names) DO UPDATE SET")
     if replaces {
@@ -1237,6 +1270,16 @@ test "an upsert can build on the row that is there" {
 test "a grouped query may sort by any column" {
     assert pg("SELECT YEAR(d) AS `y`, count(ID) AS n FROM t GROUP BY YEAR(d) ORDER BY d DESC") == "SELECT year(\"d\") AS \"y\", count(\"ID\") AS \"n\" FROM \"t\" GROUP BY year(\"d\") ORDER BY max(\"d\") DESC"
     assert pg("SELECT a FROM t GROUP BY a ORDER BY a, count(*) DESC").ends_with("GROUP BY \"a\" ORDER BY \"a\", count(*) DESC")
+}
+
+test "a sum over everything needs no order, and DUAL is no table" {
+    assert pg("SELECT COUNT(*) AS n FROM t ORDER BY d DESC") == "SELECT count(*) AS \"n\" FROM \"t\""
+    assert pg("SELECT a, (SELECT COUNT(*) FROM u) AS n FROM t ORDER BY a").ends_with("ORDER BY \"a\"")
+    assert pg("SELECT 1 AS a FROM DUAL WHERE 2 = 2") == "SELECT 1 AS \"a\" WHERE 2 = 2"
+}
+
+test "SHOW filters by any case" {
+    assert pg("SHOW INDEX FROM t WHERE key_name = 'a'") == "SELECT * FROM mysql.show_index('t') WHERE \"Key_name\" = 'a'::text"
 }
 
 test "HAVING knows aliases, and filters rows when nothing is grouped" {

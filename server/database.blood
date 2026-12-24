@@ -193,7 +193,9 @@ fn Site.run(mut s: Site, sql: str) -> php.Reply needs { std.sys.Net, std.sys.Pol
     if first is .Err(.Unsupported(_)) {
         // An upsert needs the table's keys, which may not have been read since the table was made.
         s.read_keys()?
+        s.schema.is_fresh = true
         first = try bloodpress.mysql.translate(sql, s.schema)
+        s.schema.is_fresh = false
     }
     let q = match move first {
         .Ok(q) => q
