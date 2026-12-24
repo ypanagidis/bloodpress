@@ -263,6 +263,15 @@ pub fn Rt.concat(mut r: Rt, a: Val, b: Val) -> Val needs { Code } fails { Stop }
     .Str(r.h.join(s, t))
 }
 
+/// `$a . $b . $c`. Each part becomes text in order, before any of it is copied.
+pub fn Rt.join(mut r: Rt, parts: [Val]) -> Val needs { Code } fails { Stop } {
+    let spans: Vec<Span> = Vec.with_capacity(parts.len())
+    for v in parts { spans.push(r.str_of(v)?) }
+    let whole = spans[0]
+    for i in 1..spans.len() { whole = r.h.join(whole, spans[i]) }
+    .Str(whole)
+}
+
 // Classes
 
 /// Starts a class: it inherits everything from `parent` and the constants of `interfaces`.

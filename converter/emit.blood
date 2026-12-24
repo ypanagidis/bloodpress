@@ -40,6 +40,20 @@ struct Home {
     parent: u32 = 0
 }
 
+@derive(Copy)
+struct Loop {
+    id: u64
+    /// A block that only exists for `goto`, which `break 2` does not count
+    is_block: bool
+}
+
+struct Label {
+    name: str
+    /// The block that `goto` leaves, or starts again when it jumps back
+    block: u64
+    goes_back: bool
+}
+
 /// How one PHP function keeps its variables.
 struct Frame {
     home: Home = Home {}
@@ -56,7 +70,9 @@ struct Frame {
     /// The PHP name, for __FUNCTION__
     title: str = ""
     /// Enclosing loops and switches, innermost last
-    loops: Vec<u64>
+    loops: Vec<Loop>
+    /// Labels that a `goto` can reach from here, innermost last
+    labels: Vec<Label>
     /// How many enclosing `try` blocks have a `finally`
     guarded: u64 = 0
     uses_jump: bool = false
@@ -64,7 +80,7 @@ struct Frame {
 }
 
 fn Frame.new() -> Frame {
-    Frame { vars: std.OrderedMap.new(), cells: Set.new(), edited: Set.new(), params: Set.new(), loops: [] }
+    Frame { vars: std.OrderedMap.new(), cells: Set.new(), edited: Set.new(), params: Set.new(), loops: [], labels: [] }
 }
 
 /// Where an assignment goes: a root, then steps into it.
@@ -817,11 +833,9 @@ fn Program.template(mut p: Program, n: bloodpress.parse.Node) -> str fails { Uns
     if parts.len() == 0 { return p.lit("") }
     let out = p.value(parts[0])?
     if parts.len() == 1 { return if p.node(parts[0]).tag == .Text { out } else { "php.Val.Str(r.str_of($out)?)" } }
-    for i in 1..parts.len() {
-        let next = p.value(parts[i])?
-        out = "r.concat($out, $next)?"
-    }
-    out
+    let all: Vec<str> = [move out]
+    for i in 1..parts.len() { all.push(p.value(parts[i])?) }
+    "r.join([${std.text.join(all, ", ")}])?"
 }
 
 fn Program.constant(mut p: Program, n: bloodpress.parse.Node) -> str fails { Unsupported } {
@@ -1018,9 +1032,31 @@ fn Program.binary(mut p: Program, n: bloodpress.parse.Node) -> str fails { Unsup
         }
         _ => {}
     }
+    if op == "." { return p.joined(n)? }
     let a = p.value(n.a)?
     let b = p.value(n.b)?
     p.operate(op, a, b)
+}
+
+/// The operands of a chain of one left-associative operator, in order.
+fn Program.chain(p: Program, n: bloodpress.parse.Node, op: str) -> Vec<u32> {
+    let out: Vec<u32> = [n.b]
+    let left = n.a
+    while p.node(left).tag == .Binary && p.lower(p.node(left).tok) == op {
+        out.push(p.node(left).b)
+        left = p.node(left).a
+    }
+    out.push(left)
+    out.reverse()
+    out
+}
+
+/// `$a . $b . $c`, joined at once
+fn Program.joined(mut p: Program, n: bloodpress.parse.Node) -> str fails { Unsupported } {
+    let parts: Vec<str> = []
+    for x in p.chain(n, ".") { parts.push(p.value(x)?) }
+    if parts.len() == 2 { return "r.concat(${parts[0]}, ${parts[1]})?" }
+    "r.join([${std.text.join(parts, ", ")}])?"
 }
 
 /// An arithmetic, text or bit operator on two values.
@@ -1045,9 +1081,9 @@ fn Program.operate(p: Program, op: str, a: str, b: str) -> str {
 fn Program.compare(mut p: Program, op: str, n: bloodpress.parse.Node) -> str fails { Unsupported } {
     match op {
         "&&" | "and" | "||" | "or" => {
-            let a = p.cond(n.a)?
-            let b = p.cond(n.b)?
-            return if op == "&&" || op == "and" { "($a && $b)" } else { "($a || $b)" }
+            let checks: Vec<str> = []
+            for x in p.chain(n, op) { checks.push(p.cond(x)?) }
+            return "(${std.text.join(checks, if op == "&&" || op == "and" { " && " } else { " || " })})"
         }
         "xor" => {
             let a = p.cond(n.a)?
@@ -1354,7 +1390,8 @@ fn Program.place(mut p: Program, id: u32, once: bool) -> Place fails { Unsupport
     match n.tag {
         .Var => {
             let name = p.var_name(n.tok)
-            if name == "this" { let _ = p.refuse(n.tok, "an assignment to $$this")? }
+            // `$this` cannot change, but its elements can, and it can be passed by reference.
+            if name == "this" { return Place { root: .Loose("c.this"), steps: [], before: "" } }
             let root: Root = if is_superglobal(name) { .Cell("r.global_cell(${p.span(name)})") }
                 else if p.is_cell(name) { .Cell(cell(name)) }
                 else { .Local(local(name)) }
@@ -1596,7 +1633,15 @@ fn Program.put(mut p: Program, line: str) {
 }
 
 fn Program.statements(mut p: Program, list: u32) {
-    for x in p.list(list) { p.statement(x) }
+    let items = p.list(list)
+    let has_label = for x in items {
+        if p.node(x).tag == .Label { break true }
+    } else { false }
+    if has_label {
+        p.labelled(items)
+        return
+    }
+    for x in items { p.statement(x) }
 }
 
 fn Program.body(mut p: Program, id: u32) { if id != 0 { p.statement(id) } }
@@ -1629,16 +1674,7 @@ fn Program.write_statement(mut p: Program, id: u32) fails { Unsupported } {
             }
         }
         .Html => p.put("r.echo(${p.span(p.text(n.tok))})")
-        .If => {
-            let check = p.cond(n.a)?
-            p.put("if $check {")
-            p.body(n.b)
-            if n.c != 0 {
-                p.put("} else {")
-                p.body(n.c)
-            }
-            p.put("}")
-        }
+        .If => p.if_statement(n)?
         .While => {
             let check = p.cond(n.a)?
             p.start_loop()
@@ -1720,8 +1756,53 @@ fn Program.write_statement(mut p: Program, id: u32) fails { Unsupported } {
         }
         .Namespace => p.statements(n.c)
         .Import | .Declare => {}
-        .Goto | .Label => { let _ = p.refuse(n.tok, "goto")? }
+        .Goto => p.go_to(n)?
         _ => { let _ = p.refuse(n.tok, "this statement")? }
+    }
+}
+
+/// The `if` that is all there is to an `else`.
+fn Program.only_if(p: Program, id: u32) -> Option<bloodpress.parse.Node> {
+    if id != 0 && p.node(id).tag == .If { .Some(p.node(id)) } else { .None }
+}
+
+fn Program.if_statement(mut p: Program, n: bloodpress.parse.Node) fails { Unsupported } {
+    let steps: u64 = 1
+    let last = n
+    while p.only_if(last.c) is .Some(next) {
+        last = next
+        steps += 1
+    }
+    if steps < 6 {
+        let check = p.cond(n.a)?
+        p.put("if $check {")
+        p.body(n.b)
+        if n.c != 0 {
+            p.put("} else {")
+            p.body(n.c)
+        }
+        p.put("}")
+        return
+    }
+    // A long ladder would nest too deeply for the compiler, so it becomes one `if` after another.
+    let more = p.temp("more")
+    p.put("let $more = true")
+    let step = n
+    loop {
+        let check = p.cond(step.a)?
+        p.put("if $more && $check {")
+        p.put("$more = false")
+        p.body(step.b)
+        p.put("}")
+        match p.only_if(step.c) {
+            .Some(next) => step = next
+            .None => break
+        }
+    }
+    if step.c != 0 {
+        p.put("if $more {")
+        p.body(step.c)
+        p.put("}")
     }
 }
 
@@ -1739,9 +1820,12 @@ fn Program.expression_statement(mut p: Program, id: u32) fails { Unsupported } {
     p.put(line)
 }
 
-fn Program.start_loop(mut p: Program) {
+fn Program.start_loop(mut p: Program) { let _ = p.open_loop(false) }
+
+fn Program.open_loop(mut p: Program, is_block: bool) -> u64 {
     p.temps += 1
-    p.frame.loops.push(p.temps)
+    p.frame.loops.push(Loop { id: p.temps, is_block: is_block })
+    p.temps
 }
 
 /// Closes a loop, and passes on a jump that was meant for a loop further out.
@@ -1749,31 +1833,96 @@ fn Program.end_loop(mut p: Program) {
     p.put("}")
     p.frame.loops.truncate(p.frame.loops.len() - 1)
     if !p.frame.uses_jump || p.frame.loops.len() == 0 { return }
-    let outer = p.frame.loops[p.frame.loops.len() - 1]
+    let outer = p.frame.loops[p.frame.loops.len() - 1].id
     // `jump` is twice the number of the loop to leave, or that plus one to continue it.
-    p.put("if jump == $outer * 2 {")
+    p.put("if jump == ${outer * 2} {")
     p.put("jump = 0")
     p.put("break")
     p.put("}")
-    p.put("if jump == $outer * 2 + 1 {")
+    p.put("if jump == ${outer * 2 + 1} {")
     p.put("jump = 0")
     p.put("continue")
     p.put("}")
     p.put("if jump != 0 { break }")
 }
 
-fn Program.jump(mut p: Program, n: bloodpress.parse.Node, leaves: bool) fails { Unsupported } {
-    let levels: u64 = if n.a == 0 { 1 } else { std.num.parse_u64(p.text(p.node(n.a).tok)) ?? 1 }
-    let depth = p.frame.loops.len()
-    if levels > depth { let _ = p.refuse(n.tok, "a jump out of more loops than there are")? }
-    if levels == 1 {
+/// Leaves or continues the enclosing loop `id`.
+fn Program.jump_to(mut p: Program, id: u64, leaves: bool) {
+    if p.frame.loops[p.frame.loops.len() - 1].id == id {
         p.put(if leaves { "break" } else { "continue" })
         return
     }
     p.frame.uses_jump = true
-    let target = p.frame.loops[depth - levels]
-    p.put("jump = $target * 2${if leaves { "" } else { " + 1" }}")
+    p.put("jump = ${if leaves { id * 2 } else { id * 2 + 1 }}")
     p.put("break")
+}
+
+fn Program.jump(mut p: Program, n: bloodpress.parse.Node, leaves: bool) fails { Unsupported } {
+    let levels: u64 = if n.a == 0 { 1 } else { std.num.parse_u64(p.text(p.node(n.a).tok)) ?? 1 }
+    let at = p.frame.loops.len()
+    while at > 0 {
+        at -= 1
+        let l = p.frame.loops[at]
+        if l.is_block { continue }
+        levels -= 1
+        if levels == 0 {
+            p.jump_to(l.id, leaves)
+            return
+        }
+    }
+    let _ = p.refuse(n.tok, "a jump out of more loops than there are")?
+}
+
+fn Program.go_to(mut p: Program, n: bloodpress.parse.Node) fails { Unsupported } {
+    let wanted = p.text(n.tok)
+    let at = p.frame.labels.len()
+    while at > 0 {
+        at -= 1
+        if p.frame.labels[at].name == wanted {
+            p.jump_to(p.frame.labels[at].block, !p.frame.labels[at].goes_back)
+            return
+        }
+    }
+    let _ = p.refuse(n.tok, "goto to a label outside its own block")?
+}
+
+/// Writes statements that have labels among them. Everything before a label sits in a block that
+/// `goto` leaves, and what follows it, up to the next label, in one that `goto` starts again.
+fn Program.labelled(mut p: Program, items: Vec<u32>) {
+    let known = p.frame.labels.len()
+    let i = items.len()
+    while i > 0 {
+        i -= 1
+        let n = p.node(items[i])
+        if n.tag != .Label { continue }
+        p.put("while r.goes_on() {")
+        let block = p.open_loop(true)
+        p.frame.labels.push(Label { name: p.text(n.tok), block: block, goes_back: false })
+    }
+    let inside_back = false
+    for x in items {
+        let n = p.node(x)
+        if n.tag != .Label {
+            p.statement(x)
+            continue
+        }
+        // Close the block that ran back to the last label, then the one that led to this label.
+        let closing: u64 = if inside_back { 2 } else { 1 }
+        for _ in 0..closing {
+            p.put("break")
+            p.end_loop()
+            p.frame.labels.truncate(p.frame.labels.len() - 1)
+        }
+        p.put("while r.goes_on() {")
+        let block = p.open_loop(true)
+        p.frame.labels.push(Label { name: p.text(n.tok), block: block, goes_back: true })
+        inside_back = true
+    }
+    if inside_back {
+        p.put("break")
+        p.end_loop()
+    }
+    p.frame.labels.truncate(known)
 }
 
 fn Program.for_loop(mut p: Program, n: bloodpress.parse.Node) fails { Unsupported } {
@@ -1839,7 +1988,7 @@ fn Program.switch(mut p: Program, n: bloodpress.parse.Node) fails { Unsupported 
     let subject = p.value(n.a)?
     let cases = p.list(n.b)
     p.put("let $s = $subject")
-    let choice = ""
+    let checks: Vec<(u64, str)> = []
     let fallback = cases.len()
     for i in 0..cases.len() {
         let check = p.node(cases[i]).a
@@ -1848,9 +1997,18 @@ fn Program.switch(mut p: Program, n: bloodpress.parse.Node) fails { Unsupported 
             continue
         }
         let v = p.value(check)?
-        choice.push("if r.equal($s, $v)? { $i } else ")
+        checks.push((i, move v))
     }
-    p.put("let $pick: u64 = $choice{ $fallback }")
+    p.put("let $pick: u64 = $fallback")
+    p.put("while r.goes_on() {")
+    for (i, v) in checks {
+        p.put("if r.equal($s, $v)? {")
+        p.put("$pick = $i")
+        p.put("break")
+        p.put("}")
+    }
+    p.put("break")
+    p.put("}")
     // Each case runs when it or an earlier one was picked, until a `break`.
     p.start_loop()
     p.put("while r.goes_on() {")
