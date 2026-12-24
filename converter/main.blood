@@ -114,13 +114,15 @@ fn php_files(root: str, dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails 
 const FILE_SIZE: u64 = 8000000
 
 /// Writes text as Blood byte literals, in pieces that stay readable to the compiler: `name.blood`,
-/// with the function that joins them, and more files next to it when there is much of it.
+/// with the function that joins them, and more files next to it when there is much of it. Each file
+/// uses only its own pieces, because the compiler is very slow when one reads constants of another.
 fn write_literals(text: [u8], target: str, name: str, prefix: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let size: u64 = 4000
     let head = "namespace site\n\n// The $name of the program.\n\n"
     let out = std.bytes.Bytes.with_capacity(FILE_SIZE + 20000)
     let pieces = (text.len() + size - 1) / size
     let more: u64 = 0
+    let first: u64 = 0
     out.push_str(head)
     for k in 0..pieces {
         let piece = text[k * size..std.num.min<u64>(text.len(), (k + 1) * size)]
@@ -136,13 +138,18 @@ fn write_literals(text: [u8], target: str, name: str, prefix: str) needs { std.s
         out.push_str("\"\n")
         if out.len() > FILE_SIZE {
             more += 1
+            out.push_str("\nfn ${name}_$more(mut out: std.bytes.Bytes) {\n")
+            for i in first..k + 1 { out.push_str("    out.push_bytes(${prefix}_$i)\n") }
+            out.push_str("}\n")
+            first = k + 1
             let full = std.mem.replace(mut out, std.bytes.Bytes.with_capacity(FILE_SIZE + 20000))
             std.sys.Fs.write("$target/${name}_$more.blood", std.bytes.Bytes.into_vec(move full))?
             out.push_str(head)
         }
     }
     out.push_str("\nfn $name() -> std.bytes.Bytes {\n    let out = std.bytes.Bytes.with_capacity(${text.len()})\n")
-    for k in 0..pieces { out.push_str("    out.push_bytes(${prefix}_$k)\n") }
+    for k in 1..more + 1 { out.push_str("    ${name}_$k(mut out)\n") }
+    for k in first..pieces { out.push_str("    out.push_bytes(${prefix}_$k)\n") }
     out.push_str("    out\n}\n")
     std.sys.Fs.write("$target/$name.blood", std.bytes.Bytes.into_vec(move out))?
 }
