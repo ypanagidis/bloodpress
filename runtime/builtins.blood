@@ -6,6 +6,14 @@ namespace php
 /// Numbers from here on are built-in functions.
 pub const BUILTINS: u32 = 1000000
 
+/// Whether argument `at` goes by reference, for the bits that `builtin_refs` gives
+pub fn is_ref(bits: u64, at: u64) -> bool {
+    if at >= 62 { return bits >> 63 == 1 }
+    if (bits >> at) & 1 == 1 { return true }
+    // Past a by-reference variadic, everything is a reference.
+    bits >> 63 == 1 && (bits & ((1u64 << at) - 1)) != 0
+}
+
 pub fn is_builtin(name: str) -> bool { builtin_number(name) is .Some(_) }
 
 /// The by-reference parameters of a built-in: bit n for parameter n, and bit 63 for every later one.

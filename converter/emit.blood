@@ -296,13 +296,6 @@ fn Program.ref_bits(p: Program, params: u32) -> u64 {
     bits
 }
 
-fn is_ref(bits: u64, at: u64) -> bool {
-    if at >= 62 { return bits >> 63 == 1 }
-    if (bits >> at) & 1 == 1 { return true }
-    // Past a by-reference variadic, everything is a reference.
-    bits >> 63 == 1 && (bits & ((1u64 << at) - 1)) != 0
-}
-
 /// Records the functions and by-reference methods of every file.
 fn Program.survey(mut p: Program) {
     for f in 0..p.sources.len() {
@@ -458,7 +451,7 @@ fn Program.scan(mut p: Program, id: u32) {
             }
             if n.tag == .Call && p.node(n.a).tag == .Name {
                 let name = p.lower(p.node(n.a).tok)
-                if name == "extract" || name == "get_defined_vars" || name == "parse_str" { p.frame.named = true }
+                if name == "extract" || name == "get_defined_vars" || name == "parse_str" || name == "eval" { p.frame.named = true }
                 if name == "compact" { p.scan_compact(n) }
             } else {
                 p.scan(n.a)
@@ -555,7 +548,7 @@ const PERHAPS: u64 = 1u64 << 62
 
 fn Program.goes_by_ref(p: Program, bits: u64, at: u64, id: u32) -> bool {
     if bits == PERHAPS { return p.node(id).tag == .Var && p.text(p.node(id).tok) != "$$this" }
-    is_ref(bits, at)
+    php.is_ref(bits, at)
 }
 
 /// The by-reference parameters of what `n` calls, as far as its name tells.
@@ -591,95 +584,7 @@ fn Program.arrow_captures(mut p: Program, id: u32) -> Vec<str> {
 
 // Literals
 
-fn hex(c: u8) -> Option<u32> {
-    if c >= '0' && c <= '9' { return .Some((c - '0').to_u32()) }
-    if c >= 'a' && c <= 'f' { return .Some((c - 'a').to_u32() + 10) }
-    if c >= 'A' && c <= 'F' { return .Some((c - 'A').to_u32() + 10) }
-    .None
-}
-
-fn octal(c: u8) -> bool { c >= '0' && c <= '7' }
-
-/// Reads PHP's escapes in `s`. `quote` is the quote that a backslash can stand before.
-fn unescaped(s: [u8], flavor: u32, quote: u8) -> std.bytes.Bytes {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    let i: u64 = 0
-    while i < s.len() {
-        let c = s[i]
-        if c != '\\' || i + 1 >= s.len() || flavor == bloodpress.parse.NOWDOC {
-            out.push_byte(c)
-            i += 1
-            continue
-        }
-        let e = s[i + 1]
-        i += 2
-        match e {
-            'n' => out.push_byte('\n')
-            't' => out.push_byte('\t')
-            'r' => out.push_byte('\r')
-            'v' => out.push_byte(11)
-            'e' => out.push_byte(27)
-            'f' => out.push_byte(12)
-            '\\' | '$' => out.push_byte(e)
-            'x' => {
-                let .Some(a) = hex(bloodpress.lex.peek(s, i)) else {
-                    out.push_str("\\x")
-                    continue
-                }
-                i += 1
-                if hex(bloodpress.lex.peek(s, i)) is .Some(b) {
-                    a = a * 16 + b
-                    i += 1
-                }
-                out.push_byte(a.to_u8())
-            }
-            'u' => {
-                if bloodpress.lex.peek(s, i) != '{' {
-                    out.push_str("\\u")
-                    continue
-                }
-                let code: u32 = 0
-                i += 1
-                while hex(bloodpress.lex.peek(s, i)) is .Some(d) {
-                    code = code * 16 + d
-                    i += 1
-                }
-                i += 1
-                let _ = out.push_scalar(code)
-            }
-            _ => {
-                if octal(e) {
-                    let code = (e - '0').to_u32()
-                    for _ in 0..2 {
-                        if octal(bloodpress.lex.peek(s, i)) {
-                            code = code * 8 + (s[i] - '0').to_u32()
-                            i += 1
-                        }
-                    }
-                    out.push_byte(code.to_u8())
-                } else {
-                    if e != quote { out.push_byte('\\') }
-                    out.push_byte(e)
-                }
-            }
-        }
-    }
-    out
-}
-
-fn Program.string_bytes(p: Program, tok: u32) -> std.bytes.Bytes {
-    let raw = p.sources[p.file].ast.text(tok)
-    let inner = raw[1..raw.len() - 1]
-    if raw[0] == '"' { return unescaped(inner, bloodpress.parse.QUOTED, '"') }
-    let out = std.bytes.Bytes.with_capacity(inner.len())
-    let i: u64 = 0
-    while i < inner.len() {
-        if inner[i] == '\\' && i + 1 < inner.len() && (inner[i + 1] == '\\' || inner[i + 1] == '\'') { i += 1 }
-        out.push_byte(inner[i])
-        i += 1
-    }
-    out
-}
+fn Program.string_bytes(p: Program, tok: u32) -> std.bytes.Bytes { p.sources[p.file].ast.string_bytes(tok) }
 
 fn Program.string_value(p: Program, tok: u32) -> str { std.text.from_utf8_lossy(p.string_bytes(tok)) }
 
@@ -694,31 +599,7 @@ fn Program.lit_bytes(mut p: Program, b: std.bytes.Bytes) -> str {
     p.lit(s)
 }
 
-/// The text of one run inside a string, without the heredoc's indent.
-fn Program.run_bytes(p: Program, n: bloodpress.parse.Node) -> std.bytes.Bytes {
-    let src = p.sources[p.file].ast.src.view_of()
-    let from = n.a.to_u64()
-    let to = n.b.to_u64()
-    let kept = std.bytes.Bytes.with_capacity(to - from)
-    let i = from
-    let at_start = n.d > 0 && (from == 0 || src[from - 1] == '\n')
-    while i < to {
-        if at_start {
-            let drop: u32 = 0
-            while drop < n.d && i < to && (src[i] == ' ' || src[i] == '\t') {
-                i += 1
-                drop += 1
-            }
-            at_start = false
-            continue
-        }
-        kept.push_byte(src[i])
-        at_start = n.d > 0 && src[i] == '\n'
-        i += 1
-    }
-    let quote: u8 = if n.c == bloodpress.parse.QUOTED { '"' } else if n.c == bloodpress.parse.COMMAND { '`' } else { 0 }
-    unescaped(kept, n.c, quote)
-}
+fn Program.run_bytes(p: Program, n: bloodpress.parse.Node) -> std.bytes.Bytes { p.sources[p.file].ast.run_bytes(n) }
 
 /// `0x1F`, `017`, `0b11`, `1_000` and `1.5e3` as Blood writes them.
 fn number(text: str) -> str {
@@ -744,7 +625,7 @@ fn number(text: str) -> str {
     let as_float: f64 = 0.0
     let fits = true
     for i in from..digits.len() {
-        let d = (hex(digits.byte(i)) ?? 0).to_u64()
+        let d = (bloodpress.parse.hex(digits.byte(i)) ?? 0).to_u64()
         as_float = as_float * base.to_f64() + d.to_f64()
         if fits {
             if n > (std.i64.MAX.to_u64() - d) / base { fits = false } else { n = n * base + d }
@@ -1554,7 +1435,7 @@ fn Program.builtin_args(mut p: Program, list: u32, bits: u64, name: str) -> str 
     }
     if !has_names { return p.args(list, bits)? }
     let params: Vec<str> = []
-    for x in signature(name).split("\x1f") { params.push(x.clone()) }
+    for x in php.signature(name).split("\x1f") { params.push(x.clone()) }
     let places: Vec<str> = []
     let first = ""
     for x in p.list(list) {
@@ -1704,7 +1585,11 @@ fn Program.call_named(mut p: Program, n: bloodpress.parse.Node, bits: u64) -> st
             return "r.object_vars(${p.from()}, $args)"
         }
         "property_exists" | "method_exists" => {}
-        "eval" | "create_function" => return p.refuse(p.node(n.a).tok, "$name()")?
+        "eval" => {
+            let v = p.value(p.node(p.list(n.b)[0]).a)?
+            return "r.eval(c, scope, $v)?"
+        }
+        "create_function" => return p.refuse(p.node(n.a).tok, "$name()")?
         _ => {}
     }
     // PHP's own come first: WordPress only declares its versions where PHP has none.
@@ -3254,27 +3139,7 @@ fn Program.closure(mut p: Program, id: u32, n: bloodpress.parse.Node) -> str fai
 
 // Facts for Reflection. Fields are split by 0x1f and records by 0x1e.
 
-/// The comment for documentation in front of a declaration, whose name is at `tok`
-fn Program.doc_before(p: Program, tok: u32) -> str {
-    let i = tok.to_u64()
-    let toks = p.sources[p.file].ast.toks.view_of()
-    let src = p.sources[p.file].ast.src.view_of()
-    while i > 0 {
-        let from = toks[i - 1].end
-        let gap = std.text.from_utf8_lossy(src[from..toks[i].start])
-        if gap.contains("/**") {
-            let at = std.text.rfind(gap, "/**") catch { _ => return "" }
-            let end = std.text.find_from(gap, "*/", at) catch { _ => return "" }
-            return gap[at..end + 2].clone()
-        }
-        // Go back over `public static function &`.
-        match p.lower((i - 1).to_u32()) {
-            "public" | "protected" | "private" | "static" | "final" | "abstract" | "function" | "fn" | "&" | "class" | "interface" | "trait" | "readonly" | "var" | "?" => i -= 1
-            _ => return ""
-        }
-    }
-    ""
-}
+fn Program.doc_before(p: Program, tok: u32) -> str { p.sources[p.file].ast.doc_before(tok) }
 
 /// A type as Reflection gives it, with the names of classes in full
 fn Program.type_text(p: Program, id: u32) -> str {
@@ -3653,11 +3518,11 @@ pub fn Program.finish(mut p: Program, preludes: u64) -> Output {
     for name in p.ids { calls.push("$name(mut r, c, args)?") }
     let names = p.put_choice(mut out, calls, "group", "id: u32, c: php.Ctx, args: [php.Val]", "id, c, args")
     out.push_str("fn dispatch(mut r: php.Rt, id: u32, c: php.Ctx, args: [php.Val]) -> php.Val$EFFECTS {\n")
-    out.push_str("if id >= php.BUILTINS { return php.call_builtin(mut r, id - php.BUILTINS, args)? }\n$names(mut r, id, c, args)?\n}\n\n")
+    out.push_str("if id >= php.LIVE { return php.run_live(mut r, id - php.LIVE, c, args)? }\nif id >= php.BUILTINS { return php.call_builtin(mut r, id - php.BUILTINS, args)? }\n$names(mut r, id, c, args)?\n}\n\n")
     let loads: Vec<str> = []
     for i in 0..p.sources.len() { loads.push("file_$i(mut r, c, scope)?") }
     let tops = p.put_choice(mut out, loads, "files", "id: u32, c: php.Ctx, scope: u32", "id, c, scope")
-    out.push_str("fn dispatch_file(mut r: php.Rt, file: u32, c: php.Ctx, scope: u32) -> php.Val$EFFECTS { $tops(mut r, file, c, scope)? }\n\n")
+    out.push_str("fn dispatch_file(mut r: php.Rt, file: u32, c: php.Ctx, scope: u32) -> php.Val$EFFECTS {\nif file >= php.LIVE { return php.run_live_file(mut r, file - php.LIVE, c, scope)? }\n$tops(mut r, file, c, scope)?\n}\n\n")
     out.push_str("fn files() -> Vec<str> {\n[\n")
     for s in p.sources { out.push_str("r\"${s.path}\"\n") }
     out.push_str("]\n}\n\nconst STATICS: u64 = ${p.statics + 1}\nconst CLASSES: u64 = ${p.classes + 1}\nconst PRELUDES: u64 = $preludes\n")

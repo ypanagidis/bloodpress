@@ -1,0 +1,141 @@
+namespace bloodpress.parse
+
+// What the text of a literal stands for.
+
+pub fn hex(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u32()) }
+    if c >= 'a' && c <= 'f' { return .Some((c - 'a').to_u32() + 10) }
+    if c >= 'A' && c <= 'F' { return .Some((c - 'A').to_u32() + 10) }
+    .None
+}
+
+fn octal(c: u8) -> bool { c >= '0' && c <= '7' }
+
+/// Reads PHP's escapes in `s`. `quote` is the quote that a backslash can stand before.
+fn unescaped(s: [u8], flavor: u32, quote: u8) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        if c != '\\' || i + 1 >= s.len() || flavor == NOWDOC {
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        let e = s[i + 1]
+        i += 2
+        match e {
+            'n' => out.push_byte('\n')
+            't' => out.push_byte('\t')
+            'r' => out.push_byte('\r')
+            'v' => out.push_byte(11)
+            'e' => out.push_byte(27)
+            'f' => out.push_byte(12)
+            '\\' | '$' => out.push_byte(e)
+            'x' => {
+                let .Some(a) = hex(bloodpress.lex.peek(s, i)) else {
+                    out.push_str("\\x")
+                    continue
+                }
+                i += 1
+                if hex(bloodpress.lex.peek(s, i)) is .Some(b) {
+                    a = a * 16 + b
+                    i += 1
+                }
+                out.push_byte(a.to_u8())
+            }
+            'u' => {
+                if bloodpress.lex.peek(s, i) != '{' {
+                    out.push_str("\\u")
+                    continue
+                }
+                let code: u32 = 0
+                i += 1
+                while hex(bloodpress.lex.peek(s, i)) is .Some(d) {
+                    code = code * 16 + d
+                    i += 1
+                }
+                i += 1
+                let _ = out.push_scalar(code)
+            }
+            _ => {
+                if octal(e) {
+                    let code = (e - '0').to_u32()
+                    for _ in 0..2 {
+                        if octal(bloodpress.lex.peek(s, i)) {
+                            code = code * 8 + (s[i] - '0').to_u32()
+                            i += 1
+                        }
+                    }
+                    out.push_byte(code.to_u8())
+                } else {
+                    if e != quote { out.push_byte('\\') }
+                    out.push_byte(e)
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn Ast.string_bytes(ast: Ast, tok: u32) -> std.bytes.Bytes {
+    let raw = ast.text(tok)
+    let inner = raw[1..raw.len() - 1]
+    if raw[0] == '"' { return unescaped(inner, QUOTED, '"') }
+    let out = std.bytes.Bytes.with_capacity(inner.len())
+    let i: u64 = 0
+    while i < inner.len() {
+        if inner[i] == '\\' && i + 1 < inner.len() && (inner[i + 1] == '\\' || inner[i + 1] == '\'') { i += 1 }
+        out.push_byte(inner[i])
+        i += 1
+    }
+    out
+}
+
+/// The text of one run inside a string, without the heredoc's indent.
+pub fn Ast.run_bytes(ast: Ast, n: Node) -> std.bytes.Bytes {
+    let src = ast.src.view_of()
+    let from = n.a.to_u64()
+    let to = n.b.to_u64()
+    let kept = std.bytes.Bytes.with_capacity(to - from)
+    let i = from
+    let at_start = n.d > 0 && (from == 0 || src[from - 1] == '\n')
+    while i < to {
+        if at_start {
+            let drop: u32 = 0
+            while drop < n.d && i < to && (src[i] == ' ' || src[i] == '\t') {
+                i += 1
+                drop += 1
+            }
+            at_start = false
+            continue
+        }
+        kept.push_byte(src[i])
+        at_start = n.d > 0 && src[i] == '\n'
+        i += 1
+    }
+    let quote: u8 = if n.c == QUOTED { '"' } else if n.c == COMMAND { '`' } else { 0 }
+    unescaped(kept, n.c, quote)
+}
+
+/// The comment for documentation in front of a declaration, whose name is at `tok`
+pub fn Ast.doc_before(ast: Ast, tok: u32) -> str {
+    let i = tok.to_u64()
+    let toks = ast.toks.view_of()
+    let src = ast.src.view_of()
+    while i > 0 {
+        let from = toks[i - 1].end
+        let gap = std.text.from_utf8_lossy(src[from..toks[i].start])
+        if gap.contains("/**") {
+            let at = std.text.rfind(gap, "/**") catch { _ => return "" }
+            let end = std.text.find_from(gap, "*/", at) catch { _ => return "" }
+            return gap[at..end + 2].clone()
+        }
+        // Go back over `public static function &`.
+        match std.text.ascii_lower_str(std.text.from_utf8_lossy(ast.text((i - 1).to_u32()))) {
+            "public" | "protected" | "private" | "static" | "final" | "abstract" | "function" | "fn" | "&" | "class" | "interface" | "trait" | "readonly" | "var" | "?" => i -= 1
+            _ => return ""
+        }
+    }
+    ""
+}

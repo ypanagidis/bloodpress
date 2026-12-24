@@ -56,7 +56,7 @@ Plugins are compiled into the program. To add, update or remove one, change the 
 
 ## What does not work
 
-- `eval()` and `create_function()`. The converter reports each place and the rest of the site still builds.
+- `create_function()`, which PHP itself has removed.
 - Generators run to their end when they are first used. `send()` and endless generators do not work.
 - PHP 8.4 property hooks.
 - TLS versions before 1.3, for connections to other servers.

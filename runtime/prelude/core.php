@@ -113,6 +113,8 @@ class ErrorException extends Exception {}
 class TypeError extends Error {}
 class ValueError extends Error {}
 class ArithmeticError extends Error {}
+class CompileError extends Error {}
+class ParseError extends CompileError {}
 class DivisionByZeroError extends ArithmeticError {}
 class ArgumentCountError extends TypeError {}
 class AssertionError extends Error {}

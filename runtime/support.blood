@@ -1140,6 +1140,13 @@ pub fn Rt.include(mut r: Rt, c: Ctx, scope: u32, path: Val, here: Val, once: boo
     }
     if once && r.h.find(r.included, key) is .Some(_) { return .Bool(true) }
     let .Some(e) = r.h.find(r.files, key) else {
+        // Not a file of the program as it was built, so the interpreter runs it.
+        let path = r.h.to_span(key_val(key))
+        let unit = Code.call(mut r, LIVE, Ctx {}, [.Str(path)])?
+        if unit is .Int(n) {
+            r.h.set(r.included, key, .Bool(true))
+            return Code.include(mut r, LIVE + n.to_u32(), c, scope)?
+        }
         if required { return raise("Error", "Failed opening required '$name'")? }
         return .Bool(false)
     }
