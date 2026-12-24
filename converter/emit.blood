@@ -72,6 +72,8 @@ struct Frame {
     is_closure: bool = false
     /// Whether variables share elements of arrays, which have to be given back at the end
     makes_refs: bool = false
+    /// Whether this is a method, so that `c.scope` is its class
+    is_method: bool = false
     /// Whether a call may name this function's parameters
     takes_names: bool = false
     returns_ref: bool = false
@@ -787,7 +789,8 @@ fn Program.from(p: Program) -> str {
     // A closure can be bound to another class after it is made.
     if p.frame.is_closure { return "c.scope" }
     if !p.frame.home.is_class { return "0" }
-    if p.frame.home.is_trait { "c.scope" } else { "r.decl(${p.frame.home.decl})" }
+    // A method is told its class. What is worked out late, such as a constant, is not.
+    if p.frame.home.is_trait || p.frame.is_method { "c.scope" } else { "r.decl(${p.frame.home.decl})" }
 }
 
 /// Whether a value read from `id` is also held somewhere else, so that storing it shares it.
@@ -1054,18 +1057,18 @@ fn Program.array(mut p: Program, n: bloodpress.parse.Node, id: u32) -> str fails
         if item.a != 0 || item.c != 0 { plain = false }
         if item.b == 0 { return p.refuse(n.tok, "an empty array element")? }
     }
-    if plain {
+    if plain && items.len() <= PIECE {
         let vals: Vec<str> = []
         for x in items { vals.push(p.stored(p.node(x).b)?) }
         return "r.h.array_with([${std.text.join(vals, ", ")}])"
     }
     let a = p.temp("a")
-    let out = "({ let $a = r.h.new_array()"
+    let steps: Vec<str> = []
     for x in items {
         let item = p.node(x)
         if item.c == 2 {
             let v = p.value(item.b)?
-            out.push("; r.spread_into($a, $v)?")
+            steps.push("r.spread_into($a, $v)?")
             continue
         }
         let v = if item.c == 1 {
@@ -1073,14 +1076,85 @@ fn Program.array(mut p: Program, n: bloodpress.parse.Node, id: u32) -> str fails
             "({ ${before}php.Val.Ref(r.pinned($cell)) })"
         } else { p.stored(item.b)? }
         if item.a == 0 {
-            out.push("; r.append($a, $v)")
+            steps.push("r.append($a, $v)")
         } else {
             let k = p.value(item.a)?
-            out.push("; r.entry($a, $k, $v)?")
+            steps.push("r.entry($a, $k, $v)?")
         }
+    }
+    let whole = "({ let $a = r.h.new_array(); ${std.text.join(steps, "; ")}; php.Val.Arr($a) })"
+    if entries_in(whole) <= PIECE { return whole }
+    // The compiler needs time and memory for the square of the entries in one function: 2,000 of
+    // them took over 12 GB. So a large array is filled by functions of its own.
+    if steps.len() <= PIECE { return p.outlined(whole, "") ?? whole }
+    let out = "({ let $a = r.h.new_array()"
+    let at: u64 = 0
+    while at < steps.len() {
+        let some: Vec<str> = []
+        for k in at..std.num.min<u64>(steps.len(), at + PIECE) { some.push(steps[k].clone()) }
+        let code = std.text.join(some, "\n")
+        let call = p.outlined(code, a) ?? code.replace("\n", "; ").clone()
+        out.push("; $call")
+        at += PIECE
     }
     out.push("; php.Val.Arr($a) })")
     out
+}
+
+/// How many entries of arrays one function sets at most
+const PIECE: u64 = 40
+
+/// How many entries a piece of code sets
+fn entries_in(code: str) -> u64 { code.split("r.entry(").len() + code.split("r.append(").len() - 2 }
+
+/// Moves an expression, or the statements that fill the array `a`, into a function of its own and
+/// gives the call. `.None` when the code changes something around it.
+fn Program.outlined(mut p: Program, code: str, a: str) -> Option<str> {
+    let names: Vec<str> = []
+    let i: u64 = 0
+    while i < code.len() {
+        let c = code.byte(i)
+        if c == '"' {
+            i += 1
+            while i < code.len() && code.byte(i) != '"' { i += if code.byte(i) == '\\' { 2 } else { 1 } }
+            i += 1
+            continue
+        }
+        if !bloodpress.lex.is_name(c) {
+            i += 1
+            continue
+        }
+        let from = i
+        while i < code.len() && bloodpress.lex.is_name(code.byte(i)) { i += 1 }
+        if from > 0 && code.byte(from - 1) == '.' { continue }
+        let word = code[from..i].clone()
+        // A variable of the array's own scope: a value, a reference, or the table of references.
+        let is_mine = word.starts_with("v_") || word.starts_with("c_") || word == "f" || word == "scope" || word == "args"
+        if word == "made" || word == "return" || word == "break" || word == "continue" || word == "jump" { return .None }
+        if !is_mine { continue }
+        let rest = code[i..].clone()
+        if word == "f" {
+            if !rest.starts_with("[") { continue }
+            rest = rest[(rest.find("]") ?? 0) + 1..].clone()
+        }
+        if rest.starts_with(" = ") { return .None }
+        if !names.contains(word) { names.push(word) }
+    }
+    p.temps += 1
+    let name = "array_${p.temps}"
+    let params = "mut r: php.Rt, c: php.Ctx"
+    let given = "mut r, c"
+    if a.len() > 0 {
+        params.push(", $a: u32")
+        given.push(", $a")
+    }
+    for n in names {
+        params.push(", $n: ${match n { "f" => "Vec<u32>", "args" => "[php.Val]", "scope" => "u32", _ => if n.starts_with("v_") { "php.Val" } else { "u32" } }}")
+        given.push(", $n")
+    }
+    let result = if a.len() > 0 { "" } else { " -> php.Val" }
+    p.later.push_str("fn $name($params)$result needs { php.Code, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { php.Stop } {\n$code\n}\n\n")
+    .Some("$name($given)?")
 }
 
 /// The number of the class that a name, `self`, `static`, `parent` or a value stands for.
@@ -2907,6 +2981,7 @@ fn Program.function(mut p: Program, id: u32) -> u64 {
     p.function_facts[number] = p.facts_about(n, title)
     p.frame.title = move title
     p.frame.returns_ref = n.d & bloodpress.parse.REF != 0
+    p.frame.is_method = n.d & METHOD != 0
     p.frame.is_closure = n.d & METHOD == 0 && n.d & bloodpress.parse.CLOSURE != 0
     p.write_function(n, id, code)
     let made = std.mem.replace(mut p.out, move page)
