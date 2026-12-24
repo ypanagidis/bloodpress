@@ -515,7 +515,8 @@ fn Rewriter.word_piece(mut r: Rewriter, i: u64, to: u64) -> u64 fails { Error } 
             if r.is(i + 1, "dual") { return i + 2 }
         }
         "div" => {
-            r.put("/")
+            // PostgreSQL's own `/`, which compat.sql covers with MySQL's
+            r.put("OPERATOR(pg_catalog./)")
             return i + 1
         }
         "straight_join" => {

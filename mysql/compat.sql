@@ -28,6 +28,18 @@ BEGIN
       EXECUTE format('CREATE OPERATOR mysql.%s (leftarg = numeric, rightarg = text, function = mysql.%s, commutator = OPERATOR(mysql.%s))', op.sign, op.name, op.flipped);
     END IF;
   END LOOP;
+  -- MySQL divides whole numbers to a decimal with 4 more places, and by zero to NULL. These come
+  -- before PostgreSQL's own, because the schema stands first in the search path.
+  FOR op IN SELECT * FROM (VALUES ('bigint', 'bigint'), ('bigint', 'integer'), ('integer', 'bigint'), ('integer', 'integer'), ('numeric', 'numeric')) AS t (a, b) LOOP
+    IF NOT EXISTS (SELECT FROM pg_operator WHERE oprname = '/' AND oprnamespace = 'mysql'::regnamespace AND oprleft = op.a::regtype AND oprright = op.b::regtype) THEN
+      EXECUTE format('CREATE OR REPLACE FUNCTION mysql.over(%s, %s) RETURNS numeric LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $f$ SELECT round($1::numeric OPERATOR(pg_catalog./) nullif($2::numeric, 0), scale($1::numeric) + 4) $f$', op.a, op.b);
+      EXECUTE format('CREATE OPERATOR mysql./ (leftarg = %s, rightarg = %s, function = mysql.over)', op.a, op.b);
+    END IF;
+  END LOOP;
+  IF NOT EXISTS (SELECT FROM pg_operator WHERE oprname = '/' AND oprnamespace = 'mysql'::regnamespace AND oprleft = 'double precision'::regtype AND oprright = 'double precision'::regtype) THEN
+    CREATE OR REPLACE FUNCTION mysql.over(double precision, double precision) RETURNS double precision LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $f$ SELECT $1 OPERATOR(pg_catalog./) nullif($2, 0) $f$;
+    CREATE OPERATOR mysql./ (leftarg = double precision, rightarg = double precision, function = mysql.over);
+  END IF;
   -- Sums over text are doubles.
   FOR op IN SELECT o.*, t.a, t.b FROM (VALUES ('=', 'eq'), ('<>', 'ne'), ('<', 'lt'), ('<=', 'le'), ('>', 'gt'), ('>=', 'ge')) AS o (sign, name), (VALUES ('text', 'double precision'), ('double precision', 'text')) AS t (a, b) LOOP
     IF NOT EXISTS (SELECT FROM pg_operator WHERE oprname = op.sign AND oprnamespace = 'mysql'::regnamespace AND oprleft = op.a::regtype AND oprright = op.b::regtype AND oprcode <> 0) THEN
@@ -48,8 +60,8 @@ BEGIN
   DROP FUNCTION IF EXISTS mysql.plus(text, numeric);
   FOR op IN SELECT o.*, t.a, t.b FROM (VALUES ('+', 'plus'), ('-', 'minus'), ('*', 'times'), ('/', 'over')) AS o (sign, name), (VALUES ('text', 'numeric'), ('numeric', 'text'), ('text', 'double precision'), ('double precision', 'text'), ('text', 'text')) AS t (a, b) LOOP
     IF NOT EXISTS (SELECT FROM pg_operator WHERE oprname = op.sign AND oprnamespace = 'mysql'::regnamespace AND oprleft = op.a::regtype AND oprright = op.b::regtype AND oprcode <> 0) THEN
-      EXECUTE format('CREATE OR REPLACE FUNCTION mysql.%s(%s, %s) RETURNS double precision LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $f$ SELECT (%s %s %s)::double precision $f$', op.name || '_text', op.a, op.b,
-        CASE op.a WHEN 'text' THEN 'mysql.to_num($1)' ELSE '$1' END, op.sign, CASE op.b WHEN 'text' THEN 'mysql.to_num($2)' ELSE '$2' END);
+      EXECUTE format('CREATE OR REPLACE FUNCTION mysql.%s(%s, %s) RETURNS double precision LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $f$ SELECT (%s OPERATOR(pg_catalog.%s) %s)::double precision $f$', op.name || '_text', op.a, op.b,
+        CASE op.a WHEN 'text' THEN CASE op.b WHEN 'double precision' THEN 'mysql.to_num($1)::double precision' ELSE 'mysql.to_num($1)' END ELSE '$1' END, op.sign, format(CASE op.sign WHEN '/' THEN 'nullif(%s, 0)' ELSE '%s' END, CASE op.b WHEN 'text' THEN CASE op.a WHEN 'double precision' THEN 'mysql.to_num($2)::double precision' ELSE 'mysql.to_num($2)' END ELSE '$2' END));
       EXECUTE format('CREATE OPERATOR mysql.%s (leftarg = %s, rightarg = %s, function = mysql.%s)', op.sign, op.a, op.b, op.name || '_text');
     END IF;
   END LOOP;
@@ -127,6 +139,15 @@ CREATE OR REPLACE FUNCTION mysql.add_text_counted(numeric[], text) RETURNS numer
   $$ SELECT CASE WHEN $2 IS NULL THEN $1 ELSE ARRAY[$1[1] + mysql.to_num($2), $1[2] + 1] END $$;
 CREATE OR REPLACE FUNCTION mysql.mean(numeric[]) RETURNS double precision LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$ SELECT ($1[1] / nullif($1[2], 0))::double precision $$;
 CREATE OR REPLACE AGGREGATE mysql.avg(text) (SFUNC = mysql.add_text_counted, STYPE = numeric[], INITCOND = '{0,0}', FINALFUNC = mysql.mean);
+
+-- Averages have 4 more places than what they average.
+CREATE OR REPLACE FUNCTION mysql.add_counted(numeric[], numeric) RETURNS numeric[] LANGUAGE sql IMMUTABLE PARALLEL SAFE AS
+  $$ SELECT CASE WHEN $2 IS NULL THEN $1 ELSE ARRAY[$1[1] + $2, $1[2] + 1] END $$;
+CREATE OR REPLACE FUNCTION mysql.add_counted(numeric[], bigint) RETURNS numeric[] LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$ SELECT mysql.add_counted($1, $2::numeric) $$;
+CREATE OR REPLACE FUNCTION mysql.exact_mean(numeric[]) RETURNS numeric LANGUAGE sql IMMUTABLE PARALLEL SAFE AS
+  $$ SELECT round($1[1] OPERATOR(pg_catalog./) nullif($1[2], 0), scale($1[1]) + 4) $$;
+CREATE OR REPLACE AGGREGATE mysql.avg(numeric) (SFUNC = mysql.add_counted, STYPE = numeric[], INITCOND = '{0,0}', FINALFUNC = mysql.exact_mean);
+CREATE OR REPLACE AGGREGATE mysql.avg(bigint) (SFUNC = mysql.add_counted, STYPE = numeric[], INITCOND = '{0,0}', FINALFUNC = mysql.exact_mean);
 
 -- AUTO_INCREMENT: an explicit id moves the counter on, and 0 or NULL asks for the next id.
 CREATE OR REPLACE FUNCTION mysql.auto_increment() RETURNS trigger LANGUAGE plpgsql AS $$

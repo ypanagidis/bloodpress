@@ -95,6 +95,8 @@ COMMIT
 SELECT k FROM m WHERE id > 5 ORDER BY id
 SELECT (SELECT MAX(val) FROM m WHERE k = 'a') - (SELECT SUM(val) FROM m WHERE k = 'b') AS d, (SELECT SUM(val) FROM m WHERE k = 'a') >= '3' AS e, (SELECT MAX(val) FROM m) > (SELECT SUM(val) FROM m WHERE k = 'c') AS f
 SELECT table_name AS 'name', engine AS 'engine' FROM information_schema.TABLES WHERE table_name = 'm' AND engine = 'InnoDB' ORDER BY name ASC, engine
+SELECT 7 / 2 AS a, 1 / 3 AS b, 10 / 0 AS c, 7 DIV 2 AS d, id / 2 AS e, 10.50 / 4 AS f, COUNT(*) / 2 AS g, AVG(id) AS h, '9' / 2 AS i, 2 + 6 / 4 * 2 AS j FROM m WHERE id = 3 GROUP BY id
+SELECT SUM(id) / COUNT(*) AS mean, ROUND(SUM(id) / 4, 1) AS r, CEILING(COUNT(*) / 2) AS pages FROM m
 DROP TABLE m
 DROP TABLE IF EXISTS b, v
 SHOW TABLES
