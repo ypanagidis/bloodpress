@@ -42,3 +42,15 @@ try {
 } catch (Error $e) {
 	echo $e->getMessage(), "\n";
 }
+// Names in strings may start with a backslash
+class Slashed {
+	public static $made = 0;
+	const A = 'a';
+	public static function go() {
+		return ++self::$made;
+	}
+}
+$name = '\Slashed';
+$made = new $name();
+var_dump( class_exists( '\Slashed' ), $made instanceof $name, is_a( $made, '\Slashed' ), is_subclass_of( $made, '\Slashed' ), $name::A, $name::go(), call_user_func( '\Slashed::go' ), call_user_func( array( '\Slashed', 'go' ) ), constant( '\Slashed::A' ), method_exists( '\Slashed', 'go' ), get_class( $made ) );
+var_dump( function_exists( '\strlen' ), call_user_func( '\strlen', 'abc' ), is_callable( '\Slashed::go' ), class_exists( '\Nowhere\Missing' ) );

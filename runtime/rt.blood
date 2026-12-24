@@ -528,7 +528,8 @@ fn Rt.copy_table(mut r: Rt, from: u32) -> u32 {
     copy
 }
 
-pub fn Rt.class_named(r: Rt, name: [u8]) -> Option<u32> { r.number_named(r.class_names, name) }
+/// A name in a string may start with a backslash.
+pub fn Rt.class_named(r: Rt, name: [u8]) -> Option<u32> { r.number_named(r.class_names, if name.len() > 0 && name[0] == '\\' { name[1..] } else { name }) }
 
 pub fn Rt.add_method(mut r: Rt, class: u32, name: str, id: u32, flags: u32) {
     let i = class.to_u64()

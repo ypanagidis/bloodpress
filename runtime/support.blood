@@ -937,8 +937,10 @@ pub fn Rt.class_id(mut r: Rt, name: Span) -> u32 needs { Code } fails { Stop } {
     }
 }
 
-pub fn Rt.find_class(mut r: Rt, name: Span) -> Option<u32> needs { Code } fails { Stop } {
-    if r.class_named(r.h.bytes(name)) is .Some(k) { return .Some(k) }
+pub fn Rt.find_class(mut r: Rt, given: Span) -> Option<u32> needs { Code } fails { Stop } {
+    if r.class_named(r.h.bytes(given)) is .Some(k) { return .Some(k) }
+    let slashed = given.len > 0 && r.h.bytes(given)[0] == '\\'
+    let name = if slashed { sub(given, 1, given.len.to_u64() - 1) } else { given }
     // While a class is being loaded, asking for it again only says that it is not there yet.
     let title = std.text.ascii_lower_str(r.text(name)).clone()
     for x in r.loading {
