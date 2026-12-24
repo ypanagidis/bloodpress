@@ -291,9 +291,27 @@ pub struct Fetched {
     pub body: Vec<u8> = []
 }
 
+/// A connection that PHP code asked for: its number, or why there is none
+pub struct Opened {
+    pub id: i64 = 0
+    pub error: str = ""
+}
+
+/// What a connection said
+pub struct Heard {
+    pub data: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub has_ended: bool = false
+    pub is_late: bool = false
+}
+
 /// The way out to other servers
 pub service Web {
     fn fetch(q: Fetch) -> Fetched
+    fn open(host: str, port: i64, is_secure: bool, ms: u64) -> Opened
+    fn upgrade(id: i64, host: str, ms: u64) -> bool
+    fn write(id: i64, data: std.bytes.Bytes, ms: u64) -> bool
+    fn read(id: i64, ms: u64) -> Heard
+    fn close(id: i64)
 }
 
 /// `bp_fetch($method, $url, $headers, $body, $total_ms, $connect_ms)` gives the code, the error, the

@@ -23,6 +23,12 @@ pub struct Stream {
     is_open: bool = true
     /// Whether a read has met the end, which is what feof() asks
     met_end: bool = false
+    /// The number of the connection behind this stream, or 0. Its `path` is the host, and `data` holds
+    /// what has arrived.
+    socket: i64 = 0
+    /// How long a read or a write may take, and whether the last one took longer
+    limit_ms: u64 = 60000
+    is_late: bool = false
     /// Entries of a folder, for readdir()
     names: Vec<str> = []
 }
@@ -592,6 +598,52 @@ fn Rt.open_stream(r: Rt, args: [Val], name: str) -> u64 fails { Stop } {
     k
 }
 
+/// Reads from a connection until `enough` bytes, or a whole line, are there.
+fn Rt.listen_to(mut r: Rt, k: u64, enough: u64, wants_line: bool) needs { Code } {
+    if r.streams[k].socket == 0 { return }
+    r.streams[k].is_late = false
+    // What was read already is not needed again.
+    if r.streams[k].at > 65536 {
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(r.streams[k].data.view_of()[r.streams[k].at..])
+        r.streams[k].data = move rest
+        r.streams[k].at = 0
+    }
+    loop {
+        let from = r.streams[k].at
+        let n = r.streams[k].data.len()
+        if wants_line && index_of(r.streams[k].data, '\n', from, n) is .Some(_) { return }
+        if n - from >= enough { return }
+        let heard = Code.socket_read(r.streams[k].socket, r.streams[k].limit_ms)
+        r.streams[k].data.push_bytes(heard.data)
+        if heard.has_ended { r.streams[k].met_end = true }
+        if heard.is_late { r.streams[k].is_late = true }
+        if heard.has_ended || heard.is_late { return }
+    }
+}
+
+/// `bp_socket_open($host, $port, $secure, $ms)` gives a stream, or a text that says what went wrong.
+pub fn f_bp_socket_open(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let host = r.text(r.span_arg(args, 0)?)
+    let ms = std.num.max<i64>(r.int_arg(args, 3, 60000), 1).to_u64()
+    let got = Code.socket_open(host, r.int_arg(args, 1, 0), r.bool_arg(args, 2), ms)
+    if got.id == 0 { return r.h.str(got.error) }
+    r.new_stream(Stream { path: host, data: std.bytes.Bytes.new(), at: 0, reads: true, writes: true, appends: false, is_memory: true, socket: got.id })
+}
+
+pub fn f_stream_socket_enable_crypto(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let k = r.open_stream(args, "stream_socket_enable_crypto")?
+    if r.streams[k].socket == 0 || !r.bool_arg(args, 1) { return .Bool(false) }
+    .Bool(Code.socket_upgrade(r.streams[k].socket, r.streams[k].path, r.streams[k].limit_ms))
+}
+
+pub fn f_stream_set_timeout(mut r: Rt, args: [Val]) -> Val fails { Stop } {
+    let k = r.open_stream(args, "stream_set_timeout")?
+    let ms = r.int_arg(args, 1, 60) * 1000 + r.int_arg(args, 2, 0) / 1000
+    r.streams[k].limit_ms = std.num.max<i64>(ms, 1).to_u64()
+    .Bool(r.streams[k].socket != 0)
+}
+
 fn Rt.new_stream(mut r: Rt, move s: Stream) -> Val {
     r.streams.push(move s)
     let id = r.streams.len() - 1
@@ -663,8 +715,9 @@ pub fn f_fflush(mut r: Rt, args: [Val]) -> Val needs { std.sys.Fs } fails { Stop
     .Bool(r.flush_stream(k))
 }
 
-pub fn f_fclose(mut r: Rt, args: [Val]) -> Val needs { std.sys.Fs } fails { Stop } {
+pub fn f_fclose(mut r: Rt, args: [Val]) -> Val needs { Code, std.sys.Fs } fails { Stop } {
     let k = r.open_stream(args, "fclose")?
+    if r.streams[k].socket != 0 { Code.socket_close(r.streams[k].socket) }
     let ok = r.flush_stream(k)
     r.streams[k].is_open = false
     r.streams[k].data = std.bytes.Bytes.new()
@@ -681,23 +734,30 @@ fn Rt.take(mut r: Rt, k: u64, n: u64) -> Val {
     .Str(r.h.finish(at))
 }
 
-pub fn f_fread(mut r: Rt, args: [Val]) -> Val fails { Stop } {
+pub fn f_fread(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
     let k = r.open_stream(args, "fread")?
     let n = r.int_arg(args, 1, 0)
     if n < 1 { return raise("ValueError", "fread(): Argument #2 ($$length) must be greater than 0")? }
     if !r.streams[k].reads { return .Bool(false) }
+    if r.streams[k].socket != 0 {
+        // A connection gives what it has.
+        r.listen_to(k, 1, false)
+        n = std.num.min<i64>(n, (r.streams[k].data.len() - r.streams[k].at).to_i64())
+    }
     r.take(k, n.to_u64())
 }
 
-pub fn f_stream_get_contents(mut r: Rt, args: [Val]) -> Val fails { Stop } {
+pub fn f_stream_get_contents(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
     let k = r.open_stream(args, "stream_get_contents")?
+    r.listen_to(k, if r.int_arg(args, 1, -1) < 0 { std.u64.MAX } else { r.int_arg(args, 1, 0).to_u64() }, false)
     if r.int_arg(args, 2, -1) >= 0 { r.streams[k].at = r.int_arg(args, 2, 0).to_u64() }
     let n = r.int_arg(args, 1, -1)
     r.take(k, if n < 0 { r.streams[k].data.len() + 1 } else { n.to_u64() })
 }
 
-pub fn f_fgets(mut r: Rt, args: [Val]) -> Val fails { Stop } {
+pub fn f_fgets(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
     let k = r.open_stream(args, "fgets")?
+    r.listen_to(k, if r.int_arg(args, 1, 0) > 1 { r.int_arg(args, 1, 0).to_u64() - 1 } else { std.u64.MAX }, true)
     let from = r.streams[k].at
     let n = r.streams[k].data.len()
     if from >= n || !r.streams[k].reads {
@@ -719,8 +779,9 @@ pub fn f_fgets(mut r: Rt, args: [Val]) -> Val fails { Stop } {
     line
 }
 
-pub fn f_fgetc(mut r: Rt, args: [Val]) -> Val fails { Stop } {
+pub fn f_fgetc(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
     let k = r.open_stream(args, "fgetc")?
+    r.listen_to(k, 1, false)
     if r.streams[k].at >= r.streams[k].data.len() {
         r.streams[k].met_end = true
         return .Bool(false)
@@ -728,7 +789,10 @@ pub fn f_fgetc(mut r: Rt, args: [Val]) -> Val fails { Stop } {
     r.take(k, 1)
 }
 
-pub fn f_feof(mut r: Rt, args: [Val]) -> Val fails { Stop } { .Bool(r.streams[r.open_stream(args, "feof")?].met_end) }
+pub fn f_feof(mut r: Rt, args: [Val]) -> Val fails { Stop } {
+    let k = r.open_stream(args, "feof")?
+    .Bool(r.streams[k].met_end && (r.streams[k].socket == 0 || r.streams[k].at >= r.streams[k].data.len()))
+}
 
 pub fn f_fwrite(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
     let k = r.open_stream(args, "fwrite")?
@@ -740,6 +804,11 @@ pub fn f_fwrite(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
     if r.streams[k].is_output {
         r.echo(part)
         return .Int(n.to_i64())
+    }
+    if r.streams[k].socket != 0 {
+        let data = std.bytes.Bytes.new()
+        data.push_bytes(r.h.bytes(part))
+        return if Code.socket_write(r.streams[k].socket, data, r.streams[k].limit_ms) { .Int(n.to_i64()) } else { .Bool(false) }
     }
     if r.streams[k].appends { r.streams[k].at = r.streams[k].data.len() }
     let at = r.streams[k].at
@@ -799,7 +868,7 @@ pub fn f_fstat(mut r: Rt, args: [Val]) -> Val needs { std.sys.Fs } fails { Stop 
 pub fn f_stream_get_meta_data(mut r: Rt, args: [Val]) -> Val fails { Stop } {
     let k = r.open_stream(args, "stream_get_meta_data")?
     let out = r.h.new_array()
-    r.put_named(out, "timed_out", .Bool(false))
+    r.put_named(out, "timed_out", .Bool(r.streams[k].is_late))
     r.put_named(out, "blocked", .Bool(true))
     r.put_named(out, "eof", .Bool(r.streams[k].met_end))
     let kind = r.h.str("plainfile")

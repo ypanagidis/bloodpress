@@ -3609,7 +3609,34 @@ fn Program.is_early(p: Program, n: bloodpress.parse.Node) -> bool {
     true
 }
 
-const GROUP: u64 = 100
+/// How many branches one `match` over the program's functions has. In a dev build each branch takes
+/// room on the stack, so with thousands of them a few nested calls would fill it.
+const GROUP: u64 = 64
+
+const EFFECTS: str = " needs { php.Code, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { php.Stop }"
+
+/// Writes functions that run the `id`-th of `calls`, as a tree of small matches. Gives the name of
+/// the one to start from.
+fn Program.put_choice(p: Program, mut out: std.bytes.Bytes, calls: Vec<str>, name: str, params: str, given: str) -> str {
+    let level: Vec<str> = calls.clone()
+    let depth: u64 = 0
+    let width: u64 = 1
+    loop {
+        let next: Vec<str> = []
+        let groups = std.num.max<u64>((level.len() + GROUP - 1) / GROUP, 1)
+        for g in 0..groups {
+            let title = "${name}_${depth}_$g"
+            out.push_str("fn $title(mut r: php.Rt, $params) -> php.Val$EFFECTS {\nmatch id / $width % $GROUP {\n")
+            for i in g * GROUP..std.num.min<u64>(level.len(), (g + 1) * GROUP) { out.push_str("${i % GROUP} => ${level[i]}\n") }
+            out.push_str("_ => php.Val.Null\n}\n}\n\n")
+            next.push("$title(mut r, $given)?")
+        }
+        if groups == 1 { return "${name}_${depth}_0" }
+        level = move next
+        depth += 1
+        width *= GROUP
+    }
+}
 
 /// `preludes` is how many of the files, from the first, are the prelude.
 pub fn Program.finish(mut p: Program, preludes: u64) -> Output {
@@ -3620,22 +3647,17 @@ pub fn Program.finish(mut p: Program, preludes: u64) -> Output {
         let text = p.source(i)
         files.push(("file_$i.blood", move text))
     }
-    // One `match` over every function, in groups so that each stays small.
     let out = std.bytes.Bytes.new()
     out.push_str("namespace site\n\n// Calls by number. php.Code explains why.\n\n")
-    let groups = (p.ids.len() + GROUP - 1) / GROUP
-    for g in 0..groups {
-        out.push_str("fn group_$g(mut r: php.Rt, id: u32, c: php.Ctx, args: [php.Val]) -> php.Val needs { php.Code, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { php.Stop } {\nmatch id {\n")
-        for i in g * GROUP..std.num.min<u64>(p.ids.len(), (g + 1) * GROUP) { out.push_str("$i => ${p.ids[i]}(mut r, c, args)?\n") }
-        out.push_str("_ => php.Val.Null\n}\n}\n\n")
-    }
-    out.push_str("fn dispatch(mut r: php.Rt, id: u32, c: php.Ctx, args: [php.Val]) -> php.Val needs { php.Code, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { php.Stop } {\n")
-    out.push_str("if id >= php.BUILTINS { return php.call_builtin(mut r, id - php.BUILTINS, args)? }\nmatch id / $GROUP {\n")
-    for g in 0..groups { out.push_str("$g => group_$g(mut r, id, c, args)?\n") }
-    out.push_str("_ => php.Val.Null\n}\n}\n\n")
-    out.push_str("fn dispatch_file(mut r: php.Rt, file: u32, c: php.Ctx, scope: u32) -> php.Val needs { php.Code, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { php.Stop } {\nmatch file {\n")
-    for i in 0..p.sources.len() { out.push_str("$i => file_$i(mut r, c, scope)?\n") }
-    out.push_str("_ => php.Val.Null\n}\n}\n\n")
+    let calls: Vec<str> = []
+    for name in p.ids { calls.push("$name(mut r, c, args)?") }
+    let names = p.put_choice(mut out, calls, "group", "id: u32, c: php.Ctx, args: [php.Val]", "id, c, args")
+    out.push_str("fn dispatch(mut r: php.Rt, id: u32, c: php.Ctx, args: [php.Val]) -> php.Val$EFFECTS {\n")
+    out.push_str("if id >= php.BUILTINS { return php.call_builtin(mut r, id - php.BUILTINS, args)? }\n$names(mut r, id, c, args)?\n}\n\n")
+    let loads: Vec<str> = []
+    for i in 0..p.sources.len() { loads.push("file_$i(mut r, c, scope)?") }
+    let tops = p.put_choice(mut out, loads, "files", "id: u32, c: php.Ctx, scope: u32", "id, c, scope")
+    out.push_str("fn dispatch_file(mut r: php.Rt, file: u32, c: php.Ctx, scope: u32) -> php.Val$EFFECTS { $tops(mut r, file, c, scope)? }\n\n")
     out.push_str("fn files() -> Vec<str> {\n[\n")
     for s in p.sources { out.push_str("r\"${s.path}\"\n") }
     out.push_str("]\n}\n\nconst STATICS: u64 = ${p.statics + 1}\nconst CLASSES: u64 = ${p.classes + 1}\nconst PRELUDES: u64 = $preludes\n")

@@ -49,7 +49,27 @@ fn send(q: php.Fetch) -> php.Fetched needs { http.Client } fails { http.ClientEr
     out
 }
 
-pub layer Outgoing: php.Web needs { http.Client } {
+fn hang_up_all(move lines: std.sync.Shared<std.sync.Mutex<Lines>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    std.sync.Shared.release_mutex_with(move lines) { move l =>
+        l.drop_all()
+        let Lines { lines, .. } = move l
+        for line in move lines { drop_line(move line) }
+    }
+}
+
+pub layer Outgoing: php.Web needs { http.Client, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let lines: std.sync.Shared<std.sync.Mutex<Lines>> = std.sync.Shared.new_mutex<Lines>(Lines { ids: [], lines: [], last: 0 })
+    defer hang_up_all(move lines)
+
+    fn open(host: str, port: i64, is_secure: bool, ms: u64) -> php.Opened { std.sync.Shared.with_mutex(lines, |mut l: Lines| -> php.Opened { l.open(host, port, is_secure, ms) }) }
+    fn upgrade(id: i64, host: str, ms: u64) -> bool { std.sync.Shared.with_mutex(lines, |mut l: Lines| -> bool { l.upgrade(id, host, ms) }) }
+    fn write(id: i64, data: std.bytes.Bytes, ms: u64) -> bool { std.sync.Shared.with_mutex(lines, |mut l: Lines| -> bool { l.write(id, data, ms) }) }
+    fn read(id: i64, ms: u64) -> php.Heard { std.sync.Shared.with_mutex(lines, |mut l: Lines| -> php.Heard { l.read(id, ms) }) }
+    fn close(id: i64) {
+        std.sync.Shared.with_mutex(lines, |mut l: Lines| -> () {
+            if l.take(id) is .Some(line) { drop_line(move line) }
+        })
+    }
     fn fetch(q: php.Fetch) -> php.Fetched {
         send(q) catch {
             http.ClientError.Request { kind, .. } => curl_error(kind, q)

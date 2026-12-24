@@ -106,6 +106,7 @@ fn run(mut r: php.Rt, q: php.Request, preludes: u64) needs { php.Code, std.sys.F
         if r.tell(ended) { failed = true }
     }
     r.close_all()
+    r.hang_up()
     r.flush_streams()
     // Uploads that were not moved are not kept.
     for path in r.uploaded() { std.sys.Fs.remove(path) catch { _ => {} } }

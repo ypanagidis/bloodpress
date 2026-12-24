@@ -15,6 +15,11 @@ layer Site: php.Code needs { php.Database, php.Web, std.sys.Fs, std.sys.Clock, s
     fn db_choose(name: str) -> php.Reply { php.Database.choose(name) }
     fn db_query(sql: str) -> php.Reply { php.Database.query(sql) }
     fn fetch(q: php.Fetch) -> php.Fetched { php.Web.fetch(q) }
+    fn socket_open(host: str, port: i64, is_secure: bool, ms: u64) -> php.Opened { php.Web.open(host, port, is_secure, ms) }
+    fn socket_upgrade(id: i64, host: str, ms: u64) -> bool { php.Web.upgrade(id, host, ms) }
+    fn socket_write(id: i64, data: std.bytes.Bytes, ms: u64) -> bool { php.Web.write(id, data, ms) }
+    fn socket_read(id: i64, ms: u64) -> php.Heard { php.Web.read(id, ms) }
+    fn socket_close(id: i64) { php.Web.close(id) }
 }
 
 /// The number of the process that started this one, as Linux tells it, or nothing elsewhere

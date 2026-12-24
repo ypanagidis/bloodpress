@@ -16,7 +16,7 @@ You need:
 
 - Blood 0.0.22 and clang on your `PATH`
 - PostgreSQL 18
-- about 13 GB of free memory for a release build of WordPress alone
+- free memory for the build: about 13 GB for WordPress alone, 17 GB with WooCommerce
 
 Unpack WordPress from [wordpress.org](https://wordpress.org/download/releases/), put your plugins in `wp-content/plugins` and your themes in `wp-content/themes`, then run:
 
@@ -45,6 +45,10 @@ These variables change how it runs:
 | `WORKERS` | How many requests it answers at once. 8 by default. |
 | `PHP_INI` | PHP settings, such as `upload_max_filesize=8M;memory_limit=512M`. |
 | `WP_DEBUG` | Set to `1` for WordPress's debug mode. |
+| `SMTP_HOST`, `SMTP_PORT` | The mail server to send through. The port is 587 by default. Without a host, mail is not sent, unless an SMTP plugin does it. |
+| `SMTP_USER`, `SMTP_PASSWORD` | The login for the mail server. |
+| `SMTP_SECURE` | `tls`, `ssl` or `none`. By default it encrypts when the server offers to. |
+| `MAIL_FROM` | The sender's address, if it must differ from the one WordPress uses. |
 
 ## Add or update a plugin
 
@@ -55,7 +59,7 @@ Plugins are compiled into the program. To add, update or remove one, change the 
 - `eval()` and `create_function()`. The converter reports each place and the rest of the site still builds.
 - Generators run to their end when they are first used. `send()` and endless generators do not work.
 - PHP 8.4 property hooks.
-- Sending mail. The server logs the message instead.
+- TLS versions before 1.3, for connections to other servers.
 - Reading or writing AVIF and HEIC images.
 - Backtraces are empty.
 - `ALTER TABLE ... ADD ... AFTER` adds the column at the end of the table.

@@ -212,23 +212,44 @@ function curl_multi_getcontent( $handle ) { return $handle->page; }
 function curl_multi_close( $multi ) {}
 function curl_multi_errno( $multi ) { return 0; }
 
-// Sockets are not there. Code that falls back to them learns so in the usual way.
+/** Opens a connection. A name such as `ssl://mail.example.com` starts with how. */
 function fsockopen( $hostname, $port = -1, &$error_code = null, &$error_message = null, $timeout = null ) {
-	$error_code    = 111;
-	$error_message = 'Connection refused';
-	return false;
+	$parts  = explode( '://', $hostname, 2 );
+	$scheme = isset( $parts[1] ) ? strtolower( $parts[0] ) : 'tcp';
+	$host   = trim( $parts[1] ?? $parts[0], '[]' );
+	if ( ! in_array( $scheme, array( 'tcp', 'ssl', 'tls', 'tlsv1.2', 'tlsv1.3' ), true ) ) {
+		$error_code    = 0;
+		$error_message = "Unable to find the socket transport \"$scheme\"";
+		return false;
+	}
+	$made = bp_socket_open( $host, (int) $port, 'tcp' !== $scheme, (int) ( 1000 * (float) ( $timeout ?? ini_get( 'default_socket_timeout' ) ?: 60 ) ) );
+	if ( is_string( $made ) ) {
+		$error_code    = 111;
+		$error_message = $made;
+		return false;
+	}
+	$error_code    = 0;
+	$error_message = '';
+	return $made;
+}
+function pfsockopen( $hostname, $port = -1, &$error_code = null, &$error_message = null, $timeout = null ) {
+	return fsockopen( $hostname, $port, $error_code, $error_message, $timeout );
 }
 function stream_socket_client( $address, &$error_code = null, &$error_message = null, $timeout = null, $flags = 4, $context = null ) {
-	$error_code    = 111;
-	$error_message = 'Connection refused';
-	return false;
+	$at   = strrpos( $address, ':' );
+	$name = false === $at ? $address : substr( $address, 0, $at );
+	return fsockopen( $name, false === $at ? -1 : (int) substr( $address, $at + 1 ), $error_code, $error_message, $timeout );
+}
+/** Reading waits by itself, so everything counts as ready. */
+function stream_select( &$read, &$write, &$except, $seconds, $microseconds = null ) {
+	$except = array();
+	return count( (array) $read ) + count( (array) $write );
 }
 function stream_context_create( $options = null, $params = null ) { return fopen( 'php://memory', 'r+' ); }
 function stream_context_set_option( $context, $wrapper, $option = null, $value = null ) { return true; }
 function stream_context_set_options( $context, $options ) { return true; }
 function stream_context_get_options( $context ) { return array(); }
 function stream_get_wrappers() { return array( 'file', 'php' ); }
-function stream_set_timeout( $stream, $seconds, $microseconds = 0 ) { return true; }
 function stream_set_blocking( $stream, $enable ) { return true; }
 function getallheaders() {
 	$out = array();
@@ -246,8 +267,137 @@ function getallheaders() {
 }
 function apache_request_headers() { return getallheaders(); }
 
-/** There is no mail program. An SMTP plugin, or the pre_wp_mail filter, has to send mail. */
+/** One mail over SMTP. Any step that fails throws. */
+final class BloodPress_Mailer {
+	private $line;
+	private $offers = '';
+
+	private function hear( array $wanted ) {
+		$all = '';
+		do {
+			$row = fgets( $this->line, 1000 );
+			if ( false === $row ) {
+				throw new RuntimeException( 'the mail server stopped answering' );
+			}
+			$all .= $row;
+		} while ( isset( $row[3] ) && '-' === $row[3] );
+		if ( ! in_array( (int) $row, $wanted, true ) ) {
+			throw new RuntimeException( 'the mail server said ' . trim( $all ) );
+		}
+		return $all;
+	}
+	private function say( string $text, array $wanted ) {
+		if ( false === fwrite( $this->line, $text . "\r\n" ) ) {
+			throw new RuntimeException( 'the mail server hung up' );
+		}
+		return $this->hear( $wanted );
+	}
+	private function greet() {
+		$this->offers = $this->say( 'EHLO ' . ( gethostname() ?: 'localhost' ), array( 250 ) );
+	}
+	public function send( string $from, array $to, string $message ) {
+		$host   = getenv( 'SMTP_HOST' );
+		$port   = (int) ( getenv( 'SMTP_PORT' ) ?: 587 );
+		$secure = strtolower( getenv( 'SMTP_SECURE' ) ?: ( 465 === $port ? 'ssl' : 'auto' ) );
+		$user   = (string) getenv( 'SMTP_USER' );
+		$why    = '';
+		$code   = 0;
+		$this->line = fsockopen( ( 'ssl' === $secure ? 'ssl://' : '' ) . $host, $port, $code, $why, 15 );
+		if ( ! $this->line ) {
+			throw new RuntimeException( $why );
+		}
+		stream_set_timeout( $this->line, 30 );
+		$this->hear( array( 220 ) );
+		$this->greet();
+		$has_tls = 'ssl' === $secure;
+		if ( 'tls' === $secure || ( 'auto' === $secure && preg_match( '/^250[ -]STARTTLS/mi', $this->offers ) ) ) {
+			$this->say( 'STARTTLS', array( 220 ) );
+			if ( ! stream_socket_enable_crypto( $this->line, true ) ) {
+				throw new RuntimeException( "no TLS with $host" );
+			}
+			$has_tls = true;
+			$this->greet();
+		}
+		if ( '' !== $user ) {
+			if ( ! $has_tls && 'none' !== $secure ) {
+				throw new RuntimeException( 'the password is not sent without encryption. SMTP_SECURE=none allows it' );
+			}
+			$this->say( 'AUTH PLAIN ' . base64_encode( "\0" . $user . "\0" . getenv( 'SMTP_PASSWORD' ) ), array( 235 ) );
+		}
+		$this->say( "MAIL FROM:<$from>", array( 250 ) );
+		foreach ( $to as $address ) {
+			$this->say( "RCPT TO:<$address>", array( 250, 251 ) );
+		}
+		$this->say( 'DATA', array( 354 ) );
+		$message = preg_replace( '/\r\n|\r|\n/', "\r\n", $message );
+		$this->say( preg_replace( '/^\./m', '..', $message ) . "\r\n.", array( 250 ) );
+		fwrite( $this->line, "QUIT\r\n" );
+		fclose( $this->line );
+	}
+	/** The addresses in a list such as `Ada <ada@example.com>, bo@example.com` */
+	public static function addresses( string $list ) {
+		$out = array();
+		foreach ( preg_split( '/,(?=(?:[^"]*"[^"]*")*[^"]*$)/', $list ) as $one ) {
+			$one = trim( preg_match( '/<([^<>]+)>\s*$/', $one, $m ) ? $m[1] : $one );
+			// Nothing that could start a new line of the conversation
+			if ( '' !== $one && ! preg_match( '/[\s<>]/', $one ) ) {
+				$out[] = $one;
+			}
+		}
+		return $out;
+	}
+}
+
+/** Sends through the server in SMTP_HOST. Without one, an SMTP plugin has to send mail. */
 function mail( $to, $subject, $message, $additional_headers = array(), $additional_params = '' ) {
-	error_log( "Mail to $to was not sent: this server has no mail program. Subject: $subject" );
-	return false;
+	if ( ! getenv( 'SMTP_HOST' ) ) {
+		error_log( "Mail to $to was not sent: SMTP_HOST is not set. Subject: $subject" );
+		return false;
+	}
+	if ( is_array( $additional_headers ) ) {
+		$lines = array();
+		foreach ( $additional_headers as $name => $value ) {
+			foreach ( (array) $value as $one ) {
+				$lines[] = "$name: $one";
+			}
+		}
+		$additional_headers = implode( "\r\n", $lines );
+	}
+	$headers = preg_split( '/\r\n(?![ \t])|\n(?![ \t])/', trim( (string) $additional_headers ) );
+	$from    = getenv( 'MAIL_FROM' ) ?: '';
+	$all     = BloodPress_Mailer::addresses( (string) $to );
+	$kept    = array();
+	$known   = array();
+	foreach ( array_filter( $headers, 'strlen' ) as $line ) {
+		$parts = explode( ':', $line, 2 );
+		$name  = strtolower( trim( $parts[0] ) );
+		$value = preg_replace( '/\s+/', ' ', $parts[1] ?? '' );
+		if ( 'cc' === $name || 'bcc' === $name ) {
+			$all = array_merge( $all, BloodPress_Mailer::addresses( $value ) );
+		}
+		if ( 'from' === $name && '' === $from ) {
+			$from = BloodPress_Mailer::addresses( $value )[0] ?? '';
+		}
+		$known[ $name ] = true;
+		if ( 'bcc' !== $name ) {
+			$kept[] = $line;
+		}
+	}
+	if ( '' === $from && preg_match( '/-f\s*(\S+)/', (string) $additional_params, $m ) ) {
+		$from = trim( $m[1], '\'"' );
+	}
+	$top = array( "To: $to", "Subject: $subject" );
+	if ( ! isset( $known['date'] ) ) {
+		$top[] = 'Date: ' . date( 'r' );
+	}
+	if ( ! isset( $known['from'] ) ) {
+		$top[] = "From: $from";
+	}
+	try {
+		( new BloodPress_Mailer() )->send( $from, array_values( array_unique( $all ) ), implode( "\r\n", array_merge( $top, $kept ) ) . "\r\n\r\n" . $message );
+		return true;
+	} catch ( RuntimeException $e ) {
+		error_log( "Mail to $to was not sent: " . $e->getMessage() );
+		return false;
+	}
 }

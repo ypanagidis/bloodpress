@@ -1251,3 +1251,13 @@ pub fn Rt.close_all(mut r: Rt) needs { Code } {
         let _ = f_ob_end_flush(mut r, []) catch { _ => return }
     }
 }
+
+/// Hangs up the connections that PHP code left open.
+pub fn Rt.hang_up(mut r: Rt) needs { Code } {
+    for k in 0..r.streams.len() {
+        if r.streams[k].socket != 0 && r.streams[k].is_open {
+            Code.socket_close(r.streams[k].socket)
+            r.streams[k].is_open = false
+        }
+    }
+}

@@ -1,0 +1,223 @@
+namespace bloodpress.server
+
+// Connections that the site's code opens by itself, for SMTP and the like.
+
+/// A connection, before and after it is encrypted
+enum Line {
+    Clear(std.os.Fd)
+    Secure(http.Socket)
+}
+
+struct Lines {
+    /// The number that PHP code knows each open connection by
+    ids: Vec<i64>
+    lines: Vec<Line>
+    last: i64
+}
+
+/// Takes a connection out of the list.
+fn Lines.take(mut l: Lines, id: i64) -> Option<Line> {
+    let at: u64 = 0
+    while at < l.ids.len() && l.ids[at] != id { at += 1 }
+    if at == l.ids.len() { return .None }
+    let line = l.lines.swap_remove(at) catch { _ => return .None }
+    let _ = l.ids.swap_remove(at) catch { _ => id }
+    .Some(move line)
+}
+
+fn Lines.put(mut l: Lines, id: i64, move line: Line) {
+    l.ids.push(id)
+    l.lines.push(move line)
+}
+
+fn drop_line(move line: Line) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match move line {
+        .Clear(fd) => std.sys.Net.close_quiet(move fd)
+        .Secure(s) => s.close_before(std.sys.Clock.now() + 500000000)
+    }
+}
+
+fn Lines.drop_all(mut l: Lines) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        let line = l.lines.pop() catch { _ => break }
+        drop_line(move line)
+    }
+    l.ids.clear()
+}
+
+fn deadline(ms: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + (if ms == 0 { 60000 } else { ms }) * 1000000 }
+
+fn address_of(text: str) -> Option<std.sys.Ipv4Addr> { try { .Some(std.sys.Ipv4Addr.parse(text)?) } catch { _ => .None } }
+
+fn dial(host: str, port: u16, ms: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { std.sys.IoError } {
+    let limit = std.os.Timespec { sec: (ms / 1000).to_i64(), nsec: ((ms % 1000) * 1000000).to_i64() }
+    let addresses: Vec<str> = if address_of(host) is .Some(_) { [host.clone()] } else { std.sys.Dns.resolve(host) catch { _ => [] } }
+    let problem: Option<std.sys.IoError> = .None
+    for text in addresses {
+        let .Some(ip) = address_of(text) else { continue }
+        let tried: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(std.sys.SocketAddr.v4(ip, port), .Some(limit))
+        match move tried {
+            .Ok(fd) => return fd
+            .Err(e) => problem = .Some(e)
+        }
+    }
+    match move problem {
+        .Some(e) => fail e
+        .None => fail std.sys.io(.NotFound, host)
+    }
+}
+
+/// Encrypts a connection, and checks that the other side is `host`.
+fn secure(move fd: std.os.Fd, host: str, until: u64) -> Result<http.Socket, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let made: Result<(tls.ClientConfig, [u8; 32]), str> = try {
+        let config = tls.ClientConfig { server_name: tls.ServerName.parse(host)?, roots: tls.TrustStore.system()? }
+        let seed: [u8; 32] = [0; 32]
+        let bytes = std.sys.Random.bytes(32)?
+        for i in 0..32 { seed[i] = bytes[i] }
+        std.sys.Net.set_nonblocking(fd, true)?
+        .Ok((move config, seed))
+    } catch { _ => .Err("no TLS for $host") }
+    match move made {
+        .Err(why) => {
+            std.sys.Net.close_quiet(move fd)
+            .Err(why)
+        }
+        .Ok((config, seed)) => {
+            let hs = tls.io.Handshake.client_manual(move config, move fd, seed, std.sys.Clock.wall())
+            let got: Result<http.Socket, str> = try { .Ok(http.Socket.handshake(move hs, until)?) } catch {
+                std.sys.IoError { kind, .. } => .Err("TLS with $host failed: $kind")
+                _ => .Err("TLS with $host failed")
+            }
+            got
+        }
+    }
+}
+
+fn Lines.open(mut l: Lines, host: str, port: i64, is_secure: bool, ms: u64) -> php.Opened needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if port < 1 || port > 65535 { return php.Opened { error: "Port $port does not exist" } }
+    let until = deadline(ms)
+    let dialled: Result<std.os.Fd, std.sys.IoError> = try dial(host, port.to_u16(), if ms == 0 { 60000 } else { ms })
+    match move dialled {
+        .Err(e) => php.Opened { error: "Connection to $host:$port failed: ${e.kind}" }
+        .Ok(fd) => {
+            l.last += 1
+            if !is_secure {
+                std.sys.Net.set_nonblocking(fd, true) catch { _ => {} }
+                l.put(l.last, .Clear(move fd))
+                return php.Opened { id: l.last }
+            }
+            match secure(move fd, host, until) {
+                .Ok(s) => {
+                    l.put(l.last, .Secure(move s))
+                    php.Opened { id: l.last }
+                }
+                .Err(why) => php.Opened { error: why }
+            }
+        }
+    }
+}
+
+/// Starts encryption on an open connection, as STARTTLS asks for.
+fn Lines.upgrade(mut l: Lines, id: i64, host: str, ms: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let .Some(line) = l.take(id) else { return false }
+    match move line {
+        .Clear(fd) => {
+            let made = secure(move fd, host, deadline(ms))
+            match move made {
+                .Ok(s) => {
+                    l.put(id, .Secure(move s))
+                    true
+                }
+                .Err(_) => false
+            }
+        }
+        .Secure(s) => {
+            l.put(id, .Secure(move s))
+            true
+        }
+    }
+}
+
+fn is_busy(e: std.sys.IoError) -> bool {
+    match e.kind {
+        .WouldBlock => true
+        .Other { code } => code == std.os.EAGAIN || code == std.os.EINTR
+        _ => e.is_interrupted()
+    }
+}
+
+/// Waits a moment on a connection that is not ready. False when the time is up.
+fn may_wait(until: u64) -> bool needs { std.sys.Clock } {
+    if std.sys.Clock.now() >= until { return false }
+    std.sys.Clock.sleep(std.time.millis(2))
+    true
+}
+
+fn write_clear(fd: std.os.Fd, data: std.bytes.Bytes, until: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let at: u64 = 0
+    while at < data.len() {
+        let sent: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(fd, data, at)
+        match sent {
+            .Ok(n) => at += n
+            .Err(e) => if !is_busy(e) || !may_wait(until) { return false }
+        }
+    }
+    true
+}
+
+fn read_clear(fd: std.os.Fd, until: u64) -> php.Heard needs { std.sys.Net, std.sys.Clock } {
+    let into = std.bytes.Bytes.new()
+    loop {
+        let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut into, 16384)
+        match got {
+            .Ok(0) => return php.Heard { has_ended: true }
+            .Ok(_) => return php.Heard { data: move into }
+            .Err(e) => {
+                if !is_busy(e) { return php.Heard { has_ended: true } }
+                if !may_wait(until) { return php.Heard { is_late: true } }
+            }
+        }
+    }
+}
+
+fn Lines.write(mut l: Lines, id: i64, data: std.bytes.Bytes, ms: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Some(line) = l.take(id) else { return false }
+    match move line {
+        .Clear(fd) => {
+            let ok = write_clear(fd, data, deadline(ms))
+            l.put(id, .Clear(move fd))
+            ok
+        }
+        .Secure(s) => {
+            let ok = try {
+                s.write_all(data, deadline(ms))?
+                true
+            } catch { _ => false }
+            l.put(id, .Secure(move s))
+            ok
+        }
+    }
+}
+
+/// What has arrived, or the first of it to arrive before the time is up
+fn Lines.read(mut l: Lines, id: i64, ms: u64) -> php.Heard needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Some(line) = l.take(id) else { return php.Heard { has_ended: true } }
+    let until = deadline(ms)
+    match move line {
+        .Clear(fd) => {
+            let heard = read_clear(fd, until)
+            l.put(id, .Clear(move fd))
+            heard
+        }
+        .Secure(s) => {
+            let into = std.bytes.Bytes.new()
+            let got: Option<u64> = try { .Some(s.read(mut into, 16384, until)?) } catch { _ => .None }
+            l.put(id, .Secure(move s))
+            match got {
+                .Some(0) => php.Heard { has_ended: true }
+                .Some(_) => php.Heard { data: move into }
+                .None => php.Heard { is_late: std.sys.Clock.now() >= until, has_ended: std.sys.Clock.now() < until }
+            }
+        }
+    }
+}
