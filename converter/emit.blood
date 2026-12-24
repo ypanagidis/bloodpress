@@ -69,6 +69,10 @@ struct Frame {
     /// Whether variables must also be found by name, for include, extract() and the like
     named: bool = false
     is_generator: bool = false
+    is_closure: bool = false
+    /// Whether variables share elements of arrays, which have to be given back at the end
+    makes_refs: bool = false
+    returns_ref: bool = false
     /// The PHP name, for __FUNCTION__
     title: str = ""
     /// Enclosing loops and switches, innermost last
@@ -137,6 +141,12 @@ pub struct Program {
     /// Functions and classes the program uses, that neither it nor the runtime has: how often, and
     /// where first
     used: Map<str, Use>
+    /// Whether the call being written has an element among its by-reference arguments
+    lends: bool
+    /// Whether the call being written stands where a reference is wanted, as in `$a = &f()`
+    wants_ref: bool
+    /// Functions and methods that return by reference: `f name` and `m name`
+    ref_makers: Set<str>
     /// The function with the late values of the class being written
     late_id: u64
 }
@@ -149,7 +159,7 @@ struct Use {
 pub fn Program.new() -> Program {
     Program {
         sources: [], file: 0, literals: std.bytes.Bytes.new(), literal_at: Map.new(), funcs: Map.new(), spaces: [], method_refs: Map.new()
-        ids: [], classes: 0, statics: 0, temps: 0, frame: Frame.new(), out: std.bytes.Bytes.new(), later: std.bytes.Bytes.new(), problems: [], classes_here: [], declared: Set.new(), used: Map.new(), late_id: 0
+        ids: [], classes: 0, statics: 0, temps: 0, frame: Frame.new(), out: std.bytes.Bytes.new(), later: std.bytes.Bytes.new(), problems: [], classes_here: [], declared: Set.new(), used: Map.new(), late_id: 0, lends: false, wants_ref: false, ref_makers: Set.new()
     }
 }
 
@@ -288,6 +298,7 @@ fn Program.survey(mut p: Program) {
             if n.tag == .Func && n.d & bloodpress.parse.CLOSURE == 0 {
                 let bits = p.ref_bits(n.a)
                 let name = if p.is_method(n) { p.lower(n.tok) } else { std.text.ascii_lower_str(p.declared_name(n.tok)).clone() }
+                if n.d & bloodpress.parse.REF != 0 { let _ = p.ref_makers.insert(if p.is_method(n) { "m $name" } else { "f $name" }) }
                 if p.is_method(n) {
                     let old = p.method_refs.lookup(name) ?? 0
                     if old | bits != 0 { p.method_refs.insert(name.clone(), old | bits) }
@@ -755,8 +766,10 @@ fn Program.read_var(mut p: Program, name: str) -> str {
 
 /// The class whose code this is, plus one, as the runtime's `from`.
 fn Program.from(p: Program) -> str {
+    // A closure can be bound to another class after it is made.
+    if p.frame.is_closure { return "c.scope" }
     if !p.frame.home.is_class { return "0" }
-    if p.frame.home.is_trait { "c.class" } else { "r.decl(${p.frame.home.decl})" }
+    if p.frame.home.is_trait { "c.scope" } else { "r.decl(${p.frame.home.decl})" }
 }
 
 /// Whether a value read from `id` is also held somewhere else, so that storing it shares it.
@@ -1039,7 +1052,7 @@ fn Program.array(mut p: Program, n: bloodpress.parse.Node, id: u32) -> str fails
         }
         let v = if item.c == 1 {
             let (before, cell) = p.reference(item.b)?
-            "({ ${before}php.Val.Ref($cell) })"
+            "({ ${before}php.Val.Ref(r.pinned($cell)) })"
         } else { p.stored(item.b)? }
         if item.a == 0 {
             out.push("; r.append($a, $v)")
@@ -1433,6 +1446,7 @@ fn Program.arg(mut p: Program, id: u32, by_ref: bool) -> str fails { Unsupported
             .Var | .Index | .Prop | .StaticProp | .VarVar => {
                 if p.is_word(id, "this") || p.text(p.node(id).tok) == "$$this" { return "c.this" }
                 let (before, cell) = p.reference(id)?
+                if p.node(id).tag == .Index || p.node(id).tag == .Prop { p.lends = true }
                 return if before.len() == 0 { "php.Val.Ref($cell)" } else { "({ ${before}php.Val.Ref($cell) })" }
             }
             _ => {}
@@ -1441,7 +1455,33 @@ fn Program.arg(mut p: Program, id: u32, by_ref: bool) -> str fails { Unsupported
     p.value(id)?
 }
 
+/// A call that lends elements by reference takes them back when it returns.
 fn Program.call(mut p: Program, n: bloodpress.parse.Node) -> str fails { Unsupported } {
+    let outer = p.lends
+    let wants = p.wants_ref
+    p.lends = false
+    p.wants_ref = false
+    let code = p.plain_call(n)?
+    let lends = p.lends
+    p.lends = outer
+    let reads = !wants && n.c != 1 && p.makes_ref(n)
+    if !lends && !reads { return code }
+    let mark = p.temp("mark")
+    let got = p.temp("got")
+    "({ let $mark = r.ref_mark(); let $got = ${if reads { "r.h.known($code)" } else { code }}; r.release($mark); $got })"
+}
+
+/// Whether what a call runs may return by reference
+fn Program.makes_ref(p: Program, n: bloodpress.parse.Node) -> bool {
+    let f = p.node(n.a)
+    match f.tag {
+        .Name => p.ref_makers.contains("f ${p.function_name(f.tok)}")
+        .Prop | .ClassConst => p.node(f.b).tag == .Name && p.ref_makers.contains("m ${p.lower(p.node(f.b).tok)}")
+        _ => false
+    }
+}
+
+fn Program.plain_call(mut p: Program, n: bloodpress.parse.Node) -> str fails { Unsupported } {
     let f = p.node(n.a)
     if n.c == 1 { return p.callable_syntax(n)? }
     let bits = p.callee_refs(n)
@@ -1821,6 +1861,7 @@ fn Program.unpack(mut p: Program, pattern: u32, from: str, mut out: str) fails {
 fn Program.reference(mut p: Program, id: u32) -> (str, str) fails { Unsupported } {
     let n = p.node(id)
     if n.tag == .Call || n.tag == .New || n.tag == .Func {
+        p.wants_ref = n.tag == .Call
         let v = p.value(id)?
         return ("", "r.ref_to($v)")
     }
@@ -1842,6 +1883,7 @@ fn Program.reference(mut p: Program, id: u32) -> (str, str) fails { Unsupported 
 
 /// `$a = &$b`
 fn Program.assign_ref(mut p: Program, n: bloodpress.parse.Node) -> str fails { Unsupported } {
+    if p.node(n.b).tag == .Index || p.node(n.b).tag == .Prop { p.frame.makes_refs = true }
     let (before, source) = p.reference(n.b)?
     let target = p.node(n.a)
     if target.tag == .Var {
@@ -1865,7 +1907,11 @@ fn Program.assign_ref(mut p: Program, n: bloodpress.parse.Node) -> str fails { U
 /// Makes a variable stand for another reference.
 fn Program.rebind(mut p: Program, name: str, source: str) -> str {
     let c = p.cell(name)
-    if p.frame.named { "$c = $source; r.bind_name(scope, ${p.span(name)}, $c)" } else { "$c = $source" }
+    if p.frame.named { return "$c = $source; r.bind_name(scope, ${p.span(name)}, $c)" }
+    // Only elements of arrays and properties are ever lent.
+    if source.starts_with("r.global_cell(") || source.starts_with("r.captured_cell(") || source.starts_with("r.static_") { return "$c = $source" }
+    let k = p.temp("k")
+    "let $k = $source; r.let_go($c); $c = r.held($k)"
 }
 
 // Statements
@@ -2086,6 +2132,15 @@ fn Program.write_statement(mut p: Program, id: u32) fails { Unsupported } {
         .Break => p.jump(n, true)?
         .Continue => p.jump(n, false)?
         .Return => {
+            if p.frame.returns_ref && n.a != 0 {
+                let what = p.node(n.a).tag
+                if what == .Var || what == .Index || what == .Prop || what == .StaticProp {
+                    let (before, cell) = p.reference(n.a)?
+                    if before.len() > 0 { p.put(before) }
+                    p.put_return("php.Val.Ref($cell)")
+                    return
+                }
+            }
             let v = if n.a == 0 { "php.Val.Null" } else if p.is_held(n.a) { "r.h.hold(${p.value(n.a)?})" } else { p.value(n.a)? }
             if p.frame.is_generator {
                 let last = p.temp("last")
@@ -2464,6 +2519,7 @@ fn Program.foreach(mut p: Program, n: bloodpress.parse.Node) fails { Unsupported
     let walk = p.temp("w")
     if n.e == 1 {
         let (before, source) = p.reference(n.a)?
+        p.frame.makes_refs = true
         p.put("${before}let $walk = r.walk_refs($source)")
     } else {
         let subject = p.value(n.a)?
@@ -2481,7 +2537,7 @@ fn Program.foreach(mut p: Program, n: bloodpress.parse.Node) fails { Unsupported
     if n.e == 1 {
         let target = p.node(n.c)
         if target.tag != .Var { let _ = p.refuse(n.tok, "foreach by reference into anything but a variable")? }
-        p.put(p.rebind(p.var_name(target.tok), "r.walk_cell($walk)"))
+        p.put(p.rebind(p.var_name(target.tok), "r.walk_cell(mut $walk)"))
     } else if p.node(n.c).tag == .Array {
         let part = p.temp("p")
         let out = "let $part = $walk.val"
@@ -2659,7 +2715,7 @@ fn Program.unset(mut p: Program, id: u32) fails { Unsupported } {
         } else if p.is_cell(name) {
             // Only this name lets go. Others keep the reference.
             let c = p.cell(name)
-            p.put(if p.frame.named { "$c = r.unset_name(scope, ${p.span(name)}, $c)" } else { "$c = r.h.cell(php.Val.Undef)" })
+            p.put(if p.frame.named { "$c = r.unset_name(scope, ${p.span(name)}, $c)" } else { "r.let_go($c); $c = r.h.cell(php.Val.Undef)" })
         } else {
             p.put("${local(name)} = php.Val.Undef")
         }
@@ -2764,6 +2820,8 @@ fn Program.function(mut p: Program, id: u32) -> u64 {
     let page = std.mem.replace(mut p.out, std.bytes.Bytes.new())
     p.frame.home = home
     p.frame.title = move title
+    p.frame.returns_ref = n.d & bloodpress.parse.REF != 0
+    p.frame.is_closure = n.d & METHOD == 0 && n.d & bloodpress.parse.CLOSURE != 0
     p.write_function(n, id, code)
     let made = std.mem.replace(mut p.out, move page)
     p.frame = move outer
@@ -2836,7 +2894,18 @@ fn Program.write_function(mut p: Program, n: bloodpress.parse.Node, id: u32, cod
     p.put("}")
     p.put("")
     let body = std.mem.replace(mut p.out, move head)
-    p.put("fn $code$SIGNATURE")
+    if p.frame.makes_refs && n.d & bloodpress.parse.REF == 0 {
+        p.put("fn $code$SIGNATURE")
+        p.put("let mark = r.ref_mark()")
+        p.put("let got = ${code}_run(mut r, c, args)?")
+        p.put("r.release(mark)")
+        p.put("got")
+        p.put("}")
+        p.put("")
+        p.put("fn ${code}_run$SIGNATURE")
+    } else {
+        p.put("fn $code$SIGNATURE")
+    }
     p.declare_variables()
     p.out.push_bytes(body)
 }
@@ -2940,7 +3009,7 @@ fn Program.closure(mut p: Program, id: u32, n: bloodpress.parse.Node) -> str fai
     for x in p.list(n.c) {
         let u = p.node(x)
         let name = p.var_name(u.tok)
-        vals.push(if u.a == 1 { "php.Val.Ref(${p.cell(name)})" } else { "r.h.hold(${p.read_var(name)})" })
+        vals.push(if u.a == 1 { "php.Val.Ref(r.pinned(${p.cell(name)}))" } else { "r.h.hold(${p.read_var(name)})" })
     }
     if n.d & bloodpress.parse.ARROW != 0 {
         for name in p.arrow_captures(id) {
@@ -2949,7 +3018,7 @@ fn Program.closure(mut p: Program, id: u32, n: bloodpress.parse.Node) -> str fai
     }
     let number = p.function(id)
     let context = if n.d & bloodpress.parse.STATIC != 0 { "php.Ctx { class: c.class }" } else { "c" }
-    "r.closure($number, $context, [${std.text.join(vals, ", ")}])"
+    "r.closure($number, $context, ${p.from()}, [${std.text.join(vals, ", ")}])"
 }
 
 // Classes

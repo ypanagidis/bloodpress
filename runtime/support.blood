@@ -78,6 +78,82 @@ pub fn Rt.unset_in(mut r: Rt, c: u32, path: [Step]) needs { Code } fails { Stop 
     r.h.refs[c.to_u64()] = made
 }
 
+/// An element of an array, or a property, that something made a reference. PHP counts who shares a
+/// reference, and treats one that only its array holds as a plain value again, so that a copy of the
+/// array has a value of its own. Here the element is written down when it becomes a reference, and
+/// given back when the variable, the call or the function that shared it is done.
+@derive(Copy)
+struct Loan {
+    array: u32
+    entry: u64
+    cell: u32
+}
+
+fn Rt.lend(mut r: Rt, a: u32, k: Key, cell: u32) {
+    if r.h.find(a, k) is .Some(e) { r.loans.push(Loan { array: a, entry: e, cell: cell }) }
+}
+
+fn is_ref_to(v: Val, cell: u32) -> bool {
+    if v is .Ref(c) { c == cell } else { false }
+}
+
+/// Makes the element a plain value again.
+fn Rt.give_back(mut r: Rt, l: Loan) {
+    if r.pins.contains(l.cell) { return }
+    let i = l.array.to_u64()
+    let n = r.h.arrs[i].vals.len()
+    let at = l.entry
+    if at >= n || !is_ref_to(r.h.arrs[i].vals[at], l.cell) {
+        // The array moved its entries since.
+        at = 0
+        while at < n && !is_ref_to(r.h.arrs[i].vals[at], l.cell) { at += 1 }
+        if at == n { return }
+    }
+    r.h.arrs[i].vals[at] = r.h.refs[l.cell.to_u64()]
+}
+
+pub fn Rt.ref_mark(r: Rt) -> u64 { r.loans.len() }
+
+/// Ends every loan since `mark`, when a call or a function that took them is over.
+pub fn Rt.release(mut r: Rt, mark: u64) {
+    while r.loans.len() > mark {
+        let l = r.loans.pop() catch { _ => return }
+        r.give_back(l)
+    }
+}
+
+/// Counts a variable that is bound to a cell.
+pub fn Rt.held(mut r: Rt, c: u32) -> u32 {
+    r.holds.insert(c, (r.holds.lookup(c) ?? 0) + 1)
+    c
+}
+
+/// Says that a cell is held by something that lasts.
+pub fn Rt.pinned(mut r: Rt, c: u32) -> u32 {
+    let _ = r.pins.insert(c)
+    c
+}
+
+/// A variable lets go of a cell. With the last one the loan ends.
+pub fn Rt.let_go(mut r: Rt, c: u32) {
+    let left = r.holds.lookup(c) ?? 0
+    if left > 1 {
+        r.holds.insert(c, left - 1)
+        return
+    }
+    if left == 1 { r.holds.remove(c) }
+    let i = r.loans.len()
+    while i > 0 {
+        i -= 1
+        if r.loans[i].cell == c {
+            let l = r.loans[i]
+            let _ = r.loans.remove(i) catch { _ => l }
+            r.give_back(l)
+            return
+        }
+    }
+}
+
 /// The cell of a reference, or a new one that holds a plain value.
 pub fn Rt.ref_to(mut r: Rt, v: Val) -> u32 {
     if v is .Ref(c) { return c }
@@ -87,6 +163,7 @@ pub fn Rt.ref_to(mut r: Rt, v: Val) -> u32 {
 
 /// Makes the element at the end of `path` stand for cell `k`, whatever it held before.
 pub fn Rt.bind_at(mut r: Rt, root: Val, path: [Step], k: u32) -> Val needs { Code } fails { Stop } {
+    let _ = r.pinned(k)
     // Clear the element first, so that nothing is written through an old reference.
     let last = path.len() - 1
     let cleared = if path[last] is .At(_) { r.unset_at(root, path)? } else { root }
@@ -109,7 +186,8 @@ pub fn Rt.bind_prop(mut r: Rt, from: u32, v: Val, name: Span, path: [Step], k: u
         return
     }
     let props = r.objs[o.to_u64()].props
-    r.h.set(props, .Str(name), .Ref(k))
+    let _ = r.pinned(k)
+    r.h.set(props, .Str(r.prop_key(from, r.objs[o.to_u64()].class, name)), .Ref(k))
 }
 
 // Variables found by name
@@ -132,6 +210,7 @@ pub fn Rt.named_cell(mut r: Rt, scope: u32, name: Val) -> u32 needs { Code } fai
 
 pub fn Rt.bind_name(mut r: Rt, scope: u32, name: Span, c: u32) {
     let _ = r.bound.insert(c)
+    let _ = r.held(c)
     r.h.set(scope, .Str(name), .Ref(c))
 }
 
@@ -142,6 +221,7 @@ pub fn Rt.unset_name(mut r: Rt, scope: u32, name: Span, c: u32) -> u32 {
         r.h.refs[c.to_u64()] = .Undef
         return c
     }
+    r.let_go(c)
     let new = r.h.cell(.Undef)
     r.h.set(scope, .Str(name), .Ref(new))
     new
@@ -470,6 +550,8 @@ pub struct Walk {
     pub val: Val
     kind: Walking
     entry: u64
+    /// The element that the loop variable made a reference, plus one
+    lent: u32 = 0
 }
 
 @derive(Copy)
@@ -534,6 +616,9 @@ pub fn Rt.advance(mut r: Rt, mut w: Walk) -> bool needs { Code } fails { Stop } 
         .Refs(c) => {
             let .Arr(a) = r.h.refs[c.to_u64()] else { return false }
             let .Some(at) = r.h.entry_from(a, w.entry) else { return false }
+            // The loop variable leaves the element before. After the last one it stays.
+            if w.lent != 0 { r.let_go(w.lent - 1) }
+            w.lent = 0
             w.key = key_val(r.h.key_at(a, at))
             w.entry = at + 1
             true
@@ -552,7 +637,7 @@ pub fn Rt.advance(mut r: Rt, mut w: Walk) -> bool needs { Code } fails { Stop } 
 }
 
 /// The cell of the element that a by-reference `foreach` is at.
-pub fn Rt.walk_cell(mut r: Rt, w: Walk) -> u32 {
+pub fn Rt.walk_cell(mut r: Rt, mut w: Walk) -> u32 {
     let .Refs(c) = w.kind else { return r.h.cell(.Null) }
     let .Arr(a) = r.h.refs[c.to_u64()] else { return r.h.cell(.Null) }
     let own = r.h.owned(a)
@@ -562,6 +647,8 @@ pub fn Rt.walk_cell(mut r: Rt, w: Walk) -> u32 {
     if v is .Ref(k) { return k }
     let k = r.h.cell(v)
     r.h.arrs[own.to_u64()].vals[e] = .Ref(k)
+    r.loans.push(Loan { array: own, entry: e, cell: k })
+    w.lent = k + 1
     k
 }
 
@@ -630,7 +717,7 @@ pub fn Rt.closure_from(mut r: Rt, v: Val) -> Val needs { Code } fails { Stop } {
     if r.instance_of(v, b"Closure") { return r.h.known(v) }
     match r.callable(v) {
         .Some(t) => {
-            let made = r.closure(t.id, t.c, [])
+            let made = r.closure(t.id, t.c, t.c.scope, [])
             made
         }
         .None => raise("TypeError", "Failed to create closure from callable")?
@@ -638,7 +725,10 @@ pub fn Rt.closure_from(mut r: Rt, v: Val) -> Val needs { Code } fails { Stop } {
 }
 
 pub fn Rt.method_value(mut r: Rt, from: u32, object: Val, what: Val, args: [Val]) -> Val needs { Code } fails { Stop } {
-    if r.h.known(what) is .Str(name) { return r.method(from, object, name, args)? }
+    if r.h.known(what) is .Str(name) {
+        let got = r.method(from, object, name, args)?
+        return r.h.known(got)
+    }
     r.call_value(what, args)?
 }
 
@@ -739,7 +829,7 @@ pub fn Rt.clone_of(mut r: Rt, v: Val) -> Val needs { Code } fails { Stop } {
     let .Obj(o) = r.h.known(v) else { return raise("Error", "__clone method called on non-object")? }
     let made = r.copy_object(o)
     let class = r.objs[o.to_u64()].class
-    if r.method_named(class, b"__clone") is .Some(m) { let _ = Code.call(mut r, m.id, Ctx { this: made, class: class + 1 }, [])? }
+    if r.method_named(class, b"__clone") is .Some(m) { let _ = Code.call(mut r, m.id, Ctx { scope: m.class + 1, this: made, class: class + 1 }, [])? }
     made
 }
 

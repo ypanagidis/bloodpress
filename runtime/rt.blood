@@ -13,6 +13,9 @@ pub struct Ctx {
     pub this: Val = .Undef
     /// The class `static::` means, plus one. 0 is none.
     pub class: u32 = 0
+    /// The class whose private members the code may use, plus one. Methods know theirs when they
+    /// are converted, so only closures and traits look here.
+    pub scope: u32 = 0
     /// The array of captured variables, plus one. 0 is none.
     pub captured: u32 = 0
 }
@@ -203,6 +206,12 @@ pub struct Rt {
     pub env: Vec<(str, str)>
     late: Vec<Late>
     pictures: Vec<Picture>
+    /// Elements that are references for now, oldest first. See Loan.
+    loans: Vec<Loan>
+    /// Cells that an array, a property or a closure holds, so that they stay references
+    pins: Set<u32>
+    /// How many variables were bound to a cell
+    holds: Map<u32, u32>
     /// Cells that a variable of a file was bound to by reference
     bound: Set<u32>
     /// Constant arrays that have been read, by where their data starts
@@ -251,7 +260,7 @@ pub fn Rt.new(literals: [u8], root: str, files: [str], decls: u64, statics: u64)
         class_names: class_names, funcs: funcs, consts: consts, globals: globals, included: included, files: paths, autoloaders: autoloaders
         decls: Vec.filled<u32>(decls, 0), statics: Vec.filled<u32>(statics, 0), out_filters: out_filters, at_exit: at_exit, root: root.clone(), regexes: [], patterns: Map.new(), work: pcre.Work.new(), last_error: 0, json_error: 0, zones: [], default_zone: "UTC", last_unique: 0, streams: [], folder: root.clone(), input: std.bytes.Bytes.new(), uploads: uploads, status: 200, headers: []
         settings: settings, error_handlers: error_handlers, exception_handler: .Null, last_warning: .Null, reporting: 32767, log: [], byte_text: false, token: (Span { at: 0, len: 0 }, 0)
-        answers: [], db_code: 0, db_error: "", db_changed: 0, db_insert_id: 0, db_connect_code: 0, db_connect_error: "", db_raises: true, env: [], late: [], pictures: [], bound: Set.new(), data: Map.new()
+        answers: [], db_code: 0, db_error: "", db_changed: 0, db_insert_id: 0, db_connect_code: 0, db_connect_error: "", db_raises: true, env: [], late: [], pictures: [], loans: [], pins: Set.new(), holds: Map.new(), bound: Set.new(), data: Map.new()
     }
 }
 
@@ -364,7 +373,7 @@ pub fn Rt.str_of(mut r: Rt, v: Val) -> Span needs { Code } fails { Stop } {
         let _ = raise("Error", "Object of class $name could not be converted to string")?
     }
     let m = r.classes[class].method_list[(at - 1).to_u64()]
-    let text = Code.call(mut r, m.id, Ctx { this: x, class: class.to_u32() + 1 }, [])?
+    let text = Code.call(mut r, m.id, Ctx { scope: m.class + 1, this: x, class: class.to_u32() + 1 }, [])?
     r.h.to_span(r.h.deref(text))
 }
 
@@ -608,7 +617,7 @@ pub fn Rt.new_object(mut r: Rt, class: u32, args: [Val]) -> Val needs { Code } f
     let at = r.classes[i].constructor
     if at != 0 {
         let m = r.classes[i].method_list[(at - 1).to_u64()]
-        let _ = Code.call(mut r, m.id, Ctx { this: made, class: class + 1 }, args)?
+        let _ = Code.call(mut r, m.id, Ctx { scope: m.class + 1, this: made, class: class + 1 }, args)?
     }
     made
 }

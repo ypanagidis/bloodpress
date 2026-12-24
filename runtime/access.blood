@@ -218,6 +218,7 @@ pub fn Rt.ref_at(mut r: Rt, root: Val, path: [Step]) -> Placed needs { Code } fa
             }
             let placed = r.ref_at(old, path[1..])?
             r.h.set(a, k, placed.root)
+            if path.len() == 1 && !(old is .Ref(_)) { r.lend(a, k, placed.cell) }
             Placed { root: .Arr(a), cell: placed.cell }
         }
         .Obj(_) => {
@@ -338,7 +339,7 @@ fn Rt.find_prop(mut r: Rt, from: u32, o: u32, title: Span) -> Val needs { Code }
         // Inside its own __get(), an object sees the property as missing.
         if !r.entered(o, title, 'g') {
             let m = r.magic(class, at)
-            let got = Code.call(mut r, m.id, Ctx { this: .Obj(o), class: class + 1 }, [.Str(title)]) catch {
+            let got = Code.call(mut r, m.id, Ctx { scope: m.class + 1, this: .Obj(o), class: class + 1 }, [.Str(title)]) catch {
                 e => {
                     r.leave()
                     fail e
@@ -370,7 +371,7 @@ pub fn Rt.has_prop(mut r: Rt, from: u32, v: Val, title: Span) -> bool needs { Co
     let at = r.classes[class.to_u64()].isset
     if at == 0 || r.entered(o, title, 'i') { return false }
     let m = r.magic(class, at)
-    let got = Code.call(mut r, m.id, Ctx { this: .Obj(o), class: class + 1 }, [.Str(title)]) catch {
+    let got = Code.call(mut r, m.id, Ctx { scope: m.class + 1, this: .Obj(o), class: class + 1 }, [.Str(title)]) catch {
         e => {
             r.leave()
             fail e
@@ -407,7 +408,7 @@ pub fn Rt.set_prop(mut r: Rt, from: u32, v: Val, title: Span, x: Val) needs { Co
     let at = r.classes[class.to_u64()].set
     if at != 0 && !r.entered(o, title, 's') {
         let m = r.magic(class, at)
-        let _ = Code.call(mut r, m.id, Ctx { this: .Obj(o), class: class + 1 }, [.Str(title), x]) catch {
+        let _ = Code.call(mut r, m.id, Ctx { scope: m.class + 1, this: .Obj(o), class: class + 1 }, [.Str(title), x]) catch {
             e => {
                 r.leave()
                 fail e
@@ -467,6 +468,7 @@ pub fn Rt.ref_prop(mut r: Rt, from: u32, v: Val, title: Span, path: [Step]) -> u
     }
     let placed = r.ref_at(old, path)?
     r.h.set(props, .Str(name), placed.root)
+    if path.len() == 0 && !(old is .Ref(_)) { r.lend(props, .Str(name), placed.cell) }
     placed.cell
 }
 
@@ -494,7 +496,7 @@ pub fn Rt.unset_prop(mut r: Rt, from: u32, v: Val, title: Span, path: [Step]) ne
     let at = r.classes[class.to_u64()].unset
     if at == 0 || r.entered(o, title, 'u') { return }
     let m = r.magic(class, at)
-    let _ = Code.call(mut r, m.id, Ctx { this: .Obj(o), class: class + 1 }, [.Str(title)]) catch {
+    let _ = Code.call(mut r, m.id, Ctx { scope: m.class + 1, this: .Obj(o), class: class + 1 }, [.Str(title)]) catch {
         e => {
             r.leave()
             fail e
@@ -538,13 +540,13 @@ pub fn Rt.method(mut r: Rt, from: u32, v: Val, name: Span, args: [Val]) -> Val n
             // $closure->call($object, ..) runs it once as a method of that object.
             let this = r.h.deref(args[0])
             let as_class: u32 = if this is .Obj(t) { r.objs[t.to_u64()].class + 1 } else { 0 }
-            return Code.call(mut r, f.id, Ctx { this: this, class: as_class, captured: f.c.captured }, args[1..])?
+            return Code.call(mut r, f.id, Ctx { this: this, class: as_class, scope: as_class, captured: f.c.captured }, args[1..])?
         }
         if r.h.bytes(name).eq(b"bindTo") { return r.bind(target, args)? }
     }
     if r.method_named(class, r.h.bytes(name)) is .Some(m) {
         let open = m.flags & (PRIVATE | PROTECTED) == 0 || (from != 0 && (from - 1 == m.class || (m.flags & PRIVATE == 0 && (r.is_a(from - 1, m.class) || r.is_a(m.class, from - 1)))))
-        if open { return Code.call(mut r, m.id, Ctx { this: if m.flags & STATIC != 0 { .Undef } else { target }, class: class + 1 }, args)? }
+        if open { return Code.call(mut r, m.id, Ctx { scope: m.class + 1, this: if m.flags & STATIC != 0 { .Undef } else { target }, class: class + 1 }, args)? }
         if r.classes[class.to_u64()].call == 0 {
             let kind = if m.flags & PRIVATE != 0 { "private" } else { "protected" }
             let owner = r.text(r.classes[class.to_u64()].name)
@@ -559,7 +561,7 @@ pub fn Rt.method(mut r: Rt, from: u32, v: Val, name: Span, args: [Val]) -> Val n
     }
     let m = r.magic(class, at)
     let list = r.list_of(args)
-    Code.call(mut r, m.id, Ctx { this: target, class: class + 1 }, [.Str(name), list])?
+    Code.call(mut r, m.id, Ctx { scope: m.class + 1, this: target, class: class + 1 }, [.Str(name), list])?
 }
 
 /// Calls a method the runtime itself needs, such as offsetGet().
@@ -568,7 +570,7 @@ pub fn Rt.method_of(mut r: Rt, v: Val, name: str, args: [Val]) -> Val needs { Co
     let class = r.objs[o.to_u64()].class
     match r.method_named(class, name) {
         .Some(m) => {
-            let got = Code.call(mut r, m.id, Ctx { this: .Obj(o), class: class + 1 }, args)?
+            let got = Code.call(mut r, m.id, Ctx { scope: m.class + 1, this: .Obj(o), class: class + 1 }, args)?
             r.h.deref(got)
         }
         .None => {
@@ -591,36 +593,40 @@ pub fn Rt.static_call(mut r: Rt, c: Ctx, class: u32, name: Span, forwards: bool,
     } else { .Undef }
     if r.method_named(class, r.h.bytes(name)) is .Some(m) {
         let late = if forwards && c.class != 0 { c.class } else { class + 1 }
-        if m.flags & STATIC != 0 { return Code.call(mut r, m.id, Ctx { class: late }, args)? }
+        if m.flags & STATIC != 0 { return Code.call(mut r, m.id, Ctx { scope: m.class + 1, class: late }, args)? }
         if this is .Undef {
             let owner = r.text(r.classes[class.to_u64()].name)
             return raise("Error", "Non-static method $owner::${r.text(name)}() cannot be called statically")?
         }
-        return Code.call(mut r, m.id, Ctx { this: this, class: c.class }, args)?
+        return Code.call(mut r, m.id, Ctx { scope: m.class + 1, this: this, class: c.class }, args)?
     }
     let i = class.to_u64()
+    if r.class_named(b"Closure") == .Some(class) && args.len() > 0 {
+        if lowered(r.h.bytes(name)).view_of().eq(b"bind") { return r.bind(args[0], args[1..])? }
+        if lowered(r.h.bytes(name)).view_of().eq(b"fromcallable") { return r.closure_from(args[0])? }
+    }
     let list = r.list_of(args)
     if !(this is .Undef) && r.classes[i].call != 0 {
         let m = r.magic(class, r.classes[i].call)
-        return Code.call(mut r, m.id, Ctx { this: this, class: c.class }, [.Str(name), list])?
+        return Code.call(mut r, m.id, Ctx { scope: m.class + 1, this: this, class: c.class }, [.Str(name), list])?
     }
     if r.classes[i].call_static != 0 {
         let m = r.magic(class, r.classes[i].call_static)
-        return Code.call(mut r, m.id, Ctx { class: class + 1 }, [.Str(name), list])?
+        return Code.call(mut r, m.id, Ctx { scope: m.class + 1, class: class + 1 }, [.Str(name), list])?
     }
     let owner = r.text(r.classes[i].name)
     raise("Error", "Call to undefined method $owner::${r.text(name)}()")?
 }
 
-/// Makes a closure object.
-pub fn Rt.closure(mut r: Rt, id: u32, c: Ctx, captured: [Val]) -> Val {
+/// Makes a closure object. `scope` is the class it is written in, plus one.
+pub fn Rt.closure(mut r: Rt, id: u32, c: Ctx, scope: u32, captured: [Val]) -> Val {
     let held: u32 = 0
     if captured.len() > 0 {
         if r.list_of(captured) is .Arr(a) { held = a + 1 }
     }
     let class = r.class_named(b"Closure") ?? 0
     let made = r.blank(class)
-    if made is .Obj(o) { r.objs[o.to_u64()].closure = .Some(Closure { id: id, c: Ctx { this: c.this, class: c.class, captured: held } }) }
+    if made is .Obj(o) { r.objs[o.to_u64()].closure = .Some(Closure { id: id, c: Ctx { this: c.this, class: c.class, scope: scope, captured: held } }) }
     made
 }
 
@@ -629,22 +635,21 @@ pub fn Rt.bind(mut r: Rt, closure: Val, args: [Val]) -> Val fails { Stop } {
     let .Obj(o) = r.h.deref(closure) else { return .Null }
     let .Some(f) = r.objs[o.to_u64()].closure else { return .Null }
     let this: Val = if args.len() > 0 { r.h.deref(args[0]) } else { .Null }
-    let class = f.c.class
+    let scope = f.c.scope
     if args.len() > 1 {
         match r.h.deref(args[1]) {
-            .Obj(t) => class = r.objs[t.to_u64()].class + 1
+            .Obj(t) => scope = r.objs[t.to_u64()].class + 1
             .Str(s) => {
-                if r.class_named(r.h.bytes(s)) is .Some(found) { class = found + 1 }
+                if r.class_named(r.h.bytes(s)) is .Some(found) { scope = found + 1 }
             }
             _ => {}
         }
-    } else if class == 0 {
-        if this is .Obj(t) { class = r.objs[t.to_u64()].class + 1 }
     }
+    let class = if this is .Obj(t) { r.objs[t.to_u64()].class + 1 } else { scope }
     let made = r.copy_object(o)
     if made is .Obj(n) {
         let bound: Val = if this is .Obj(_) { this } else { .Undef }
-        r.objs[n.to_u64()].closure = .Some(Closure { id: f.id, c: Ctx { this: bound, class: class, captured: f.c.captured } })
+        r.objs[n.to_u64()].closure = .Some(Closure { id: f.id, c: Ctx { this: bound, class: class, scope: scope, captured: f.c.captured } })
     }
     made
 }
@@ -705,7 +710,7 @@ pub fn Rt.callable(mut r: Rt, v: Val) -> Option<Target> {
             let class = r.objs[o.to_u64()].class
             let at = r.classes[class.to_u64()].invoke
             if at == 0 { return .None }
-            .Some(Target { id: r.magic(class, at).id, c: Ctx { this: .Obj(o), class: class + 1 }, via: .None })
+            .Some(Target { id: r.magic(class, at).id, c: Ctx { this: .Obj(o), class: class + 1, scope: r.magic(class, at).class + 1 }, via: .None })
         }
         _ => .None
     }
@@ -714,11 +719,11 @@ pub fn Rt.callable(mut r: Rt, v: Val) -> Option<Target> {
 fn Rt.target_in(r: Rt, this: Val, class: u32, name: Span) -> Option<Target> {
     if r.method_named(class, r.h.bytes(name)) is .Some(m) {
         let bound: Val = if m.flags & STATIC != 0 { .Undef } else { this }
-        return .Some(Target { id: m.id, c: Ctx { this: bound, class: class + 1 }, via: .None })
+        return .Some(Target { id: m.id, c: Ctx { this: bound, class: class + 1, scope: m.class + 1 }, via: .None })
     }
     let at = if this is .Undef { r.classes[class.to_u64()].call_static } else { r.classes[class.to_u64()].call }
     if at == 0 { return .None }
-    .Some(Target { id: r.magic(class, at).id, c: Ctx { this: this, class: class + 1 }, via: .Some(name) })
+    .Some(Target { id: r.magic(class, at).id, c: Ctx { this: this, class: class + 1, scope: r.magic(class, at).class + 1 }, via: .Some(name) })
 }
 
 pub fn Rt.call_target(mut r: Rt, t: Target, args: [Val]) -> Val needs { Code } fails { Stop } {
@@ -734,7 +739,11 @@ pub fn Rt.call_target(mut r: Rt, t: Target, args: [Val]) -> Val needs { Code } f
 /// `$v(..)`, and every built-in that takes a callback.
 pub fn Rt.call_value(mut r: Rt, v: Val, args: [Val]) -> Val needs { Code } fails { Stop } {
     match r.callable(v) {
-        .Some(t) => r.call_target(t, args)?
+        .Some(t) => {
+            // A function can return a reference. Here its value is wanted.
+            let got = r.call_target(t, args)?
+            r.h.known(got)
+        }
         .None => {
             let f = r.h.deref(v)
             if f is .Str(s) { return raise("Error", "Call to undefined function ${r.text(s)}()")? }

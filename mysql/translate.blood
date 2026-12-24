@@ -670,7 +670,14 @@ fn Rewriter.select_list(mut r: Rewriter, end: u64) fails { Error } {
         }
     }
     if !regroups {
-        r.range(from, end)?
+        if group == end || order == end {
+            r.range(from, end)?
+            return
+        }
+        // A sort by a column outside GROUP BY goes by the largest or smallest value of each group.
+        r.range(from, order)?
+        r.sort_by(items, groups, order, limit)?
+        r.range(limit, end)?
         return
     }
     r.range(from, order)?
@@ -681,6 +688,12 @@ fn Rewriter.select_list(mut r: Rewriter, end: u64) fails { Error } {
         if k > 0 { r.put(",") }
         r.range(a, r.alias_at(a, b))?
     }
+    r.sort_by(items, [], order, limit)?
+    r.range(limit, end)?
+}
+
+/// Writes the ORDER BY of a grouped query, which stands at `order..limit`.
+fn Rewriter.sort_by(mut r: Rewriter, items: [(u64, u64)], groups: [(u64, u64)], order: u64, limit: u64) fails { Error } {
     r.put("ORDER BY")
     let sorts = r.split(order + 2, limit)
     for k in 0..sorts.len() {
@@ -688,7 +701,7 @@ fn Rewriter.select_list(mut r: Rewriter, end: u64) fails { Error } {
         if k > 0 { r.put(",") }
         let falls = r.is(b - 1, "desc")
         let stop = if falls || r.is(b - 1, "asc") { b - 1 } else { b }
-        if r.is_item(items, a, stop) {
+        if r.is_item(items, a, stop) || r.is_grouped(groups, a, stop) || r.has_aggregate(a, stop) {
             r.range(a, stop)?
         } else {
             r.put(if falls { "max(" } else { "min(" })
@@ -697,7 +710,14 @@ fn Rewriter.select_list(mut r: Rewriter, end: u64) fails { Error } {
         }
         if falls { r.put("DESC") }
     }
-    r.range(limit, end)?
+}
+
+/// Whether an expression has one value for a whole group already
+fn Rewriter.has_aggregate(r: Rewriter, from: u64, to: u64) -> bool {
+    for k in from..to {
+        if r.is_any(k, ["count", "sum", "max", "min", "avg", "group_concat", "rand"]) && r.is(k + 1, "(") { return true }
+    }
+    to - from == 1 && r.is_kind(from, .Number)
 }
 
 /// Whether the ORDER BY expression `a..b` is one of the select items, by text or alias.
@@ -979,4 +999,9 @@ test "an update skips rows that already hold the values" {
 
 test "an upsert can build on the row that is there" {
     assert pg("INSERT INTO wp_options (option_name, option_value) VALUES ('a', 'b') ON DUPLICATE KEY UPDATE `option_value` = CONCAT(`option_value`, VALUES(option_value))").ends_with("DO UPDATE SET \"option_value\" = concat(\"wp_options\".\"option_value\", excluded.\"option_value\")")
+}
+
+test "a grouped query may sort by any column" {
+    assert pg("SELECT YEAR(d) AS `y`, count(ID) AS n FROM t GROUP BY YEAR(d) ORDER BY d DESC") == "SELECT year(\"d\") AS \"y\", count(\"ID\") AS \"n\" FROM \"t\" GROUP BY year(\"d\") ORDER BY max(\"d\") DESC"
+    assert pg("SELECT a FROM t GROUP BY a ORDER BY a, count(*) DESC").ends_with("GROUP BY \"a\" ORDER BY \"a\", count(*) DESC")
 }
