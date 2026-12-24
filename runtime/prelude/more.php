@@ -156,7 +156,7 @@ function getrusage( $mode = 0 ) {
 	$t = microtime( true ) - ( $_SERVER['REQUEST_TIME_FLOAT'] ?? microtime( true ) );
 	return array( 'ru_utime.tv_sec' => (int) $t, 'ru_utime.tv_usec' => (int) ( fmod( $t, 1 ) * 1000000 ), 'ru_stime.tv_sec' => 0, 'ru_stime.tv_usec' => 0 );
 }
-function gethostbynamel( $hostname ) { return array( gethostbyname( $hostname ) ); }
+function gethostbynamel( $hostname ) { return bp_addresses( $hostname ) ?: false; }
 function dns_get_record( $hostname, $type = 268435456 ) { return false; }
 function checkdnsrr( $hostname, $type = 'MX' ) { return true; }
 function date_timezone_get( $object ) { return $object->getTimezone(); }

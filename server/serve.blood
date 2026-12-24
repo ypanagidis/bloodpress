@@ -18,21 +18,28 @@ pub struct Program {
     pub env: Vec<(str, str)>
     /// The largest request body, in bytes
     pub max_body: u64
+    /// What the files on disk were like when the server started
+    pub seen: Seen
 }
 
 /// What a worker knows about the site's PHP files on disk
-struct Seen {
+pub struct Seen {
     /// When it looked last
-    at: u64
+    at: u64 = 0
     /// The time and the length of each file, and whether it differs from what was built in
-    stamps: Vec<(i64, u64)>
-    changed: Vec<bool>
+    stamps: Vec<(i64, u64)> = []
+    changed: Vec<bool> = []
 }
 
 /// Looks for files that changed since the program was built, such as those of an updated plugin.
 /// Files are only read when their time or length is new.
-fn Program.look(p: Program, mut seen: Seen) needs { std.sys.Fs, std.sys.Clock } {
+pub fn Program.look(p: Program, mut seen: Seen) needs { std.sys.Fs, std.sys.Clock } {
     let now = std.sys.Clock.now()
+    if seen.stamps.len() == 0 && p.seen.stamps.len() > 0 {
+        seen.at = p.seen.at
+        seen.stamps = p.seen.stamps.clone()
+        seen.changed = p.seen.changed.clone()
+    }
     if seen.stamps.len() > 0 && now - seen.at < 3000000000 { return }
     seen.at = now
     let is_first = seen.stamps.len() == 0
@@ -220,7 +227,7 @@ fn response_of(mut r: php.Rt) -> http.Response {
 
 /// Serves the site. Every path reaches `Program.answer`, so there are no routes.
 pub layer Web(program: Program): http.App needs { php.Code, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    let seen: std.sync.Shared<std.sync.Mutex<Seen>> = std.sync.Shared.new_mutex<Seen>(Seen { at: 0, stamps: [], changed: [] })
+    let seen: std.sync.Shared<std.sync.Mutex<Seen>> = std.sync.Shared.new_mutex<Seen>(Seen {})
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {}
     fn handle(mut req: http.Request) -> http.Response { std.sync.Shared.with_mutex(seen, |mut s: Seen| -> http.Response { program.answer(mut s, req) }) }

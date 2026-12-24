@@ -61,6 +61,14 @@ pub layer Outgoing: php.Web needs { http.Client, std.sys.Net, std.sys.Dns, std.s
     let lines: std.sync.Shared<std.sync.Mutex<Lines>> = std.sync.Shared.new_mutex<Lines>(Lines { ids: [], lines: [], last: 0 })
     defer hang_up_all(move lines)
 
+    fn resolve(host: str) -> Vec<str> {
+        if address_of(host) is .Some(_) { return [host.clone()] }
+        let out: Vec<str> = []
+        for text in std.sys.Dns.resolve(host) catch { _ => return [] } {
+            if address_of(text) is .Some(_) { out.push(text.clone()) }
+        }
+        out
+    }
     fn open(host: str, port: i64, is_secure: bool, ms: u64) -> php.Opened { std.sync.Shared.with_mutex(lines, |mut l: Lines| -> php.Opened { l.open(host, port, is_secure, ms) }) }
     fn upgrade(id: i64, host: str, ms: u64) -> bool { std.sync.Shared.with_mutex(lines, |mut l: Lines| -> bool { l.upgrade(id, host, ms) }) }
     fn write(id: i64, data: std.bytes.Bytes, ms: u64) -> bool { std.sync.Shared.with_mutex(lines, |mut l: Lines| -> bool { l.write(id, data, ms) }) }

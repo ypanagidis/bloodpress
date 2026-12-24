@@ -1268,5 +1268,18 @@ fn Rt.in_hex(r: Rt, n: u64) -> str {
     std.text.from_utf8_lossy(out)
 }
 
-pub fn f_gethostbyname(mut r: Rt, args: [Val]) -> Val { r.arg(args, 0) }
+/// Gives the name back when it has no address.
+pub fn f_gethostbyname(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let host = r.text(r.span_arg(args, 0)?)
+    let all = Code.resolve(host)
+    if all.len() == 0 { r.h.str(host) } else { r.h.str(all[0]) }
+}
+
+/// Every address of a name, or an empty array
+pub fn f_bp_addresses(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let host = r.text(r.span_arg(args, 0)?)
+    let out: Vec<Val> = []
+    for text in Code.resolve(host) { out.push(r.h.str(text)) }
+    r.h.array_with(move out)
+}
 pub fn f_gethostbyaddr(mut r: Rt, args: [Val]) -> Val { r.arg(args, 0) }

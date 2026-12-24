@@ -15,6 +15,7 @@ layer Site: php.Code needs { php.Database, php.Web, std.sys.Fs, std.sys.Clock, s
     fn db_choose(name: str) -> php.Reply { php.Database.choose(name) }
     fn db_query(sql: str) -> php.Reply { php.Database.query(sql) }
     fn fetch(q: php.Fetch) -> php.Fetched { php.Web.fetch(q) }
+    fn resolve(host: str) -> Vec<str> { php.Web.resolve(host) }
     fn socket_open(host: str, port: i64, is_secure: bool, ms: u64) -> php.Opened { php.Web.open(host, port, is_secure, ms) }
     fn socket_upgrade(id: i64, host: str, ms: u64) -> bool { php.Web.upgrade(id, host, ms) }
     fn socket_write(id: i64, data: std.bytes.Bytes, ms: u64) -> bool { php.Web.write(id, data, ms) }
@@ -97,8 +98,12 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         let workers: u64 = std.num.parse_u64(std.os.env("WORKERS") ?? "8") ?? 8
         let program = bloodpress.server.Program {
             root: std.sys.Fs.resolve(args[0])?, literals: move literal_bytes, files: move names, marks: marks(), classes: CLASSES, statics: STATICS, preludes: PRELUDES
-            host: "localhost", port: at, env: std.sys.Env.vars(), max_body: 67108864
+            host: "localhost", port: at, env: std.sys.Env.vars(), max_body: 67108864, seen: bloodpress.server.Seen {}
         }
+        // Every worker starts from what this look finds.
+        let seen = bloodpress.server.Seen {}
+        program.look(mut seen)
+        program.seen = move seen
         let listener = http.listen(at)?
         defer { std.sys.Net.close_quiet(move listener) }
         std.sys.Stdio.eprintln("http://localhost:$at/ with $workers workers")
