@@ -1248,6 +1248,8 @@ fn Parser.primary(mut p: Parser) -> u32 fails { Error } {
         if p.accept("(") {
             let e = p.expr(0)?
             p.expect(")")?
+            // `($a->b)()` calls what the property holds, and `$a->b()` calls a method.
+            if p.is("(") && (p.ast.nodes[e.to_u64()].tag == .Prop || p.ast.nodes[e.to_u64()].tag == .StaticProp) { p.ast.nodes[e.to_u64()].e = 1 }
             // The parentheses end here, so `($a) = 1` stays refused by PHP and never reaches us.
             return e
         }

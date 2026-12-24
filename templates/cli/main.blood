@@ -10,6 +10,7 @@ layer Site: php.Code needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn include(mut r: php.Rt, file: u32, c: php.Ctx, scope: u32) -> php.Val fails { php.Stop } {
         provide { Site } { dispatch_file(mut r, file, c, scope)? }
     }
+    fn facts() -> std.bytes.Bytes { facts() }
 }
 
 fn run(mut r: php.Rt, path: str) -> u8 needs { php.Code, std.sys.Fs, std.sys.Clock, std.sys.Random } {

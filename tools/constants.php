@@ -4,7 +4,7 @@
 $skip = array( 'PHP_BINARY', 'PHP_BINDIR', 'PHP_CONFIG_FILE_PATH', 'PHP_CONFIG_FILE_SCAN_DIR', 'PHP_DATADIR', 'PHP_EXTENSION_DIR', 'PHP_EXTRA_VERSION', 'PHP_LIBDIR', 'PHP_LOCALSTATEDIR', 'PHP_MANDIR', 'PHP_PREFIX', 'PHP_SBINDIR', 'PHP_SYSCONFDIR', 'PEAR_INSTALL_DIR', 'PEAR_EXTENSION_DIR', 'DEFAULT_INCLUDE_PATH', 'STDIN', 'STDOUT', 'STDERR', 'PHP_SAPI', 'PHP_CLI_PROCESS_TITLE' );
 $all  = get_defined_constants( true );
 $out  = array();
-foreach ( array( 'Core', 'ctype', 'date', 'fileinfo', 'filter', 'hash', 'json', 'mbstring', 'curl', 'exif', 'gd', 'pcre', 'random', 'session', 'libxml', 'SPL', 'tokenizer', 'standard', 'xml', 'zlib' ) as $module ) {
+foreach ( array( 'Core', 'ctype', 'date', 'fileinfo', 'filter', 'hash', 'json', 'mbstring', 'curl', 'exif', 'gd', 'pcre', 'random', 'session', 'libxml', 'SPL', 'tokenizer', 'dom', 'standard', 'xml', 'zlib' ) as $module ) {
 	foreach ( $all[ $module ] ?? array() as $name => $value ) {
 		if ( ! in_array( $name, $skip, true ) && ( is_scalar( $value ) || null === $value ) ) {
 			$out[ $name ] = $value;
@@ -39,7 +39,7 @@ $groups = array_chunk( $out, 200, true );
 foreach ( $groups as $i => $group ) {
 	echo "fn constants_$i(mut h: Heap, name: str) -> Val {\n    match name {\n";
 	foreach ( $group as $name => $value ) {
-		echo "        \"$name\" => ", blood( $value ), "\n";
+		echo "        \"", addslashes( $name ), "\" => ", blood( $value ), "\n";
 	}
 	echo "        _ => .Undef\n    }\n}\n\n";
 }

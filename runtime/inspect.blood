@@ -347,6 +347,16 @@ pub fn f_get_class_vars(mut r: Rt, args: [Val]) -> Val needs { Code } fails { St
 /// Only for calls by name. A direct call knows which class asks, and Rt.object_vars answers it.
 pub fn f_get_object_vars(mut r: Rt, args: [Val]) -> Val { r.object_vars(0, args) }
 
+pub fn f_class_uses(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let .Some(k) = r.class_arg(r.arg(args, 0))? else { return .Bool(false) }
+    let out = r.h.new_array()
+    for t in r.classes[k.to_u64()].traits.clone() {
+        let name = r.classes[t.to_u64()].name
+        r.h.set(out, .Str(name), .Str(name))
+    }
+    .Arr(out)
+}
+
 pub fn f_class_implements(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
     let .Some(k) = r.class_arg(r.arg(args, 0))? else { return .Bool(false) }
     let out = r.h.new_array()

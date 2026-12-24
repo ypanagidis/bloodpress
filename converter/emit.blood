@@ -126,6 +126,9 @@ pub struct Program {
     method_refs: Map<str, u64>
     /// The Blood function behind each number
     ids: Vec<str>
+    /// What Reflection can learn about each function and each class declaration
+    function_facts: Vec<str>
+    class_facts: Vec<str>
     classes: u64
     statics: u64
     temps: u64
@@ -159,7 +162,7 @@ struct Use {
 pub fn Program.new() -> Program {
     Program {
         sources: [], file: 0, literals: std.bytes.Bytes.new(), literal_at: Map.new(), funcs: Map.new(), spaces: [], method_refs: Map.new()
-        ids: [], classes: 0, statics: 0, temps: 0, frame: Frame.new(), out: std.bytes.Bytes.new(), later: std.bytes.Bytes.new(), problems: [], classes_here: [], declared: Set.new(), used: Map.new(), late_id: 0, lends: false, wants_ref: false, ref_makers: Set.new()
+        ids: [], function_facts: [], class_facts: [""], classes: 0, statics: 0, temps: 0, frame: Frame.new(), out: std.bytes.Bytes.new(), later: std.bytes.Bytes.new(), problems: [], classes_here: [], declared: Set.new(), used: Map.new(), late_id: 0, lends: false, wants_ref: false, ref_makers: Set.new()
     }
 }
 
@@ -268,6 +271,7 @@ fn Program.lit(mut p: Program, s: str) -> str { "php.lit(${p.literal(s)})" }
 
 fn Program.new_id(mut p: Program, code: str) -> u64 {
     p.ids.push(code.clone())
+    p.function_facts.push("")
     p.ids.len() - 1
 }
 
@@ -1495,7 +1499,7 @@ fn Program.plain_call(mut p: Program, n: bloodpress.parse.Node) -> str fails { U
     if n.c == 1 { return p.callable_syntax(n)? }
     let bits = p.callee_refs(n)
     if f.tag == .Name { return p.call_named(n, bits)? }
-    if f.tag == .Prop {
+    if f.tag == .Prop && f.e == 0 {
         let object = p.value(f.a)?
         let from = p.from()
         if f.c == 1 {
@@ -1520,6 +1524,14 @@ fn Program.plain_call(mut p: Program, n: bloodpress.parse.Node) -> str fails { U
         let name = p.member(f.b)?
         let args = p.args(n.b, bits)?
         return "r.static_call(c, $class, $name, $forwards, $args)?"
+    }
+    if f.tag == .StaticProp && f.e == 0 {
+        // `Foo::$name()` calls the method whose name is in `$name`.
+        let class = p.class_id(f.a)?
+        let forwards = p.is_word(f.a, "self") || p.is_word(f.a, "static") || p.is_word(f.a, "parent")
+        let v = p.value(f.b)?
+        let args = p.args(n.b, bits)?
+        return "r.static_call(c, $class, r.str_of($v)?, $forwards, $args)?"
     }
     let callee = p.value(n.a)?
     let args = p.args(n.b, bits)?
@@ -2828,6 +2840,7 @@ fn Program.function(mut p: Program, id: u32) -> u64 {
     let outer = std.mem.replace(mut p.frame, Frame.new())
     let page = std.mem.replace(mut p.out, std.bytes.Bytes.new())
     p.frame.home = home
+    p.function_facts[number] = p.facts_about(n, title)
     p.frame.title = move title
     p.frame.returns_ref = n.d & bloodpress.parse.REF != 0
     p.frame.is_closure = n.d & METHOD == 0 && n.d & bloodpress.parse.CLOSURE != 0
@@ -3030,6 +3043,112 @@ fn Program.closure(mut p: Program, id: u32, n: bloodpress.parse.Node) -> str fai
     "r.closure($number, $context, ${p.from()}, [${std.text.join(vals, ", ")}])"
 }
 
+// Facts for Reflection. Fields are split by 0x1f and records by 0x1e.
+
+/// The comment for documentation in front of a declaration, whose name is at `tok`
+fn Program.doc_before(p: Program, tok: u32) -> str {
+    let i = tok.to_u64()
+    let toks = p.sources[p.file].ast.toks.view_of()
+    let src = p.sources[p.file].ast.src.view_of()
+    while i > 0 {
+        let from = toks[i - 1].end
+        let gap = std.text.from_utf8_lossy(src[from..toks[i].start])
+        if gap.contains("/**") {
+            let at = std.text.rfind(gap, "/**") catch { _ => return "" }
+            let end = std.text.find_from(gap, "*/", at) catch { _ => return "" }
+            return gap[at..end + 2].clone()
+        }
+        // Go back over `public static function &`.
+        match p.lower((i - 1).to_u32()) {
+            "public" | "protected" | "private" | "static" | "final" | "abstract" | "function" | "fn" | "&" | "class" | "interface" | "trait" | "readonly" | "var" | "?" => i -= 1
+            _ => return ""
+        }
+    }
+    ""
+}
+
+/// A type as Reflection gives it, with the names of classes in full
+fn Program.type_text(p: Program, id: u32) -> str {
+    if id == 0 { return "" }
+    let n = p.node(id)
+    let out = ""
+    for tok in n.tok..n.a {
+        let t = p.text(tok)
+        let is_name = t.len() > 0 && (bloodpress.lex.is_name_start(t.byte(0)) || t.byte(0) == '\\')
+        if !is_name {
+            out.push(t)
+            continue
+        }
+        match p.lower(tok) {
+            "int" | "float" | "string" | "bool" | "array" | "mixed" | "void" | "null" | "callable" | "iterable" | "object" | "never" | "false" | "true" | "static" | "self" | "parent" => out.push(t)
+            _ => out.push(p.resolved(tok, t))
+        }
+    }
+    out
+}
+
+/// The source from a node's first token on, up to the comma or bracket that ends it
+fn Program.source_from(p: Program, tok: u32) -> str {
+    let ast = p.sources[p.file].ast.toks.view_of()
+    let depth: u64 = 0
+    let i = tok.to_u64()
+    while i < ast.len() {
+        let t = p.text(i.to_u32())
+        if depth == 0 && (t == "," || t == ")" || t == "]" || t == ";") { break }
+        if t == "(" || t == "[" { depth += 1 }
+        if t == ")" || t == "]" { depth -= 1 }
+        i += 1
+    }
+    if i == tok.to_u64() { return "" }
+    std.text.from_utf8_lossy(p.sources[p.file].ast.src[ast[tok.to_u64()].start..ast[i - 1].end])
+}
+
+fn Program.facts_about(p: Program, n: bloodpress.parse.Node, title: str) -> str {
+    let doc = p.doc_before(n.tok)
+    let out = "${p.sources[p.file].path}\x1f${p.line(n.tok)}\x1f\x1f${n.d & 0xffff}\x1f${p.type_text(n.e)}\x1f$doc\x1f$title"
+    for x in p.list(n.a) {
+        let q = p.node(x)
+        // The default follows the `=` after the name.
+        let value = if q.b == 0 { "" } else { p.source_from(q.tok + 2) }
+        out.push("\x1e${p.var_name(q.tok)}\x1f${p.type_text(q.a)}\x1f${q.c & 0xffff}\x1f$value")
+    }
+    out
+}
+
+fn Program.facts_about_class(p: Program, n: bloodpress.parse.Node) -> str {
+    let out = "${p.sources[p.file].path}\x1f${p.line(n.tok)}\x1f${p.doc_before(n.tok)}"
+    for x in p.list(n.c) {
+        let m = p.node(x)
+        if m.tag != .PropDecl { continue }
+        for i in p.list(m.a) {
+            let item = p.node(i)
+            let first = if m.c == 0 { item.tok } else { p.node(m.c).tok }
+            out.push("\x1e${p.var_name(item.tok)}\x1f${p.type_text(m.c)}\x1f${p.doc_before(first)}\x1f${m.b & 0xffff}")
+        }
+    }
+    out
+}
+
+/// Every fact in one text: how many functions there are, where each entry stands, and the entries.
+fn Program.pack_facts(p: Program) -> Vec<u8> {
+    let head = std.bytes.Bytes.new()
+    let body = std.bytes.Bytes.new()
+    let start = 4 + (p.function_facts.len() + p.class_facts.len()) * 8
+    head.push_u32_le(p.function_facts.len().to_u32())
+    for f in p.function_facts {
+        head.push_u32_le((start + body.len()).to_u32())
+        head.push_u32_le(f.len().to_u32())
+        body.push_str(f)
+    }
+    for f in p.class_facts {
+        head.push_u32_le((start + body.len()).to_u32())
+        head.push_u32_le(f.len().to_u32())
+        body.push_str(f)
+    }
+    head.push_bytes(body)
+    std.bytes.Bytes.into_vec(move head)
+}
+
 // Classes
 
 /// Writes a class's methods and the function that declares it. Returns its number.
@@ -3037,6 +3156,7 @@ fn Program.class(mut p: Program, id: u32) -> u64 fails { Unsupported } {
     let n = p.node(id)
     p.classes += 1
     let decl = p.classes
+    p.class_facts.push(p.facts_about_class(n))
     let anonymous = p.lower(n.tok) == "class"
     let parents = p.list(n.a)
     let is_interface = n.d & bloodpress.parse.INTERFACE != 0
@@ -3172,6 +3292,7 @@ fn Program.is_plain(p: Program, id: u32) -> bool {
 pub struct Output {
     pub files: Vec<(str, str)>
     pub literals: Vec<u8>
+    pub facts: Vec<u8>
 }
 
 /// Writes one PHP file: a function for its top level, then everything declared in it.
@@ -3285,5 +3406,5 @@ pub fn Program.finish(mut p: Program, preludes: u64) -> Output {
     files.push(("dispatch.blood", std.text.from_utf8_lossy(out)))
     let literals: Vec<u8> = []
     for c in p.literals.view_of() { literals.push(c) }
-    Output { files: move files, literals: move literals }
+    Output { files: move files, literals: move literals, facts: p.pack_facts() }
 }

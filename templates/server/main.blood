@@ -10,6 +10,7 @@ layer Site: php.Code needs { php.Database, php.Web, std.sys.Fs, std.sys.Clock, s
     fn include(mut r: php.Rt, file: u32, c: php.Ctx, scope: u32) -> php.Val fails { php.Stop } {
         provide { Site } { dispatch_file(mut r, file, c, scope)? }
     }
+    fn facts() -> std.bytes.Bytes { facts() }
     fn db_connect(host: str, port: i64, user: str, password: str) -> php.Reply { php.Database.connect(host, port, user, password) }
     fn db_choose(name: str) -> php.Reply { php.Database.choose(name) }
     fn db_query(sql: str) -> php.Reply { php.Database.query(sql) }

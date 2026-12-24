@@ -950,6 +950,7 @@ pub fn Rt.peek_static(mut r: Rt, class: u32, name: Span) -> Val needs { Code } f
 pub fn Rt.use_trait(mut r: Rt, class: u32, name: Span) needs { Code } fails { Stop } {
     let t = r.class_id(name)?.to_u64()
     let i = class.to_u64()
+    r.classes[i].traits.push(t.to_u32())
     for at in 0..r.classes[t].method_list.len() {
         let m = r.classes[t].method_list[at]
         let title = r.text(m.name)

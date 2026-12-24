@@ -111,14 +111,14 @@ fn php_files(root: str, dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails 
 }
 
 /// Text as Blood byte literals, in pieces that stay readable to the compiler.
-fn literal_file(text: [u8]) -> std.bytes.Bytes {
+fn literal_file(text: [u8], name: str, prefix: str) -> std.bytes.Bytes {
     let size: u64 = 4000
     let out = std.bytes.Bytes.with_capacity(text.len() * 2)
     let pieces = (text.len() + size - 1) / size
-    out.push_str("namespace site\n\n// The text of every literal in the program.\n\n")
+    out.push_str("namespace site\n\n// The $name of the program.\n\n")
     for k in 0..pieces {
         let piece = text[k * size..std.num.min<u64>(text.len(), (k + 1) * size)]
-        out.push_str("const TEXT_$k: [u8; ${piece.len()}] = b\"")
+        out.push_str("const ${prefix}_$k: [u8; ${piece.len()}] = b\"")
         for c in piece {
             if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == ' ' || c == '_' {
                 out.push_byte(c)
@@ -129,8 +129,8 @@ fn literal_file(text: [u8]) -> std.bytes.Bytes {
         }
         out.push_str("\"\n")
     }
-    out.push_str("\nfn literals() -> std.bytes.Bytes {\n    let out = std.bytes.Bytes.with_capacity(${text.len()})\n")
-    for k in 0..pieces { out.push_str("    out.push_bytes(TEXT_$k)\n") }
+    out.push_str("\nfn $name() -> std.bytes.Bytes {\n    let out = std.bytes.Bytes.with_capacity(${text.len()})\n")
+    for k in 0..pieces { out.push_str("    out.push_bytes(${prefix}_$k)\n") }
     out.push_str("    out\n}\n")
     out
 }
@@ -161,8 +161,10 @@ fn convert(source: str, target: str, prelude: str) -> u64 needs { std.sys.Fs, st
     let made = program.finish(parts.len())
     std.sys.Fs.make_dir_all(target)?
     for (name, text) in made.files { std.sys.write_text("$target/$name", text)? }
-    let text = literal_file(made.literals)
+    let text = literal_file(made.literals, "literals", "TEXT")
     std.sys.Fs.write("$target/literals.blood", std.bytes.Bytes.into_vec(move text))?
+    let known = literal_file(made.facts, "facts", "FACT")
+    std.sys.Fs.write("$target/facts.blood", std.bytes.Bytes.into_vec(move known))?
     for q in program.problems { std.sys.Stdio.write_out("${q.file}:${q.line}: not supported: ${q.what}\n")? }
     let missing = program.missing()
     let note = ""
