@@ -1,0 +1,422 @@
+namespace php
+
+// The state of one request, and the rules every converted function follows.
+//
+// Each PHP function becomes `fn(mut r: php.Rt, c: php.Ctx, args: [php.Val]) -> php.Val`. Converted
+// code calls a function it knows directly. Everything called by name, such as a hook, goes through
+// a number: `Code.call` is one `match` over every function in the program.
+
+/// What a running function belongs to.
+@derive(Copy)
+pub struct Ctx {
+    /// `$this`, or Undef outside an object
+    pub this: Val = .Undef
+    /// The class `static::` means, plus one. 0 is none.
+    pub class: u32 = 0
+    /// The array of captured variables, plus one. 0 is none.
+    pub captured: u32 = 0
+}
+
+/// The converted program. It implements this, so that the runtime can call back into it.
+pub service Code {
+    fn call(mut r: Rt, id: u32, c: Ctx, args: [Val]) -> Val fails { Stop }
+    /// Runs the top level of an included file, with the variables of the file that includes it.
+    fn include(mut r: Rt, file: u32, c: Ctx, scope: u32) -> Val fails { Stop }
+}
+
+pub const STATIC: u32 = 4
+pub const ABSTRACT: u32 = 8
+pub const FINAL: u32 = 16
+pub const PUBLIC: u32 = 32
+pub const PROTECTED: u32 = 64
+pub const PRIVATE: u32 = 128
+pub const INTERFACE: u32 = 2048
+pub const TRAIT: u32 = 4096
+
+@derive(Copy)
+pub struct Method {
+    pub id: u32
+    /// The class that declares it
+    pub class: u32
+    pub flags: u32
+    /// The name as declared
+    pub name: Span
+}
+
+pub struct Class {
+    pub name: Span
+    /// The parent, plus one. 0 is none.
+    pub parent: u32 = 0
+    pub flags: u32 = 0
+    /// Every interface, including inherited ones
+    pub interfaces: Vec<u32> = []
+    /// Methods, constants and static properties by name, including inherited ones. Each is an
+    /// array in the heap: `methods` holds positions in `method_list`, `statics` holds references.
+    pub methods: u32
+    pub method_list: Vec<Method> = []
+    pub consts: u32
+    pub statics: u32
+    /// The property values a new object starts with, in declaration order
+    pub props: u32
+    /// The visibility of each declared property that is not public, by name
+    pub guarded: u32
+    // Methods the language itself calls, as positions in `method_list` plus one.
+    pub constructor: u32 = 0
+    pub get: u32 = 0
+    pub set: u32 = 0
+    pub isset: u32 = 0
+    pub unset: u32 = 0
+    pub call: u32 = 0
+    pub call_static: u32 = 0
+    pub to_string: u32 = 0
+    pub invoke: u32 = 0
+}
+
+/// What a closure object runs.
+@derive(Copy)
+pub struct Closure {
+    pub id: u32
+    pub c: Ctx
+}
+
+pub struct Obj {
+    pub class: u32
+    /// The array of properties
+    pub props: u32
+    pub closure: Option<Closure> = .None
+}
+
+pub struct Rt {
+    pub h: Heap
+    /// Output buffers. The first is the response body.
+    pub out: Vec<std.bytes.Bytes>
+    pub objs: Vec<Obj>
+    pub classes: Vec<Class>
+    // Name tables, as arrays in the heap. Class and function names are in lower case.
+    pub class_names: u32
+    pub funcs: u32
+    pub consts: u32
+    pub globals: u32
+    /// Files already included, by path
+    pub included: u32
+}
+
+fn table(mut h: Heap) -> u32 {
+    match h.array() {
+        .Arr(a) => a
+        _ => 0
+    }
+}
+
+pub fn Rt.new() -> Rt {
+    let h = Heap.new()
+    // Place something at 0, so that no table has the number that means absent in a struct default.
+    let _ = h.array()
+    let class_names = table(mut h)
+    let funcs = table(mut h)
+    let consts = table(mut h)
+    let globals = table(mut h)
+    let included = table(mut h)
+    Rt {
+        h: move h, out: [std.bytes.Bytes.new()], objs: [], classes: []
+        class_names: class_names, funcs: funcs, consts: consts, globals: globals, included: included
+    }
+}
+
+// Names
+
+fn lowered(s: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    // A leading backslash only says that the name is complete.
+    let from: u64 = if s.len() > 0 && s[0] == '\\' { 1 } else { 0 }
+    for i in from..s.len() { out.push_byte(std.text.ascii_lower(s[i])) }
+    out
+}
+
+fn Rt.name_key(mut r: Rt, name: [u8]) -> Key {
+    let low = lowered(name)
+    let at = r.h.begin()
+    r.h.put(low)
+    .Str(r.h.finish(at))
+}
+
+fn Rt.number_named(r: Rt, table: u32, name: [u8]) -> Option<u32> {
+    let low = lowered(name)
+    let .Some(e) = r.h.find_name(table, low) else { return .None }
+    match r.h.val_at(table, e) {
+        .Int(n) => .Some(n.to_u32())
+        _ => .None
+    }
+}
+
+pub fn Rt.text(r: Rt, s: Span) -> str { std.text.from_utf8_lossy(r.h.bytes(s)) }
+
+// Functions
+
+/// Makes a function callable by name. `function_exists()` is true from here on.
+pub fn Rt.define(mut r: Rt, name: str, id: u32) fails { Stop } {
+    if r.number_named(r.funcs, name) is .Some(_) { let _ = raise("Error", "Cannot redeclare function $name()")? }
+    let key = r.name_key(name)
+    r.h.set(r.funcs, key, .Int(id.to_i64()))
+}
+
+pub fn Rt.func_named(r: Rt, name: [u8]) -> Option<u32> { r.number_named(r.funcs, name) }
+
+/// Calls a function that is only known by name when it runs.
+pub fn Rt.call_name(mut r: Rt, name: str, args: [Val]) -> Val needs { Code } fails { Stop } {
+    match r.func_named(name) {
+        .Some(id) => Code.call(mut r, id, Ctx {}, args)?
+        .None => raise("Error", "Call to undefined function $name()")?
+    }
+}
+
+// Constants
+
+pub fn Rt.constant(mut r: Rt, name: str) -> Val fails { Stop } {
+    match r.h.find_name(r.consts, name) {
+        .Some(e) => r.h.val_at(r.consts, e)
+        .None => raise("Error", "Undefined constant \"$name\"")?
+    }
+}
+
+/// Returns false, as define() does, when the constant exists.
+pub fn Rt.set_constant(mut r: Rt, name: Span, v: Val) -> bool {
+    if r.h.find(r.consts, .Str(name)) is .Some(_) { return false }
+    let held = r.h.share(v)
+    r.h.set(r.consts, .Str(name), held)
+    true
+}
+
+// Output
+
+pub fn Rt.echo(mut r: Rt, s: Span) {
+    let top = r.out.len() - 1
+    r.out[top].push_bytes(r.h.bytes(s))
+}
+
+pub fn Rt.echo_str(mut r: Rt, s: str) {
+    let top = r.out.len() - 1
+    r.out[top].push_str(s)
+}
+
+/// `echo` for any value.
+pub fn Rt.echo_val(mut r: Rt, v: Val) needs { Code } fails { Stop } {
+    let s = r.str_of(v)?
+    r.echo(s)
+}
+
+/// The text of any value. Objects answer through __toString().
+pub fn Rt.str_of(mut r: Rt, v: Val) -> Span needs { Code } fails { Stop } {
+    let x = r.h.deref(v)
+    let .Obj(o) = x else { return r.h.to_span(x) }
+    let class = r.objs[o.to_u64()].class.to_u64()
+    let at = r.classes[class].to_string
+    if at == 0 {
+        let name = r.text(r.classes[class].name)
+        let _ = raise("Error", "Object of class $name could not be converted to string")?
+    }
+    let m = r.classes[class].method_list[(at - 1).to_u64()]
+    let text = Code.call(mut r, m.id, Ctx { this: x, class: class.to_u32() + 1 }, [])?
+    r.h.to_span(r.h.deref(text))
+}
+
+/// `$a . $b`
+pub fn Rt.concat(mut r: Rt, a: Val, b: Val) -> Val needs { Code } fails { Stop } {
+    let s = r.str_of(a)?
+    let t = r.str_of(b)?
+    .Str(r.h.join(s, t))
+}
+
+// Classes
+
+/// Starts a class: it inherits everything from `parent` and the constants of `interfaces`.
+/// The program then adds its own members and calls `Rt.finish_class`.
+pub fn Rt.class(mut r: Rt, name: str, parent: str, interfaces: [str], flags: u32) -> u32 fails { Stop } {
+    if r.class_named(name) is .Some(_) { let _ = raise("Error", "Cannot declare class $name, because the name is already in use")? }
+    let at = r.h.begin()
+    r.h.put_str(name)
+    let title = r.h.finish(at)
+    let made = Class { name: title, flags: flags, methods: 0, consts: 0, statics: 0, props: 0, guarded: 0 }
+    if parent.len() > 0 {
+        let .Some(p) = r.class_named(parent) else {
+            let _ = raise("Error", "Class \"$parent\" not found")?
+            return 0
+        }
+        let i = p.to_u64()
+        made.parent = p + 1
+        made.interfaces = r.classes[i].interfaces.clone()
+        made.method_list = r.classes[i].method_list.clone()
+        made.methods = r.copy_table(r.classes[i].methods)
+        made.consts = r.copy_table(r.classes[i].consts)
+        // A child shares its parent's static properties until it declares its own. They are references.
+        made.statics = r.copy_table(r.classes[i].statics)
+        made.props = r.copy_table(r.classes[i].props)
+        made.guarded = r.copy_table(r.classes[i].guarded)
+    } else {
+        made.methods = table(mut r.h)
+        made.consts = table(mut r.h)
+        made.statics = table(mut r.h)
+        made.props = table(mut r.h)
+        made.guarded = table(mut r.h)
+    }
+    for wanted in interfaces {
+        let .Some(f) = r.class_named(wanted) else {
+            let _ = raise("Error", "Interface \"$wanted\" not found")?
+            return 0
+        }
+        let i = f.to_u64()
+        if !made.interfaces.contains(f) { made.interfaces.push(f) }
+        for inherited in r.classes[i].interfaces {
+            if !made.interfaces.contains(inherited) { made.interfaces.push(inherited) }
+        }
+        let from = r.classes[i].consts
+        let e: u64 = 0
+        while r.h.entry_from(from, e) is .Some(k) {
+            r.h.set(made.consts, r.h.key_at(from, k), r.h.val_at(from, k))
+            e = k + 1
+        }
+    }
+    r.classes.push(move made)
+    let id = (r.classes.len() - 1).to_u32()
+    let key = r.name_key(name)
+    r.h.set(r.class_names, key, .Int(id.to_i64()))
+    id
+}
+
+/// A copy of a table that is always written to afterwards.
+fn Rt.copy_table(mut r: Rt, from: u32) -> u32 {
+    let _ = r.h.share(.Arr(from))
+    let copy = r.h.owned(from)
+    r.h.arrs[from.to_u64()].shared = false
+    copy
+}
+
+pub fn Rt.class_named(r: Rt, name: [u8]) -> Option<u32> { r.number_named(r.class_names, name) }
+
+pub fn Rt.add_method(mut r: Rt, class: u32, name: str, id: u32, flags: u32) {
+    let i = class.to_u64()
+    let at = r.h.begin()
+    r.h.put_str(name)
+    let title = r.h.finish(at)
+    let m = Method { id: id, class: class, flags: flags, name: title }
+    let position = r.classes[i].method_list.len()
+    let methods = r.classes[i].methods
+    if r.number_named(methods, name) is .Some(old) {
+        position = old.to_u64()
+        r.classes[i].method_list[position] = m
+    } else {
+        r.classes[i].method_list.push(m)
+    }
+    let key = r.name_key(name)
+    r.h.set(methods, key, .Int(position.to_i64()))
+}
+
+pub fn Rt.add_const(mut r: Rt, class: u32, name: str, v: Val) {
+    let at = r.h.begin()
+    r.h.put_str(name)
+    let held = r.h.share(v)
+    r.h.set(r.classes[class.to_u64()].consts, .Str(r.h.finish(at)), held)
+}
+
+/// Declares a property. A static one lives in a reference that the class owns.
+pub fn Rt.add_prop(mut r: Rt, class: u32, name: str, v: Val, flags: u32) {
+    let i = class.to_u64()
+    let at = r.h.begin()
+    r.h.put_str(name)
+    let key: Key = .Str(r.h.finish(at))
+    let held = r.h.share(v)
+    if flags & STATIC != 0 {
+        let cell = r.h.cell(held)
+        r.h.set(r.classes[i].statics, key, .Ref(cell))
+    } else {
+        r.h.set(r.classes[i].props, key, held)
+    }
+    if flags & (PROTECTED | PRIVATE) != 0 { r.h.set(r.classes[i].guarded, key, .Int(flags.to_i64() * 4294967296 + class.to_i64())) }
+}
+
+/// Looks up the methods that the language calls by itself.
+pub fn Rt.finish_class(mut r: Rt, class: u32) {
+    let i = class.to_u64()
+    let found: Vec<u32> = []
+    for name in ["__construct", "__get", "__set", "__isset", "__unset", "__call", "__callstatic", "__tostring", "__invoke"] {
+        found.push(match r.number_named(r.classes[i].methods, name) {
+            .Some(at) => at + 1
+            .None => 0
+        })
+    }
+    r.classes[i].constructor = found[0]
+    r.classes[i].get = found[1]
+    r.classes[i].set = found[2]
+    r.classes[i].isset = found[3]
+    r.classes[i].unset = found[4]
+    r.classes[i].call = found[5]
+    r.classes[i].call_static = found[6]
+    r.classes[i].to_string = found[7]
+    r.classes[i].invoke = found[8]
+}
+
+/// Whether `class` is `wanted`, extends it or implements it.
+pub fn Rt.is_a(r: Rt, class: u32, wanted: u32) -> bool {
+    if class == wanted || r.classes[class.to_u64()].interfaces.contains(wanted) { return true }
+    let at = r.classes[class.to_u64()].parent
+    while at != 0 {
+        if at - 1 == wanted { return true }
+        at = r.classes[(at - 1).to_u64()].parent
+    }
+    false
+}
+
+pub fn Rt.instance_of(r: Rt, v: Val, name: [u8]) -> bool {
+    let .Obj(o) = r.h.deref(v) else { return false }
+    let .Some(wanted) = r.class_named(name) else { return false }
+    r.is_a(r.objs[o.to_u64()].class, wanted)
+}
+
+// Objects
+
+/// An object with its declared properties, before its constructor runs.
+pub fn Rt.blank(mut r: Rt, class: u32) -> Val {
+    let props = r.copy_table(r.classes[class.to_u64()].props)
+    r.objs.push(Obj { class: class, props: props })
+    .Obj((r.objs.len() - 1).to_u32())
+}
+
+pub fn Rt.new_object(mut r: Rt, class: u32, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let i = class.to_u64()
+    let flags = r.classes[i].flags
+    if flags & (ABSTRACT | INTERFACE | TRAIT) != 0 {
+        let kind = if flags & INTERFACE != 0 { "interface" } else if flags & TRAIT != 0 { "trait" } else { "abstract class" }
+        let name = r.text(r.classes[i].name)
+        return raise("Error", "Cannot instantiate $kind $name")?
+    }
+    let made = r.blank(class)
+    let at = r.classes[i].constructor
+    if at != 0 {
+        let m = r.classes[i].method_list[(at - 1).to_u64()]
+        let _ = Code.call(mut r, m.id, Ctx { this: made, class: class + 1 }, args)?
+    }
+    made
+}
+
+pub fn Rt.new_named(mut r: Rt, name: str, args: [Val]) -> Val needs { Code } fails { Stop } {
+    match r.class_named(name) {
+        .Some(class) => r.new_object(class, args)?
+        .None => raise("Error", "Class \"$name\" not found")?
+    }
+}
+
+/// `clone $v`, before __clone() runs.
+pub fn Rt.copy_object(mut r: Rt, o: u32) -> Val {
+    let old = r.objs[o.to_u64()].props
+    let class = r.objs[o.to_u64()].class
+    let closure = r.objs[o.to_u64()].closure
+    let props = r.copy_table(old)
+    r.objs.push(Obj { class: class, props: props, closure: closure })
+    .Obj((r.objs.len() - 1).to_u32())
+}
+
+/// The object for what stopped the program, so that `catch` can hold it.
+pub fn Rt.caught(mut r: Rt, class: str, message: str) -> Val needs { Code } fails { Stop } {
+    let text = r.h.str(message)
+    r.new_named(class, [text])?
+}

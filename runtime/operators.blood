@@ -1,0 +1,181 @@
+namespace php.operators
+
+// Prints this runtime's answer for every operator over the values in tools/operators.php, in the
+// same format, so that the two can be compared line by line.
+
+fn text(mut h: php.Heap, s: str) -> php.Val { h.str(s) }
+
+fn keyed(mut h: php.Heap, entries: [(str, i64)]) -> php.Val {
+    let a = h.array()
+    if a is .Arr(id) {
+        for (k, v) in entries {
+            let name = h.str(k)
+            if name is .Str(s) { h.set(id, .Str(s), .Int(v)) }
+        }
+    }
+    a
+}
+
+fn values(mut h: php.Heap) -> Vec<php.Val> {
+    let huge: f64 = 1e308 * 10.0
+    let out: Vec<php.Val> = [
+        .Null, .Bool(false), .Bool(true)
+        .Int(0), .Int(1), .Int(-1), .Int(7), .Int(255), .Int(std.i64.MAX), .Int(std.i64.MIN)
+        .Float(0.0), .Float(-0.0), .Float(0.5), .Float(-1.5), .Float(1.0), .Float(1e3), .Float(1e15), .Float(1e14)
+        .Float(123456789012345678.0), .Float(0.1 + 0.2), .Float(1e-5), .Float(0.0001), .Float(1.5e-7), .Float(1e100)
+        .Float(huge), .Float(-huge), .Float(huge - huge), .Float(9.2233720368547758e18)
+    ]
+    for s in ["", "0", "1", "-1", "7", " 7", "7 ", "7a", "abc", "ABC", "0.0", "1e3", ".5", "1.", "-", "0x1A", "9223372036854775807", "9223372036854775808", "1.5abc", "\n1", "null", "1e1000"] {
+        out.push(text(mut h, s))
+    }
+    out.push(h.array())
+    out.push(h.array_with([.Int(0)]))
+    out.push(h.array_with([.Int(1), .Int(2)]))
+    out.push(keyed(mut h, [("a", 1)]))
+    out.push(keyed(mut h, [("a", 1), ("b", 2)]))
+    let last = h.array()
+    let x = text(mut h, "x")
+    if last is .Arr(id) { h.set(id, .Int(1), x) }
+    out.push(last)
+    out
+}
+
+fn show(mut h: php.Heap, mut out: std.bytes.Bytes, v: php.Val) {
+    match v {
+        .Undef | .Null => out.push_str("null")
+        .Bool(b) => out.push_str(if b { "true" } else { "false" })
+        .Int(n) => {
+            out.push_str("i")
+            out.push_i64(n)
+        }
+        .Float(_) => {
+            out.push_str("f")
+            let s = h.to_span(v)
+            out.push_bytes(h.bytes(s))
+        }
+        .Str(s) => {
+            out.push_str("s")
+            out.push_u64(s.len.to_u64())
+            out.push_str(":")
+            for c in h.bytes(s) {
+                if c == '\n' { out.push_str("\\n") } else { out.push_byte(c) }
+            }
+        }
+        .Arr(a) => {
+            out.push_str("[")
+            let e: u64 = 0
+            while h.entry_from(a, e) is .Some(at) {
+                if out.byte(out.len() - 1) != '[' { out.push_str(",") }
+                show(mut h, mut out, php.key_val(h.key_at(a, at)))
+                out.push_str("=>")
+                show(mut h, mut out, h.val_at(a, at))
+                e = at + 1
+            }
+            out.push_str("]")
+        }
+        _ => out.push_str("?")
+    }
+}
+
+fn one(mut h: php.Heap, op: str, a: php.Val) -> php.Val fails { php.Stop } {
+    match op {
+        "int" => .Int(h.to_int(a))
+        "float" => .Float(h.to_float(a))
+        "string" => .Str(h.to_span(a))
+        "bool" => .Bool(h.to_bool(a))
+        "array" => h.to_array(a)
+        "is_numeric" => {
+            match a {
+                .Int(_) | .Float(_) => .Bool(true)
+                .Str(s) => .Bool(php.parse_number(h.bytes(s)).0 == .Whole)
+                _ => .Bool(false)
+            }
+        }
+        "export" => {
+            let at = h.begin()
+            if a is .Float(x) {
+                h.put_float(x, 0)
+                // var_export() marks a whole float with `.0`.
+                let s = h.finish(at)
+                let whole = for c in h.bytes(s) {
+                    if c == '.' || c == 'N' || c == 'E' { break false }
+                } else { true }
+                if whole { h.put_str(".0") }
+            }
+            .Str(h.finish(at))
+        }
+        "neg" => h.neg(a)?
+        "not" => h.bit_not(a)?
+        "inc" => h.inc(a)?
+        "dec" => h.dec(a)?
+        _ => php.key_val(h.to_key(a)?)
+    }
+}
+
+fn two(mut h: php.Heap, op: str, a: php.Val, b: php.Val) -> php.Val fails { php.Stop } {
+    match op {
+        "+" => h.add(a, b)?
+        "-" => h.sub(a, b)?
+        "*" => h.mul(a, b)?
+        "/" => h.div(a, b)?
+        "%" => h.rem(a, b)?
+        "**" => h.pow(a, b)?
+        "." => {
+            if a is .Arr(_) || b is .Arr(_) { return h.str("") }
+            let s = h.to_span(a)
+            let t = h.to_span(b)
+            .Str(h.join(s, t))
+        }
+        "==" => .Bool(h.loose(a, b))
+        "===" => .Bool(h.same(a, b))
+        "<" => .Bool(h.order(a, b) == .Less)
+        "<=" => {
+            let o = h.order(a, b)
+            .Bool(o == .Less || o == .Equal)
+        }
+        "<=>" => .Int(match h.order(a, b) {
+            .Less => -1
+            .Equal => 0
+            _ => 1
+        })
+        "&" => h.bits(.And, a, b)?
+        "|" => h.bits(.Or, a, b)?
+        "^" => h.bits(.Xor, a, b)?
+        "<<" => h.shift(a, b, true)?
+        _ => h.shift(a, b, false)?
+    }
+}
+
+fn line(mut h: php.Heap, mut out: std.bytes.Bytes, name: str, answer: Result<php.Val, php.Stop>) {
+    out.push_str(name)
+    out.push_str(" ")
+    match answer {
+        .Ok(v) => show(mut h, mut out, v)
+        .Err(e) => match e {
+            .Raised { class, message } => out.push_str("$class: $message")
+            _ => out.push_str("?")
+        }
+    }
+    out.push_str("\n")
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let h = php.Heap.new()
+    let out = std.bytes.Bytes.new()
+    let vals = values(mut h)
+    for op in ["int", "float", "string", "bool", "array", "is_numeric", "export", "neg", "not", "inc", "dec", "key"] {
+        for i in 0..vals.len() {
+            let answer = try one(mut h, op, vals[i])
+            line(mut h, mut out, "$op $i", answer)
+        }
+    }
+    for op in ["+", "-", "*", "/", "%", "**", ".", "==", "===", "<", "<=", "<=>", "&", "|", "^", "<<", ">>"] {
+        for i in 0..vals.len() {
+            for j in 0..vals.len() {
+                let answer = try two(mut h, op, vals[i], vals[j])
+                line(mut h, mut out, "$op $i $j", answer)
+            }
+        }
+    }
+    std.sys.Stdio.write_out(out)?
+}
