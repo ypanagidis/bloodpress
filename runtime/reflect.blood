@@ -17,8 +17,8 @@ fn Rt.facts_of(mut r: Rt, id: u64, of_class: bool) -> Val needs { Code } {
 }
 
 /// `bp_function($callable)` gives the facts, and whether the function is PHP's own.
-pub fn f_bp_function(mut r: Rt, args: [Val]) -> Val needs { Code } {
-    let .Some(t) = r.callable(r.arg(args, 0)) else { return .Null }
+pub fn f_bp_function(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let .Some(t) = r.callable(r.arg(args, 0))? else { return .Null }
     if t.id >= BUILTINS {
         let none = r.h.str("")
         return r.h.array_with([none, .Bool(true)])

@@ -678,8 +678,29 @@ pub struct Target {
     pub via: Option<Span>
 }
 
-/// Finds what `v` calls: a name, "Class::method", [object or class, method] or a closure.
-pub fn Rt.callable(mut r: Rt, v: Val) -> Option<Target> {
+/// Finds what `v` calls: a name, "Class::method", [object or class, method] or a closure. It asks
+/// the autoloaders for a class that is not there yet.
+pub fn Rt.callable(mut r: Rt, v: Val) -> Option<Target> needs { Code } fails { Stop } {
+    let found = r.callable_now(v)
+    if found is .Some(_) { return found }
+    let named: Option<Span> = match r.h.deref(v) {
+        .Str(s) => match index_of(r.h.bytes(s), ':', 0, s.len.to_u64()) {
+            .Some(at) => .Some(sub(s, 0, at))
+            .None => .None
+        }
+        .Arr(a) => match r.h.find(a, .Int(0)) {
+            .Some(e) => if r.h.val_at(a, e) is .Str(s) { .Some(s) } else { .None }
+            .None => .None
+        }
+        _ => .None
+    }
+    let .Some(name) = named else { return .None }
+    if r.class_named(r.h.bytes(name)) is .Some(_) { return .None }
+    if r.find_class(name)? is .None { return .None }
+    r.callable_now(v)
+}
+
+fn Rt.callable_now(mut r: Rt, v: Val) -> Option<Target> {
     match r.h.deref(v) {
         .Str(s) => {
             let b = r.h.bytes(s)
@@ -754,7 +775,7 @@ pub fn Rt.call_target(mut r: Rt, t: Target, args: [Val]) -> Val needs { Code } f
 
 /// `$v(..)`, and every built-in that takes a callback.
 pub fn Rt.call_value(mut r: Rt, v: Val, args: [Val]) -> Val needs { Code } fails { Stop } {
-    match r.callable(v) {
+    match r.callable(v)? {
         .Some(t) => {
             // A function can return a reference. Here its value is wanted.
             let got = r.call_target(t, args)?

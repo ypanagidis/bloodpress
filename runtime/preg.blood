@@ -313,7 +313,7 @@ pub fn f_preg_filter(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop 
 
 pub fn f_preg_replace_callback(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
     let f = r.arg(args, 1)
-    if r.callable(f) is .None { return raise("TypeError", "preg_replace_callback(): Argument #2 ($$callback) must be a valid callback, ${r.why_not(f)}")? }
+    if r.callable(f)? is .None { return raise("TypeError", "preg_replace_callback(): Argument #2 ($$callback) must be a valid callback, ${r.why_not(f)}")? }
     let pattern = r.arg(args, 0)
     let patterns: Vec<Val> = if pattern is .Arr(a) { r.vals_of(a) } else { [pattern] }
     let withs: Vec<With> = []

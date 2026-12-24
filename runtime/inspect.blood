@@ -57,14 +57,7 @@ pub fn f_is_iterable(mut r: Rt, args: [Val]) -> Val {
 }
 
 pub fn f_is_callable(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
-    let v = r.arg(args, 0)
-    // Naming a class can load it.
-    if v is .Arr(a) {
-        if r.h.find(a, .Int(0)) is .Some(e) {
-            if r.h.val_at(a, e) is .Str(s) { let _ = r.find_class(s)? }
-        }
-    }
-    .Bool(r.callable(v) is .Some(_))
+    .Bool(r.callable(r.arg(args, 0))? is .Some(_))
 }
 
 pub fn f_intval(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
@@ -132,7 +125,7 @@ pub fn f_function_exists(mut r: Rt, args: [Val]) -> Val needs { Code } fails { S
 
 pub fn f_call_user_func(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
     let f = r.arg(args, 0)
-    if r.callable(f) is .None { return raise("TypeError", "call_user_func(): Argument #1 ($$callback) must be a valid callback, ${r.why_not(f)}")? }
+    if r.callable(f)? is .None { return raise("TypeError", "call_user_func(): Argument #1 ($$callback) must be a valid callback, ${r.why_not(f)}")? }
     // Unlike a direct call, this never passes references.
     let vals: Vec<Val> = []
     for i in 1..args.len() { vals.push(r.h.known(args[i])) }
@@ -141,7 +134,7 @@ pub fn f_call_user_func(mut r: Rt, args: [Val]) -> Val needs { Code } fails { St
 
 pub fn f_call_user_func_array(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
     let f = r.arg(args, 0)
-    if r.callable(f) is .None { return raise("TypeError", "call_user_func_array(): Argument #1 ($$callback) must be a valid callback, ${r.why_not(f)}")? }
+    if r.callable(f)? is .None { return raise("TypeError", "call_user_func_array(): Argument #1 ($$callback) must be a valid callback, ${r.why_not(f)}")? }
     let a = r.array_arg(args, 1, "call_user_func_array")?
     // References in the array reach the function as references.
     let vals: Vec<Val> = []

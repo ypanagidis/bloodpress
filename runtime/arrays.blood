@@ -602,7 +602,7 @@ pub fn f_iterator_to_array(mut r: Rt, args: [Val]) -> Val needs { Code } fails {
 pub fn f_array_map(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
     let f = r.arg(args, 0)
     let has_f = !(f is .Null)
-    if has_f && r.callable(f) is .None { return raise("TypeError", "array_map(): Argument #1 ($$callback) must be a valid callback or null, ${r.why_not(f)}")? }
+    if has_f && r.callable(f)? is .None { return raise("TypeError", "array_map(): Argument #1 ($$callback) must be a valid callback or null, ${r.why_not(f)}")? }
     if args.len() == 2 {
         let v = r.arg(args, 1)
         let .Arr(a) = v else { return raise("TypeError", "array_map(): Argument #2 ($$array) must be of type array, ${type_name(v)} given")? }

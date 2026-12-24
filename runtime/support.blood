@@ -771,7 +771,7 @@ pub fn Rt.nth_arg(r: Rt, args: [Val], which: [Val]) -> Val {
 
 pub fn Rt.closure_from(mut r: Rt, v: Val) -> Val needs { Code } fails { Stop } {
     if r.instance_of(v, b"Closure") { return r.h.known(v) }
-    match r.callable(v) {
+    match r.callable(v)? {
         .Some(t) => {
             let made = r.closure(t.id, t.c, t.c.scope, [])
             made
