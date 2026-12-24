@@ -62,6 +62,7 @@ fn constants_0(mut h: Heap, name: str) -> Val {
         "CRYPT_SHA256" => .Int(1)
         "CRYPT_SHA512" => .Int(1)
         "CRYPT_STD_DES" => .Int(1)
+        "CURRENCY_SYMBOL" => .Int(262145)
         "DATE_ATOM" => h.str("Y-m-d\\TH:i:sP")
         "DATE_COOKIE" => h.str("l, d-M-Y H:i:s T")
         "DATE_ISO8601" => h.str("Y-m-d\\TH:i:sO")
@@ -85,6 +86,7 @@ fn constants_0(mut h: Heap, name: str) -> Val {
         "DAY_7" => .Int(131085)
         "DEBUG_BACKTRACE_IGNORE_ARGS" => .Int(2)
         "DEBUG_BACKTRACE_PROVIDE_OBJECT" => .Int(1)
+        "DECIMAL_POINT" => .Int(65536)
         "DIRECTORY_SEPARATOR" => h.str("/")
         "DNS_A" => .Int(1)
         "DNS_A6" => .Int(16777216)
@@ -117,6 +119,7 @@ fn constants_0(mut h: Heap, name: str) -> Val {
         "ERA_D_FMT" => .Int(131118)
         "ERA_D_T_FMT" => .Int(131120)
         "ERA_T_FMT" => .Int(131121)
+        "ERA_YEAR" => .Int(131117)
         "EXTR_IF_EXISTS" => .Int(6)
         "EXTR_OVERWRITE" => .Int(0)
         "EXTR_PREFIX_ALL" => .Int(3)
@@ -206,15 +209,15 @@ fn constants_0(mut h: Heap, name: str) -> Val {
         "FILTER_VALIDATE_EMAIL" => .Int(274)
         "FILTER_VALIDATE_FLOAT" => .Int(259)
         "FILTER_VALIDATE_INT" => .Int(257)
-        "FILTER_VALIDATE_IP" => .Int(275)
-        "FILTER_VALIDATE_MAC" => .Int(276)
-        "FILTER_VALIDATE_REGEXP" => .Int(272)
         _ => .Undef
     }
 }
 
 fn constants_1(mut h: Heap, name: str) -> Val {
     match name {
+        "FILTER_VALIDATE_IP" => .Int(275)
+        "FILTER_VALIDATE_MAC" => .Int(276)
+        "FILTER_VALIDATE_REGEXP" => .Int(272)
         "FILTER_VALIDATE_URL" => .Int(273)
         "FNM_CASEFOLD" => .Int(16)
         "FNM_NOESCAPE" => .Int(2)
@@ -222,13 +225,16 @@ fn constants_1(mut h: Heap, name: str) -> Val {
         "FNM_PERIOD" => .Int(4)
         "FORCE_DEFLATE" => .Int(15)
         "FORCE_GZIP" => .Int(31)
-        "GLOB_AVAILABLE_FLAGS" => .Int(1073741911)
+        "FRAC_DIGITS" => .Int(262152)
+        "GLOB_AVAILABLE_FLAGS" => .Int(9303)
+        "GLOB_BRACE" => .Int(1024)
         "GLOB_ERR" => .Int(1)
         "GLOB_MARK" => .Int(2)
         "GLOB_NOCHECK" => .Int(16)
         "GLOB_NOESCAPE" => .Int(64)
         "GLOB_NOSORT" => .Int(4)
-        "GLOB_ONLYDIR" => .Int(1073741824)
+        "GLOB_ONLYDIR" => .Int(8192)
+        "GROUPING" => .Int(65538)
         "HASH_HMAC" => .Int(1)
         "HTML_ENTITIES" => .Int(1)
         "HTML_SPECIALCHARS" => .Int(0)
@@ -275,6 +281,8 @@ fn constants_1(mut h: Heap, name: str) -> Val {
         "INPUT_GET" => .Int(1)
         "INPUT_POST" => .Int(0)
         "INPUT_SERVER" => .Int(5)
+        "INT_CURR_SYMBOL" => .Int(262144)
+        "INT_FRAC_DIGITS" => .Int(262151)
         "JSON_BIGINT_AS_STRING" => .Int(2)
         "JSON_ERROR_CTRL_CHAR" => .Int(3)
         "JSON_ERROR_DEPTH" => .Int(1)
@@ -356,7 +364,7 @@ fn constants_1(mut h: Heap, name: str) -> Val {
         "MB_CASE_TITLE_SIMPLE" => .Int(6)
         "MB_CASE_UPPER" => .Int(0)
         "MB_CASE_UPPER_SIMPLE" => .Int(4)
-        "MB_ONIGURUMA_VERSION" => h.str("6.9.10")
+        "MB_ONIGURUMA_VERSION" => h.str("6.9.9")
         "MHASH_ADLER32" => .Int(18)
         "MHASH_CRC32" => .Int(0)
         "MHASH_CRC32B" => .Int(9)
@@ -407,7 +415,16 @@ fn constants_1(mut h: Heap, name: str) -> Val {
         "MON_6" => .Int(131103)
         "MON_7" => .Int(131104)
         "MON_8" => .Int(131105)
+        _ => .Undef
+    }
+}
+
+fn constants_2(mut h: Heap, name: str) -> Val {
+    match name {
         "MON_9" => .Int(131106)
+        "MON_DECIMAL_POINT" => .Int(262146)
+        "MON_GROUPING" => .Int(262148)
+        "MON_THOUSANDS_SEP" => .Int(262147)
         "MT_RAND_MT19937" => .Int(0)
         "MT_RAND_PHP" => .Int(1)
         "MYSQLI_ASSOC" => .Int(1)
@@ -415,12 +432,6 @@ fn constants_1(mut h: Heap, name: str) -> Val {
         "MYSQLI_CLIENT_SSL" => .Int(2048)
         "MYSQLI_NUM" => .Int(2)
         "MYSQLI_REPORT_ERROR" => .Int(1)
-        _ => .Undef
-    }
-}
-
-fn constants_2(mut h: Heap, name: str) -> Val {
-    match name {
         "MYSQLI_REPORT_OFF" => .Int(0)
         "MYSQLI_REPORT_STRICT" => .Int(2)
         "M_1_PI" => .Float(0.3183098861837907)
@@ -441,9 +452,13 @@ fn constants_2(mut h: Heap, name: str) -> Val {
         "M_SQRT3" => .Float(1.7320508075688772)
         "M_SQRTPI" => .Float(1.772453850905516)
         "NAN" => .Float(huge() - huge())
+        "NEGATIVE_SIGN" => .Int(262150)
         "NOEXPR" => .Int(327681)
         "NOSTR" => .Int(327683)
         "NULL" => .Null
+        "N_CS_PRECEDES" => .Int(262155)
+        "N_SEP_BY_SPACE" => .Int(262156)
+        "N_SIGN_POSN" => .Int(262158)
         "PASSWORD_ARGON2I" => h.str("argon2i")
         "PASSWORD_ARGON2ID" => h.str("argon2id")
         "PASSWORD_ARGON2_DEFAULT_MEMORY_COST" => .Int(65536)
@@ -515,6 +530,7 @@ fn constants_2(mut h: Heap, name: str) -> Val {
         "PHP_VERSION_ID" => .Int(80429)
         "PHP_ZTS" => .Bool(false)
         "PM_STR" => .Int(131111)
+        "POSITIVE_SIGN" => .Int(262149)
         "PREG_BACKTRACK_LIMIT_ERROR" => .Int(2)
         "PREG_BAD_UTF8_ERROR" => .Int(4)
         "PREG_BAD_UTF8_OFFSET_ERROR" => .Int(5)
@@ -536,6 +552,9 @@ fn constants_2(mut h: Heap, name: str) -> Val {
         "PSFS_FLAG_FLUSH_INC" => .Int(1)
         "PSFS_FLAG_NORMAL" => .Int(0)
         "PSFS_PASS_ON" => .Int(2)
+        "P_CS_PRECEDES" => .Int(262153)
+        "P_SEP_BY_SPACE" => .Int(262154)
+        "P_SIGN_POSN" => .Int(262157)
         "RADIXCHAR" => .Int(65536)
         "SCANDIR_SORT_ASCENDING" => .Int(0)
         "SCANDIR_SORT_DESCENDING" => .Int(1)
@@ -602,6 +621,12 @@ fn constants_2(mut h: Heap, name: str) -> Val {
         "STREAM_MUST_SEEK" => .Int(16)
         "STREAM_NOTIFY_AUTH_REQUIRED" => .Int(3)
         "STREAM_NOTIFY_AUTH_RESULT" => .Int(10)
+        _ => .Undef
+    }
+}
+
+fn constants_3(mut h: Heap, name: str) -> Val {
+    match name {
         "STREAM_NOTIFY_COMPLETED" => .Int(8)
         "STREAM_NOTIFY_CONNECT" => .Int(2)
         "STREAM_NOTIFY_FAILURE" => .Int(9)
@@ -621,12 +646,6 @@ fn constants_2(mut h: Heap, name: str) -> Val {
         "STREAM_PEEK" => .Int(2)
         "STREAM_PF_INET" => .Int(2)
         "STREAM_PF_INET6" => .Int(10)
-        _ => .Undef
-    }
-}
-
-fn constants_3(mut h: Heap, name: str) -> Val {
-    match name {
         "STREAM_PF_UNIX" => .Int(1)
         "STREAM_REPORT_ERRORS" => .Int(8)
         "STREAM_SERVER_BIND" => .Int(4)
@@ -648,6 +667,7 @@ fn constants_3(mut h: Heap, name: str) -> Val {
         "SUNFUNCS_RET_DOUBLE" => .Int(2)
         "SUNFUNCS_RET_STRING" => .Int(1)
         "SUNFUNCS_RET_TIMESTAMP" => .Int(0)
+        "THOUSANDS_SEP" => .Int(65537)
         "THOUSEP" => .Int(65537)
         "TRUE" => .Bool(true)
         "T_FMT" => .Int(131114)
@@ -714,8 +734,8 @@ fn constants_3(mut h: Heap, name: str) -> Val {
         "ZLIB_STREAM_END" => .Int(1)
         "ZLIB_STREAM_ERROR" => .Int(-2)
         "ZLIB_SYNC_FLUSH" => .Int(2)
-        "ZLIB_VERNUM" => .Int(5120)
-        "ZLIB_VERSION" => h.str("1.4")
+        "ZLIB_VERNUM" => .Int(4880)
+        "ZLIB_VERSION" => h.str("1.3.1")
         "ZLIB_VERSION_ERROR" => .Int(-6)
         _ => .Undef
     }

@@ -8,6 +8,7 @@ pub fn Rt.arg(r: Rt, args: [Val], i: u64) -> Val { if i < args.len() { r.h.known
 // Types
 
 pub fn f_gettype(mut r: Rt, args: [Val]) -> Val {
+    if r.stream_of(r.arg(args, 0)) is .Some(k) { return r.h.str(if r.streams[k].is_open { "resource" } else { "resource (closed)" }) }
     r.h.str(match r.arg(args, 0) {
         .Bool(_) => "boolean"
         .Int(_) => "integer"
@@ -34,7 +35,7 @@ pub fn f_is_float(mut r: Rt, args: [Val]) -> Val { .Bool(r.arg(args, 0) is .Floa
 pub fn f_is_double(mut r: Rt, args: [Val]) -> Val { .Bool(r.arg(args, 0) is .Float(_)) }
 pub fn f_is_bool(mut r: Rt, args: [Val]) -> Val { .Bool(r.arg(args, 0) is .Bool(_)) }
 pub fn f_is_null(mut r: Rt, args: [Val]) -> Val { .Bool(r.arg(args, 0) is .Null) }
-pub fn f_is_object(mut r: Rt, args: [Val]) -> Val { .Bool(r.arg(args, 0) is .Obj(_)) }
+pub fn f_is_object(mut r: Rt, args: [Val]) -> Val { .Bool(r.arg(args, 0) is .Obj(_) && r.stream_of(r.arg(args, 0)) is .None) }
 pub fn f_is_scalar(mut r: Rt, args: [Val]) -> Val { .Bool(r.arg(args, 0) is .Int(_) | .Float(_) | .Str(_) | .Bool(_)) }
 
 pub fn f_is_numeric(mut r: Rt, args: [Val]) -> Val {

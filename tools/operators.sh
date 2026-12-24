@@ -6,7 +6,7 @@ repo=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/bloodpress-operators.XXXXXX")
 trap 'rm -r "$work"' EXIT
 cd "$repo"
-docker run --rm -v "$repo/tools":/tools:ro php:8.4-cli-alpine php /tools/operators.php > "$work/php" &
+docker run --rm -v "$repo/tools":/tools:ro --entrypoint php wordpress:php8.4-apache /tools/operators.php > "$work/php" &
 blood build php.operators.main -o "$work/operators"
 "$work/operators" > "$work/blood"
 wait

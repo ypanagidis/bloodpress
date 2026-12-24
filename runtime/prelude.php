@@ -31,6 +31,9 @@ interface BackedEnum extends UnitEnum {}
 
 class stdClass {}
 class __PHP_Incomplete_Class {}
+// What a resource is to the runtime. gettype() and is_object() treat it apart.
+final class __resource {}
+final class HashContext {}
 final class Closure {}
 
 interface Throwable extends Stringable {}

@@ -1,5 +1,6 @@
 #!/bin/sh
-# Converts PHP programs, runs them, and compares what they print with real PHP.
+# Converts PHP programs, runs them, and compares what they print with real PHP. The reference is
+# the PHP of WordPress's own image. The Alpine builds lack parts of glob() and iconv().
 # usage: tools/test-php.sh BLOODPRESS_BINARY [FOLDER]   (default tests/php)
 set -eu
 repo=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
@@ -13,7 +14,7 @@ rm -rf "$work/runtime"
 cp -rp "$repo/runtime" "$work/runtime"
 printf 'Workspace { members: ["site", "runtime"] }\n' > "$work/workspace.blood"
 cp "$repo/package.lock" "$work/package.lock" 2>/dev/null || true
-docker run --rm --user "$(id -u):$(id -g)" -v "$tests":/site:ro -v "$work/php":/out -w /site php:8.4-cli-alpine sh -c '
+docker run --rm --user "$(id -u):$(id -g)" -v "$tests":/site:ro -v "$work/php":/out -w /site --entrypoint sh wordpress:php8.4-apache -c '
   for f in *.php; do php -d error_reporting=0 -d display_errors=0 "$f" > "/out/$f.txt" & done; wait' &
 find "$work/site" -name '*.blood' -delete
 "$bin" convert "$tests" "$work/site" "$repo/runtime/prelude.php"

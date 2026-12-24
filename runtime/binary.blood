@@ -1,0 +1,496 @@
+namespace php
+
+// pack(), compression, running digests and password hashes.
+
+// pack() and unpack()
+
+/// Reads the count after a format letter: a number, `*` as MANY, or 1. Also says whether it was given.
+fn pack_count(form: [u8], mut i: u64) -> (u64, bool) {
+    if i < form.len() && form[i] == '*' {
+        i += 1
+        return (std.u64.MAX, true)
+    }
+    let from = i
+    let n: u64 = 0
+    while digit(form, i) {
+        n = n * 10 + (form[i] - '0').to_u64()
+        i += 1
+    }
+    if i == from { (1, false) } else { (n, true) }
+}
+
+/// How many bytes a number format takes, and whether the high byte comes first
+fn pack_size(f: u8) -> (u64, bool) {
+    match f {
+        'c' | 'C' => (1, false)
+        's' | 'S' | 'v' => (2, false)
+        'n' => (2, true)
+        'l' | 'L' | 'V' | 'i' | 'I' | 'f' | 'g' => (4, false)
+        'N' | 'G' => (4, true)
+        'q' | 'Q' | 'P' | 'd' | 'e' => (8, false)
+        'J' | 'E' => (8, true)
+        _ => (0, false)
+    }
+}
+
+pub fn f_pack(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let form = r.bytes_arg(args, 0)?
+    let out = std.bytes.Bytes.new()
+    let next: u64 = 1
+    let i: u64 = 0
+    while i < form.len() {
+        let f = form.byte(i)
+        i += 1
+        let (count, given) = pack_count(form, mut i)
+        match f {
+            'a' | 'A' | 'Z' | 'h' | 'H' => {
+                if next >= args.len() { return raise("ValueError", "Type ${letter(f)}: not enough arguments")? }
+                let s = r.bytes_arg(args, next)?
+                next += 1
+                if f == 'h' || f == 'H' {
+                    let n = std.num.min<u64>(count, s.len())
+                    let k: u64 = 0
+                    while k < n {
+                        let a = digit_value(s.byte(k)) & 15
+                        let b = if k + 1 < n { digit_value(s.byte(k + 1)) & 15 } else { 0 }
+                        out.push_byte((if f == 'H' { a * 16 + b } else { b * 16 + a }).to_u8())
+                        k += 2
+                    }
+                    continue
+                }
+                let size = if count == std.u64.MAX { s.len() + (if f == 'Z' { 1 } else { 0 }) } else { count }
+                for k in 0..size { out.push_byte(if k < s.len() && !(f == 'Z' && k + 1 == size) { s.byte(k) } else if f == 'A' { ' ' } else { 0 }) }
+            }
+            'x' => {
+                for _ in 0..(if count == std.u64.MAX { 0 } else { count }) { out.push_byte(0) }
+            }
+            'X' => out.truncate(if count > out.len() { 0 } else { out.len() - count })
+            '@' => out.resize(if given && count != std.u64.MAX { count } else { 0 }, 0)
+            _ => {
+                let (size, high) = pack_size(f)
+                if size == 0 { return raise("ValueError", "Type ${letter(f)}: unknown format code")? }
+                let times = if count == std.u64.MAX { args.len() - std.num.min<u64>(next, args.len()) } else { count }
+                for _ in 0..times {
+                    if next >= args.len() { return raise("ValueError", "Type ${letter(f)}: too few arguments")? }
+                    let v = r.arg(args, next)
+                    next += 1
+                    let bits: u64 = match f {
+                        'f' | 'g' | 'G' => r.h.to_float(v).to_f32().to_bits().to_u64()
+                        'd' | 'e' | 'E' => r.h.to_float(v).to_bits()
+                        _ => r.h.to_int(v).to_u64()
+                    }
+                    for k in 0..size {
+                        let shift = if high { (size - 1 - k) * 8 } else { k * 8 }
+                        out.push_byte(((bits >> shift) & 255).to_u8())
+                    }
+                }
+            }
+        }
+    }
+    r.h.str_of(out)
+}
+
+fn letter(c: u8) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(c)
+    std.text.from_utf8_lossy(b)
+}
+
+pub fn f_unpack(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let form = r.bytes_arg(args, 0)?
+    let s = r.span_arg(args, 1)?
+    let b = r.taken(s)
+    let at = std.num.max<i64>(0, r.int_arg(args, 2, 0)).to_u64()
+    let out = r.h.new_array()
+    let i: u64 = 0
+    while i < form.len() {
+        let f = form.byte(i)
+        i += 1
+        let (count, given) = pack_count(form, mut i)
+        let from = i
+        while i < form.len() && form.byte(i) != '/' { i += 1 }
+        let name = std.text.from_utf8_lossy(form.view_of()[from..i])
+        i += 1
+        let left = if at < b.len() { b.len() - at } else { 0 }
+        match f {
+            'a' | 'A' | 'Z' | 'h' | 'H' => {
+                let wanted = if f == 'h' || f == 'H' { if count == std.u64.MAX { left } else { (count + 1) / 2 } } else if count == std.u64.MAX { left } else { count }
+                if wanted > left { return .Bool(false) }
+                let v: Val = .Null
+                if f == 'h' || f == 'H' {
+                    let digits: [u8; 16] = b"0123456789abcdef"
+                    let start = r.h.begin()
+                    let n = if count == std.u64.MAX { left * 2 } else { count }
+                    for k in 0..n {
+                        let x = b.byte(at + k / 2).to_u64()
+                        let is_high = (k % 2 == 0) == (f == 'H')
+                        r.h.put_byte(digits[if is_high { x >> 4 } else { x & 15 }])
+                    }
+                    v = .Str(r.h.finish(start))
+                } else {
+                    let size = wanted
+                    if f == 'A' {
+                        while size > 0 && (is_blank(b.byte(at + size - 1)) || b.byte(at + size - 1) == 0) { size -= 1 }
+                    }
+                    if f == 'Z' { size = (index_of(b, 0, at, at + wanted) ?? (at + wanted)) - at }
+                    v = .Str(sub(s, at, size))
+                }
+                at += wanted
+                r.name_unpacked(out, if name.len() == 0 { "1" } else { name }, v)
+            }
+            'x' => at += if count == std.u64.MAX { 0 } else { count }
+            'X' => at = if count > at { 0 } else { at - count }
+            '@' => at = if given { count } else { 0 }
+            _ => {
+                let (size, high) = pack_size(f)
+                if size == 0 { return raise("ValueError", "Invalid format type ${letter(f)}")? }
+                let times = if count == std.u64.MAX { left / size } else { count }
+                for k in 0..times {
+                    if at + size > b.len() { return .Bool(false) }
+                    let bits: u64 = 0
+                    for j in 0..size {
+                        let c = b.byte(at + (if high { j } else { size - 1 - j }))
+                        bits = (bits << 8) | c.to_u64()
+                    }
+                    at += size
+                    let v: Val = match f {
+                        'c' => .Int(bits.to_u8().to_i8().to_i64())
+                        's' => .Int(bits.to_u16().to_i16().to_i64())
+                        'l' | 'i' => .Int(bits.to_u32().to_i32().to_i64())
+                        'f' | 'g' | 'G' => .Float(std.f32.from_bits(bits.to_u32()).to_f64())
+                        'd' | 'e' | 'E' => .Float(std.f64.from_bits(bits))
+                        _ => .Int(bits.to_i64())
+                    }
+                    // One value takes the name. Several are numbered after it.
+                    let title = if given || name.len() == 0 { "$name${k + 1}" } else { name.clone() }
+                    r.name_unpacked(out, title, v)
+                }
+            }
+        }
+    }
+    .Arr(out)
+}
+
+fn Rt.name_unpacked(mut r: Rt, out: u32, name: str, v: Val) {
+    let at = r.h.begin()
+    r.h.put_str(name)
+    let key = r.h.text_key(r.h.finish(at))
+    r.h.set(out, key, v)
+}
+
+// Compression
+
+fn Rt.inflated(mut r: Rt, args: [Val], skip: u64, tail: u64) -> Val needs { Code } fails { Stop } {
+    let s = r.bytes_arg(args, 0)?
+    if s.len() < skip + tail { return .Bool(false) }
+    let most = r.int_arg(args, 1, 0)
+    let options = std.compress.deflate.Options.default()
+    let made = std.compress.deflate.inflate(s.view_of()[skip..s.len() - tail], options) catch { _ => return .Bool(false) }
+    if most > 0 && made.len().to_i64() > most { return .Bool(false) }
+    r.h.str_of(made)
+}
+
+pub fn f_gzinflate(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } { r.inflated(args, 0, 0)? }
+
+pub fn f_gzuncompress(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let s = r.bytes_arg(args, 0)?
+    if s.len() < 6 || s.byte(0) & 15 != 8 || (s.byte(0).to_u64() * 256 + s.byte(1).to_u64()) % 31 != 0 { return .Bool(false) }
+    r.inflated(args, 2, 4)?
+}
+
+pub fn f_gzdecode(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let s = r.bytes_arg(args, 0)?
+    if s.len() < 18 || s.byte(0) != 0x1f || s.byte(1) != 0x8b { return .Bool(false) }
+    let flags = s.byte(3)
+    let at: u64 = 10
+    if flags & 4 != 0 { at += 2 + s.byte(10).to_u64() + s.byte(11).to_u64() * 256 }
+    // A name and a comment, each ending in a zero
+    for bit in [8u8, 16] {
+        if flags & bit != 0 {
+            while at < s.len() && s.byte(at) != 0 { at += 1 }
+            at += 1
+        }
+    }
+    if flags & 2 != 0 { at += 2 }
+    r.inflated(args, at, 8)?
+}
+
+fn level_arg(r: Rt, args: [Val], i: u64) -> u8 {
+    let n = r.int_arg(args, i, -1)
+    if n < 0 || n > 9 { 6 } else { n.to_u8() }
+}
+
+pub fn f_gzdeflate(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let s = r.bytes_arg(args, 0)?
+    r.h.str_of(std.compress.deflate.deflate_level(s, level_arg(r, args, 1)))
+}
+
+pub fn f_gzcompress(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let s = r.bytes_arg(args, 0)?
+    r.h.str_of(std.compress.deflate.deflate_zlib_level(s, level_arg(r, args, 1)))
+}
+
+pub fn f_gzencode(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let s = r.bytes_arg(args, 0)?
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03")
+    out.push_bytes(std.compress.deflate.deflate_level(s, level_arg(r, args, 1)))
+    out.push_u32_le(std.hash.crc32(s))
+    out.push_u32_le(s.len().to_u32())
+    r.h.str_of(out)
+}
+
+// Digests of text that comes in pieces. The pieces are kept and digested at the end.
+
+pub fn f_hash_init(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let name = r.algorithm(args, 0)?
+    if digest_of(name, b"") is .None { return raise("ValueError", "hash_init(): Argument #1 ($$algo) must be a valid hashing algorithm")? }
+    let made = r.new_named("HashContext", [])?
+    if made is .Obj(o) {
+        let props = r.objs[o.to_u64()].props
+        let algo = r.h.str(name)
+        r.put_named(props, "algo", algo)
+        let empty = r.h.str("")
+        r.put_named(props, "text", empty)
+        if r.int_arg(args, 1, 0) == 1 {
+            let key: Val = .Str(r.span_arg(args, 2)?)
+            r.put_named(props, "key", key)
+        }
+    }
+    made
+}
+
+fn Rt.context_part(r: Rt, v: Val, name: [u8]) -> Option<Span> {
+    let .Obj(o) = r.h.known(v) else { return .None }
+    match r.h.find_name(r.objs[o.to_u64()].props, name) {
+        .Some(e) => if r.h.val_at(r.objs[o.to_u64()].props, e) is .Str(s) { .Some(s) } else { .None }
+        .None => .None
+    }
+}
+
+pub fn f_hash_update(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let more = r.span_arg(args, 1)?
+    let .Some(text) = r.context_part(r.arg(args, 0), b"text") else { return .Bool(false) }
+    let joined = r.h.join(text, more)
+    if r.arg(args, 0) is .Obj(o) { r.put_named(r.objs[o.to_u64()].props, "text", .Str(joined)) }
+    .Bool(true)
+}
+
+pub fn f_hash_final(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let c = r.arg(args, 0)
+    let .Some(text) = r.context_part(c, b"text") else { return .Bool(false) }
+    let .Some(algo) = r.context_part(c, b"algo") else { return .Bool(false) }
+    let name = r.text(algo)
+    let sum = match r.context_part(c, b"key") {
+        .Some(key) => hmac(name, r.h.bytes(key), r.h.bytes(text))
+        .None => digest_of(name, r.h.bytes(text))
+    }
+    let .Some(made) = sum else { return .Bool(false) }
+    r.digest(made, r.bool_arg(args, 1))
+}
+
+pub fn f_hash_copy(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } { r.clone_of(r.arg(args, 0))? }
+
+// bcrypt
+
+const BCRYPT_DIGITS: [u8; 64] = b"./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+
+struct Blowfish {
+    p: Vec<u32>
+    s: Vec<u32>
+}
+
+@overflow(wrap)
+fn Blowfish.block(b: Blowfish, left: u32, right: u32) -> (u32, u32) {
+    let l = left
+    let x = right
+    let i: u64 = 0
+    while i < 16 {
+        l = l ^ b.p[i]
+        x = x ^ (((b.s[(l >> 24).to_u64()] + b.s[256 + ((l >> 16) & 255).to_u64()]) ^ b.s[512 + ((l >> 8) & 255).to_u64()]) + b.s[768 + (l & 255).to_u64()])
+        x = x ^ b.p[i + 1]
+        l = l ^ (((b.s[(x >> 24).to_u64()] + b.s[256 + ((x >> 16) & 255).to_u64()]) ^ b.s[512 + ((x >> 8) & 255).to_u64()]) + b.s[768 + (x & 255).to_u64()])
+        i += 2
+    }
+    (x ^ b.p[17], l ^ b.p[16])
+}
+
+/// Takes the next four bytes of a repeating key.
+fn next_word(key: [u8], mut at: u64) -> u32 {
+    let w: u32 = 0
+    for _ in 0..4 {
+        w = (w << 8) | key[at].to_u32()
+        at = (at + 1) % key.len()
+    }
+    w
+}
+
+fn Blowfish.expand(mut b: Blowfish, salt: [u8], key: [u8]) {
+    let at: u64 = 0
+    for i in 0..18 { b.p[i] = b.p[i] ^ next_word(key, mut at) }
+    let l: u32 = 0
+    let x: u32 = 0
+    let from: u64 = 0
+    let salted = salt.len() > 0
+    for i in 0..9 {
+        if salted {
+            l = l ^ next_word(salt, mut from)
+            x = x ^ next_word(salt, mut from)
+        }
+        let (p, q) = b.block(l, x)
+        l = p
+        x = q
+        b.p[i * 2] = l
+        b.p[i * 2 + 1] = x
+    }
+    for i in 0..512 {
+        if salted {
+            l = l ^ next_word(salt, mut from)
+            x = x ^ next_word(salt, mut from)
+        }
+        let (p, q) = b.block(l, x)
+        l = p
+        x = q
+        b.s[i * 2] = l
+        b.s[i * 2 + 1] = x
+    }
+}
+
+fn bcrypt_text(b: [u8], size: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let held: u32 = 0
+    let bits: u32 = 0
+    for c in b {
+        held = (held << 8) | c.to_u32()
+        bits += 8
+        while bits >= 6 {
+            bits -= 6
+            out.push_byte(BCRYPT_DIGITS[((held >> bits) & 63).to_u64()])
+        }
+        held = held & ((1u32 << bits) - 1)
+    }
+    if bits > 0 { out.push_byte(BCRYPT_DIGITS[((held << (6 - bits)) & 63).to_u64()]) }
+    out.truncate(size)
+    std.text.from_utf8_lossy(out)
+}
+
+/// Hashes a password with the settings at the start of `setting`, such as `$2y$10$` and 22
+/// characters of salt. `.None` when they are not valid.
+fn bcrypt(password: [u8], setting: [u8]) -> Option<str> {
+    if setting.len() < 29 || setting[0] != '$' || setting[1] != '2' || setting[3] != '$' || setting[6] != '$' { return .None }
+    if setting[2] != 'y' && setting[2] != 'a' && setting[2] != 'b' { return .None }
+    if !digit(setting, 4) || !digit(setting, 5) { return .None }
+    let cost = (setting[4] - '0').to_u32() * 10 + (setting[5] - '0').to_u32()
+    if cost < 4 || cost > 31 { return .None }
+    let salt: Vec<u8> = []
+    let held: u32 = 0
+    let bits: u32 = 0
+    for c in setting[7..29] {
+        let v = index_of(BCRYPT_DIGITS, c, 0, 64) ?? return .None
+        held = (held << 6) | v.to_u32()
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            salt.push(((held >> bits) & 255).to_u8())
+            held = held & ((1u32 << bits) - 1)
+        }
+    }
+    // Only the first 72 bytes of a password count, with the zero that ends it.
+    let key: Vec<u8> = []
+    for i in 0..std.num.min<u64>(password.len(), 72) { key.push(password[i]) }
+    if key.len() < 72 { key.push(0) }
+    let b = Blowfish { p: [], s: [] }
+    for w in BLOWFISH_P { b.p.push(w) }
+    for w in BLOWFISH_S { b.s.push(w) }
+    b.expand(salt, key)
+    for _ in 0..(1u64 << cost.to_u64()) {
+        b.expand([], key)
+        b.expand([], salt)
+    }
+    let words: [u32; 6] = [0x4f727068, 0x65616e42, 0x65686f6c, 0x64657253, 0x63727944, 0x6f756274]
+    let sum = std.bytes.Bytes.new()
+    for i in 0..3 {
+        let l = words[i * 2]
+        let x = words[i * 2 + 1]
+        for _ in 0..64 {
+            let (p, q) = b.block(l, x)
+            l = p
+            x = q
+        }
+        sum.push_u32_be(l)
+        sum.push_u32_be(x)
+    }
+    // The last character of the salt holds only two bits, so write it anew.
+    let head = std.text.from_utf8_lossy(setting[..7])
+    .Some("$head${bcrypt_text(salt, 22)}${bcrypt_text(sum.view_of()[..23], 31)}")
+}
+
+pub fn f_password_hash(mut r: Rt, args: [Val]) -> Val needs { Code, std.sys.Random } fails { Stop } {
+    let password = r.bytes_arg(args, 0)?
+    let kind = r.arg(args, 1)
+    if kind is .Str(s) {
+        if !r.h.bytes(s).eq(b"2y") { return raise("ValueError", "password_hash(): Argument #2 ($$algo) must be a valid password hashing algorithm")? }
+    }
+    if index_of(password, 0, 0, password.len()) is .Some(_) { return raise("ValueError", "Bcrypt password must not contain null character")? }
+    let cost = r.cost_in(r.arg(args, 2))
+    if cost < 4 || cost > 31 { return raise("ValueError", "Invalid bcrypt cost parameter specified: $cost")? }
+    let salt = r.random_bytes(16)?
+    let made = bcrypt(password, "$$2y$$${two(cost)}$$${bcrypt_text(salt, 22)}")
+    match made {
+        .Some(text) => r.h.str(text)
+        .None => .Bool(false)
+    }
+}
+
+/// The cost in password_hash()'s options, or PHP's own
+fn Rt.cost_in(r: Rt, options: Val) -> i64 {
+    if options is .Arr(a) {
+        if r.h.find_name(a, b"cost") is .Some(e) { return r.h.to_int(r.h.val_at(a, e)) }
+    }
+    12
+}
+
+pub fn f_crypt(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let password = r.bytes_arg(args, 0)?
+    let setting = r.bytes_arg(args, 1)?
+    match bcrypt(password, setting) {
+        .Some(text) => r.h.str(text)
+        // What PHP answers when it cannot hash
+        .None => r.h.str(if setting.len() > 1 && setting.byte(0) == '*' && setting.byte(1) == '0' { "*1" } else { "*0" })
+    }
+}
+
+pub fn f_password_verify(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let password = r.bytes_arg(args, 0)?
+    let known = r.span_arg(args, 1)?
+    if known.len != 60 { return .Bool(false) }
+    let .Some(text) = bcrypt(password, r.h.bytes(known)) else { return .Bool(false) }
+    let made = r.h.str(text)
+    f_hash_equals(mut r, [.Str(known), made])?
+}
+
+pub fn f_password_get_info(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let s = r.bytes_arg(args, 0)?
+    let is_known = s.len() == 60 && s.view_of()[..4].eq(b"$2y$")
+    let out = r.h.new_array()
+    let algo: Val = if is_known { r.h.str("2y") } else { .Null }
+    r.put_named(out, "algo", algo)
+    let name = r.h.str(if is_known { "bcrypt" } else { "unknown" })
+    r.put_named(out, "algoName", name)
+    let options = r.h.new_array()
+    if is_known { r.put_named(options, "cost", .Int((s.byte(4) - '0').to_i64() * 10 + (s.byte(5) - '0').to_i64())) }
+    r.put_named(out, "options", .Arr(options))
+    .Arr(out)
+}
+
+pub fn f_password_needs_rehash(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let s = r.bytes_arg(args, 0)?
+    if s.len() != 60 || !s.view_of()[..4].eq(b"$2y$") { return .Bool(true) }
+    let cost = (s.byte(4) - '0').to_i64() * 10 + (s.byte(5) - '0').to_i64()
+    .Bool(cost != r.cost_in(r.arg(args, 2)))
+}
+
+pub fn f_password_algos(mut r: Rt, args: [Val]) -> Val {
+    let only = r.h.str("2y")
+    r.h.array_with([only])
+}

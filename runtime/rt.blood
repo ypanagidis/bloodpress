@@ -135,6 +135,29 @@ pub struct Rt {
     default_zone: str
     /// The last time uniqid() used
     last_unique: i64
+    /// Open files, and those that are closed again
+    streams: Vec<Stream>
+    /// The folder that relative paths start from
+    pub folder: str
+    /// The body of the request
+    pub input: std.bytes.Bytes
+    /// Files that came with the request, by their temporary path
+    pub uploads: u32
+    /// The answer's status and headers, as a lower-case name and the whole line
+    pub status: i64
+    pub headers: Vec<(str, str)>
+    /// What ini_set() changed
+    settings: u32
+    error_handlers: u32
+    pub exception_handler: Val
+    last_warning: Val
+    reporting: i64
+    /// Lines from error_log()
+    pub log: Vec<str>
+    /// Whether mb_internal_encoding() chose single bytes
+    byte_text: bool
+    /// What strtok() is reading, and where it is
+    token: (Span, u64)
     /// Constant arrays that have been read, by where their data starts
     data: Map<u32, Val>
 }
@@ -161,6 +184,9 @@ pub fn Rt.new(literals: [u8], root: str, files: [str], decls: u64, statics: u64)
     let autoloaders = table(mut h)
     let out_filters = table(mut h)
     let at_exit = table(mut h)
+    let uploads = table(mut h)
+    let settings = table(mut h)
+    let error_handlers = table(mut h)
     // Cell 0 means that a static variable has none yet.
     let _ = h.cell(.Null)
     for i in 0..files.len() {
@@ -176,7 +202,8 @@ pub fn Rt.new(literals: [u8], root: str, files: [str], decls: u64, statics: u64)
     Rt {
         h: move h, guards: [], out: [std.bytes.Bytes.new()], objs: [], classes: []
         class_names: class_names, funcs: funcs, consts: consts, globals: globals, included: included, files: paths, autoloaders: autoloaders
-        decls: Vec.filled<u32>(decls, 0), statics: Vec.filled<u32>(statics, 0), out_filters: out_filters, at_exit: at_exit, root: root.clone(), regexes: [], patterns: Map.new(), work: pcre.Work.new(), last_error: 0, json_error: 0, zones: [], default_zone: "UTC", last_unique: 0, data: Map.new()
+        decls: Vec.filled<u32>(decls, 0), statics: Vec.filled<u32>(statics, 0), out_filters: out_filters, at_exit: at_exit, root: root.clone(), regexes: [], patterns: Map.new(), work: pcre.Work.new(), last_error: 0, json_error: 0, zones: [], default_zone: "UTC", last_unique: 0, streams: [], folder: root.clone(), input: std.bytes.Bytes.new(), uploads: uploads, status: 200, headers: []
+        settings: settings, error_handlers: error_handlers, exception_handler: .Null, last_warning: .Null, reporting: 32767, log: [], byte_text: false, token: (Span { at: 0, len: 0 }, 0), data: Map.new()
     }
 }
 
