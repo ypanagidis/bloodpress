@@ -15,22 +15,26 @@ const paths = asked.length ? asked : ["/", "/wp-admin/index.php", "/wp-admin/edi
 rmSync(out, { recursive: true, force: true });
 mkdirSync(out, { recursive: true });
 
-const browser = await puppeteer.launch({ executablePath: chromium, headless: true, args: ["--no-sandbox", "--force-device-scale-factor=1", "--hide-scrollbars"] });
+const browser = await puppeteer.launch({ executablePath: chromium, headless: true, args: ["--no-sandbox", "--force-device-scale-factor=1", "--hide-scrollbars", "--disable-dev-shm-usage", "--disable-gpu"] });
 // Content that differs by nature: clocks, avatars from elsewhere, random strings, the carousel.
-const HIDE = "#wp-admin-bar-my-account img, .avatar, #wpadminbar .ab-item img, time, .timestamp, #timestamp, abbr[title], .post-date, #footer-upgrade, kbd, .components-snackbar, #pass1, .edit-timestamp, #local-time, #utc-time, .wp-block-post-date { visibility: hidden !important } *, *::before, *::after { animation: none !important; transition: none !important; caret-color: transparent !important }";
+const HIDE = "#wp-admin-bar-my-account img, .avatar, #wpadminbar .ab-item img, time, .timestamp, #timestamp, abbr[title], .post-date, #footer-upgrade, kbd, .components-snackbar, #pass1, .edit-timestamp, #local-time, #utc-time, td.date, td.column-date, .submitted-on, .date-time-text, .example, .wp-block-post-date { visibility: hidden !important } *, *::before, *::after { animation: none !important; transition: none !important; caret-color: transparent !important }";
 
 async function open(site) {
   const context = await browser.createBrowserContext();
-  const page = await context.newPage();
-  await page.setViewport({ width: 1280, height: 900 });
   const problems = [];
-  page.on("pageerror", (e) => problems.push(`script error: ${e.message.split("\n")[0]}`));
-  page.on("response", (r) => { if (r.status() >= 400 && r.url().startsWith(site)) problems.push(`${r.status()} ${r.request().method()} ${r.url().slice(site.length)}`); });
+  const fresh = async () => {
+    const page = await context.newPage();
+    await page.setViewport({ width: 1280, height: 900 });
+    page.on("pageerror", (e) => problems.push(`script error: ${e.message.split("\n")[0]}`));
+    page.on("response", (r) => { if (r.status() >= 400 && r.url().startsWith(site)) problems.push(`${r.status()} ${r.request().method()} ${r.url().slice(site.length)}`); });
+    return page;
+  };
+  const page = await fresh();
   await page.goto(`${site}/wp-login.php`, { waitUntil: "load" });
   await page.type("#user_login", user);
   await page.type("#user_pass", password);
   await Promise.all([page.waitForNavigation({ waitUntil: "load" }), page.click("#wp-submit")]);
-  return { site, page, problems, name: site === reference ? "reference" : "other" };
+  return { site, page, problems, fresh, name: site === reference ? "reference" : "other" };
 }
 
 async function settle(page) {
@@ -40,6 +44,9 @@ async function settle(page) {
 }
 
 async function shoot(side, path) {
+  // A page of its own, so that one that crashes does not take the rest with it.
+  await side.page.close().catch(() => {});
+  side.page = await side.fresh();
   side.problems.length = 0;
   await side.page.goto(side.site + path, { waitUntil: "load", timeout: 40000 });
   await settle(side.page);
@@ -71,6 +78,8 @@ for (const path of paths) {
 
 // The block editor from end to end.
 async function write_post(side) {
+  await side.page.close().catch(() => {});
+  side.page = await side.fresh();
   const { page, site } = side;
   side.problems.length = 0;
   await page.goto(`${site}/wp-admin/post-new.php`, { waitUntil: "load" });
@@ -105,7 +114,8 @@ async function write_post(side) {
   const front = await page.evaluate(async (id) => {
     const text = await (await fetch(`/?p=${id}`)).text();
     const at = text.indexOf("wp-block-post-content");
-    return text.slice(at, text.indexOf("<footer", at)).replaceAll(location.origin, "SITE").replace(/\d{4}\/\d\d\/\d\d/g, "DATE").replace(/wp-container-[\w-]+/g, "CONTAINER");
+    return text.slice(at, text.indexOf("<footer", at)).replaceAll(location.origin, "SITE").replace(/\d{4}\/\d\d\/\d\d/g, "DATE").replace(/wp-container-[\w-]+/g, "CONTAINER")
+      .replace(new RegExp(`(posts/|\\?p=|postid-|post=|post-|value=')${id}\\b`, "g"), "$1ID").replace(/_wpnonce=\w+/g, "NONCE").replaceAll(encodeURIComponent(location.origin), "SITE").replace(/T\d\d:\d\d:\d\d/g, "TIME").replace(/name="_wp_unfiltered_html_comment_disabled" value="\w+"/g, "NONCE").replace(/"nonce":"\w+"/g, "NONCE");
   }, steps.id);
   return { steps, front, problems: [...side.problems] };
 }

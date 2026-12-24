@@ -119,7 +119,13 @@ class DOMNode {
 		array_splice( $this->bp_kids, $at, 0, $all );
 		return $node;
 	}
-	public function appendChild( $node ) { return $this->bp_insert( $node, count( $this->bp_kids ) ); }
+	public function appendChild( $node ) {
+		if ( $node instanceof DOMAttr ) {
+			$this->setAttributeNode( $node );
+			return $node;
+		}
+		return $this->bp_insert( $node, count( $this->bp_kids ) );
+	}
 	public function insertBefore( $node, $child = null ) {
 		if ( ! $child ) {
 			return $this->appendChild( $node );
@@ -553,6 +559,9 @@ class DOMDocument extends DOMNode {
 	public $standalone = false;
 	public $documentURI = null;
 	public $bp_is_html = false;
+	/** Whether the document says how it is written in a way that saveHTML() follows. */
+	public $bp_writes = false;
+	private $bp_raw = false;
 
 	public function __construct( $version = '1.0', $encoding = '' ) {
 		$this->version  = $version;
@@ -667,7 +676,8 @@ class DOMDocument extends DOMNode {
 			}
 			$text = '';
 		};
-		$parser = xml_parser_create();
+		$parser              = xml_parser_create();
+		$parser->marks_cdata = true;
 		xml_parser_set_option( $parser, XML_OPTION_CASE_FOLDING, 0 );
 		xml_set_element_handler(
 			$parser,
@@ -720,7 +730,7 @@ class DOMDocument extends DOMNode {
 		if ( xml_parse( $parser, $source, true ) ) {
 			return true;
 		}
-		if ( ! $this->recover && ! ( $options & LIBXML_NOERROR ? false : false ) ) {
+		if ( ! $this->recover ) {
 			$this->bp_kids = array();
 		}
 		return false;
@@ -738,12 +748,18 @@ class DOMDocument extends DOMNode {
 		$this->bp_kids    = array();
 		$this->bp_is_html = true;
 		$this->encoding   = null;
-		if ( preg_match( '/<\?xml[^>]*encoding=["\']?([\w-]+)/i', substr( $source, 0, 200 ), $m ) || preg_match( '/<meta\s[^>]*?charset=["\']?\s*([\w-]+)/i', $source, $m ) ) {
-			$this->encoding = $m[1];
+		$this->bp_writes  = false;
+		$charset          = null;
+		if ( preg_match( '/<meta\s[^>]*?charset=["\']?\s*([\w-]+)/i', $source, $m ) ) {
+			$charset         = $m[1];
+			$this->encoding  = $charset;
+			$this->bp_writes = (bool) preg_match( '/http-equiv/i', $m[0] );
+		} elseif ( preg_match( '/<\?xml[^>]*encoding=["\']?([\w-]+)/i', substr( $source, 0, 200 ), $m ) ) {
+			$charset = $m[1];
 		}
-		if ( 'UTF-8' !== strtoupper( (string) $this->encoding ) ) {
+		if ( 'UTF-8' !== strtoupper( (string) $charset ) ) {
 			// Without a word about it, libxml takes the text for Latin-1.
-			$source = mb_convert_encoding( $source, 'UTF-8', $this->encoding ? $this->encoding : 'ISO-8859-1' );
+			$source = mb_convert_encoding( $source, 'UTF-8', $charset ? $charset : 'ISO-8859-1' );
 		}
 		( new BP_HtmlReader( $this, $options ) )->read( str_replace( array( "\r\n", "\r" ), "\n", $source ) );
 		return true;
@@ -754,7 +770,8 @@ class DOMDocument extends DOMNode {
 	public function save( $filename, $options = 0 ) { return file_put_contents( $filename, $this->saveXML( null, $options ) ); }
 	public function saveHTMLFile( $filename ) { return file_put_contents( $filename, $this->saveHTML() ); }
 	public function saveXML( $node = null, $options = 0 ) {
-		if ( $node && ! $node instanceof DOMDocument ) {
+		$this->bp_raw = $node && ! $node instanceof DOMDocument;
+		if ( $this->bp_raw ) {
 			return $this->bp_xml( $node, $options, $this->formatOutput ? 0 : -1 );
 		}
 		$out = $options & LIBXML_NOXMLDECL ? '' : '<?xml version="' . $this->version . '"' . ( $this->encoding ? ' encoding="' . $this->encoding . '"' : '' ) . ( $this->standalone ? ' standalone="yes"' : '' ) . "?>\n";
@@ -765,7 +782,7 @@ class DOMDocument extends DOMNode {
 	}
 	/** Characters beyond ASCII become numbers when the document names no encoding. */
 	private function bp_plain( $text ) {
-		if ( $this->encoding ) {
+		if ( $this->bp_raw || $this->encoding || $this->bp_is_html ) {
 			return $text;
 		}
 		return preg_replace_callback( '/[\x80-\x{10ffff}]/u', function ( $m ) { return '&#x' . strtoupper( dechex( mb_ord( $m[0] ) ) ) . ';'; }, $text );
@@ -816,7 +833,9 @@ class DOMDocument extends DOMNode {
 		return "<!DOCTYPE {$node->name}" . ( '' !== $node->systemId ? " SYSTEM \"{$node->systemId}\"" : '' ) . '>';
 	}
 	public function saveHTML( $node = null ) {
-		if ( $node && ! $node instanceof DOMDocument ) {
+		$is_part      = $node && ! $node instanceof DOMDocument;
+		$this->bp_raw = $is_part || $this->bp_writes;
+		if ( $is_part ) {
 			return $this->bp_html( $node );
 		}
 		$out = '';
@@ -827,11 +846,17 @@ class DOMDocument extends DOMNode {
 	}
 	private function bp_entities( $text, $quote ) {
 		$text = str_replace( array( '&', '<', '>' ), array( '&amp;', '&lt;', '&gt;' ), $text );
-		if ( $quote ) {
-			$text = str_replace( '"', '&quot;', $text );
+		if ( ! $this->bp_is_html && ! $this->encoding ) {
+			$this->bp_raw = false;
+			$text         = $this->bp_plain( $text );
 		}
-		if ( $this->encoding && 'UTF-8' === strtoupper( $this->encoding ) ) {
-			return str_replace( "\xc2\xa0", '&nbsp;', $text );
+		if ( $quote ) {
+			// A value with only double quotes in it stands between single ones.
+			$mark = false !== strpos( $text, '"' ) && false === strpos( $text, "'" ) ? "'" : '"';
+			$text = $mark . ( '"' === $mark ? str_replace( '"', '&quot;', $text ) : $text ) . $mark;
+		}
+		if ( $this->bp_raw ) {
+			return $text;
 		}
 		return preg_replace_callback(
 			'/[\x80-\x{10ffff}]/u',
@@ -858,7 +883,7 @@ class DOMDocument extends DOMNode {
 			case XML_ENTITY_REF_NODE:
 				return '&' . $node->nodeName . ';';
 			case XML_ATTRIBUTE_NODE:
-				return ' ' . $node->name . '="' . $this->bp_entities( $node->bp_data, true ) . '"';
+				return ' ' . $node->name . '=' . $this->bp_entities( $node->bp_data, true );
 			case XML_DOCUMENT_FRAG_NODE:
 				return implode( '', array_map( function ( $kid ) { return $this->bp_html( $kid ); }, $node->bp_kids ) );
 		}
@@ -874,7 +899,7 @@ class DOMDocument extends DOMNode {
 				// Addresses are written with their odd characters escaped.
 				$value = preg_replace_callback( '/[^\x21\x23-\x3b\x3d\x3f-\x5b\x5d\x5f\x61-\x7a\x7e]/', function ( $m ) { return sprintf( '%%%02X', ord( $m[0] ) ); }, ltrim( $value ) );
 			}
-			$out .= " $key=\"" . $this->bp_entities( $value, true ) . '"';
+			$out .= " $key=" . $this->bp_entities( $value, true );
 		}
 		$out .= '>';
 		if ( in_array( strtolower( $name ), BP_HtmlReader::EMPTY_ONES, true ) ) {
@@ -893,39 +918,46 @@ final class BP_HtmlReader {
 	const HEAD_ONES  = array( 'script', 'style', 'meta', 'link', 'title', 'base' );
 	/** What the start of a tag closes. */
 	const CLOSES = array(
-		'p'        => array( 'p', 'head', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6' ),
-		'div'      => array( 'p', 'head' ),
-		'li'       => array( 'p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'dl', 'address', 'pre', 'head', 'li' ),
-		'ul'       => array( 'p', 'head', 'ol', 'menu', 'dir', 'address', 'pre' ),
-		'ol'       => array( 'p', 'head', 'ul' ),
-		'dt'       => array( 'p', 'menu', 'dir', 'address', 'pre', 'head', 'dd' ),
-		'dd'       => array( 'p', 'menu', 'dir', 'address', 'pre', 'head', 'dt' ),
-		'dl'       => array( 'p', 'dt', 'menu', 'dir', 'address', 'pre', 'head' ),
-		'tr'       => array( 'th', 'td', 'tr', 'caption', 'col', 'colgroup', 'p' ),
-		'td'       => array( 'th', 'td', 'p', 'span', 'font', 'a', 'b', 'i', 'u' ),
-		'th'       => array( 'th', 'td', 'p', 'span', 'font', 'a', 'b', 'i', 'u' ),
-		'thead'    => array( 'caption', 'col', 'colgroup' ),
-		'tbody'    => array( 'th', 'td', 'tr', 'caption', 'col', 'colgroup', 'thead', 'tfoot', 'tbody' ),
-		'tfoot'    => array( 'th', 'td', 'tr', 'caption', 'col', 'colgroup', 'thead', 'tbody' ),
-		'table'    => array( 'p', 'head', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'pre', 'listing', 'xmp', 'a' ),
-		'option'   => array( 'option' ),
-		'optgroup' => array( 'option' ),
-		'a'        => array( 'a' ),
-		'h1'       => array( 'p', 'head', 'h2', 'h3', 'h4', 'h5', 'h6' ),
-		'h2'       => array( 'p', 'head', 'h1', 'h3', 'h4', 'h5', 'h6' ),
-		'h3'       => array( 'p', 'head', 'h1', 'h2', 'h4', 'h5', 'h6' ),
-		'h4'       => array( 'p', 'head', 'h1', 'h2', 'h3', 'h5', 'h6' ),
-		'h5'       => array( 'p', 'head', 'h1', 'h2', 'h3', 'h4', 'h6' ),
-		'h6'       => array( 'p', 'head', 'h1', 'h2', 'h3', 'h4', 'h5' ),
-		'form'     => array( 'form', 'p', 'hr', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'dl', 'ul', 'ol', 'menu', 'dir', 'address', 'pre', 'listing', 'xmp', 'blockquote', 'isindex', 'table', 'head' ),
-		'hr'       => array( 'p', 'head' ),
-		'pre'      => array( 'p', 'head', 'ul' ),
-		'blockquote' => array( 'p', 'head' ),
-		'address'  => array( 'p', 'head', 'ul' ),
-		'fieldset' => array( 'p', 'head', 'legend' ),
-		'center'   => array( 'p', 'head', 'font', 'b', 'i' ),
-		'body'     => array( 'head', 'style', 'script', 'title' ),
-		'head'     => array( 'p' ),
+		'a'          => array( 'a' ),
+		'address'    => array( 'p', 'ul' ),
+		'blockquote' => array( 'p' ),
+		'body'       => array( 'head', 'link', 'p', 'style', 'title' ),
+		'caption'    => array( 'p' ),
+		'center'     => array( 'b', 'font', 'i', 'p' ),
+		'col'        => array( 'caption', 'col', 'p' ),
+		'colgroup'   => array( 'caption', 'col', 'colgroup', 'p' ),
+		'dd'         => array( 'address', 'dir', 'dt', 'menu', 'p', 'pre' ),
+		'dir'        => array( 'p' ),
+		'div'        => array( 'p' ),
+		'dl'         => array( 'address', 'dir', 'dt', 'menu', 'p', 'pre' ),
+		'dt'         => array( 'address', 'dd', 'dir', 'menu', 'p', 'pre' ),
+		'fieldset'   => array( 'a', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'legend', 'p', 'pre' ),
+		'form'       => array( 'address', 'dir', 'dl', 'form', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'menu', 'ol', 'p', 'pre', 'ul' ),
+		'h1'         => array( 'p' ),
+		'h2'         => array( 'p' ),
+		'h3'         => array( 'p' ),
+		'h4'         => array( 'p' ),
+		'h5'         => array( 'p' ),
+		'h6'         => array( 'p' ),
+		'head'       => array( 'p' ),
+		'hr'         => array( 'p' ),
+		'li'         => array( 'address', 'dl', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li', 'p', 'pre' ),
+		'menu'       => array( 'p', 'ul' ),
+		'noscript'   => array( 'script' ),
+		'ol'         => array( 'p', 'ul' ),
+		'optgroup'   => array( 'option' ),
+		'option'     => array( 'option' ),
+		'p'          => array( 'b', 'big', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 's', 'small', 'strike', 'tt', 'u' ),
+		'pre'        => array( 'p', 'ul' ),
+		'table'      => array( 'a', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'pre' ),
+		'tbody'      => array( 'caption', 'col', 'colgroup', 'p', 'tbody', 'td', 'tfoot', 'th', 'thead', 'tr' ),
+		'td'         => array( 'a', 'b', 'font', 'p', 'span', 'td', 'th', 'u' ),
+		'tfoot'      => array( 'caption', 'col', 'colgroup', 'p', 'tbody', 'td', 'th', 'thead', 'tr' ),
+		'th'         => array( 'a', 'b', 'font', 'p', 'span', 'td', 'th', 'u' ),
+		'thead'      => array( 'caption', 'col', 'colgroup' ),
+		'title'      => array( 'p' ),
+		'tr'         => array( 'caption', 'col', 'colgroup', 'p', 'td', 'th', 'tr' ),
+		'ul'         => array( 'address', 'dir', 'menu', 'p', 'pre' ),
 	);
 	/** Elements that end by themselves when one around them does, with their weight. */
 	const WEIGHT = array( 'div' => 150, 'td' => 160, 'th' => 160, 'tr' => 170, 'thead' => 180, 'tbody' => 180, 'tfoot' => 180, 'table' => 190, 'head' => 200, 'body' => 200, 'html' => 220 );
@@ -1013,10 +1045,6 @@ final class BP_HtmlReader {
 		}
 	}
 	private function end( $name ) {
-		if ( 'p' === $name && ! $this->has( 'p' ) ) {
-			$this->imply( 'p' );
-			$this->start( 'p' );
-		}
 		if ( ! $this->has( $name ) ) {
 			return;
 		}
@@ -1033,28 +1061,25 @@ final class BP_HtmlReader {
 		$this->open = array_slice( $this->open, 0, $i );
 	}
 	private function text( $text ) {
-		$is_blank = '' === trim( $text, " \t\n" );
-		if ( $this->implies ) {
-			if ( $is_blank && ( ! $this->open || in_array( $this->top(), array( 'html', 'head' ), true ) ) ) {
-				if ( 'head' === $this->top() || ( $this->open && 'html' === $this->top() && $this->open[0]->bp_kids ) ) {
-					$this->add( new DOMText( $text ) );
-				}
-				return;
+		$top      = $this->top();
+		$is_loose = '' === $top || 'html' === $top || 'head' === $top;
+		if ( '' === trim( $text, " \t\n" ) ) {
+			// Space counts inside the body, and in a head that something is in already.
+			if ( ! $is_loose || ( $this->implies && $this->open && $this->open[0]->bp_kids ) ) {
+				$this->add( new DOMText( $text ) );
 			}
-			if ( ! $is_blank ) {
-				if ( 'head' === $this->top() ) {
-					array_pop( $this->open );
-				}
-				$had = $this->has( 'body' );
-				$this->imply( '#text' );
-				if ( 'body' === $this->top() && ! $had || 'body' === $this->top() && ! $this->said_body ) {
-					$this->start( 'p' );
-				}
+			return;
+		}
+		if ( $is_loose ) {
+			// Text that stands in nothing gets a paragraph.
+			if ( 'head' === $top ) {
+				array_pop( $this->open );
 			}
+			$this->imply( 'p' );
+			$this->start( 'p' );
 		}
 		$this->add( new DOMText( $text ) );
 	}
-	private $said_body = false;
 
 	public function read( $s ) {
 		$n = strlen( $s );
@@ -1108,7 +1133,8 @@ final class BP_HtmlReader {
 			$this->tag( $name, $m[2] );
 			if ( 'script' === $name || 'style' === $name ) {
 				$end  = preg_match( "/<\\/$name/i", $s, $x, PREG_OFFSET_CAPTURE, $i ) ? $x[0][1] : $n;
-				$body = substr( $s, $i, $end - $i );
+				// The end of any other tag is dropped from a script.
+				$body = preg_replace( '/<\/[a-zA-Z]+>?/', '', substr( $s, $i, $end - $i ) );
 				if ( '' !== $body ) {
 					$this->add( new DOMCdataSection( $body ) );
 				}
@@ -1153,13 +1179,16 @@ final class BP_HtmlReader {
 			return;
 		}
 		if ( 'body' === $name ) {
-			$this->said_body = true;
 			foreach ( $this->open as $node ) {
 				if ( 'body' === $node->nodeName ) {
 					$node->bp_attributes += $attributes;
 					return;
 				}
 			}
+		}
+		// A head only counts right inside html.
+		if ( 'head' === $name && ! $this->implies && 1 !== count( $this->open ) ) {
+			return;
 		}
 		$closes = self::CLOSES[ $name ] ?? array();
 		while ( $this->open && in_array( $this->top(), $closes, true ) ) {
@@ -1170,6 +1199,9 @@ final class BP_HtmlReader {
 		}
 		$this->imply( $name );
 		$node = $this->start( $name, $attributes );
+		if ( '/' === substr( $rest, -1 ) && end( $this->open ) === $node ) {
+			array_pop( $this->open );
+		}
 		if ( $bare ) {
 			$node->bp_bare = $bare;
 		}

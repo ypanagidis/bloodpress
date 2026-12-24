@@ -7,6 +7,8 @@ final class XMLParser {
 	public $between = ':';
 	public $folds = true;
 	public $skips_blank = false;
+	/** Whether the handler for text hears that it came from a CDATA section. */
+	public $marks_cdata = false;
 	public $target = 'UTF-8';
 	public $handlers = array();
 	public $object = null;
@@ -178,7 +180,7 @@ function bp_xml_run( $p ) {
 					return 63;
 				}
 				$text = substr( $s, $i + 9, $end - $i - 9 );
-				bp_xml_call( $p, 'data', $text ) || bp_xml_call( $p, 'default', $text );
+				( $p->marks_cdata ? bp_xml_call( $p, 'data', $text, true ) : bp_xml_call( $p, 'data', $text ) ) || bp_xml_call( $p, 'default', $text );
 				$i = $end + 3;
 			} elseif ( preg_match( '/\G<!DOCTYPE[^\[>]*(?:\[((?:[^\]"\']|"[^"]*"|\'[^\']*\')*)\]\s*)?>/', $s, $m, 0, $i ) ) {
 				preg_match_all( '/<!ENTITY\s+([^\s%]+)\s+(?:"([^"]*)"|\'([^\']*)\')\s*>/', $m[1] ?? '', $found, PREG_SET_ORDER );
