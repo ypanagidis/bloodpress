@@ -14,6 +14,8 @@ pub struct Program {
     pub host: str
     pub port: u16
     pub env: Vec<(str, str)>
+    /// The largest request body, in bytes
+    pub max_body: u64
 }
 
 /// Which file answers a path
@@ -142,7 +144,11 @@ pub fn Program.answer(p: Program, req: http.Request) -> http.Response needs { ph
         host: if colon > 0 { host[..colon].clone() } else { p.host.clone() }, port: p.port.to_i64(), remote: "127.0.0.1", is_secure: forwarded == "https"
     }
     let r = php.Rt.new(p.literals, p.root, p.files, p.classes, p.statics)
-    for (name, value) in p.env { r.env.push((name.clone(), value.clone())) }
+    for (name, value) in p.env {
+        r.env.push((name.clone(), value.clone()))
+        // PHP_INI holds settings, as in `upload_max_filesize=8M;memory_limit=512M`.
+        if name == "PHP_INI" { r.read_settings(value) }
+    }
     run(mut r, q, p.preludes)
     for line in r.log { std.sys.Stdio.eprintln(line) }
     response_of(mut r)

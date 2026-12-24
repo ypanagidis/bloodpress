@@ -157,6 +157,16 @@ pub fn f_ini_set(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
     old
 }
 
+/// Takes settings from text such as `a=1;b=2`.
+pub fn Rt.read_settings(mut r: Rt, text: str) {
+    for part in text.split(";") {
+        let sign = std.text.find(part, "=") catch { _ => continue }
+        let name = part[..sign].trim().clone()
+        let v = r.h.str(part[sign + 1..].trim().clone())
+        r.put_named(r.settings, name, v)
+    }
+}
+
 pub fn f_ini_restore(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
     let name = r.span_arg(args, 0)?
     r.h.remove(r.settings, .Str(name))

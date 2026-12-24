@@ -7,10 +7,11 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const [reference, other, user, password, out, ...asked] = process.argv.slice(2);
-const front = ["/", "/?p=1", "/?page_id=2", "/?cat=1", "/?author=1", "/?s=hello", "/?s=nothing-has-this", "/?m=202612", "/?feed=rss2", "/?feed=atom", "/?feed=comments-rss2", "/?p=999", "/wp-login.php", "/wp-login.php?action=lostpassword", "/?sitemap=index", "/robots.txt", "/wp-links-opml.php", "/xmlrpc.php", "/wp-comments-post.php"];
+const front = ["/", "/?p=1", "/?page_id=2", "/?cat=1", "/?author=1", "/?s=hello", "/?s=nothing-has-this", "/?m=202612", "/?feed=rss2", "/?feed=atom", "/?feed=comments-rss2", "/?p=999", "/wp-login.php?action=lostpassword", "/?sitemap=index", "/robots.txt", "/wp-links-opml.php", "/xmlrpc.php", "/wp-comments-post.php"];
 const rest = ["/", "/wp/v2/posts", "/wp/v2/pages", "/wp/v2/posts/1?context=edit", "/wp/v2/types?context=edit", "/wp/v2/taxonomies?context=edit", "/wp/v2/statuses?context=edit", "/wp/v2/users/me?context=edit", "/wp/v2/users?context=edit", "/wp/v2/categories", "/wp/v2/comments?context=edit", "/wp/v2/media", "/wp/v2/settings", "/wp/v2/themes?context=edit", "/wp/v2/plugins", "/wp/v2/block-types?context=edit", "/wp/v2/block-patterns/patterns", "/wp/v2/block-patterns/categories", "/wp/v2/templates?context=edit", "/wp/v2/template-parts?context=edit", "/wp/v2/global-styles/themes/twentytwentyfive?context=edit", "/wp/v2/global-styles/themes/twentytwentyfive/variations", "/wp/v2/navigation?context=edit", "/wp/v2/menus", "/wp/v2/menu-locations", "/wp/v2/sidebars", "/wp/v2/widget-types", "/wp/v2/blocks?context=edit", "/wp/v2/font-families?context=edit", "/wp/v2/search?search=hello", "/wp/v2/block-renderer/core/archives?context=edit", "/wp-block-editor/v1/settings", "/wp/v2/posts/999", "/no/such/route"].map((r) => `/?rest_route=${r.replace("?", "&")}`);
 const admin = ["index.php", "edit.php", "post-new.php", "post.php?post=1&action=edit", "edit.php?post_type=page", "post-new.php?post_type=page", "edit-tags.php?taxonomy=category", "edit-tags.php?taxonomy=post_tag", "term.php?taxonomy=category&tag_ID=1", "upload.php", "upload.php?mode=list", "media-new.php", "edit-comments.php", "comment.php?action=editcomment&c=1", "themes.php", "site-editor.php", "site-editor.php?p=/styles", "font-library.php", "theme-editor.php", "plugins.php", "plugin-install.php", "plugin-editor.php", "users.php", "user-new.php", "profile.php", "user-edit.php?user_id=1", "tools.php", "import.php", "export.php", "site-health.php", "site-health.php?tab=debug", "export-personal-data.php", "erase-personal-data.php", "options-general.php", "options-writing.php", "options-reading.php", "options-discussion.php", "options-media.php", "options-permalink.php", "options-privacy.php", "options.php", "update-core.php", "about.php", "credits.php", "freedoms.php", "privacy.php", "contribute.php", "nav-menus.php", "widgets.php", "customize.php", "async-upload.php", "admin-ajax.php?action=nothing", "load-styles.php?c=0&dir=ltr&load[]=dashicons,buttons,forms", "load-scripts.php?c=0&load[]=hoverIntent,common"].map((p) => `/wp-admin/${p}`);
-const paths = asked.length ? asked : [...front, ...rest, ...admin];
+// The login page starts a new session, which ends every nonce of the old one, so it comes last.
+const paths = asked.length ? asked : [...front, ...rest, ...admin, "/wp-login.php"];
 
 async function sign_in(site) {
   const jar = new Map([["wordpress_test_cookie", "WP%20Cookie%20check"]]);
@@ -54,8 +55,14 @@ function evened(text, site) {
     // The clock of a post form.
     .replace(/(<div class="(?:jj|mn|hh|ss)">|(?:id|name)="(?:hidden_|cur_)?(?:jj|mn|hh|ss)" value=")\d+/g, "$1CLOCK")
     .replace(/(name="post_ID" value=")\d+/g, "$1ID")
-    .replace(/\b\d{1,2}:\d\d (am|pm)\b/g, "CLOCK");
+    .replace(/\b\d{1,2}:\d\d (am|pm)\b/g, "CLOCK")
+    .replace(/(scheduled in|at) \d+( minutes?|:\d\d\b)/g, "$1 CLOCK")
+    .replace(/<kbd>\w{8}<\/kbd>/g, "<kbd>RANDOM</kbd>")
+    .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}\b/g, "UUID")
+    .replace(/(id='post_ID' name='post_ID' value=')\d+/g, "$1ID");
 }
+// The credits are shuffled on every view.
+const in_order = (path, text) => (path.includes("credits.php") ? text.split("\n").sort().join("\n") + "\n" : text);
 // One element or statement to a line, so that a difference shows itself and not its whole page.
 const broken = (text) => (/^\s*[[{]/.test(text) ? pretty(text) : text.replace(/></g, ">\n<").replace(/","/g, '",\n"').replace(/;\s*(?=\w[\w-]*\s*:)/g, ";\n"));
 function pretty(text) {
@@ -76,7 +83,7 @@ async function work() {
     const name = path.replace(/[^\w.=-]+/g, "_").slice(0, 100) || "root";
     try {
       const [x, y] = await Promise.all([a(path), b(path)]);
-      const text = (r, site) => evened(`${r.status} ${r.headers.get("location") ?? ""} ${r.headers.get("content-type")}\n${broken(r.body)}\n`, site);
+      const text = (r, site) => in_order(path, evened(`${r.status} ${r.headers.get("location") ?? ""} ${r.headers.get("content-type")}\n${broken(r.body)}\n`, site));
       writeFileSync(join(out, "reference", name), text(x, reference));
       writeFileSync(join(out, "other", name), text(y, other));
       slow.push([y.ms, x.ms, path]);

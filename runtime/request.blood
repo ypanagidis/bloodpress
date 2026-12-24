@@ -76,7 +76,9 @@ pub fn Rt.take_request(mut r: Rt, q: Request) needs { Code, std.sys.Fs, std.sys.
     r.put_text(server, "SERVER_PORT", "${q.port}")
     r.put_text(server, "REMOTE_ADDR", q.remote)
     r.put_text(server, "SERVER_PROTOCOL", "HTTP/1.1")
-    r.put_text(server, "SERVER_SOFTWARE", "BloodPress")
+    // WordPress looks for a server it knows before it offers clean URLs. This one treats paths the
+    // way the nginx rules for WordPress do.
+    r.put_text(server, "SERVER_SOFTWARE", "BloodPress (nginx rules)")
     r.put_text(server, "GATEWAY_INTERFACE", "CGI/1.1")
     r.put_text(server, "REQUEST_SCHEME", if q.is_secure { "https" } else { "http" })
     if q.is_secure { r.put_text(server, "HTTPS", "on") }
