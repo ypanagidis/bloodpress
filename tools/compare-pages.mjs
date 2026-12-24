@@ -49,7 +49,7 @@ function evened(text, site) {
     .replace(/\b(_wpnonce|_ajax_nonce|nonce|_nonce\w*)(=|%3D)[0-9a-f]{10}\b/g, "$1$2NONCE")
     .replace(/(value=["'])[0-9a-f]{10}(["'])/g, "$1NONCE$2")
     .replace(/"[0-9a-f]{10}"/g, '"NONCE"')
-    .replace(/\b\d{4}-\d\d-\d\d([ T])\d\d:\d\d(:\d\d)?(?:[+-]\d\d:?\d\d|Z)?/g, "DATE$1TIME")
+    .replace(/\b\d{4}-\d\d-\d\d([ T])\d\d:\d\d(:\d\d)?(?:\.\d{3})?(?:[+-]\d\d:?\d\d|Z)?/g, "DATE$1TIME")
     .replace(/\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d\d \w{3} \d{4} \d\d:\d\d:\d\d [+-]?\w+/g, "HTTPDATE")
     .replace(/\b1[78]\d{8}(\.\d+)?\b/g, "UNIXTIME")
     // antispambot() writes letters as numbers at random.

@@ -17,7 +17,7 @@ mkdirSync(out, { recursive: true });
 
 const browser = await puppeteer.launch({ executablePath: chromium, headless: true, args: ["--no-sandbox", "--force-device-scale-factor=1", "--hide-scrollbars", "--disable-dev-shm-usage", "--disable-gpu"] });
 // Content that differs by nature: clocks, avatars from elsewhere, random strings, the carousel.
-const HIDE = "#wp-admin-bar-my-account img, .avatar, #wpadminbar .ab-item img, time, .timestamp, #timestamp, abbr[title], .post-date, #footer-upgrade, kbd, .components-snackbar, #pass1, .edit-timestamp, #local-time, #utc-time, td.date, td.column-date, .submitted-on, .date-time-text, .example, .wp-block-post-date { visibility: hidden !important } *, *::before, *::after { animation: none !important; transition: none !important; caret-color: transparent !important }";
+const HIDE = "#wp-admin-bar-my-account img, .avatar, #wpadminbar .ab-item img, time, .timestamp, #timestamp, abbr[title], .post-date, #footer-upgrade, kbd, .components-snackbar, #activity-widget span, #pass1, .edit-timestamp, #local-time, #utc-time, td.date, td.column-date, .submitted-on, .date-time-text, .example, .wp-block-post-date { visibility: hidden !important } *, *::before, *::after { animation: none !important; transition: none !important; caret-color: transparent !important }";
 
 async function open(site) {
   const context = await browser.createBrowserContext();
@@ -115,7 +115,7 @@ async function write_post(side) {
     const text = await (await fetch(`/?p=${id}`)).text();
     const at = text.indexOf("wp-block-post-content");
     return text.slice(at, text.indexOf("<footer", at)).replaceAll(location.origin, "SITE").replace(/\d{4}\/\d\d\/\d\d/g, "DATE").replace(/wp-container-[\w-]+/g, "CONTAINER")
-      .replace(new RegExp(`(posts/|\\?p=|postid-|post=|post-|value=')${id}\\b`, "g"), "$1ID").replace(/_wpnonce=\w+/g, "NONCE").replaceAll(encodeURIComponent(location.origin), "SITE").replace(/T\d\d:\d\d:\d\d/g, "TIME").replace(/name="_wp_unfiltered_html_comment_disabled" value="\w+"/g, "NONCE").replace(/"nonce":"\w+"/g, "NONCE");
+      .replace(new RegExp(`(posts/|\\?p=|postid-|post=|post-|value=')${id}\\b`, "g"), "$1ID").replace(/_wpnonce=\w+/g, "NONCE").replaceAll(encodeURIComponent(location.origin), "SITE").replace(/T\d\d:\d\d:\d\d/g, "TIME").replace(/\d+ (second|minute|hour)s? ago/g, "AGO").replace(/name="_wp_unfiltered_html_comment_disabled" value="\w+"/g, "NONCE").replace(/"nonce":"\w+"/g, "NONCE");
   }, steps.id);
   return { steps, front, problems: [...side.problems] };
 }

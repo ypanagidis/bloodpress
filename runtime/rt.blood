@@ -149,6 +149,8 @@ pub struct Rt {
     pub files: u32
     /// Callables from spl_autoload_register()
     pub autoloaders: u32
+    /// The classes that autoloaders are looking for right now, in lower case
+    pub loading: Vec<str>
     /// The class each declaration in the program made, plus one
     pub decls: Vec<u32>
     /// The cells of `static` variables
@@ -263,7 +265,7 @@ pub fn Rt.new(literals: [u8], root: str, files: [str], decls: u64, statics: u64)
     }
     Rt {
         h: move h, guards: [], out: [std.bytes.Bytes.new()], objs: [], classes: []
-        class_names: class_names, funcs: funcs, consts: consts, globals: globals, included: included, files: paths, autoloaders: autoloaders
+        class_names: class_names, funcs: funcs, consts: consts, globals: globals, included: included, files: paths, autoloaders: autoloaders, loading: []
         decls: Vec.filled<u32>(decls, 0), statics: Vec.filled<u32>(statics, 0), out_filters: out_filters, at_exit: at_exit, root: root.clone(), regexes: [], patterns: Map.new(), work: pcre.Work.new(), last_error: 0, json_error: 0, zones: [], default_zone: "UTC", last_unique: 0, streams: [], folder: root.clone(), input: std.bytes.Bytes.new(), uploads: uploads, status: 200, headers: []
         settings: settings, error_handlers: error_handlers, exception_handler: .Null, last_warning: .Null, reporting: 32767, log: [], byte_text: false, token: (Span { at: 0, len: 0 }, 0)
         answers: [], db_code: 0, db_error: "", db_changed: 0, db_insert_id: 0, db_connect_code: 0, db_connect_error: "", db_raises: true, env: [], class_memo: Vec.filled<(u32, u32)>(512, (0, 0)), facts: std.bytes.Bytes.new(), late: [], pictures: [], pins: Set.new(), holds: Map.new(), bound: Set.new(), data: Map.new()

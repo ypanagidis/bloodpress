@@ -1,12 +1,13 @@
 #!/bin/sh
 # Starts stock WordPress on PHP and MySQL as the reference to compare BloodPress with.
-# It listens on 127.0.0.1:8472 only. The login is admin / reference, for this throwaway site.
+# It listens on 127.0.0.1:8472 only. REFERENCE_NAME and REFERENCE_PORT start a second one beside it. The login is admin / reference, for this throwaway site.
 # usage: tools/reference-site.sh start WORDPRESS_DIR | queries OUT_FILE | stop
 set -eu
-net=bloodpress-reference
-db=bloodpress-reference-db
-web=bloodpress-reference-web
-site=http://127.0.0.1:8472
+net=${REFERENCE_NAME:-bloodpress-reference}
+port=${REFERENCE_PORT:-8472}
+db=$net-db
+web=$net-web
+site=http://127.0.0.1:$port
 
 wait_for() {
   tries=0
@@ -29,10 +30,10 @@ start)
     --log-output=TABLE --general-log=0 --skip-log-bin >/dev/null
   # It listens on the same port inside, because WordPress makes requests to its own address.
   # The image brings PHP with mysqli and gd. The WordPress it serves is our checkout, copied in.
-  docker run -d --name "$web" --network "$net" -p 127.0.0.1:8472:8472 \
+  docker run -d --name "$web" --network "$net" -p "127.0.0.1:$port:$port" -e PORT="$port" \
     -e WORDPRESS_DB_HOST=db -e WORDPRESS_DB_USER=root -e WORDPRESS_DB_PASSWORD=reference -e WORDPRESS_DB_NAME=wordpress \
     -v "$source":/reference:ro --entrypoint sh wordpress:php8.4-apache \
-    -c 'sed -i "s/80/8472/" /etc/apache2/ports.conf /etc/apache2/sites-available/000-default.conf && cp -r /reference/. /var/www/html/ && rm -rf /var/www/html/.git && chown -R www-data:www-data /var/www/html && exec docker-entrypoint.sh apache2-foreground' >/dev/null
+    -c 'sed -i "s/80/$PORT/" /etc/apache2/ports.conf /etc/apache2/sites-available/000-default.conf && cp -r /reference/. /var/www/html/ && rm -rf /var/www/html/.git /var/www/html/wp-config.php && chown -R www-data:www-data /var/www/html && exec docker-entrypoint.sh apache2-foreground' >/dev/null
   wait_for sql -e 'SELECT 1'
   wait_for curl -fsS -o /dev/null "$site/wp-admin/install.php"
   sql -e 'SET GLOBAL general_log = 1'

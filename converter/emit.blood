@@ -3339,9 +3339,9 @@ fn Program.source(mut p: Program, at: u64) -> str {
             }
         }
         decls.insert(x, decl)
+        if !p.is_early(n) { continue }
         let wanted: Vec<str> = []
         for y in p.list(n.a) { wanted.push(p.span(p.class_name(y))) }
-        for y in p.list(n.b) { wanted.push(p.span(p.class_name(y))) }
         p.put("if r.can_declare(${p.span(p.declared_name(n.tok))}, [${std.text.join(wanted, ", ")}]) { declare_$decl(mut r, c)? }")
     }
     let run: Vec<u32> = []
@@ -3371,6 +3371,18 @@ fn Program.source(mut p: Program, at: u64) -> str {
     p.out.push_bytes(top)
     p.out.push_bytes(p.later)
     std.text.from_utf8_lossy(p.out)
+}
+
+/// Whether PHP declares a class before its line runs. It does not when the class has interfaces or
+/// traits. __toString counts as an interface, because it brings Stringable.
+fn Program.is_early(p: Program, n: bloodpress.parse.Node) -> bool {
+    if p.list(n.b).len() > 0 { return false }
+    if n.d & bloodpress.parse.INTERFACE != 0 { return p.list(n.a).len() == 0 }
+    for x in p.list(n.c) {
+        let m = p.node(x)
+        if m.tag == .TraitUse || (m.tag == .Func && p.lower(m.tok) == "__tostring") { return false }
+    }
+    true
 }
 
 const GROUP: u64 = 100

@@ -870,12 +870,26 @@ pub fn Rt.class_id(mut r: Rt, name: Span) -> u32 needs { Code } fails { Stop } {
 
 pub fn Rt.find_class(mut r: Rt, name: Span) -> Option<u32> needs { Code } fails { Stop } {
     if r.class_named(r.h.bytes(name)) is .Some(k) { return .Some(k) }
-    let loaders = r.vals_of(r.autoloaders)
-    for f in loaders {
-        let _ = r.call_value(f, [.Str(name)])?
-        if r.class_named(r.h.bytes(name)) is .Some(k) { return .Some(k) }
+    // While a class is being loaded, asking for it again only says that it is not there yet.
+    let title = std.text.ascii_lower_str(r.text(name)).clone()
+    for x in r.loading {
+        if x == title { return .None }
     }
-    .None
+    let depth = r.loading.len()
+    r.loading.push(move title)
+    let loaders = r.vals_of(r.autoloaders)
+    let found: Option<u32> = .None
+    for f in loaders {
+        let asked: Result<Val, Stop> = try r.call_value(f, [.Str(name)])
+        if asked is .Err(e) {
+            r.loading.truncate(depth)
+            fail e
+        }
+        found = r.class_named(r.h.bytes(name))
+        if found is .Some(_) { break }
+    }
+    r.loading.truncate(depth)
+    found
 }
 
 pub fn Rt.class_of_value(mut r: Rt, v: Val) -> u32 needs { Code } fails { Stop } {
