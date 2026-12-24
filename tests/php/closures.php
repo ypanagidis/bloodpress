@@ -41,3 +41,30 @@ try { $m->twice( 1 ); } catch ( Error $e ) { echo $e->getMessage(), "\n"; } echo
 function &refs( array &$a ) { return $a; } $arr = array( 1 ); $z = &refs( $arr ); $z[] = 2; echo count( $arr ), "\n"; $counter = function () { static $n = 0; return ++$n; }; echo $counter(), $counter(), "\n"; $o = new class( 3 ) { public function __construct( public int $n ) {} public function __invoke( $x ) { return $x * $this->n; } }; echo implode( ',', array_map( $o, array( 1, 2 ) ) ), "\n"; echo array_sum( array_filter( array( 1, 2, 3, 4 ), fn( $x ) => $x % 2 ) ), implode( ',', array_filter( array( 'a' => 1, 'b' => 2 ), fn( $k ) => 'b' === $k, ARRAY_FILTER_USE_KEY ) ), "\n";
 class Named { public static function one( $x ) { return "one$x"; } public static function go( $n ) { return static::$n( 1 ) . self::$n( 2 ); } } $nm = 'one'; echo Named::$nm( 3 ), Named::go( 'one' ), "\n";
 class Held { public $cb; public static $st; public function cb( $x ) { return "method$x"; } public function both() { $this->cb = function ( $x ) { return "closure$x"; }; self::$st = 'strtoupper'; return $this->cb( 1 ) . ( $this->cb )( 2 ) . ( self::$st )( 'x' ); } } echo ( new Held )->both(), "\n";
+
+// Each closure object has its own static variables
+function counter( $name ) {
+	return function ( $step = 1 ) use ( $name ) {
+		static $count = 0, $made = null;
+		$made   = $made ?? $name . '!';
+		$count += $step;
+		return "$made $count";
+	};
+}
+$one = counter( 'one' );
+$two = counter( 'two' );
+echo $one(), ', ', $one( 5 ), ', ', $two(), ', ', $one(), ', ', $two( 2 ), "\n";
+$plain = array();
+foreach ( array( 1, 2, 3 ) as $i ) {
+	$plain[] = static function () {
+		static $calls = array();
+		$calls[] = count( $calls );
+		return implode( '', $calls );
+	};
+}
+echo $plain[0](), $plain[0](), ' ', $plain[1](), ' ', $plain[0](), ' ', $plain[2](), "\n";
+$memo = fn( $x ) => ( function () use ( $x ) {
+	static $n = 10;
+	return $n++ + $x;
+} )();
+echo $memo( 1 ), $memo( 1 ), "\n";

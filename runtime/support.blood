@@ -764,6 +764,9 @@ pub fn Rt.captured_cell(mut r: Rt, c: Ctx, at: u64) -> u32 {
     r.ref_to(r.h.arrs[(c.captured - 1).to_u64()].vals[at])
 }
 
+/// Whether nothing was ever put into a cell
+pub fn Rt.is_blank(r: Rt, cell: u32) -> bool { r.h.refs[cell.to_u64()] is .Undef }
+
 pub fn Rt.nth_arg(r: Rt, args: [Val], which: [Val]) -> Val {
     let i = r.h.to_int(which[0])
     if i < 0 || i.to_u64() >= args.len() { .Null } else { r.h.known(args[i.to_u64()]) }
