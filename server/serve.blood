@@ -92,6 +92,8 @@ fn header(all: Vec<(str, str)>, name: str) -> str {
 fn run(mut r: php.Rt, q: php.Request, preludes: u64) needs { php.Code, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let globals = r.globals
     let entry = r.h.str("${r.root}${q.script}")
+    // Relative paths start at the folder of the script that was asked for.
+    r.folder = std.path.parent("${r.root}${q.script}") ?? r.root
     let done: Result<php.Val, php.Stop> = try {
         r.take_request(q)?
         // The first files declare the parts of PHP that are written in PHP.

@@ -54,6 +54,8 @@ struct Rewriter {
     owner: str
     /// Inside WHERE, ON or HAVING, where MySQL compares any type with any other.
     in_condition: bool
+    /// Inside HAVING, the items of the select list, whose aliases MySQL allows there
+    having: Vec<(u64, u64)>
     /// Reading information_schema, whose names ignore case. The views in compat.sql are upper-case.
     in_catalogue: bool
 }
@@ -467,6 +469,17 @@ fn Rewriter.word_piece(mut r: Rewriter, i: u64, to: u64) -> u64 fails { Error } 
         r.put(upper(w))
     } else {
         let name = r.name(i)?
+        for (a, b) in r.having.clone() {
+            let alias = r.alias_at(a, b)
+            if alias == b || r.name(b - 1)? != name { continue }
+            // PostgreSQL does not know the alias yet, so what it stands for goes here.
+            let items = std.mem.replace(mut r.having, [])
+            r.put("(")
+            r.range(a, alias)?
+            r.put(")")
+            r.having = items
+            return i + 1
+        }
         r.put_column(if r.in_catalogue && !r.is(i - 1, "as") { upper(w) } else { name })
     }
     i + 1
@@ -598,7 +611,7 @@ fn Rewriter.limit(mut r: Rewriter, i: u64, to: u64) -> u64 fails { Error } {
 pub fn translate(sql: str, schema: Schema) -> Query fails { Error } {
     let src = std.bytes.of_str(sql)
     let toks = scan(src)?
-    let r = Rewriter { src: move src, toks: move toks, out: std.bytes.Bytes.new(), in_upsert: false, owner: "", in_condition: false, in_catalogue: false }
+    let r = Rewriter { src: move src, toks: move toks, out: std.bytes.Bytes.new(), in_upsert: false, owner: "", in_condition: false, having: [], in_catalogue: false }
     for k in 0..r.toks.len() {
         if r.is(k, "information_schema") { r.in_catalogue = true }
     }
@@ -751,6 +764,8 @@ fn Rewriter.select_list(mut r: Rewriter, end: u64) fails { Error } {
             r.put(quoted(r.original(a, b)))
         }
     }
+    let having = r.find(from, end, ["having"])
+    if having < end && r.find(from, end, ["union"]) == end { return r.filtered(items, groups, from, end)? }
     if !regroups {
         if group == end || order == end {
             r.range(from, end)?
@@ -775,6 +790,41 @@ fn Rewriter.select_list(mut r: Rewriter, end: u64) fails { Error } {
 }
 
 /// Writes the ORDER BY of a grouped query, which stands at `order..limit`.
+/// The rest of a query with HAVING. Its conditions may use the aliases of the select list. Without
+/// GROUP BY or a sum it filters single rows, which is what WHERE does in PostgreSQL.
+fn Rewriter.filtered(mut r: Rewriter, items: [(u64, u64)], groups: [(u64, u64)], from: u64, end: u64) fails { Error } {
+    let having = r.find(from, end, ["having"])
+    let order = r.find(having, end, ["order"])
+    let limit = r.find(having, end, ["limit"])
+    let stop = std.num.min<u64>(order, limit)
+    let mine: Vec<(u64, u64)> = []
+    for x in items { mine.push(x) }
+    let by_rows = groups.len() == 0 && !r.has_aggregate(1, stop)
+    if by_rows {
+        let filter = r.find(from, having, ["where"])
+        r.range(from, filter)?
+        r.in_condition = true
+        r.put("WHERE")
+        if filter < having {
+            r.put("(")
+            r.range(filter + 1, having)?
+            r.put(") AND")
+        }
+        r.put("(")
+    } else {
+        r.range(from, having)?
+        r.put("HAVING")
+        r.in_condition = true
+    }
+    r.having = move mine
+    r.range(having + 1, stop)?
+    r.having = []
+    if by_rows { r.put(")") }
+    r.in_condition = false
+    if order < end && groups.len() > 0 { r.sort_by(items, groups, order, limit)? } else { r.range(order, limit)? }
+    r.range(limit, end)?
+}
+
 fn Rewriter.sort_by(mut r: Rewriter, items: [(u64, u64)], groups: [(u64, u64)], order: u64, limit: u64) fails { Error } {
     r.put("ORDER BY")
     let sorts = r.split(order + 2, limit)
@@ -1187,4 +1237,9 @@ test "an upsert can build on the row that is there" {
 test "a grouped query may sort by any column" {
     assert pg("SELECT YEAR(d) AS `y`, count(ID) AS n FROM t GROUP BY YEAR(d) ORDER BY d DESC") == "SELECT year(\"d\") AS \"y\", count(\"ID\") AS \"n\" FROM \"t\" GROUP BY year(\"d\") ORDER BY max(\"d\") DESC"
     assert pg("SELECT a FROM t GROUP BY a ORDER BY a, count(*) DESC").ends_with("GROUP BY \"a\" ORDER BY \"a\", count(*) DESC")
+}
+
+test "HAVING knows aliases, and filters rows when nothing is grouped" {
+    assert pg("SELECT a, COUNT(*) AS n FROM t GROUP BY a HAVING n > 1 ORDER BY n DESC") == "SELECT \"a\", count(*) AS \"n\" FROM \"t\" GROUP BY \"a\" HAVING (count(*)) > 1 ORDER BY \"n\" DESC"
+    assert pg("SELECT DISTINCT k FROM t WHERE k > 1 HAVING k NOT LIKE 'x%' ORDER BY k LIMIT 3") == "SELECT DISTINCT \"k\" FROM \"t\" WHERE (\"k\" > 1) AND (\"k\" NOT LIKE 'x%'::text) ORDER BY \"k\" LIMIT 3"
 }

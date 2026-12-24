@@ -1114,14 +1114,19 @@ pub fn tidy(path: str) -> str {
 pub fn Rt.include(mut r: Rt, c: Ctx, scope: u32, path: Val, here: Val, once: bool, required: bool) -> Val needs { Code } fails { Stop } {
     let wanted = r.str_of(path)?
     let name = r.text(wanted)
-    let full = if name.starts_with("/") { tidy(name) } else {
-        let base = r.path_of(here)
-        let folder = r.str_of(base)?
-        tidy("${r.text(folder)}/$name")
-    }
+    let full = if name.starts_with("/") { tidy(name) } else { tidy("${r.folder}/$name") }
     let at = r.h.begin()
     r.h.put_str(full)
     let key: Key = .Str(r.h.finish(at))
+    if !name.starts_with("/") && r.h.find(r.files, key) is .None {
+        // Not in the current folder, so it may be beside the file that asks.
+        let base = r.path_of(here)
+        let folder = r.str_of(base)?
+        let beside = tidy("${r.text(folder)}/$name")
+        at = r.h.begin()
+        r.h.put_str(beside)
+        key = .Str(r.h.finish(at))
+    }
     if once && r.h.find(r.included, key) is .Some(_) { return .Bool(true) }
     let .Some(e) = r.h.find(r.files, key) else {
         if required { return raise("Error", "Failed opening required '$name'")? }

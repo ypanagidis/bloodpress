@@ -76,6 +76,8 @@ pub struct Class {
     pub guarded: u32
     /// Private properties of the parents
     pub hidden: Vec<Hidden> = []
+    /// Where in `hidden` to start looking for a name. A table in the heap, or 0 when nothing is hidden.
+    pub hidden_by: u32 = 0
     /// Whether a property's first value still has to be worked out
     pub has_late: bool = false
     // Methods the language itself calls, as positions in `method_list` plus one.
@@ -97,6 +99,8 @@ pub struct Hidden {
     pub owner: u32
     pub name: Span
     pub key: Span
+    /// The place of another one with the same name, plus one
+    pub next: u32 = 0
 }
 
 /// A constant, or a property's first value, that is worked out when it is first needed: value
@@ -496,6 +500,17 @@ pub fn Rt.class(mut r: Rt, name: str, parent: str, interfaces: [str], flags: u32
         while r.h.entry_from(from, e) is .Some(k) {
             r.h.set(made.consts, r.h.key_at(from, k), r.h.val_at(from, k))
             e = k + 1
+        }
+    }
+    if made.hidden.len() > 0 {
+        made.hidden_by = table(mut r.h)
+        for k in 0..made.hidden.len() {
+            let key: Key = .Str(made.hidden[k].name)
+            made.hidden[k].next = 0
+            if r.h.find(made.hidden_by, key) is .Some(e) {
+                if r.h.val_at(made.hidden_by, e) is .Int(n) { made.hidden[k].next = n.to_u32() + 1 }
+            }
+            r.h.set(made.hidden_by, key, .Int(k.to_i64()))
         }
     }
     r.classes.push(move made)

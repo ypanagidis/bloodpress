@@ -282,8 +282,16 @@ pub fn Rt.unset_at(mut r: Rt, root: Val, path: [Step]) -> Val needs { Code } fai
 /// a parent class, which only that parent's code can mean.
 fn Rt.prop_key(r: Rt, from: u32, class: u32, name: Span) -> Span {
     if from == 0 { return name }
-    for h in r.classes[class.to_u64()].hidden {
-        if h.owner == from - 1 && r.h.bytes(h.name).eq(r.h.bytes(name)) { return h.key }
+    let by = r.classes[class.to_u64()].hidden_by
+    // The class's own code never means a parent's.
+    if by == 0 || from - 1 == class { return name }
+    let .Some(e) = r.h.find(by, .Str(name)) else { return name }
+    let .Int(first) = r.h.val_at(by, e) else { return name }
+    let at = first.to_u32() + 1
+    while at != 0 {
+        let h = r.classes[class.to_u64()].hidden[(at - 1).to_u64()]
+        if h.owner == from - 1 { return h.key }
+        at = h.next
     }
     name
 }
