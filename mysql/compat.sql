@@ -297,7 +297,7 @@ RETURNS TABLE ("Table" text, "Non_unique" int, "Key_name" text, "Seq_in_index" i
   ORDER BY NOT i.indisprimary, NOT i.indisunique, i.indexrelid, k.n $$;
 
 CREATE OR REPLACE FUNCTION mysql.show_variables(pattern text) RETURNS TABLE ("Variable_name" text, "Value" text) LANGUAGE sql STABLE AS $$
-  SELECT * FROM (VALUES ('character_set_database', 'utf8mb4'), ('collation_database', 'utf8mb4_unicode_520_ci'), ('max_allowed_packet', '67108864'), ('sql_mode', '')) AS v (name, value) WHERE name LIKE pattern $$;
+  SELECT * FROM (VALUES ('character_set_database', 'utf8mb4'), ('collation_database', 'utf8mb4_unicode_520_ci'), ('max_allowed_packet', '67108864'), ('max_connections', current_setting('max_connections')), ('version', '8.0.0-bloodpress'), ('sql_mode', '')) AS v (name, value) WHERE name LIKE pattern $$;
 
 CREATE OR REPLACE FUNCTION mysql.variable(name text) RETURNS text LANGUAGE sql STABLE AS $$ SELECT coalesce((SELECT "Value" FROM mysql.show_variables(name)), '') $$;
 

@@ -428,6 +428,15 @@ fn Rewriter.show(mut r: Rewriter, end: u64) -> Query fails { Error } {
         if i + 3 < end { r.range(i + 3, end)? }
         return Query { sql: r.done()? }
     }
+    if r.is_any(i, ["global", "session"]) { i += 1 }
+    if r.is(i, "variables") && !r.is(i + 1, "like") {
+        r.put("SELECT * FROM mysql.show_variables('%')")
+        // Column names ignore case in MySQL.
+        for k in i + 1..end {
+            if r.is_any(k, ["variable_name", "value"]) { r.put(if r.is(k, "value") { "\"Value\"" } else { "\"Variable_name\"" }) } else { r.range(k, k + 1)? }
+        }
+        return Query { sql: r.done()? }
+    }
     if r.is(i, "variables") && r.is(i + 1, "like") {
         let pattern = literal(r.value(i + 2)?)
         return Query { sql: "SELECT * FROM mysql.show_variables($pattern)" }

@@ -3,7 +3,7 @@ namespace bloodpress.mysql
 // Written by tools/embed-sql.mjs from compat.sql. Do not edit.
 
 /// Tells one version of the script from another.
-pub const COMPAT_MARK: str = "ae841c54e730183c"
+pub const COMPAT_MARK: str = "36cc56a1700d315e"
 
 const COMPAT_LINES: [str; 342] = [
     "-- What PostgreSQL needs to answer translated MySQL queries the way MySQL does.\n",
@@ -305,7 +305,7 @@ const COMPAT_LINES: [str; 342] = [
     "  ORDER BY NOT i.indisprimary, NOT i.indisunique, i.indexrelid, k.n $$$$;\n",
     "\n",
     "CREATE OR REPLACE FUNCTION mysql.show_variables(pattern text) RETURNS TABLE (\"Variable_name\" text, \"Value\" text) LANGUAGE sql STABLE AS $$$$\n",
-    "  SELECT * FROM (VALUES ('character_set_database', 'utf8mb4'), ('collation_database', 'utf8mb4_unicode_520_ci'), ('max_allowed_packet', '67108864'), ('sql_mode', '')) AS v (name, value) WHERE name LIKE pattern $$$$;\n",
+    "  SELECT * FROM (VALUES ('character_set_database', 'utf8mb4'), ('collation_database', 'utf8mb4_unicode_520_ci'), ('max_allowed_packet', '67108864'), ('max_connections', current_setting('max_connections')), ('version', '8.0.0-bloodpress'), ('sql_mode', '')) AS v (name, value) WHERE name LIKE pattern $$$$;\n",
     "\n",
     "CREATE OR REPLACE FUNCTION mysql.variable(name text) RETURNS text LANGUAGE sql STABLE AS $$$$ SELECT coalesce((SELECT \"Value\" FROM mysql.show_variables(name)), '') $$$$;\n",
     "\n",

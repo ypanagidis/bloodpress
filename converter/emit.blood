@@ -72,6 +72,8 @@ struct Frame {
     is_closure: bool = false
     /// Whether variables share elements of arrays, which have to be given back at the end
     makes_refs: bool = false
+    /// Whether a call may name this function's parameters
+    takes_names: bool = false
     returns_ref: bool = false
     /// The PHP name, for __FUNCTION__
     title: str = ""
@@ -152,6 +154,8 @@ pub struct Program {
     ref_makers: Set<str>
     /// The function with the late values of the class being written
     late_id: u64
+    /// Every name that some call gives to an argument
+    argument_names: Set<str>
 }
 
 struct Use {
@@ -162,7 +166,7 @@ struct Use {
 pub fn Program.new() -> Program {
     Program {
         sources: [], file: 0, literals: std.bytes.Bytes.new(), literal_at: Map.new(), funcs: Map.new(), spaces: [], method_refs: Map.new()
-        ids: [], function_facts: [], class_facts: [""], classes: 0, statics: 0, temps: 0, frame: Frame.new(), out: std.bytes.Bytes.new(), later: std.bytes.Bytes.new(), problems: [], classes_here: [], declared: Set.new(), used: Map.new(), late_id: 0, lends: false, wants_ref: false, ref_makers: Set.new()
+        ids: [], function_facts: [], class_facts: [""], classes: 0, statics: 0, temps: 0, frame: Frame.new(), out: std.bytes.Bytes.new(), later: std.bytes.Bytes.new(), problems: [], classes_here: [], declared: Set.new(), used: Map.new(), late_id: 0, lends: false, wants_ref: false, ref_makers: Set.new(), argument_names: Set.new()
     }
 }
 
@@ -303,6 +307,7 @@ fn Program.survey(mut p: Program) {
         for i in 0..p.sources[f].ast.nodes.len() {
             let n = p.sources[f].ast.nodes[i]
             if n.tag == .Class { p.classes_here.push(n.tok) }
+            if n.tag == .Arg && n.c == 1 { let _ = p.argument_names.insert(p.text(n.tok)) }
             if n.tag == .Namespace { spaces.push((n.tok, if n.a == 0 { "" } else { p.text(p.node(n.a).tok) })) }
         }
         p.spaces.push(move spaces)
@@ -1431,26 +1436,85 @@ fn Program.args(mut p: Program, list: u32, bits: u64) -> str fails { Unsupported
     let parts: Vec<str> = []
     let spreads = false
     let named = false
+    let names: Vec<str> = []
+    let values: Vec<str> = []
     let at: u64 = 0
     for x in p.list(list) {
         let n = p.node(x)
         if n.b == 1 { spreads = true }
-        if n.c == 1 { named = true }
+        if n.c == 1 {
+            // Named ones come last, in one value that the function takes apart. See Rt.arranged.
+            named = true
+            names.push(p.span(p.text(n.tok)))
+            values.push(p.arg(n.a, false)?)
+            continue
+        }
         parts.push(p.arg(n.a, p.goes_by_ref(bits, at, n.a))?)
         at += 1
     }
-    if named { return p.refuse(p.node(p.list(list)[0]).tok, "named arguments")? }
+    if named { parts.push("({ let v = [${std.text.join(values, ", ")}]; r.named_args([${std.text.join(names, ", ")}], v)? })") }
     if !spreads { return "[${std.text.join(parts, ", ")}]" }
     let a = p.temp("a")
     let out = "({ let $a: Vec<php.Val> = []"
     let k: u64 = 0
-    for x in p.list(list) {
-        let part = parts[k].clone()
-        out.push(if p.node(x).b == 1 { "; r.spread_args(mut $a, $part)?" } else { "; $a.push($part)" })
+    let given = p.list(list)
+    for part in parts {
+        // The value with the named arguments has no place of its own in the list.
+        let is_spread = k < given.len() && p.node(given[k]).b == 1
+        out.push(if is_spread { "; r.spread_args(mut $a, $part)?" } else { "; $a.push($part)" })
         k += 1
     }
     out.push("; $a })")
     out
+}
+
+/// The arguments of a call to PHP's own function `name`, when some of them are named: each is put
+/// in its place, with the defaults of those that are left out.
+fn Program.builtin_args(mut p: Program, list: u32, bits: u64, name: str) -> str fails { Unsupported } {
+    let has_names = false
+    for x in p.list(list) {
+        if p.node(x).c == 1 { has_names = true }
+    }
+    if !has_names { return p.args(list, bits)? }
+    let params: Vec<str> = []
+    for x in signature(name).split("\x1f") { params.push(x.clone()) }
+    let places: Vec<str> = []
+    let first = ""
+    for x in p.list(list) {
+        let n = p.node(x)
+        if n.b == 1 { return p.refuse(n.tok, "named arguments after an unpacked array")? }
+        let at = places.len()
+        if n.c == 1 {
+            at = 0
+            let wanted = p.text(n.tok)
+            while at < params.len() && params[at] != wanted && !params[at].starts_with("$wanted=") { at += 1 }
+            if at == params.len() { return p.refuse(n.tok, "$name() with an argument named $wanted")? }
+        }
+        let v = p.temp("v")
+        first.push("let $v = ${p.arg(n.a, p.goes_by_ref(bits, at, n.a))?}; ")
+        while places.len() <= at {
+            let known = if places.len() < params.len() { params[places.len()].clone() } else { "" }
+            places.push(p.default_of(known))
+        }
+        places[at] = v
+    }
+    "({ ${first}let all: Vec<php.Val> = [${std.text.join(places, ", ")}]; all })"
+}
+
+/// The code for the default in one entry of `signature`
+fn Program.default_of(mut p: Program, entry: str) -> str {
+    let at = entry.find("=") ?? entry.len()
+    if at + 1 >= entry.len() { return "php.Val.Null" }
+    let rest = entry[at + 2..].clone()
+    match entry.byte(at + 1) {
+        'i' => "php.Val.Int($rest)"
+        't' => "php.Val.Bool(true)"
+        'f' => "php.Val.Bool(false)"
+        'd' => "php.Val.Float(${if rest.contains(".") { rest } else { "$rest.0" }})"
+        's' => p.lit(rest)
+        'a' => "php.Val.Arr(r.h.new_array())"
+        _ => "php.Val.Null"
+    }
 }
 
 fn Program.arg(mut p: Program, id: u32, by_ref: bool) -> str fails { Unsupported } {
@@ -1566,8 +1630,8 @@ fn Program.call_named(mut p: Program, n: bloodpress.parse.Node, bits: u64) -> st
         "eval" | "create_function" => return p.refuse(p.node(n.a).tok, "$name()")?
         _ => {}
     }
-    let args = p.args(n.b, bits)?
     // PHP's own come first: WordPress only declares its versions where PHP has none.
+    let args = if php.is_builtin(name) { p.builtin_args(n.b, bits, name)? } else { p.args(n.b, bits)? }
     if php.is_builtin(name) { return "php.${mangled("f_", name)}(mut r, $args)${if php.builtin_fails(name) { "?" } else { "" }}" }
     if p.funcs.lookup(name) is .Some(known) {
         if !known.repeated { return "${known.code}(mut r, php.Ctx {}, $args)?" }
@@ -2851,7 +2915,8 @@ fn Program.function(mut p: Program, id: u32) -> u64 {
     number
 }
 
-fn Program.write_function(mut p: Program, n: bloodpress.parse.Node, id: u32, code: str) {
+fn Program.write_function(mut p: Program, n: bloodpress.parse.Node, id: u32, name: str) {
+    let code = name.clone()
     let is_arrow = n.d & bloodpress.parse.ARROW != 0
     let params = p.list(n.a)
     let captures: Vec<str> = if is_arrow { p.arrow_captures(id) } else { [] }
@@ -2878,6 +2943,14 @@ fn Program.write_function(mut p: Program, n: bloodpress.parse.Node, id: u32, cod
         p.plan_parts(w)
     }
     let head = std.mem.replace(mut p.out, std.bytes.Bytes.new())
+    // Only a function whose parameter some call names has to look for named arguments.
+    let titles: Vec<str> = []
+    for x in params {
+        let q = p.node(x)
+        let name = p.var_name(q.tok)
+        if p.argument_names.contains(name) || (q.c & bloodpress.parse.VARIADIC != 0 && p.argument_names.len() > 0) { p.frame.takes_names = true }
+        titles.push(if q.c & bloodpress.parse.VARIADIC != 0 { "\"...\"" } else { "\"$name\"" })
+    }
     // The parameters come first, because their defaults can use only what is already set.
     let at: u64 = 0
     for x in params {
@@ -2916,6 +2989,15 @@ fn Program.write_function(mut p: Program, n: bloodpress.parse.Node, id: u32, cod
     p.put("}")
     p.put("")
     let body = std.mem.replace(mut p.out, move head)
+    if p.frame.takes_names {
+        p.put("fn $code$SIGNATURE")
+        p.put("if !r.has_named(args) { return ${code}_plain(mut r, c, args)? }")
+        p.put("let all = r.arranged(${p.span(p.frame.title)}, args, [${std.text.join(titles, ", ")}])?")
+        p.put("${code}_plain(mut r, c, all)?")
+        p.put("}")
+        p.put("")
+        code.push("_plain")
+    }
     if p.frame.makes_refs && n.d & bloodpress.parse.REF == 0 {
         p.put("fn $code$SIGNATURE")
         p.put("let mark = r.ref_mark()")
@@ -2987,7 +3069,8 @@ fn Program.param(mut p: Program, q: bloodpress.parse.Node, at: u64) {
     }
     // Only a function that changes the array in place needs it marked as shared.
     let given = if p.is_cell(name) || p.frame.edited.contains(name) { "r.h.hold(args[$at])" } else { "r.h.known(args[$at])" }
-    let v = "if args.len() > $at { $given } else { $missing }"
+    let is_there = if p.frame.takes_names { "php.is_given(args, $at)" } else { "args.len() > $at" }
+    let v = "if $is_there { $given } else { $missing }"
     p.put(if p.is_cell(name) { "r.set(${p.cell(name)}, $v)" } else { "${local(name)} = $v" })
     let kind = p.type_word(q.a)
     if kind.len() > 0 {
@@ -3183,8 +3266,17 @@ fn Program.write_class(mut p: Program, n: bloodpress.parse.Node, decl: u64, anon
     if is_interface {
         for x in parents { contracts.push(p.span(p.class_name(x))) }
     }
+    let is_enum = n.d & bloodpress.parse.ENUM != 0
+    let is_backed = false
+    if is_enum {
+        for x in p.list(n.c) {
+            if p.node(x).tag == .EnumCase && p.node(x).a != 0 { is_backed = true }
+        }
+        contracts.push(p.span(if is_backed { "BackedEnum" } else { "UnitEnum" }))
+    }
     p.put("fn declare_$decl(mut r: php.Rt, c: php.Ctx) needs { php.Code, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { php.Stop } {")
     p.put("let k = r.start_class($decl, ${p.span(title)}, ${p.span(parent)}, [${std.text.join(contracts, ", ")}], ${n.d & 0xffff})?")
+    if is_enum { p.put("r.use_trait(k, ${p.span(if is_backed { "BloodPress_BackedCases" } else { "BloodPress_Cases" })})?") }
     let late: Vec<str> = []
     let members = p.list(n.c)
     // Traits first, so that the class's own members replace theirs.
@@ -3221,7 +3313,13 @@ fn Program.write_class(mut p: Program, n: bloodpress.parse.Node, decl: u64, anon
                 p.put("{ let v = $v; r.add_const(k, \"${p.text(item.tok)}\", v) }")
             }
         }
-        if m.tag == .EnumCase { let _ = p.refuse(m.tok, "an enum")? }
+        if m.tag == .EnumCase {
+            // A case is a constant whose object is made when it is first used.
+            if late.len() == 0 { p.late_id = p.new_id("late_$decl") }
+            let v = if m.a == 0 { "php.Val.Undef" } else { p.value(m.a)? }
+            late.push("({ let v = $v; r.enum_case(r.decl($decl) - 1, ${p.span(p.text(m.tok))}, v) })")
+            p.put("{ let v = r.later(k, ${p.late_id}, ${late.len() - 1}); r.add_const(k, \"${p.text(m.tok)}\", v) }")
+        }
     }
     for x in members {
         let m = p.node(x)
@@ -3376,7 +3474,7 @@ fn Program.source(mut p: Program, at: u64) -> str {
 /// Whether PHP declares a class before its line runs. It does not when the class has interfaces or
 /// traits. __toString counts as an interface, because it brings Stringable.
 fn Program.is_early(p: Program, n: bloodpress.parse.Node) -> bool {
-    if p.list(n.b).len() > 0 { return false }
+    if p.list(n.b).len() > 0 || n.d & bloodpress.parse.ENUM != 0 { return false }
     if n.d & bloodpress.parse.INTERFACE != 0 { return p.list(n.a).len() == 0 }
     for x in p.list(n.c) {
         let m = p.node(x)

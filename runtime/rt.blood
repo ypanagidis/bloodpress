@@ -42,6 +42,7 @@ pub const PUBLIC: u32 = 32
 pub const PROTECTED: u32 = 64
 pub const PRIVATE: u32 = 128
 pub const INTERFACE: u32 = 2048
+pub const ENUM: u32 = 8192
 pub const TRAIT: u32 = 4096
 
 @derive(Copy)
@@ -151,6 +152,8 @@ pub struct Rt {
     pub autoloaders: u32
     /// The classes that autoloaders are looking for right now, in lower case
     pub loading: Vec<str>
+    /// The class of the objects that carry named arguments, once there is one
+    pub named_class: u32
     /// The class each declaration in the program made, plus one
     pub decls: Vec<u32>
     /// The cells of `static` variables
@@ -265,7 +268,7 @@ pub fn Rt.new(literals: [u8], root: str, files: [str], decls: u64, statics: u64)
     }
     Rt {
         h: move h, guards: [], out: [std.bytes.Bytes.new()], objs: [], classes: []
-        class_names: class_names, funcs: funcs, consts: consts, globals: globals, included: included, files: paths, autoloaders: autoloaders, loading: []
+        class_names: class_names, funcs: funcs, consts: consts, globals: globals, included: included, files: paths, autoloaders: autoloaders, loading: [], named_class: 0
         decls: Vec.filled<u32>(decls, 0), statics: Vec.filled<u32>(statics, 0), out_filters: out_filters, at_exit: at_exit, root: root.clone(), regexes: [], patterns: Map.new(), work: pcre.Work.new(), last_error: 0, json_error: 0, zones: [], default_zone: "UTC", last_unique: 0, streams: [], folder: root.clone(), input: std.bytes.Bytes.new(), uploads: uploads, status: 200, headers: []
         settings: settings, error_handlers: error_handlers, exception_handler: .Null, last_warning: .Null, reporting: 32767, log: [], byte_text: false, token: (Span { at: 0, len: 0 }, 0)
         answers: [], db_code: 0, db_error: "", db_changed: 0, db_insert_id: 0, db_connect_code: 0, db_connect_error: "", db_raises: true, env: [], class_memo: Vec.filled<(u32, u32)>(512, (0, 0)), facts: std.bytes.Bytes.new(), late: [], pictures: [], pins: Set.new(), holds: Map.new(), bound: Set.new(), data: Map.new()
@@ -552,6 +555,61 @@ fn Rt.settled(mut r: Rt, v: Val) -> Val needs { Code } fails { Stop } {
     r.h.share(made)
 }
 
+fn Rt.key_named(mut r: Rt, name: str) -> Key {
+    let at = r.h.begin()
+    r.h.put_str(name)
+    .Str(r.h.finish(at))
+}
+
+fn Rt.set_named(mut r: Rt, a: u32, name: str, v: Val) {
+    let key = r.key_named(name)
+    r.h.set(a, key, v)
+}
+
+/// The entry of `a` with this name, or null
+fn Rt.named(mut r: Rt, a: u32, name: str) -> Val {
+    let key = r.key_named(name)
+    match r.h.find(a, key) {
+        .Some(e) => r.h.known(r.h.val_at(a, e))
+        .None => .Null
+    }
+}
+
+pub fn Rt.is_enum(r: Rt, class: u32) -> bool { r.classes[class.to_u64()].flags & ENUM != 0 }
+
+/// The object of an enum's case. The class keeps it in the case's constant, so there is only one.
+pub fn Rt.enum_case(mut r: Rt, class: u32, name: Span, v: Val) -> Val {
+    let made = r.blank(class)
+    let .Obj(o) = made else { return made }
+    let props = r.objs[o.to_u64()].props
+    r.set_named(props, "name", .Str(name))
+    if !(v is .Undef) { r.set_named(props, "value", v) }
+    made
+}
+
+/// `Suit::Hearts`, for an object that is a case of an enum
+fn Rt.case_title(mut r: Rt, o: u32) -> Option<str> {
+    let class = r.objs[o.to_u64()].class
+    if !r.is_enum(class) { return .None }
+    let name = r.h.to_span(r.named(r.objs[o.to_u64()].props, "name"))
+    .Some("${r.text(r.classes[class.to_u64()].name)}::${r.text(name)}")
+}
+
+/// The cases of an enum, in order
+pub fn f_bp_enum_cases(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let class = r.class_id(r.h.to_span(r.arg(args, 0)))?
+    let out: Vec<Val> = []
+    let consts = r.classes[class.to_u64()].consts
+    for (k, _) in r.entries(consts) {
+        let .Str(name) = k else { continue }
+        let v = r.class_constant(class, name)?
+        let .Obj(o) = v else { continue }
+        // A constant can also name a case that has its own.
+        if r.objs[o.to_u64()].class == class && r.h.same(r.named(r.objs[o.to_u64()].props, "name"), .Str(name)) { out.push(v) }
+    }
+    r.h.array_with(move out)
+}
+
 /// Declares a property. A static one lives in a reference that the class owns.
 pub fn Rt.add_prop(mut r: Rt, class: u32, name: str, v: Val, flags: u32) {
     let i = class.to_u64()
@@ -634,8 +692,8 @@ fn Rt.fresh(mut r: Rt, class: u32) -> Val needs { Code } fails { Stop } {
 pub fn Rt.new_object(mut r: Rt, class: u32, args: [Val]) -> Val needs { Code } fails { Stop } {
     let i = class.to_u64()
     let flags = r.classes[i].flags
-    if flags & (ABSTRACT | INTERFACE | TRAIT) != 0 {
-        let kind = if flags & INTERFACE != 0 { "interface" } else if flags & TRAIT != 0 { "trait" } else { "abstract class" }
+    if flags & (ABSTRACT | INTERFACE | TRAIT | ENUM) != 0 {
+        let kind = if flags & ENUM != 0 { "enum" } else if flags & INTERFACE != 0 { "interface" } else if flags & TRAIT != 0 { "trait" } else { "abstract class" }
         let name = r.text(r.classes[i].name)
         return raise("Error", "Cannot instantiate $kind $name")?
     }

@@ -349,7 +349,15 @@ fn Rt.print_value(mut r: Rt, mut out: std.bytes.Bytes, v: Val, depth: u64) needs
         .Obj(o) => {
             let class = r.objs[o.to_u64()].class
             out.push_bytes(r.h.bytes(r.classes[class.to_u64()].name))
-            out.push_str(" Object\n")
+            if r.is_enum(class) {
+                out.push_str(match r.named(r.objs[o.to_u64()].props, "value") {
+                    .Str(_) => " Enum:string\n"
+                    .Int(_) => " Enum:int\n"
+                    _ => " Enum\n"
+                })
+            } else {
+                out.push_str(" Object\n")
+            }
             if depth > 60 {
                 out.push_str(" *RECURSION*")
                 return
@@ -444,6 +452,10 @@ fn Rt.export_value(mut r: Rt, mut out: std.bytes.Bytes, v: Val, depth: u64) need
                 out.push_byte('\n')
                 Rt.indent(mut out, depth)
             }
+            if r.case_title(o) is .Some(title) {
+                out.push_str("\\$title")
+                return
+            }
             let class = r.objs[o.to_u64()].class
             let name = r.text(r.classes[class.to_u64()].name)
             let is_plain = name == "stdClass"
@@ -498,6 +510,12 @@ fn Rt.dump_value(mut r: Rt, mut out: std.bytes.Bytes, v: Val, depth: u64) needs 
             out.push_str("\"\n")
         }
         .Arr(_) | .Obj(_) => {
+            if x is .Obj(o) {
+                if r.case_title(o) is .Some(title) {
+                    out.push_str("enum($title)\n")
+                    return
+                }
+            }
             let items: u32 = match x {
                 .Arr(a) => {
                     out.push_str("array(")

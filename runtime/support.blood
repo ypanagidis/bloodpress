@@ -659,11 +659,79 @@ pub fn Rt.new_cells(mut r: Rt, n: u64) -> Vec<u32> {
 
 pub fn Rt.rest(mut r: Rt, args: [Val], from: u64) -> Val {
     let vals: Vec<Val> = []
-    for i in from..args.len() {
+    // Named arguments that no parameter takes keep their names.
+    let extra = r.has_named(args)
+    for i in from..(if extra { args.len() - 1 } else { args.len() }) {
         // A by-reference variadic keeps its references.
         vals.push(if args[i] is .Ref(_) { args[i] } else { r.h.hold(args[i]) })
     }
-    r.h.array_with(move vals)
+    let made = r.h.array_with(move vals)
+    if !extra { return made }
+    let .Arr(a) = made else { return made }
+    let .Obj(o) = args[args.len() - 1] else { return made }
+    for (k, v) in r.entries(r.objs[o.to_u64()].props) { r.h.set(a, k, r.h.hold(v)) }
+    made
+}
+
+// Named arguments. A call passes `f(1, b: 2)` as 1 and an object of a class of its own that holds
+// b. A function that has a parameter some call names puts them in order before it starts.
+
+/// Stands for a parameter that was left out before one that was given.
+const SKIPPED: u32 = 0xefffffff
+
+pub fn is_given(args: [Val], at: u64) -> bool {
+    if at >= args.len() { return false }
+    match args[at] {
+        .Obj(o) => o != SKIPPED
+        _ => true
+    }
+}
+
+pub fn Rt.named_args(mut r: Rt, names: [Span], vals: [Val]) -> Val fails { Stop } {
+    if r.named_class == 0 { r.named_class = r.class_named(b"bloodpress_named") ?? 0 }
+    let made = r.blank(r.named_class)
+    let .Obj(o) = made else { return made }
+    let props = r.objs[o.to_u64()].props
+    for i in 0..names.len() { r.h.set(props, .Str(names[i]), r.h.hold(vals[i])) }
+    made
+}
+
+pub fn Rt.has_named(r: Rt, args: [Val]) -> bool {
+    if r.named_class == 0 || args.len() == 0 { return false }
+    match args[args.len() - 1] {
+        .Obj(o) => o != SKIPPED && r.objs[o.to_u64()].class == r.named_class
+        _ => false
+    }
+}
+
+/// The arguments in the order of the parameters `titles`. A variadic one is called `...`.
+pub fn Rt.arranged(mut r: Rt, name: Span, args: [Val], titles: [str]) -> Vec<Val> fails { Stop } {
+    let out: Vec<Val> = []
+    for i in 0..args.len() - 1 { out.push(args[i]) }
+    let given = out.len()
+    let .Obj(o) = args[args.len() - 1] else { return out }
+    let extra = r.h.new_array()
+    for (k, v) in r.entries(r.objs[o.to_u64()].props) {
+        let title = r.text(r.h.to_span(key_val(k)))
+        let at: u64 = 0
+        while at < titles.len() && titles[at] != title && titles[at] != "..." { at += 1 }
+        if at == titles.len() {
+            let _ = raise("Error", "Unknown named parameter $$$title")?
+        } else if titles[at] == "..." {
+            r.h.set(extra, k, v)
+        } else {
+            if at < given { let _ = raise("Error", "Named parameter $$$title overwrites previous argument")? }
+            while out.len() <= at { out.push(.Obj(SKIPPED)) }
+            out[at] = v
+        }
+    }
+    if r.h.count(extra) > 0 {
+        while out.len() + 1 < titles.len() { out.push(.Obj(SKIPPED)) }
+        let rest = r.blank(r.named_class)
+        if rest is .Obj(x) { r.objs[x.to_u64()].props = extra }
+        out.push(rest)
+    }
+    out
 }
 
 pub fn Rt.missing(r: Rt, name: Span, given: u64, at: u64) -> Val fails { Stop } {
@@ -815,8 +883,9 @@ pub fn Rt.unmatched(mut r: Rt, v: Val) -> Val fails { Stop } {
 
 pub fn Rt.clone_of(mut r: Rt, v: Val) -> Val needs { Code } fails { Stop } {
     let .Obj(o) = r.h.known(v) else { return raise("Error", "__clone method called on non-object")? }
-    let made = r.copy_object(o)
     let class = r.objs[o.to_u64()].class
+    if r.is_enum(class) { return raise("Error", "Trying to clone an uncloneable object of class ${r.text(r.classes[class.to_u64()].name)}")? }
+    let made = r.copy_object(o)
     if r.method_named(class, b"__clone") is .Some(m) { let _ = Code.call(mut r, m.id, Ctx { scope: m.class + 1, this: made, class: class + 1 }, [])? }
     made
 }

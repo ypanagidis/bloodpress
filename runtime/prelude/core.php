@@ -28,6 +28,33 @@ interface JsonSerializable {
 interface Serializable {}
 interface UnitEnum {}
 interface BackedEnum extends UnitEnum {}
+// What every enum has. The converter adds one of these to each.
+trait BloodPress_Cases {
+	public static function cases(): array {
+		return bp_enum_cases( static::class );
+	}
+}
+trait BloodPress_BackedCases {
+	public static function cases(): array {
+		return bp_enum_cases( static::class );
+	}
+	public static function tryFrom( $value ) {
+		foreach ( bp_enum_cases( static::class ) as $case ) {
+			if ( $case->value === ( is_int( $case->value ) ? (int) $value : (string) $value ) ) {
+				return $case;
+			}
+		}
+		return null;
+	}
+	public static function from( $value ) {
+		$case = static::tryFrom( $value );
+		if ( null === $case ) {
+			throw new ValueError( ( is_string( $value ) ? '"' . $value . '"' : $value ) . ' is not a valid backing value for enum ' . static::class );
+		}
+		return $case;
+	}
+}
+final class BloodPress_Named {}
 
 class stdClass {}
 class __PHP_Incomplete_Class {}

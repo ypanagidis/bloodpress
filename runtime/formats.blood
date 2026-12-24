@@ -192,6 +192,10 @@ fn Rt.json_value(mut r: Rt, mut w: JsonWriter, v: Val) needs { Code } fails { St
                     return
                 }
             }
+            if r.is_enum(r.objs[o.to_u64()].class) {
+                r.json_value(mut w, r.named(r.objs[o.to_u64()].props, "value"))?
+                return
+            }
             r.json_items(mut w, r.objs[o.to_u64()].props, false, .Some(r.objs[o.to_u64()].class))?
         }
     }
@@ -567,6 +571,11 @@ fn Rt.pack_value(mut r: Rt, mut out: std.bytes.Bytes, mut seen: Map<u32, u64>, m
                 let e = r.new_named("Exception", [text])?
                 let _ = r.throw(e)?
             }
+            if r.case_title(o) is .Some(title) {
+                let short = title.replace("::", ":")
+                out.push_str("E:${short.len()}:\"$short\";")
+                return
+            }
             if r.method_named(class, b"__serialize") is .Some(_) {
                 let made = r.method_of(.Obj(o), "__serialize", [])?
                 put_head(mut out, r.h.bytes(name))
@@ -750,6 +759,20 @@ fn Rt.unpack_value(mut r: Rt, mut u: Unpacker, is_key: bool) -> Val needs { Code
             }
             r.unpack_entries(mut u, props, n, .Some(class))?
             if r.method_named(class, b"__wakeup") is .Some(_) { u.woken.push(made) }
+            made
+        }
+        'E' => {
+            let title = r.text(r.unpack_text(mut u))
+            u.expect(';')
+            let parts = title.split(":")
+            if u.failed || parts.len() != 2 {
+                u.failed = true
+                return .Null
+            }
+            let class = r.class_id(r.h.to_span(r.h.str(parts[0])))?
+            let name = r.h.to_span(r.h.str(parts[1]))
+            let made = r.class_constant(class, name)?
+            u.vals[slot] = made
             made
         }
         'r' | 'R' => {
