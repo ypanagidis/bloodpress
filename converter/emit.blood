@@ -1542,15 +1542,16 @@ fn Program.settled(mut p: Program, cell: str, once: bool) -> Place {
 
 fn path(steps: [str]) -> str { "[${std.text.join(steps.to_vec(), ", ")}]" }
 
-/// A statement that puts `v` in a place. `v` must not change the place's variable by itself.
+/// A statement that puts `v` in a place. The runtime takes the value first, so `v` runs before
+/// the place's own variable is read, as in PHP.
 fn Program.write(p: Program, place: Place, v: str) -> str {
     let steps = path(place.steps.view_of())
     let whole = place.steps.len() == 0
     match place.root {
-        .Local(name) => if whole { "$name = $v" } else { "$name = r.put($name, $steps, $v)?" }
-        .Cell(c) => if whole { "r.set($c, $v)" } else { "r.put_in($c, $steps, $v)?" }
-        .Prop { object, name } => if whole { "r.set_prop(${p.from()}, $object, $name, $v)?" } else { "r.put_prop(${p.from()}, $object, $name, $steps, $v)?" }
-        .Loose(base) => "php.done(r.put($base, $steps, $v)?)"
+        .Local(name) => if whole { "$name = $v" } else { "$name = r.store($v, $name, $steps)?" }
+        .Cell(c) => if whole { "r.fill($v, $c)" } else { "r.store_in($v, $c, $steps)?" }
+        .Prop { object, name } => if whole { "r.store_prop($v, ${p.from()}, $object, $name)?" } else { "r.store_prop_at($v, ${p.from()}, $object, $name, $steps)?" }
+        .Loose(base) => "php.done(r.store($v, $base, $steps)?)"
     }
 }
 
@@ -1570,10 +1571,40 @@ fn Program.read(p: Program, place: Place, quiet: bool) -> str {
     out
 }
 
-/// Whether running `id` can change variables, so that it must run before its target is read.
-fn Program.is_calm(p: Program, id: u32) -> bool {
-    match p.node(id).tag {
-        .Var | .Str | .Number | .Name | .Text => true
+/// Whether running `id` leaves what `place` reads alone, so that the two can run in any order.
+fn Program.is_calm(p: Program, id: u32, place: Place) -> bool {
+    if id == 0 { return true }
+    let n = p.node(id)
+    // Only an assignment in the expression itself can change a plain local. A call can change the rest.
+    let is_local = match place.root {
+        .Local(_) => true
+        _ => false
+    }
+    match n.tag {
+        .Var | .Str | .Number | .Name | .Text | .ClassConst => true
+        .Func => is_local
+        .Call | .New => {
+            if !is_local || !p.is_calm(n.a, place) { return false }
+            for x in p.list(n.b) {
+                if !p.is_calm(p.node(x).a, place) { return false }
+            }
+            true
+        }
+        .Binary | .Index | .Prop | .StaticProp => {
+            // A property or an element can run code of its own.
+            if n.tag != .Binary && !is_local { return false }
+            p.is_calm(n.a, place) && p.is_calm(n.b, place)
+        }
+        .Unary | .Cast | .Empty => p.is_calm(n.a, place)
+        .Ternary => p.is_calm(n.a, place) && p.is_calm(n.b, place) && p.is_calm(n.c, place)
+        .Array | .Isset | .Template => {
+            for x in p.list(n.a) {
+                let item = p.node(x)
+                let inner = if item.tag == .Item { p.is_calm(item.a, place) && p.is_calm(item.b, place) } else { p.is_calm(x, place) }
+                if !inner { return false }
+            }
+            true
+        }
         _ => false
     }
 }
@@ -1584,11 +1615,10 @@ fn Program.assign(mut p: Program, n: bloodpress.parse.Node, wants_value: bool) -
         if p.node(n.a).tag == .Array { return p.destructure(n, wants_value)? }
         let v = p.stored(n.b)?
         let place = p.place(n.a, false)?
-        if place.steps.len() == 0 && !wants_value { return p.write(place, v) }
-        if p.is_calm(n.b) && !wants_value { return p.write(place, v) }
+        if !wants_value { return p.write(place, v) }
         let x = p.temp("x")
         let line = p.write(place, x)
-        return if wants_value { "({ let $x = $v; $line; $x })" } else { "{ let $x = $v; $line }" }
+        return "({ let $x = $v; $line; $x })"
     }
     let place = p.place(n.a, true)?
     let x = p.temp("x")
@@ -1604,9 +1634,11 @@ fn Program.assign(mut p: Program, n: bloodpress.parse.Node, wants_value: bool) -
     let sign = op[..op.len() - 1].clone()
     let old = p.read(place, false)
     // The right side runs first when it could change what the left side reads.
+    let calm = p.is_calm(n.b, place)
     let y = p.temp("y")
-    let made = p.operate(sign, old, if p.is_calm(n.b) { v } else { y })
-    let first = if p.is_calm(n.b) { "" } else { "let $y = $v; " }
+    let made = p.operate(sign, old, if calm { v } else { y })
+    let first = if calm { "" } else { "let $y = $v; " }
+    if !wants_value && calm && place.before.len() == 0 { return p.write(place, made) }
     let line = p.write(place, x)
     if wants_value { "({ ${place.before}${first}let $x = $made; $line; $x })" } else { "{ ${place.before}${first}let $x = $made; $line }" }
 }
@@ -1617,6 +1649,7 @@ fn Program.step(mut p: Program, n: bloodpress.parse.Node, wants_value: bool) -> 
     let x = p.temp("x")
     let y = p.temp("y")
     let old = p.read(place, false)
+    if !wants_value && place.before.len() == 0 { return p.write(place, "r.h.$op($old)?") }
     let line = p.write(place, y)
     let steps = "${place.before}let $x = $old; let $y = r.h.$op($x)?; $line"
     if !wants_value { return "{ $steps }" }

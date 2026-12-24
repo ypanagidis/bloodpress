@@ -52,6 +52,21 @@ pub fn Rt.put_in(mut r: Rt, c: u32, path: [Step], v: Val) needs { Code } fails {
     r.h.refs[c.to_u64()] = made
 }
 
+// The same writes with the value first. Arguments run in order, so the value is worked out before
+// the variable is read.
+
+pub fn Rt.store(mut r: Rt, v: Val, root: Val, path: [Step]) -> Val needs { Code } fails { Stop } { r.put(root, path, v)? }
+
+pub fn Rt.fill(mut r: Rt, v: Val, c: u32) { r.set(c, v) }
+
+pub fn Rt.store_in(mut r: Rt, v: Val, c: u32, path: [Step]) needs { Code } fails { Stop } { r.put_in(c, path, v)? }
+
+pub fn Rt.store_prop(mut r: Rt, v: Val, from: u32, object: Val, name: Span) needs { Code } fails { Stop } { r.set_prop(from, object, name, v)? }
+
+pub fn Rt.store_prop_at(mut r: Rt, v: Val, from: u32, object: Val, name: Span, path: [Step]) needs { Code } fails { Stop } {
+    r.put_prop(from, object, name, path, v)?
+}
+
 pub fn Rt.ref_in(mut r: Rt, c: u32, path: [Step]) -> u32 needs { Code } fails { Stop } {
     let placed = r.ref_at(r.h.refs[c.to_u64()], path)?
     r.h.refs[c.to_u64()] = placed.root
