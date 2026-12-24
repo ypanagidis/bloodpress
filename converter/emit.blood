@@ -1790,11 +1790,21 @@ fn Program.put(mut p: Program, line: str) {
 
 fn Program.statements(mut p: Program, list: u32) { p.sequence(p.list(list)) }
 
-fn Program.sequence(mut p: Program, items: Vec<u32>) {
-    let has_label = for x in items {
-        if p.node(x).tag == .Label { break true }
-    } else { false }
-    if has_label {
+fn Program.sequence(mut p: Program, all: Vec<u32>) {
+    // Nothing can reach a statement after `return`, up to the next label. Declarations still count.
+    let items: Vec<u32> = []
+    let is_dead = false
+    let has_label = false
+    for x in all {
+        let n = p.node(x)
+        if n.tag == .Label {
+            is_dead = false
+            has_label = true
+        }
+        if !is_dead || n.tag == .Func || n.tag == .Class { items.push(x) }
+        if n.tag == .Return { is_dead = true }
+    }
+    if has_label || p.enters_if(items) {
         p.labelled(items)
         return
     }
@@ -1931,12 +1941,17 @@ fn Program.statement(mut p: Program, id: u32) {
         Unsupported { tok, what } => {
             p.out.truncate(mark)
             p.frame.loops.truncate(depth)
-            let line = p.line(tok)
-            let file = p.sources[p.file].path.clone()
-            p.put("r.unsupported(${p.span("$what in $file:$line")})?")
-            p.problems.push(Problem { file: move file, line: line, what: what })
+            p.report(tok, what)
         }
     }
+}
+
+/// Notes what could not be converted, and writes code that says so when it is reached.
+fn Program.report(mut p: Program, tok: u32, what: str) {
+    let line = p.line(tok)
+    let file = p.sources[p.file].path.clone()
+    p.put("r.unsupported(${p.span("$what in $file:$line")})?")
+    p.problems.push(Problem { file: move file, line: line, what: what.clone() })
 }
 
 fn Program.write_statement(mut p: Program, id: u32) fails { Unsupported } {
@@ -2176,37 +2191,135 @@ fn Program.jump(mut p: Program, n: bloodpress.parse.Node, leaves: bool) fails { 
 }
 
 fn Program.go_to(mut p: Program, n: bloodpress.parse.Node) fails { Unsupported } {
-    let wanted = p.text(n.tok)
+    if !p.leave_to(p.text(n.tok)) { let _ = p.refuse(n.tok, "goto to a label outside its own block")? }
+}
+
+/// Jumps to a label. False when it cannot be reached from here.
+fn Program.leave_to(mut p: Program, wanted: str) -> bool {
     let at = p.frame.labels.len()
     while at > 0 {
         at -= 1
         if p.frame.labels[at].name == wanted {
             p.jump_to(p.frame.labels[at].block, !p.frame.labels[at].goes_back)
-            return
+            return true
         }
     }
-    let _ = p.refuse(n.tok, "goto to a label outside its own block")?
+    false
+}
+
+/// The statements directly inside an `if` without an `else`, when a label is among them
+fn Program.labels_inside(p: Program, id: u32) -> Option<Vec<u32>> {
+    let n = p.node(id)
+    if n.tag != .If || n.c != 0 || n.b == 0 || p.node(n.b).tag != .Block { return .None }
+    let inside = p.list(p.node(n.b).a)
+    for x in inside {
+        if p.node(x).tag == .Label { return .Some(inside) }
+    }
+    .None
+}
+
+/// Whether a `goto` among these statements leads into an `if` that is one of them
+fn Program.enters_if(p: Program, items: Vec<u32>) -> bool {
+    for x in items {
+        let .Some(inside) = p.labels_inside(x) else { continue }
+        for y in inside {
+            if p.node(y).tag != .Label { continue }
+            let name = p.text(p.node(y).tok)
+            for other in items {
+                if other != x && p.goes_to(other, name) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Whether there is a `goto` to this label under a statement
+fn Program.goes_to(p: Program, id: u32, name: str) -> bool {
+    if id == 0 { return false }
+    let n = p.node(id)
+    match n.tag {
+        .Goto => p.text(n.tok) == name
+        .Block => p.any_goes_to(n.a, name)
+        .If => p.goes_to(n.b, name) || p.goes_to(n.c, name)
+        .While => p.goes_to(n.b, name)
+        .DoWhile => p.goes_to(n.a, name)
+        .For | .Foreach => p.goes_to(n.d, name)
+        .Switch => {
+            for x in p.list(n.b) {
+                if p.any_goes_to(p.node(x).b, name) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+fn Program.any_goes_to(p: Program, list: u32, name: str) -> bool {
+    for x in p.list(list) {
+        if p.goes_to(x, name) { return true }
+    }
+    false
+}
+
+/// A line of a list with labels. `if (c) { a; L: b; }` is written flat, as "unless c, skip to the
+/// end; a; L: b; the end:", so that a `goto` beside the `if` can reach the label.
+enum Line {
+    Plain(u32)
+    Mark(str)
+    Unless { check: u32, end: str }
+}
+
+fn Program.flat(mut p: Program, items: Vec<u32>, mut out: Vec<Line>) {
+    for x in items {
+        if p.node(x).tag == .Label {
+            out.push(.Mark(p.text(p.node(x).tok)))
+            continue
+        }
+        let .Some(inside) = p.labels_inside(x) else {
+            out.push(.Plain(x))
+            continue
+        }
+        let end = p.temp("end ")
+        out.push(.Unless { check: p.node(x).a, end: end.clone() })
+        p.flat(inside, mut out)
+        out.push(.Mark(end))
+    }
 }
 
 /// Writes statements that have labels among them. Everything before a label sits in a block that
 /// `goto` leaves, and what follows it, up to the next label, in one that `goto` starts again.
 fn Program.labelled(mut p: Program, items: Vec<u32>) {
+    let lines: Vec<Line> = []
+    p.flat(items, mut lines)
     let known = p.frame.labels.len()
-    let i = items.len()
+    let i = lines.len()
     while i > 0 {
         i -= 1
-        let n = p.node(items[i])
-        if n.tag != .Label { continue }
+        let .Mark(name) = lines[i] else { continue }
+        let title = name.clone()
         p.put("while r.goes_on() {")
         let block = p.open_loop(true)
-        p.frame.labels.push(Label { name: p.text(n.tok), block: block, goes_back: false })
+        p.frame.labels.push(Label { name: title, block: block, goes_back: false })
     }
     let inside_back = false
-    for x in items {
-        let n = p.node(x)
-        if n.tag != .Label {
-            p.statement(x)
-            continue
+    for line in lines {
+        let title = ""
+        match line {
+            .Plain(x) => {
+                p.statement(x)
+                continue
+            }
+            .Unless { check, end } => {
+                let test_line = p.cond(check) catch { Unsupported { tok, what } => {
+                    p.report(tok, what)
+                    continue
+                } }
+                p.put("if !$test_line {")
+                let _ = p.leave_to(end)
+                p.put("}")
+                continue
+            }
+            .Mark(name) => title = name.clone()
         }
         // Close the block that ran back to the last label, then the one that led to this label.
         let closing: u64 = if inside_back { 2 } else { 1 }
@@ -2217,7 +2330,7 @@ fn Program.labelled(mut p: Program, items: Vec<u32>) {
         }
         p.put("while r.goes_on() {")
         let block = p.open_loop(true)
-        p.frame.labels.push(Label { name: p.text(n.tok), block: block, goes_back: true })
+        p.frame.labels.push(Label { name: title, block: block, goes_back: true })
         inside_back = true
     }
     if inside_back {

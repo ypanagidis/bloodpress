@@ -29,3 +29,23 @@ function ladder( $n ) {
 }
 for ( $i = 1; $i < 10; $i++ ) { echo ladder( $i ), ' '; }
 $a = 'x'; echo $a . 1 . $a . 2.5 . null . true . "|$a-{$a}|\n";
+// Into an `if` beside the goto, as WordPress's HTML processor does, and code after a return.
+function into( $x, $y ) {
+	switch ( $x ) {
+		case 'in': echo 'in '; goto inside;
+		case 'after': echo 'after '; break;
+	}
+	if ( $y ) {
+		echo 'top ';
+		if ( 'skip' === $x ) { goto inside; }
+		again: echo 'loop ', $y--, ' ';
+		if ( $y > 0 ) { goto again; }
+		inside: echo 'inside ';
+		if ( 'out' === $x ) { return 'left'; }
+	}
+	echo 'end ';
+	return 'done';
+	strtoupper( 'never' );
+	echo 'never';
+}
+foreach ( array( 'in', 'after', 'skip', 'out', 'x' ) as $x ) { foreach ( array( 0, 2 ) as $y ) { echo $x, $y, ': ', into( $x, $y ), "\n"; } }
