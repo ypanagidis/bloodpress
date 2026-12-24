@@ -20,8 +20,11 @@ BEGIN
   FOR op IN SELECT * FROM (VALUES ('=', 'eq', '='), ('<>', 'ne', '<>'), ('<', 'lt', '>'), ('<=', 'le', '>='), ('>', 'gt', '<'), ('>=', 'ge', '<=')) AS o (sign, name, flipped) LOOP
     EXECUTE format('CREATE OR REPLACE FUNCTION mysql.%s(text, numeric) RETURNS boolean LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $f$ SELECT mysql.to_num($1) %s $2 $f$', op.name, op.sign);
     EXECUTE format('CREATE OR REPLACE FUNCTION mysql.%s(numeric, text) RETURNS boolean LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $f$ SELECT $1 %s mysql.to_num($2) $f$', op.name, op.sign);
-    IF NOT EXISTS (SELECT FROM pg_operator WHERE oprname = op.sign AND oprnamespace = 'mysql'::regnamespace) THEN
+    -- Naming a commutator makes an empty operator of that name, so only one with a function counts.
+    IF NOT EXISTS (SELECT FROM pg_operator WHERE oprname = op.sign AND oprnamespace = 'mysql'::regnamespace AND oprleft = 'text'::regtype AND oprright = 'numeric'::regtype AND oprcode <> 0) THEN
       EXECUTE format('CREATE OPERATOR mysql.%s (leftarg = text, rightarg = numeric, function = mysql.%s, commutator = OPERATOR(mysql.%s))', op.sign, op.name, op.flipped);
+    END IF;
+    IF NOT EXISTS (SELECT FROM pg_operator WHERE oprname = op.sign AND oprnamespace = 'mysql'::regnamespace AND oprleft = 'numeric'::regtype AND oprright = 'text'::regtype AND oprcode <> 0) THEN
       EXECUTE format('CREATE OPERATOR mysql.%s (leftarg = numeric, rightarg = text, function = mysql.%s, commutator = OPERATOR(mysql.%s))', op.sign, op.name, op.flipped);
     END IF;
   END LOOP;
@@ -72,7 +75,10 @@ CREATE OR REPLACE FUNCTION mysql.dayofweek(text) RETURNS int LANGUAGE sql IMMUTA
 CREATE OR REPLACE FUNCTION mysql.weekday(text) RETURNS int LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS
   $$ SELECT CASE WHEN mysql.is_date($1) THEN extract(isodow from $1::timestamp)::int - 1 END $$;
 CREATE OR REPLACE FUNCTION mysql.date_add(text, numeric, text) RETURNS text LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS
-  $$ SELECT CASE WHEN mysql.is_date($1) THEN mysql.format_datetime($1::timestamp + ($2::text || ' ' || CASE $3 WHEN 'quarter' THEN 'month' ELSE $3 END)::interval * CASE $3 WHEN 'quarter' THEN 3 ELSE 1 END) END $$;
+  $$ SELECT CASE WHEN mysql.is_date($1) THEN
+    -- A date stays a date when it moves by whole days.
+    left(mysql.format_datetime($1::timestamp + ($2::text || ' ' || CASE $3 WHEN 'quarter' THEN 'month' ELSE $3 END)::interval * CASE $3 WHEN 'quarter' THEN 3 ELSE 1 END),
+      CASE WHEN length($1) <= 10 AND $3 NOT IN ('second', 'minute', 'hour') THEN 10 ELSE 26 END) END $$;
 CREATE OR REPLACE FUNCTION mysql.now() RETURNS text LANGUAGE sql STABLE AS $$ SELECT mysql.format_datetime(pg_catalog.now() AT TIME ZONE 'UTC') $$;
 CREATE OR REPLACE FUNCTION mysql.utc_timestamp() RETURNS text LANGUAGE sql STABLE AS $$ SELECT mysql.now() $$;
 CREATE OR REPLACE FUNCTION mysql.unix_timestamp() RETURNS bigint LANGUAGE sql STABLE AS $$ SELECT extract(epoch from pg_catalog.now())::bigint $$;
@@ -98,6 +104,16 @@ CREATE OR REPLACE FUNCTION mysql.rand() RETURNS double precision LANGUAGE sql VO
 CREATE OR REPLACE FUNCTION mysql.last_insert_id() RETURNS bigint LANGUAGE sql VOLATILE AS $$ SELECT coalesce(nullif(current_setting('mysql.insert_id', true), ''), '0')::bigint $$;
 CREATE OR REPLACE FUNCTION mysql.database() RETURNS text LANGUAGE sql STABLE AS $$ SELECT current_database()::text $$;
 CREATE OR REPLACE FUNCTION mysql.version() RETURNS text LANGUAGE sql STABLE AS $$ SELECT '8.0.0-bloodpress'::text $$;
+
+-- Sums over text add the numbers it starts with. MySQL answers with a double, so 10.50 prints as 10.5.
+CREATE OR REPLACE FUNCTION mysql.add_text(numeric, text) RETURNS numeric LANGUAGE sql IMMUTABLE PARALLEL SAFE AS
+  $$ SELECT CASE WHEN $2 IS NULL THEN $1 ELSE coalesce($1, 0) + mysql.to_num($2) END $$;
+CREATE OR REPLACE FUNCTION mysql.as_double(numeric) RETURNS double precision LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$ SELECT $1::double precision $$;
+CREATE OR REPLACE AGGREGATE mysql.sum(text) (SFUNC = mysql.add_text, STYPE = numeric, FINALFUNC = mysql.as_double);
+CREATE OR REPLACE FUNCTION mysql.add_text_counted(numeric[], text) RETURNS numeric[] LANGUAGE sql IMMUTABLE PARALLEL SAFE AS
+  $$ SELECT CASE WHEN $2 IS NULL THEN $1 ELSE ARRAY[$1[1] + mysql.to_num($2), $1[2] + 1] END $$;
+CREATE OR REPLACE FUNCTION mysql.mean(numeric[]) RETURNS double precision LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$ SELECT ($1[1] / nullif($1[2], 0))::double precision $$;
+CREATE OR REPLACE AGGREGATE mysql.avg(text) (SFUNC = mysql.add_text_counted, STYPE = numeric[], INITCOND = '{0,0}', FINALFUNC = mysql.mean);
 
 -- AUTO_INCREMENT: an explicit id moves the counter on, and 0 or NULL asks for the next id.
 CREATE OR REPLACE FUNCTION mysql.auto_increment() RETURNS trigger LANGUAGE plpgsql AS $$

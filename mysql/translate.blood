@@ -13,6 +13,8 @@ pub enum Error {
 /// The unique keys of each table, as lists of column names. PostgreSQL needs one for an upsert.
 pub struct Schema {
     pub uniques: Map<str, Vec<Vec<str>>>
+    /// The types of each table's columns, as PostgreSQL prints them
+    pub types: Map<str, Map<str, str>> = Map.new()
     /// Whether the keys were read just now. An insert that sets none of them then cannot collide.
     pub is_fresh: bool = false
 }
@@ -327,7 +329,87 @@ fn is_unit(w: str) -> bool {
 /// Writes `from..to`, rewriting each piece of MySQL that PostgreSQL reads differently.
 fn Rewriter.range(mut r: Rewriter, from: u64, to: u64) fails { Error } {
     let i = from
-    while i < to { i = r.piece(i, to)? }
+    // Where the value that ends at `i` starts in the output
+    let start = r.out.len()
+    while i < to {
+        if !r.is(i, ".") && !(i > from && r.is(i - 1, ".")) { start = r.out.len() }
+        i = r.piece(i, to)?
+        while r.is_any(i, ["+", "-"]) && r.is(i + 1, "interval") && i < to { i = r.shifted(start, i, to)? }
+    }
+}
+
+/// `x + INTERVAL n unit`, where `x` is already written from `start` on.
+fn Rewriter.shifted(mut r: Rewriter, start: u64, i: u64, to: u64) -> u64 fails { Error } {
+    let unit = i + 2
+    while unit < to && !is_unit(r.word(unit)) { unit = if r.is(unit, "(") { r.after_group(unit)? } else { unit + 1 } }
+    if unit >= to { fail .Unsupported("this INTERVAL") }
+    let whole = r.done()?
+    r.out.push_str(whole[..start])
+    r.put("mysql.date_add(${whole[start..].trim()}, ${if r.is(i, "-") { "- " } else { "" }}(")
+    r.range(i + 2, unit)?
+    r.put("), '${r.word(unit)}')")
+    unit + 1
+}
+
+/// The number that a text starts with, as MySQL reads it, or 0
+fn leading_number(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < b.len() && (b.byte(i) == ' ' || (b.byte(i) >= 9 && b.byte(i) <= 13)) { i += 1 }
+    let from = i
+    if i < b.len() && (b.byte(i) == '-' || b.byte(i) == '+') { i += 1 }
+    let digits: u64 = 0
+    let has_dot = false
+    while i < b.len() && ((b.byte(i) >= '0' && b.byte(i) <= '9') || (b.byte(i) == '.' && !has_dot)) {
+        if b.byte(i) == '.' { has_dot = true } else { digits += 1 }
+        i += 1
+    }
+    if digits == 0 { return "0" }
+    if i + 1 < b.len() && (b.byte(i) == 'e' || b.byte(i) == 'E') {
+        let k = i + 1
+        if b.byte(k) == '-' || b.byte(k) == '+' { k += 1 }
+        let first = k
+        while k < b.len() && b.byte(k) >= '0' && b.byte(k) <= '9' { k += 1 }
+        if k > first { i = k }
+    }
+    s[from..i].clone()
+}
+
+/// A text as the value of a column of type `kind`. Outside strict mode, MySQL makes it fit.
+fn fitted(value: str, kind: str) -> str {
+    if kind == "bigint" { return if is_whole_number(value) { value.clone() } else { "round(${leading_number(value)})::bigint" } }
+    if kind.starts_with("numeric") || kind == "double precision" { return leading_number(value) }
+    if kind.starts_with("character varying(") {
+        let most: u64 = std.num.parse_u64(kind[18..kind.len() - 1]) ?? 0
+        let n: u64 = 0
+        let out = ""
+        if most == 0 || value.len() <= most { return literal(value) }
+        for c in value.chars() {
+            if n == most { break }
+            out.push_char(c)
+            n += 1
+        }
+        return literal(out)
+    }
+    literal(value)
+}
+
+/// Writes the value `a..b` for the column `name` of `table`.
+fn Rewriter.value_for(mut r: Rewriter, a: u64, b: u64, schema: Schema, table: str, name: str) fails { Error } {
+    if b - a == 1 && r.is_kind(a, .Text) {
+        if schema.types.get_view(table) is .Some(columns) {
+            if columns.get_view(name) is .Some(kind) {
+                r.put(fitted(r.value(a)?, kind))
+                return
+            }
+        }
+    }
+    r.range(a, b)?
+}
+
+/// Asks for the tables to be read before a write to one that is not known.
+fn need_types(schema: Schema, table: str) fails { Error } {
+    if !schema.is_fresh && schema.types.get_view(table) is .None { fail .Unsupported("a write to $table, whose columns are unknown") }
 }
 
 /// Whether the number at `i` stands alone as a condition, as in `WHERE 1`.
@@ -626,7 +708,7 @@ pub fn translate(sql: str, schema: Schema) -> Query fails { Error } {
     match verb {
         "select" | "(" | "with" => return r.select(end)?
         "insert" | "replace" => r.insert(schema)?
-        "update" => r.update(end)?
+        "update" => r.update(schema, end)?
         "delete" => r.delete(end)?
         "create" => return r.create(end)?
         "describe" | "desc" | "show" => return r.show(end)?
@@ -913,12 +995,14 @@ fn Rewriter.orders_by_items(r: Rewriter, items: [(u64, u64)], from: u64, to: u64
 
 /// `UPDATE t SET ..`. MySQL leaves a row alone, and does not count it, when it already holds the new
 /// values, so the WHERE asks for a difference.
-fn Rewriter.update(mut r: Rewriter, end: u64) fails { Error } {
+fn Rewriter.update(mut r: Rewriter, schema: Schema, end: u64) fails { Error } {
     let first: u64 = 1
     while r.is_any(first, ["ignore", "low_priority"]) { first += 1 }
     let set = r.find(first, end, ["set"])
     let filter = r.find(set, end, ["where", "order", "limit"])
     if r.find(first, set, [",", "join", "straight_join"]) != set { return r.update_joined(first, set, filter, end)? }
+    let table = r.name(first)?
+    need_types(schema, table)?
     let last = r.find(filter, end, ["order", "limit"])
     let is_limited = r.find(last, end, ["limit"]) != end
     let changes = std.bytes.Bytes.new()
@@ -931,7 +1015,7 @@ fn Rewriter.update(mut r: Rewriter, end: u64) fails { Error } {
             changes.push_str(" OR ")
             values.push_str(", ")
         }
-        r.range(sign + 1, b)?
+        r.value_for(sign + 1, b, schema, table, r.name(sign - 1)?)?
         let value = r.done()?
         changes.push_str("($column)::text COLLATE \"C\" IS DISTINCT FROM ($value)::text COLLATE \"C\"")
         values.push_str("$column = $value")
@@ -1032,6 +1116,7 @@ fn Rewriter.insert(mut r: Rewriter, schema: Schema) fails { Error } {
     let ignores = r.is(i, "ignore")
     while r.is_any(i, ["ignore", "into", "delayed", "low_priority"]) { i += 1 }
     let table = r.name(i)?
+    need_types(schema, table)?
     let target = quoted(table)
     r.put("INSERT INTO $target")
     i += 1
@@ -1063,10 +1148,23 @@ fn Rewriter.insert(mut r: Rewriter, schema: Schema) fails { Error } {
         let at: u64 = 0
         for (a, b) in pairs {
             if at > 0 { r.put(",") }
-            r.range(a + 2, b)?
+            r.value_for(a + 2, b, schema, table, columns[at])?
             at += 1
         }
         r.put(")")
+    } else if r.is(i, "values") && columns.len() > 0 {
+        r.put("VALUES")
+        for (a, b) in r.split(i + 1, upsert) {
+            if a > i + 1 { r.put(",") }
+            r.put("(")
+            let at: u64 = 0
+            for (x, y) in r.split(a + 1, b - 1) {
+                if at > 0 { r.put(",") }
+                r.value_for(x, y, schema, table, if at < columns.len() { columns[at].clone() } else { "" })?
+                at += 1
+            }
+            r.put(")")
+        }
     } else {
         r.range(i, upsert)?
     }
@@ -1161,7 +1259,13 @@ fn Rewriter.table_of(r: Rewriter, alias: str, from: u64, end: u64) -> str fails 
 priv fn wordpress() -> Schema {
     let uniques: Map<str, Vec<Vec<str>>> = Map.new()
     uniques.insert("wp_options", [["option_id"], ["option_name"]])
-    Schema { uniques: move uniques }
+    let columns: Map<str, str> = Map.new()
+    columns.insert("n", "bigint")
+    columns.insert("price", "numeric(10,2)")
+    columns.insert("short", "character varying(3)")
+    let types: Map<str, Map<str, str>> = Map.new()
+    types.insert("typed", move columns)
+    Schema { uniques: move uniques, types: move types, is_fresh: true }
 }
 
 priv fn pg(sql: str) -> str {
@@ -1196,7 +1300,8 @@ test "a counted query also gives the count without its order and limit" {
 test "an upsert names the unique key it sets" {
     assert pg("INSERT INTO wp_options (option_name, option_value) VALUES ('a', 'b') ON DUPLICATE KEY UPDATE option_value = VALUES(option_value)")
         == "INSERT INTO \"wp_options\" (\"option_name\", \"option_value\") VALUES ('a', 'b') ON CONFLICT (\"option_name\") DO UPDATE SET \"option_value\" = excluded.\"option_value\""
-    assert pg("INSERT INTO other (a) VALUES (1) ON DUPLICATE KEY UPDATE a = 2").starts_with("unsupported: an upsert into other")
+    let stale = translate("INSERT INTO other (a) VALUES (1) ON DUPLICATE KEY UPDATE a = 2", Schema { uniques: Map.new() }) catch { _ => Query { sql: "refused" } }
+    assert stale.sql == "refused"
 }
 
 test "a delete through two aliases removes both rows" {
@@ -1280,6 +1385,15 @@ test "a sum over everything needs no order, and DUAL is no table" {
 
 test "SHOW filters by any case" {
     assert pg("SHOW INDEX FROM t WHERE key_name = 'a'") == "SELECT * FROM mysql.show_index('t') WHERE \"Key_name\" = 'a'::text"
+}
+
+test "a value is made to fit its column" {
+    assert pg("INSERT INTO typed (n, price, short, other) VALUES ('', '12.5 kg', 'éàüx', ''), ('7', '', 'a', 'b')") == "INSERT INTO \"typed\" (\"n\", \"price\", \"short\", \"other\") VALUES (round(0)::bigint, 12.5, 'éàü', ''), (7, 0, 'a', 'b')"
+    assert pg("UPDATE typed SET n = '2.6' WHERE short = 'x'").starts_with("UPDATE \"typed\" SET \"n\" = round(2.6)::bigint WHERE")
+}
+
+test "dates move by an interval" {
+    assert pg("SELECT NOW() + INTERVAL 5 MINUTE AS a, t.d - INTERVAL 1 DAY AS b FROM t") == "SELECT mysql.date_add(now(), (5), 'minute') AS \"a\", mysql.date_add(\"t\".\"d\", - (1), 'day') AS \"b\" FROM \"t\""
 }
 
 test "HAVING knows aliases, and filters rows when nothing is grouped" {

@@ -14,11 +14,15 @@ struct Site {
     schema: bloodpress.mysql.Schema
     /// What FOUND_ROWS() answers
     found: str
+    /// Between START TRANSACTION and COMMIT or ROLLBACK
+    in_transaction: bool = false
 }
 
 const SESSION: str = "SET search_path = public, mysql, pg_catalog; SET client_min_messages = error; SET timezone = 'UTC'"
 
 const KEYS: str = "SELECT c.relname, string_agg(a.attname, ',' ORDER BY k.n) FROM pg_index i JOIN pg_class c ON c.oid = i.indrelid CROSS JOIN LATERAL unnest(i.indkey::int[]) WITH ORDINALITY AS k (attnum, n) JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum WHERE i.indisunique AND i.indexprs IS NULL AND c.relnamespace = 'public'::regnamespace GROUP BY i.indexrelid, c.relname ORDER BY i.indexrelid"
+
+const TYPES: str = "SELECT c.relname, a.attname, format_type(a.atttypid, a.atttypmod) FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relkind = 'r' AND a.attnum > 0 AND NOT a.attisdropped AND c.relnamespace IN ('public'::regnamespace, pg_my_temp_schema())"
 
 fn say(e: pg.Error) -> str {
     match e {
@@ -183,7 +187,18 @@ fn Site.read_keys(mut s: Site) needs { std.sys.Net, std.sys.Poll } fails { pg.Er
         keys.push(move columns)
         uniques.insert(table, move keys)
     }
-    s.schema = bloodpress.mysql.Schema { uniques: move uniques }
+    let types: Map<str, Map<str, str>> = Map.new()
+    let columns = s.send(TYPES)?
+    for row in columns[0].rows {
+        let .Some(t) = row[0] else { continue }
+        let .Some(c) = row[1] else { continue }
+        let .Some(k) = row[2] else { continue }
+        let table = std.text.from_utf8_lossy(t)
+        let known = types.remove(table) ?? Map.new()
+        known.insert(std.text.from_utf8_lossy(c), std.text.from_utf8_lossy(k))
+        types.insert(table, move known)
+    }
+    s.schema = bloodpress.mysql.Schema { uniques: move uniques, types: move types }
 }
 
 /// Runs one MySQL statement.
@@ -210,8 +225,20 @@ fn Site.run(mut s: Site, sql: str) -> php.Reply needs { std.sys.Net, std.sys.Pol
     }
     let verb = std.text.ascii_lower_str(sql.trim().clone()).clone()
     let inserts = verb.starts_with("insert") || verb.starts_with("replace")
+    let ends = verb.starts_with("commit") || (verb.starts_with("rollback") && !verb.contains(" to "))
+    let starts = verb.starts_with("start") || verb.starts_with("begin")
+    // PostgreSQL gives up a whole transaction when one query in it fails, and MySQL goes on.
+    let guarded = s.in_transaction && !ends && !starts && !verb.starts_with("savepoint") && !verb.starts_with("release") && !verb.starts_with("rollback")
+    if guarded { let _ = s.send("SAVEPOINT bloodpress_query")? }
     // One round trip for both. They also stand or fall together.
-    let all = s.send(if inserts { "${q.sql}; SELECT mysql.last_insert_id()" } else { q.sql })?
+    let ran: Result<Vec<php.Reply>, pg.Error> = try s.send(if inserts { "${q.sql}; SELECT mysql.last_insert_id()" } else { q.sql })
+    if guarded { let _ = s.send(if ran is .Ok(_) { "RELEASE bloodpress_query" } else { "ROLLBACK TO bloodpress_query; RELEASE bloodpress_query" }) catch { _ => [] } }
+    if starts { s.in_transaction = true }
+    if ends { s.in_transaction = false }
+    let all = match move ran {
+        .Ok(all) => all
+        .Err(e) => fail e
+    }
     if q.is_script || all.len() == 0 {
         // The table may have other keys now.
         s.schema = bloodpress.mysql.Schema { uniques: Map.new() }
@@ -244,7 +271,14 @@ pub layer Postgres: php.Database needs { std.sys.Net, std.sys.Dns, std.sys.Poll,
     fn connect(host: str, port: i64, user: str, password: str) -> php.Reply {
         std.sync.Shared.with_mutex(shared, |mut s: Site| -> php.Reply {
             let wanted: u16 = if port > 0 && port < 65536 { port.to_u16() } else { 5432 }
-            if s.conns.len() > 0 && s.host == host && s.port == wanted && s.user == user && s.password == password { return php.Reply {} }
+            if s.conns.len() > 0 && s.host == host && s.port == wanted && s.user == user && s.password == password {
+                // The last request may have left a transaction open.
+                if s.in_transaction {
+                    s.in_transaction = false
+                    let _ = s.send("ROLLBACK") catch { _ => [] }
+                }
+                return php.Reply {}
+            }
             s.host = host.clone()
             s.port = wanted
             s.user = user.clone()

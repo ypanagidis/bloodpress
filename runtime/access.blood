@@ -560,6 +560,14 @@ pub fn Rt.method(mut r: Rt, from: u32, v: Val, name: Span, args: [Val]) -> Val n
         }
         if r.h.bytes(name).eq(b"bindTo") { return r.bind(target, args)? }
     }
+    if from != 0 && from - 1 != class && r.is_a(class, from - 1) {
+        // A class calls its own private method, even when the object's class has one of that name.
+        if r.method_at(from - 1, name) is .Some(own) {
+            if own.flags & PRIVATE != 0 && own.class == from - 1 {
+                return Code.call(mut r, own.id, Ctx { scope: from, this: if own.flags & STATIC != 0 { .Undef } else { target }, class: class + 1 }, args)?
+            }
+        }
+    }
     if r.method_at(class, name) is .Some(m) {
         let open = m.flags & (PRIVATE | PROTECTED) == 0 || (from != 0 && (from - 1 == m.class || (m.flags & PRIVATE == 0 && (r.is_a(from - 1, m.class) || r.is_a(m.class, from - 1)))))
         if open { return Code.call(mut r, m.id, Ctx { scope: m.class + 1, this: if m.flags & STATIC != 0 { .Undef } else { target }, class: class + 1 }, args)? }

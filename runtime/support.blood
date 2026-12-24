@@ -980,6 +980,12 @@ pub fn Rt.late_class(r: Rt, c: Ctx, from: u32) -> u32 {
     if from == 0 { 0 } else { from - 1 }
 }
 
+/// The class that `self::` means where the class is only known when the code runs
+pub fn self_class(from: u32) -> u32 fails { Stop } {
+    if from == 0 { let _ = raise("Error", "Cannot access \"self\" when no class scope is active")? }
+    from - 1
+}
+
 pub fn Rt.parent_class(r: Rt, from: u32) -> u32 fails { Stop } {
     let up = if from == 0 { 0 } else { r.classes[(from - 1).to_u64()].parent }
     if up == 0 {

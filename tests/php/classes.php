@@ -12,3 +12,43 @@ define( 'LATER', 'later' ); echo Late::Y, Late2::Y, json_encode( new Late ), jso
 $shared = 'one'; $gone = 'two'; $ref = 'three'; $alias = &$ref; include __DIR__ . '/parts/unset.inc.php'; echo isset( $shared ) ? 'set' : 'unset', isset( $gone ) ? 'set' : 'unset', $ref; $shared = 'again'; function reads() { global $shared; return $shared; } echo reads(), "\n"; $list = array( 1, 2, 3 ); foreach ( $list as &$item ) { $item *= 2; } unset( $item ); $item = 'free'; echo json_encode( $list ), "\n";
 $x = new SimpleXMLElement( '<?xml version="1.0"?><?xml-stylesheet href="a.xsl"?><r xmlns="urn:r" xmlns:m="urn:m" id="7"><i k="1">one &amp; two</i><i k="2">2</i><m:t>em</m:t><e/></r>' ); echo $x->i, '|', $x->i[1], '|', $x->i[1]['k'], '|', $x['id'], '|', count( $x->i ), count( $x ), '|', isset( $x->i ) ? 'T' : 'F', isset( $x->zz ) ? 'T' : 'F', isset( $x['id'] ) ? 'T' : 'F', '|', $x->children( 'urn:m' )->t, '|', $x->getName(), "\n"; foreach ( $x->i as $k => $v ) { echo $k, '=', $v, ' '; } foreach ( $x->children() as $k => $v ) { echo $k, ':', $v, ' '; } foreach ( $x->i[0]->attributes() as $k => $v ) { echo $k, '~', $v; } echo "\n"; $n = $x->addChild( 'new', 'a &lt; b' ); $n->addAttribute( 'q', '"x"' ); $n->addChild( 'in', 'deep' ); $x->i[1] = 'changed'; $x->added = 'p'; echo $x->asXML(), $n->asXML(), "\n"; var_dump( @simplexml_load_string( '<a>' ) );
 function pairs() { yield 'k' => 1; yield 'k' => 2; yield 'plain'; yield 7 => 'seven'; yield 'eight'; $got = yield from inner(); yield $got; return 'done'; } function inner() { yield 1; yield 'k' => 'in'; return 'returned'; } $g = pairs(); foreach ( $g as $k => $v ) { echo $k, '=>', $v, ' '; } echo $g->getReturn(), "\n"; echo json_encode( iterator_to_array( pairs() ) ), json_encode( iterator_to_array( pairs(), false ) ), "\n"; $w = new WeakMap; $o1 = new stdClass; $w[ $o1 ] = 5; echo count( $w ), $w[ $o1 ]; foreach ( $w as $key => $v ) { echo $key === $o1 ? 'same' : 'other', $v, "\n"; }
+class Base {
+	public function run() {
+		return $this->step() . $this->shared() . self::fixed();
+	}
+	private function step() {
+		return 'base-step ';
+	}
+	protected function shared() {
+		return 'base-shared ';
+	}
+	private static function fixed() {
+		return 'base-fixed';
+	}
+}
+class Child extends Base {
+	private function step() {
+		return 'child-step ';
+	}
+	protected function shared() {
+		return 'child-shared ' . $this->step();
+	}
+	private static function fixed() {
+		return 'child-fixed';
+	}
+	public function view() {
+		return include __DIR__ . '/parts/scope.inc.php';
+	}
+	private $own = 'mine';
+	const NAME = 'child';
+}
+echo ( new Child() )->run(), "\n", ( new Child() )->view(), "\n";
+$loose = function () {
+	return self::NAME;
+};
+try {
+	$loose();
+} catch ( Error $e ) {
+	echo $e->getMessage(), "\n";
+}
+echo Closure::bind( $loose, null, Child::class )(), "\n";

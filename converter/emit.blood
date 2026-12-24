@@ -788,7 +788,8 @@ fn Program.read_var(mut p: Program, name: str) -> str {
 fn Program.from(p: Program) -> str {
     // A closure can be bound to another class after it is made.
     if p.frame.is_closure { return "c.scope" }
-    if !p.frame.home.is_class { return "0" }
+    // A file has the class of the method that includes it.
+    if !p.frame.home.is_class { return if p.frame.named { "c.scope" } else { "0" } }
     // A method is told its class. What is worked out late, such as a constant, is not.
     if p.frame.home.is_trait || p.frame.is_method { "c.scope" } else { "r.decl(${p.frame.home.decl})" }
 }
@@ -1165,7 +1166,7 @@ fn Program.class_id(mut p: Program, id: u32) -> str fails { Unsupported } {
         return "r.class_of_value($v)?"
     }
     match p.lower(n.tok) {
-        "self" => "(${p.from()} - 1)"
+        "self" => if p.frame.home.is_class && !p.frame.is_closure { "(${p.from()} - 1)" } else { "php.self_class(${p.from()})?" }
         "static" => "r.late_class(c, ${p.from()})"
         "parent" => "r.parent_class(${p.from()})?"
         _ => {
