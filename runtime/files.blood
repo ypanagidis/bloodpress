@@ -168,7 +168,10 @@ pub fn f_stat(mut r: Rt, args: [Val]) -> Val needs { Code, std.sys.Fs } fails { 
 
 pub fn f_realpath(mut r: Rt, args: [Val]) -> Val needs { Code, std.sys.Fs } fails { Stop } {
     let path = r.path_arg(args, 0)?
-    let real = std.sys.Fs.resolve(if path.len() == 0 { r.folder } else { path }) catch { _ => return .Bool(false) }
+    let asked = if path.len() == 0 { r.folder.clone() } else { path }
+    // Fs.resolve accepts a last part that does not exist.
+    if stat_of(asked) is .None { return .Bool(false) }
+    let real = std.sys.Fs.resolve(asked) catch { _ => return .Bool(false) }
     r.h.str(real)
 }
 
