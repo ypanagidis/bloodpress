@@ -10,6 +10,7 @@ pub struct Program {
     pub files: Vec<str>
     pub classes: u64
     pub statics: u64
+    pub preludes: u64
     pub host: str
     pub port: u16
     pub env: Vec<(str, str)>
@@ -86,13 +87,13 @@ fn header(all: Vec<(str, str)>, name: str) -> str {
 }
 
 /// Runs a PHP file for a request, and the shutdown functions after it.
-fn run(mut r: php.Rt, q: php.Request) needs { php.Code, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+fn run(mut r: php.Rt, q: php.Request, preludes: u64) needs { php.Code, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let globals = r.globals
     let entry = r.h.str("${r.root}${q.script}")
     let done: Result<php.Val, php.Stop> = try {
         r.take_request(q)?
-        // File 0 declares PHP's own classes.
-        let _ = php.Code.include(mut r, 0, php.Ctx {}, globals)?
+        // The first files declare the parts of PHP that are written in PHP.
+        for i in 0..preludes { let _ = php.Code.include(mut r, i.to_u32(), php.Ctx {}, globals)? }
         r.include(php.Ctx {}, globals, entry, entry, false, true)?
     }
     let failed = r.tell(done)
@@ -142,7 +143,7 @@ pub fn Program.answer(p: Program, req: http.Request) -> http.Response needs { ph
     }
     let r = php.Rt.new(p.literals, p.root, p.files, p.classes, p.statics)
     for (name, value) in p.env { r.env.push((name.clone(), value.clone())) }
-    run(mut r, q)
+    run(mut r, q, p.preludes)
     for line in r.log { std.sys.Stdio.eprintln(line) }
     response_of(mut r)
 }

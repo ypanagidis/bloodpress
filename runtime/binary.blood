@@ -232,12 +232,16 @@ pub fn f_gzcompress(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop }
 
 pub fn f_gzencode(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
     let s = r.bytes_arg(args, 0)?
+    r.h.str_of(gzipped(s, level_arg(r, args, 1)))
+}
+
+fn gzipped(s: std.bytes.Bytes, level: u8) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     out.push_bytes(b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03")
-    out.push_bytes(std.compress.deflate.deflate_level(s, level_arg(r, args, 1)))
+    out.push_bytes(std.compress.deflate.deflate_level(s, level))
     out.push_u32_le(std.hash.crc32(s))
     out.push_u32_le(s.len().to_u32())
-    r.h.str_of(out)
+    out
 }
 
 // Digests of text that comes in pieces. The pieces are kept and digested at the end.

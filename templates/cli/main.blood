@@ -16,7 +16,7 @@ fn run(mut r: php.Rt, path: str) -> u8 needs { php.Code, std.sys.Fs, std.sys.Clo
     let globals = r.globals
     let entry = r.h.str(path)
     let done: Result<php.Val, php.Stop> = try {
-        let _ = php.Code.include(mut r, 0, php.Ctx {}, globals)?
+        for i in 0..PRELUDES { let _ = php.Code.include(mut r, i.to_u32(), php.Ctx {}, globals)? }
         r.include(php.Ctx {}, globals, entry, entry, false, true)?
     }
     let failed = r.tell(done)

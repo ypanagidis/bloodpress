@@ -135,14 +135,17 @@ fn literal_file(text: [u8]) -> std.bytes.Bytes {
     out
 }
 
-/// Converts a folder of PHP into a Blood package. `prelude` holds PHP's built-in classes.
+/// Converts a folder of PHP into a Blood package. `prelude` is the folder with the parts of PHP
+/// itself that are written in PHP. The program runs those files before its own.
 fn convert(source: str, target: str, prelude: str) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let program = emit.Program.new()
     let paths: Vec<str> = []
     php_files(source, "", mut paths)?
     let failed: u64 = 0
-    // The prelude is file 0, which the program runs first.
-    let wanted: Vec<(str, str)> = [(prelude.clone(), "prelude.php")]
+    let parts: Vec<str> = []
+    php_files(prelude, "", mut parts)?
+    let wanted: Vec<(str, str)> = []
+    for path in parts { wanted.push(("$prelude/$path", "prelude/$path")) }
     for path in paths { wanted.push(("$source/$path", path.clone())) }
     for (from, path) in wanted {
         let src = std.sys.Fs.read(from)?
@@ -155,7 +158,7 @@ fn convert(source: str, target: str, prelude: str) -> u64 needs { std.sys.Fs, st
         }
         program.add(path, move ast)
     }
-    let made = program.finish()
+    let made = program.finish(parts.len())
     std.sys.Fs.make_dir_all(target)?
     for (name, text) in made.files { std.sys.write_text("$target/$name", text)? }
     let text = literal_file(made.literals)
@@ -193,7 +196,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.json.Bad } {
         if args.len() == 4 && args[0] == "convert" {
             return if convert(args[1], args[2], args[3])? == 0 { 0 } else { 1 }
         }
-        std.sys.Stdio.eprintln("usage: bloodpress convert SOURCE_DIR OUT_DIR PRELUDE.php")
+        std.sys.Stdio.eprintln("usage: bloodpress convert SOURCE_DIR OUT_DIR PRELUDE_DIR")
         std.sys.Stdio.eprintln("       bloodpress tokens|check|tree FILE_LIST")
         std.sys.Stdio.eprintln("       bloodpress sql QUERIES.json KEYS.json")
         2

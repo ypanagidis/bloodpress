@@ -3,7 +3,7 @@ namespace site
 // Serves a converted site.
 
 /// The converted program, as the runtime calls it.
-layer Site: php.Code needs { php.Database, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+layer Site: php.Code needs { php.Database, php.Web, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn call(mut r: php.Rt, id: u32, c: php.Ctx, args: [php.Val]) -> php.Val fails { php.Stop } {
         provide { Site } { dispatch(mut r, id, c, args)? }
     }
@@ -13,6 +13,7 @@ layer Site: php.Code needs { php.Database, std.sys.Fs, std.sys.Clock, std.sys.Ra
     fn db_connect(host: str, port: i64, user: str, password: str) -> php.Reply { php.Database.connect(host, port, user, password) }
     fn db_choose(name: str) -> php.Reply { php.Database.choose(name) }
     fn db_query(sql: str) -> php.Reply { php.Database.query(sql) }
+    fn fetch(q: php.Fetch) -> php.Fetched { php.Web.fetch(q) }
 }
 
 pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict } {
@@ -28,10 +29,10 @@ pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict } {
         let names: Vec<str> = []
         for f in files() { names.push(f.clone()) }
         let program = bloodpress.server.Program {
-            root: std.sys.Fs.resolve(args[0])?, literals: move literal_bytes, files: move names, classes: CLASSES, statics: STATICS
+            root: std.sys.Fs.resolve(args[0])?, literals: move literal_bytes, files: move names, classes: CLASSES, statics: STATICS, preludes: PRELUDES
             host: "localhost", port: at, env: std.sys.Env.vars()
         }
-        provide { bloodpress.server.Postgres, Site, bloodpress.server.Web(program) } {
+        provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), bloodpress.server.Postgres, bloodpress.server.Outgoing, Site, bloodpress.server.Web(program) } {
             std.sys.Stdio.eprintln("http://localhost:$at/")
             http.serve_with(at, http.ServeOptions { config: http.Config { max_body: 67108864 } }, |_ms: u64| -> http.TickAction { .Continue })?
         }

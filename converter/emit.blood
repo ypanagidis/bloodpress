@@ -3119,7 +3119,8 @@ fn Program.source(mut p: Program, at: u64) -> str {
 
 const GROUP: u64 = 100
 
-pub fn Program.finish(mut p: Program) -> Output {
+/// `preludes` is how many of the files, from the first, are the prelude.
+pub fn Program.finish(mut p: Program, preludes: u64) -> Output {
     p.mark_methods()
     p.survey()
     let files: Vec<(str, str)> = []
@@ -3145,7 +3146,7 @@ pub fn Program.finish(mut p: Program) -> Output {
     out.push_str("_ => php.Val.Null\n}\n}\n\n")
     out.push_str("fn files() -> Vec<str> {\n[\n")
     for s in p.sources { out.push_str("r\"${s.path}\"\n") }
-    out.push_str("]\n}\n\nconst STATICS: u64 = ${p.statics + 1}\nconst CLASSES: u64 = ${p.classes + 1}\n")
+    out.push_str("]\n}\n\nconst STATICS: u64 = ${p.statics + 1}\nconst CLASSES: u64 = ${p.classes + 1}\nconst PRELUDES: u64 = $preludes\n")
     files.push(("dispatch.blood", std.text.from_utf8_lossy(out)))
     let literals: Vec<u8> = []
     for c in p.literals.view_of() { literals.push(c) }

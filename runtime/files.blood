@@ -16,6 +16,8 @@ pub struct Stream {
     dirty: bool = false
     /// php://memory, and streams with nothing on disk
     is_memory: bool = false
+    /// Whether to compress the file when it is written
+    is_gzip: bool = false
     /// php://output writes to the page.
     is_output: bool = false
     is_open: bool = true
@@ -632,7 +634,12 @@ pub fn f_tmpfile(mut r: Rt, args: [Val]) -> Val { r.new_stream(Stream { path: "p
 fn Rt.flush_stream(mut r: Rt, k: u64) -> bool needs { std.sys.Fs } {
     if !r.streams[k].dirty || r.streams[k].is_memory { return true }
     let bytes: Vec<u8> = Vec.with_capacity(r.streams[k].data.len())
-    for c in r.streams[k].data.view_of() { bytes.push(c) }
+    if r.streams[k].is_gzip {
+        let packed = gzipped(r.streams[k].data, 6)
+        for c in packed.view_of() { bytes.push(c) }
+    } else {
+        for c in r.streams[k].data.view_of() { bytes.push(c) }
+    }
     std.sys.Fs.write(r.streams[k].path, bytes) catch { _ => return false }
     r.streams[k].dirty = false
     true
@@ -641,6 +648,14 @@ fn Rt.flush_stream(mut r: Rt, k: u64) -> bool needs { std.sys.Fs } {
 /// Writes back whatever is still open, at the end of a request.
 pub fn Rt.flush_streams(mut r: Rt) needs { std.sys.Fs } {
     for k in 0..r.streams.len() { let _ = r.flush_stream(k) }
+}
+
+/// gzopen() for writing
+pub fn f_bp_compress_stream(mut r: Rt, args: [Val]) -> Val fails { Stop } {
+    let k = r.open_stream(args, "gzopen")?
+    r.streams[k].is_gzip = true
+    r.streams[k].dirty = true
+    .Null
 }
 
 pub fn f_fflush(mut r: Rt, args: [Val]) -> Val needs { std.sys.Fs } fails { Stop } {

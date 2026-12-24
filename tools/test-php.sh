@@ -16,7 +16,7 @@ printf 'Workspace { members: ["site", "runtime"] }\n' > "$work/workspace.blood"
 docker run --rm --user "$(id -u):$(id -g)" -v "$tests":/site:ro -v "$work/php":/out -w /site --entrypoint sh wordpress:php8.4-apache -c '
   for f in *.php; do php -d error_reporting=0 -d display_errors=0 "$f" > "/out/$f.txt" & done; wait' &
 find "$work/site" -name '*.blood' -delete
-"$bin" convert "$tests" "$work/site" "$repo/runtime/prelude.php"
+"$bin" convert "$tests" "$work/site" "$repo/runtime/prelude"
 cp "$repo"/templates/cli/*.blood "$work/site/"
 # Its packages are fewer than the repository's, so it has a lock file of its own.
 [ -f "$work/package.lock" ] && grep -q '"http"' "$work/package.lock" && rm "$work/package.lock"

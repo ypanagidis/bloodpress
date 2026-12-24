@@ -267,3 +267,57 @@ pub fn Rt.uploaded(r: Rt) -> Vec<str> {
     }
     out
 }
+
+// Requests to other servers
+
+pub struct Fetch {
+    pub method: str
+    pub url: str
+    pub headers: Vec<(str, str)>
+    pub body: std.bytes.Bytes
+    /// 0 leaves the limit to whoever answers.
+    pub total_ms: u64
+    pub connect_ms: u64
+}
+
+pub struct Fetched {
+    /// curl's number and text for what went wrong. 0 is nothing.
+    pub code: i64 = 0
+    pub error: str = ""
+    pub status: i64 = 0
+    pub headers: Vec<(str, str)> = []
+    pub body: Vec<u8> = []
+}
+
+/// The way out to other servers
+pub service Web {
+    fn fetch(q: Fetch) -> Fetched
+}
+
+/// `bp_fetch($method, $url, $headers, $body, $total_ms, $connect_ms)` gives the code, the error, the
+/// status, the header lines and the body.
+pub fn f_bp_fetch(mut r: Rt, args: [Val]) -> Val needs { Code } fails { Stop } {
+    let headers: Vec<(str, str)> = []
+    if r.arg(args, 2) is .Arr(a) {
+        for v in r.vals_of(a) {
+            let .Arr(pair) = v else { continue }
+            let both = r.vals_of(pair)
+            if both.len() == 2 { headers.push((r.text(r.str_of(both[0])?), r.text(r.str_of(both[1])?))) }
+        }
+    }
+    let q = Fetch {
+        method: r.text(r.span_arg(args, 0)?), url: r.text(r.span_arg(args, 1)?), headers: move headers, body: r.bytes_arg(args, 3)?
+        total_ms: std.num.max<i64>(0, r.int_arg(args, 4, 0)).to_u64(), connect_ms: std.num.max<i64>(0, r.int_arg(args, 5, 0)).to_u64()
+    }
+    let got = Code.fetch(q)
+    let lines: Vec<Val> = []
+    for (name, value) in got.headers {
+        let a = r.h.str(name)
+        let b = r.h.str(value)
+        lines.push(r.h.array_with([a, b]))
+    }
+    let error = r.h.str(got.error)
+    let list = r.h.array_with(move lines)
+    let body = r.h.str_of(got.body)
+    r.h.array_with([.Int(got.code), error, .Int(got.status), list, body])
+}
