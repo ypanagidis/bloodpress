@@ -852,8 +852,15 @@ pub fn Rt.can_declare(r: Rt, name: Span, wanted: [Span]) -> bool {
 
 /// Finds a class, and asks the autoloaders for one that is missing.
 pub fn Rt.class_id(mut r: Rt, name: Span) -> u32 needs { Code } fails { Stop } {
+    // The same literal means the same class every time.
+    let slot = (name.at.to_u64() >> 3) & 511
+    let seen = r.class_memo[slot]
+    if seen.0 == name.at && name.at != 0 { return seen.1 }
     match r.find_class(name)? {
-        .Some(k) => k
+        .Some(k) => {
+            if name.at < r.h.literals { r.class_memo[slot] = (name.at, k) }
+            k
+        }
         .None => {
             let _ = raise("Error", "Class \"${r.text(name)}\" not found")?
             0

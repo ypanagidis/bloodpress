@@ -527,6 +527,14 @@ pub fn Rt.method_named(r: Rt, class: u32, name: [u8]) -> Option<Method> {
     }
 }
 
+pub fn Rt.method_at(r: Rt, class: u32, name: Span) -> Option<Method> {
+    let i = class.to_u64()
+    match r.number_of(r.classes[i].methods, name) {
+        .Some(at) => .Some(r.classes[i].method_list[at.to_u64()])
+        .None => .None
+    }
+}
+
 /// `$v->name(..)`
 pub fn Rt.method(mut r: Rt, from: u32, v: Val, name: Span, args: [Val]) -> Val needs { Code } fails { Stop } {
     let target = r.h.deref(v)
@@ -544,7 +552,7 @@ pub fn Rt.method(mut r: Rt, from: u32, v: Val, name: Span, args: [Val]) -> Val n
         }
         if r.h.bytes(name).eq(b"bindTo") { return r.bind(target, args)? }
     }
-    if r.method_named(class, r.h.bytes(name)) is .Some(m) {
+    if r.method_at(class, name) is .Some(m) {
         let open = m.flags & (PRIVATE | PROTECTED) == 0 || (from != 0 && (from - 1 == m.class || (m.flags & PRIVATE == 0 && (r.is_a(from - 1, m.class) || r.is_a(m.class, from - 1)))))
         if open { return Code.call(mut r, m.id, Ctx { scope: m.class + 1, this: if m.flags & STATIC != 0 { .Undef } else { target }, class: class + 1 }, args)? }
         if r.classes[class.to_u64()].call == 0 {
@@ -591,7 +599,7 @@ pub fn Rt.static_call(mut r: Rt, c: Ctx, class: u32, name: Span, forwards: bool,
     let this: Val = if c.this is .Obj(o) {
         if r.is_a(r.objs[o.to_u64()].class, class) { c.this } else { .Undef }
     } else { .Undef }
-    if r.method_named(class, r.h.bytes(name)) is .Some(m) {
+    if r.method_at(class, name) is .Some(m) {
         let late = if forwards && c.class != 0 { c.class } else { class + 1 }
         if m.flags & STATIC != 0 { return Code.call(mut r, m.id, Ctx { scope: m.class + 1, class: late }, args)? }
         if this is .Undef {
@@ -675,7 +683,7 @@ pub fn Rt.callable(mut r: Rt, v: Val) -> Option<Target> {
                 let cut = split.to_u32() + 2
                 return r.target_in(.Undef, class, Span { at: s.at + cut, len: s.len - cut })
             }
-            match r.func_named(b) {
+            match r.number_of(r.funcs, s) {
                 .Some(id) => .Some(Target { id: id, c: Ctx {}, via: .None })
                 .None => .None
             }
@@ -717,7 +725,7 @@ pub fn Rt.callable(mut r: Rt, v: Val) -> Option<Target> {
 }
 
 fn Rt.target_in(r: Rt, this: Val, class: u32, name: Span) -> Option<Target> {
-    if r.method_named(class, r.h.bytes(name)) is .Some(m) {
+    if r.method_at(class, name) is .Some(m) {
         let bound: Val = if m.flags & STATIC != 0 { .Undef } else { this }
         return .Some(Target { id: m.id, c: Ctx { this: bound, class: class + 1, scope: m.class + 1 }, via: .None })
     }

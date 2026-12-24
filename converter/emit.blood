@@ -241,13 +241,23 @@ fn Program.literal(mut p: Program, s: str) -> str {
     let at = match p.literal_at.lookup(s) {
         .Some(at) => at
         .None => {
-            let at = p.literals.len()
-            p.literals.push_str(s)
+            let at = p.place_literal(std.bytes.of_str(s))
             p.literal_at.insert(s.clone(), at)
             at
         }
     }
     "$at, ${s.len()}"
+}
+
+/// Adds text to the literals. Before it stand its length and its hash, which the runtime then need
+/// not work out. The text itself starts at a multiple of 8, which is how the runtime knows it.
+fn Program.place_literal(mut p: Program, text: [u8]) -> u64 {
+    while p.literals.len() % 8 != 0 { p.literals.push_byte(0) }
+    p.literals.push_u32_le(text.len().to_u32())
+    p.literals.push_u32_le(php.hash_bytes(text))
+    let at = p.literals.len()
+    p.literals.push_bytes(text)
+    at
 }
 
 fn Program.span(mut p: Program, s: str) -> str { "php.span(${p.literal(s)})" }
@@ -664,8 +674,7 @@ fn Program.string_value(p: Program, tok: u32) -> str { std.text.from_utf8_lossy(
 fn Program.lit_bytes(mut p: Program, b: std.bytes.Bytes) -> str {
     let s = b.to_str() catch {
         _ => {
-            let at = p.literals.len()
-            p.literals.push_bytes(b)
+            let at = p.place_literal(b)
             return "php.lit($at, ${b.len()})"
         }
     }
@@ -1007,13 +1016,13 @@ fn Program.pack(mut p: Program, id: u32, mut out: std.bytes.Bytes) -> Option<u64
 /// A tag, then where the text is among the literals.
 fn Program.pack_text(mut p: Program, mut out: std.bytes.Bytes, tag: u8, text: [u8]) {
     let s: Option<str> = (try std.text.from_utf8_slice(text)).ok()
-    let at = p.literals.len()
+    let at: u64 = 0
     match s {
         .Some(known) => {
             let _ = p.literal(known)
             at = p.literal_at.lookup(known) ?? 0
         }
-        .None => p.literals.push_bytes(text)
+        .None => at = p.place_literal(text)
     }
     out.push_byte(tag)
     out.push_u32_le(at.to_u32())
