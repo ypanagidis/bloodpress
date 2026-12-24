@@ -50,6 +50,8 @@ struct Rewriter {
     out: std.bytes.Bytes
     /// Inside ON DUPLICATE KEY UPDATE, where VALUES(x) means the row that was refused.
     in_upsert: bool
+    /// In an upsert's expressions, the table that bare column names belong to
+    owner: str
     /// Inside WHERE, ON or HAVING, where MySQL compares any type with any other.
     in_condition: bool
     /// Reading information_schema, whose names ignore case. The views in compat.sql are upper-case.
@@ -308,7 +310,7 @@ fn Rewriter.piece(mut r: Rewriter, i: u64, to: u64) -> u64 fails { Error } {
     match t.kind {
         .Ident => {
             let name = r.name(i)?
-            r.put(quoted(name))
+            if r.is(i + 1, ".") || (i > 0 && r.is(i - 1, ".")) { r.put(quoted(name)) } else { r.put_column(name) }
             return i + 1
         }
         .Text => {
@@ -412,9 +414,18 @@ fn Rewriter.word_piece(mut r: Rewriter, i: u64, to: u64) -> u64 fails { Error } 
         r.put(upper(w))
     } else {
         let name = r.name(i)?
-        r.put(quoted(if r.in_catalogue && !r.is(i - 1, "as") { upper(w) } else { name }))
+        r.put_column(if r.in_catalogue && !r.is(i - 1, "as") { upper(w) } else { name })
     }
     i + 1
+}
+
+/// Writes a name that stands alone.
+fn Rewriter.put_column(mut r: Rewriter, name: str) {
+    if r.owner.len() > 0 {
+        r.put(r.owner.clone())
+        r.out.push_str(".")
+        r.out.push_str(quoted(name))
+    } else { r.put(quoted(name)) }
 }
 
 fn upper(w: str) -> str {
@@ -522,7 +533,7 @@ fn Rewriter.limit(mut r: Rewriter, i: u64, to: u64) -> u64 fails { Error } {
 pub fn translate(sql: str, schema: Schema) -> Query fails { Error } {
     let src = std.bytes.of_str(sql)
     let toks = scan(src)?
-    let r = Rewriter { src: move src, toks: move toks, out: std.bytes.Bytes.new(), in_upsert: false, in_condition: false, in_catalogue: false }
+    let r = Rewriter { src: move src, toks: move toks, out: std.bytes.Bytes.new(), in_upsert: false, owner: "", in_condition: false, in_catalogue: false }
     for k in 0..r.toks.len() {
         if r.is(k, "information_schema") { r.in_catalogue = true }
     }
@@ -547,6 +558,12 @@ pub fn translate(sql: str, schema: Schema) -> Query fails { Error } {
                 first = 4
             }
             r.range(first, end)?
+        }
+        // `DO 1` is how WordPress asks whether the server is still there.
+        "do" => {
+            r.put("SELECT")
+            r.range(1, end)?
+            return Query { sql: r.done()?, is_script: true }
         }
         "start" => r.put("BEGIN")
         "begin" | "commit" | "rollback" => r.put(upper(verb))
@@ -717,7 +734,30 @@ fn Rewriter.update(mut r: Rewriter, end: u64) fails { Error } {
     let set = r.find(0, end, ["set"])
     if r.find(1, set, [",", "join"]) != set { fail .Unsupported("UPDATE of several tables") }
     if r.find(set, end, ["limit"]) != end { fail .Unsupported("UPDATE with LIMIT") }
-    r.range(0, end)?
+    // MySQL leaves a row alone, and does not count it, when it already holds the new values.
+    let filter = r.find(set, end, ["where"])
+    let changes = std.bytes.Bytes.new()
+    for (a, b) in r.split(set + 1, filter) {
+        let sign = r.find(a, b, ["="])
+        if sign == b { fail .Syntax("SET without =") }
+        if changes.len() > 0 { changes.push_str(" OR ") }
+        r.put("(")
+        r.range(a, sign)?
+        r.put(")::text COLLATE \"C\" IS DISTINCT FROM (")
+        r.range(sign + 1, b)?
+        r.put(")::text COLLATE \"C\"")
+        changes.push_str(r.done()?)
+    }
+    r.range(0, filter)?
+    r.put("WHERE (")
+    r.out.push_bytes(changes)
+    r.put(")")
+    if filter < end {
+        r.in_condition = true
+        r.put("AND (")
+        r.range(filter + 1, end)?
+        r.put(")")
+    }
 }
 
 /// The columns of the unique key an insert can collide with: the first key it sets in full.
@@ -796,7 +836,19 @@ fn Rewriter.insert(mut r: Rewriter, schema: Schema) fails { Error } {
     }
     // ON DUPLICATE KEY UPDATE
     r.in_upsert = true
-    r.range(upsert + 4, end)?
+    let first = true
+    for (a, b) in r.split(upsert + 4, end) {
+        let sign = r.find(a, b, ["="])
+        if sign == b { fail .Syntax("ON DUPLICATE KEY UPDATE without =") }
+        if !first { r.put(",") }
+        first = false
+        r.range(a, sign)?
+        r.put("=")
+        // PostgreSQL also knows the row that was refused, so the table's own needs its name.
+        r.owner = target.clone()
+        r.range(sign + 1, b)?
+        r.owner = ""
+    }
     r.in_upsert = false
 }
 
@@ -918,4 +970,13 @@ test "a number alone is a condition, except inside BETWEEN" {
 test "what cannot be translated is refused" {
     assert pg("DELETE FROM t WHERE a = 1 LIMIT 5") == "unsupported: DELETE with LIMIT"
     assert pg("SELECT 'abc") == "syntax: unterminated quote"
+}
+
+test "an update skips rows that already hold the values" {
+    assert pg("UPDATE t SET a = 'x', n = n + 1 WHERE id = 1 OR id = 2")
+        == "UPDATE \"t\" SET \"a\" = 'x', \"n\" = \"n\" + 1 WHERE ((\"a\")::text COLLATE \"C\" IS DISTINCT FROM ('x')::text COLLATE \"C\" OR (\"n\")::text COLLATE \"C\" IS DISTINCT FROM (\"n\" + 1)::text COLLATE \"C\") AND (\"id\" = 1 OR \"id\" = 2)"
+}
+
+test "an upsert can build on the row that is there" {
+    assert pg("INSERT INTO wp_options (option_name, option_value) VALUES ('a', 'b') ON DUPLICATE KEY UPDATE `option_value` = CONCAT(`option_value`, VALUES(option_value))").ends_with("DO UPDATE SET \"option_value\" = concat(\"wp_options\".\"option_value\", excluded.\"option_value\")")
 }

@@ -34,7 +34,7 @@ writeFileSync(join(work, "keys.json"), JSON.stringify(keys));
 const translated = JSON.parse(execFileSync(binary, ["sql", join(work, "queries.json"), join(work, "keys.json")], { maxBuffer: 1 << 28 }));
 rmSync(work, { recursive: true });
 
-let my = await mysql.createConnection({ uri: mysqlUrl, charset: "utf8mb4_unicode_520_ci" });
+let my = await mysql.createConnection({ uri: mysqlUrl, charset: "utf8mb4_unicode_520_ci", flags: ["-FOUND_ROWS"] });
 await my.query(`DROP DATABASE IF EXISTS ${NAME}`);
 await my.query(`CREATE DATABASE ${NAME} DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_520_ci`);
 await my.query(`USE ${NAME}`);
@@ -42,7 +42,7 @@ const connections = new Map();
 const lastUse = new Map(threads.map((t, i) => [t, i]));
 const useThread = async (t) => {
   if (!connections.has(t)) {
-    const c = await mysql.createConnection({ uri: mysqlUrl, database: NAME, charset: "utf8mb4_unicode_520_ci" });
+    const c = await mysql.createConnection({ uri: mysqlUrl, database: NAME, charset: "utf8mb4_unicode_520_ci", flags: ["-FOUND_ROWS"] });
     await c.query("SET SESSION sql_mode = ''");
     connections.set(t, c);
   }
@@ -142,7 +142,7 @@ for (const [i, q] of queries.entries()) {
     const id = (await onPostgres("SELECT mysql.last_insert_id()")).rows?.[0]?.[0];
     if (String(a.id) !== id) { note("different insert id", i, `mysql ${a.id}, postgres ${id}`); continue; }
   }
-  // MySQL reports rows matched here, because the driver asks for that, and 2 for an upsert that updates.
+  // MySQL reports 2 for an upsert that updates.
   if (a.changed !== undefined && b.changed !== undefined && b.changed !== null && a.changed !== b.changed && !/ON DUPLICATE/i.test(q)) {
     note("different row count", i, `mysql ${a.changed}, postgres ${b.changed}`);
     continue;

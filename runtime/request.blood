@@ -258,3 +258,12 @@ fn Rt.put_under(mut r: Rt, a: u32, part: str, keys: Vec<str>, v: Val) {
 
 /// The whole page, once every output buffer is closed.
 pub fn Rt.page(mut r: Rt) -> std.bytes.Bytes { std.mem.replace(mut r.out[0], std.bytes.Bytes.new()) }
+
+/// Where the files that came with the request were written
+pub fn Rt.uploaded(r: Rt) -> Vec<str> {
+    let out: Vec<str> = []
+    for (k, _) in r.entries(r.uploads) {
+        if k is .Str(s) { out.push(r.text(s)) }
+    }
+    out
+}
