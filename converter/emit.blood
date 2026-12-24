@@ -26,6 +26,8 @@ struct Func {
 
 struct Source {
     path: str
+    /// Tells this version of the file from another
+    mark: u64
     ast: bloodpress.parse.Ast
 }
 
@@ -175,7 +177,8 @@ pub fn Program.new() -> Program {
 }
 
 pub fn Program.add(mut p: Program, path: str, move ast: bloodpress.parse.Ast) {
-    p.sources.push(Source { path: path.clone(), ast: move ast })
+    let mark = php.mark_of(ast.src)
+    p.sources.push(Source { path: path.clone(), mark: mark, ast: move ast })
 }
 
 // Reading the tree
@@ -2989,8 +2992,13 @@ fn Program.write_function(mut p: Program, n: bloodpress.parse.Node, id: u32, nam
     p.put("}")
     p.put("")
     let body = std.mem.replace(mut p.out, move head)
+    // Converted code calls a function of the program directly. After an update of its file, that must
+    // lead to the new version.
+    let guard = if n.d & (METHOD | bloodpress.parse.CLOSURE) == 0 { "if r.has_changes { if r.newer(${p.span(p.frame.title)}) is .Some(k) { return php.Code.call(mut r, k, c, args)? } }" } else { "" }
     if p.frame.takes_names {
         p.put("fn $code$SIGNATURE")
+        if guard.len() > 0 { p.put(guard) }
+        guard = ""
         p.put("if !r.has_named(args) { return ${code}_plain(mut r, c, args)? }")
         p.put("let all = r.arranged(${p.span(p.frame.title)}, args, [${std.text.join(titles, ", ")}])?")
         p.put("${code}_plain(mut r, c, all)?")
@@ -3000,6 +3008,8 @@ fn Program.write_function(mut p: Program, n: bloodpress.parse.Node, id: u32, nam
     }
     if p.frame.makes_refs && n.d & bloodpress.parse.REF == 0 {
         p.put("fn $code$SIGNATURE")
+        if guard.len() > 0 { p.put(guard) }
+        guard = ""
         p.put("let mark = r.ref_mark()")
         p.put("let got = ${code}_run(mut r, c, args)?")
         p.put("r.release(mark)")
@@ -3010,6 +3020,7 @@ fn Program.write_function(mut p: Program, n: bloodpress.parse.Node, id: u32, nam
     } else {
         p.put("fn $code$SIGNATURE")
     }
+    if guard.len() > 0 { p.put(guard) }
     p.declare_variables()
     p.out.push_bytes(body)
 }
@@ -3525,6 +3536,8 @@ pub fn Program.finish(mut p: Program, preludes: u64) -> Output {
     out.push_str("fn dispatch_file(mut r: php.Rt, file: u32, c: php.Ctx, scope: u32) -> php.Val$EFFECTS {\nif file >= php.LIVE { return php.run_live_file(mut r, file - php.LIVE, c, scope)? }\n$tops(mut r, file, c, scope)?\n}\n\n")
     out.push_str("fn files() -> Vec<str> {\n[\n")
     for s in p.sources { out.push_str("r\"${s.path}\"\n") }
+    out.push_str("]\n}\n\n// The contents each file had. A file that changed since is interpreted.\nfn marks() -> Vec<u64> {\n[\n")
+    for s in p.sources { out.push_str("${s.mark}\n") }
     out.push_str("]\n}\n\nconst STATICS: u64 = ${p.statics + 1}\nconst CLASSES: u64 = ${p.classes + 1}\nconst PRELUDES: u64 = $preludes\n")
     files.push(("dispatch.blood", std.text.from_utf8_lossy(out)))
     let literals: Vec<u8> = []

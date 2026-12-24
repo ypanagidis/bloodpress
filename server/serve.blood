@@ -8,6 +8,8 @@ pub struct Program {
     pub root: str
     pub literals: std.bytes.Bytes
     pub files: Vec<str>
+    /// The contents each file had when the program was built
+    pub marks: Vec<u64>
     pub classes: u64
     pub statics: u64
     pub preludes: u64
@@ -16,6 +18,41 @@ pub struct Program {
     pub env: Vec<(str, str)>
     /// The largest request body, in bytes
     pub max_body: u64
+}
+
+/// What a worker knows about the site's PHP files on disk
+struct Seen {
+    /// When it looked last
+    at: u64
+    /// The time and the length of each file, and whether it differs from what was built in
+    stamps: Vec<(i64, u64)>
+    changed: Vec<bool>
+}
+
+/// Looks for files that changed since the program was built, such as those of an updated plugin.
+/// Files are only read when their time or length is new.
+fn Program.look(p: Program, mut seen: Seen) needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if seen.stamps.len() > 0 && now - seen.at < 3000000000 { return }
+    seen.at = now
+    let is_first = seen.stamps.len() == 0
+    for i in 0..p.files.len() {
+        // The first ones come with the runtime and are not on disk.
+        let stamp: (i64, u64) = if i < p.preludes { (0, 0) } else {
+            match php.stat_of("${p.root}/${p.files[i]}") {
+                .Some(s) => (s.modified.ns, s.len)
+                .None => (-1, 0)
+            }
+        }
+        if is_first {
+            seen.stamps.push(stamp)
+            seen.changed.push(false)
+        } else if seen.stamps[i] == stamp { continue }
+        seen.stamps[i] = stamp
+        if i < p.preludes { continue }
+        let bytes: Vec<u8> = if stamp.0 < 0 { [] } else { std.sys.Fs.read("${p.root}/${p.files[i]}") catch { _ => [] } }
+        seen.changed[i] = stamp.0 < 0 || php.mark_of(bytes) != p.marks[i]
+    }
 }
 
 /// Which file answers a path
@@ -114,7 +151,7 @@ fn run(mut r: php.Rt, q: php.Request, preludes: u64) needs { php.Code, std.sys.F
 }
 
 /// Answers one request.
-pub fn Program.answer(p: Program, req: http.Request) -> http.Response needs { php.Code, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+fn Program.answer(p: Program, mut seen: Seen, req: http.Request) -> http.Response needs { php.Code, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let rx = req.rx.view_of()
     let start = req.head.target.off.to_u64()
     // A path that is not well formed cannot name a file, so WordPress gets to say 404.
@@ -146,7 +183,11 @@ pub fn Program.answer(p: Program, req: http.Request) -> http.Response needs { ph
         method: std.text.ascii_upper_str(method).clone(), target: move raw, headers: move headers, body: move body, script: move script, path_info: move rest
         host: if colon > 0 { host[..colon].clone() } else { p.host.clone() }, port: p.port.to_i64(), remote: "127.0.0.1", is_secure: forwarded == "https"
     }
+    p.look(mut seen)
     let r = php.Rt.new(p.literals, p.root, p.files, p.classes, p.statics)
+    for i in 0..p.files.len() {
+        if seen.changed[i] { r.forget_file(p.files[i]) }
+    }
     for (name, value) in p.env {
         r.env.push((name.clone(), value.clone()))
         // PHP_INI holds settings, as in `upload_max_filesize=8M;memory_limit=512M`.
@@ -179,6 +220,8 @@ fn response_of(mut r: php.Rt) -> http.Response {
 
 /// Serves the site. Every path reaches `Program.answer`, so there are no routes.
 pub layer Web(program: Program): http.App needs { php.Code, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let seen: std.sync.Shared<std.sync.Mutex<Seen>> = std.sync.Shared.new_mutex<Seen>(Seen { at: 0, stamps: [], changed: [] })
+
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {}
-    fn handle(mut req: http.Request) -> http.Response { program.answer(req) }
+    fn handle(mut req: http.Request) -> http.Response { std.sync.Shared.with_mutex(seen, |mut s: Seen| -> http.Response { program.answer(mut s, req) }) }
 }

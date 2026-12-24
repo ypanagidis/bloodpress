@@ -234,6 +234,8 @@ pub struct Rt {
     holds: Map<u32, u32>
     /// Cells that a variable of a file was bound to by reference
     bound: Set<u32>
+    /// Whether some files changed since the program was built
+    pub has_changes: bool
     // What the interpreter has read and made. live.blood explains it.
     units: Vec<Unit>
     live_paths: Map<str, u32>
@@ -255,6 +257,26 @@ fn table(mut h: Heap) -> u32 {
 }
 
 /// A new request. `literals` is the program's own text, which must come first in the heap.
+/// Tells the contents of a file from any other.
+pub fn mark_of(src: [u8]) -> u64 { std.hash.wyhash(src, 0) }
+
+/// Leaves out a file of the program that changed since it was built, so that the interpreter reads it.
+pub fn Rt.forget_file(mut r: Rt, name: str) {
+    let at = r.h.begin()
+    r.h.put_str("${r.root}/$name")
+    let key: Key = .Str(r.h.finish(at))
+    r.h.remove(r.files, key)
+    r.has_changes = true
+}
+
+/// The interpreter's version of a function of the program, if there is one
+pub fn Rt.newer(r: Rt, name: Span) -> Option<u32> {
+    match r.number_of(r.funcs, name) {
+        .Some(k) => if k > LIVE { .Some(k) } else { .None }
+        .None => .None
+    }
+}
+
 pub fn Rt.new(literals: [u8], root: str, files: [str], decls: u64, statics: u64) -> Rt {
     let h = Heap.new()
     h.put(literals)
@@ -290,7 +312,7 @@ pub fn Rt.new(literals: [u8], root: str, files: [str], decls: u64, statics: u64)
         class_names: class_names, funcs: funcs, consts: consts, globals: globals, included: included, files: paths, autoloaders: autoloaders, loading: [], named_class: 0
         decls: Vec.filled<u32>(decls, 0), statics: Vec.filled<u32>(statics, 0), out_filters: out_filters, at_exit: at_exit, root: root.clone(), regexes: [], patterns: Map.new(), work: pcre.Work.new(), last_error: 0, json_error: 0, zones: [], default_zone: "UTC", last_unique: 0, streams: [], folder: root.clone(), input: std.bytes.Bytes.new(), uploads: uploads, status: 200, headers: []
         settings: settings, error_handlers: error_handlers, exception_handler: .Null, last_warning: .Null, reporting: 32767, log: [], byte_text: false, token: (Span { at: 0, len: 0 }, 0)
-        answers: [], db_code: 0, db_error: "", db_changed: 0, db_insert_id: 0, db_connect_code: 0, db_connect_error: "", db_raises: true, env: [], class_memo: Vec.filled<(u32, u32)>(512, (0, 0)), facts: std.bytes.Bytes.new(), late: [], pictures: [], pins: Set.new(), holds: Map.new(), bound: Set.new(), data: Map.new(), units: [], live_paths: Map.new(), live_funcs: [], live_classes: [], live_statics: Map.new(), ref_bits: Map.new()
+        answers: [], db_code: 0, db_error: "", db_changed: 0, db_insert_id: 0, db_connect_code: 0, db_connect_error: "", db_raises: true, env: [], class_memo: Vec.filled<(u32, u32)>(512, (0, 0)), facts: std.bytes.Bytes.new(), late: [], pictures: [], pins: Set.new(), holds: Map.new(), bound: Set.new(), data: Map.new(), has_changes: false, units: [], live_paths: Map.new(), live_funcs: [], live_classes: [], live_statics: Map.new(), ref_bits: Map.new()
     }
 }
 

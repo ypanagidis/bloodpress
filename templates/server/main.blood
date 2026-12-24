@@ -96,7 +96,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         for f in files() { names.push(f.clone()) }
         let workers: u64 = std.num.parse_u64(std.os.env("WORKERS") ?? "8") ?? 8
         let program = bloodpress.server.Program {
-            root: std.sys.Fs.resolve(args[0])?, literals: move literal_bytes, files: move names, classes: CLASSES, statics: STATICS, preludes: PRELUDES
+            root: std.sys.Fs.resolve(args[0])?, literals: move literal_bytes, files: move names, marks: marks(), classes: CLASSES, statics: STATICS, preludes: PRELUDES
             host: "localhost", port: at, env: std.sys.Env.vars(), max_body: 67108864
         }
         let listener = http.listen(at)?

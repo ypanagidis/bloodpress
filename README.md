@@ -52,7 +52,7 @@ These variables change how it runs:
 
 ## Add or update a plugin
 
-Plugins are compiled into the program. To add, update or remove one, change the files in the WordPress folder and build again. You can activate and deactivate plugins in the admin as usual, but installing one there has no effect until the next build.
+Install, update and delete plugins and themes in the admin, as usual. PHP files that are new or changed since the build run in an interpreter, so they work at once but slower. To compile them, build the site again and restart the server.
 
 ## What does not work
 

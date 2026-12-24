@@ -47,7 +47,7 @@ pub fn Rt.full_path(r: Rt, path: str) -> str {
 // Asking about files
 
 /// What a path leads to, through links
-fn stat_of(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+pub fn stat_of(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
     if path.len() == 0 || path.contains("\0") { return .None }
     let s = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => return .None }
     .Some(s)
