@@ -279,6 +279,14 @@ pub fn Rt.constant(mut r: Rt, name: Span) -> Val fails { Stop } {
     if v is .Undef { raise("Error", "Undefined constant \"${r.text(name)}\"")? } else { v }
 }
 
+/// A constant named inside a namespace: the namespace's own, or else the global one
+pub fn Rt.constant_in(mut r: Rt, own: Span, global: Span) -> Val fails { Stop } {
+    let v = r.known_constant(own)
+    if !(v is .Undef) { return v }
+    let shared = r.known_constant(global)
+    if shared is .Undef { raise("Error", "Undefined constant \"${r.text(own)}\"")? } else { shared }
+}
+
 /// A constant the program defined or one of PHP's own, or Undef.
 pub fn Rt.known_constant(mut r: Rt, name: Span) -> Val {
     if r.h.find(r.consts, .Str(name)) is .Some(e) { return r.h.val_at(r.consts, e) }

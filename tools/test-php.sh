@@ -13,12 +13,14 @@ mkdir -p "$work/site" "$work/php" "$work/blood"
 rm -rf "$work/runtime"
 cp -rp "$repo/runtime" "$work/runtime"
 printf 'Workspace { members: ["site", "runtime"] }\n' > "$work/workspace.blood"
-cp "$repo/package.lock" "$work/package.lock" 2>/dev/null || true
 docker run --rm --user "$(id -u):$(id -g)" -v "$tests":/site:ro -v "$work/php":/out -w /site --entrypoint sh wordpress:php8.4-apache -c '
   for f in *.php; do php -d error_reporting=0 -d display_errors=0 "$f" > "/out/$f.txt" & done; wait' &
 find "$work/site" -name '*.blood' -delete
 "$bin" convert "$tests" "$work/site" "$repo/runtime/prelude.php"
 cp "$repo"/templates/cli/*.blood "$work/site/"
+# Its packages are fewer than the repository's, so it has a lock file of its own.
+[ -f "$work/package.lock" ] && grep -q '"http"' "$work/package.lock" && rm "$work/package.lock"
+[ -f "$work/package.lock" ] || (cd "$work" && blood pkg lock)
 (cd "$work" && blood build site.main --dev -o "$work/run")
 wait
 bad=0

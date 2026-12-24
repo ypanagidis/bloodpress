@@ -116,6 +116,8 @@ pub struct Program {
     literals: std.bytes.Bytes
     literal_at: Map<str, u64>
     funcs: Map<str, Func>
+    /// For each file, where its namespaces start and what they are called
+    spaces: Vec<Vec<(u32, str)>>
     /// By-reference parameters by method name, over every class
     method_refs: Map<str, u64>
     /// The Blood function behind each number
@@ -132,7 +134,7 @@ pub struct Program {
 
 pub fn Program.new() -> Program {
     Program {
-        sources: [], file: 0, literals: std.bytes.Bytes.new(), literal_at: Map.new(), funcs: Map.new(), method_refs: Map.new()
+        sources: [], file: 0, literals: std.bytes.Bytes.new(), literal_at: Map.new(), funcs: Map.new(), spaces: [], method_refs: Map.new()
         ids: [], classes: 0, statics: 0, temps: 0, frame: Frame.new(), out: std.bytes.Bytes.new(), later: std.bytes.Bytes.new(), problems: []
     }
 }
@@ -163,13 +165,6 @@ fn Program.var_name(p: Program, tok: u32) -> str {
     if t.starts_with("$$") { t[1..].clone() } else { t }
 }
 
-/// A name without a leading backslash or its namespace. WordPress's own code has few namespaces,
-/// and their classes keep the full name.
-fn Program.plain_name(p: Program, id: u32) -> str {
-    let t = p.text(p.node(id).tok)
-    if t.starts_with("\\") { t[1..].clone() } else { t }
-}
-
 fn Program.is_word(p: Program, id: u32, word: str) -> bool {
     p.node(id).tag == .Name && p.lower(p.node(id).tok) == word
 }
@@ -191,6 +186,13 @@ fn mangled(prefix: str, name: str) -> str {
     }
     out
 }
+
+/// A Blood name for a PHP function. Names in a namespace get a letter of their own, so that `a\b`
+/// cannot be taken for a global function.
+fn function_code(name: str) -> str { mangled(if name.contains("\\") { "g_" } else { "f_" }, name) }
+
+/// A PHP name as a Blood string
+fn quoted(name: str) -> str { "\"${name.replace("\\", "\\\\")}\"" }
 
 /// `baz` of `\Foo\bar\baz`
 fn after_last(name: str) -> str {
@@ -259,17 +261,23 @@ fn is_ref(bits: u64, at: u64) -> bool {
 fn Program.survey(mut p: Program) {
     for f in 0..p.sources.len() {
         p.file = f
+        let spaces: Vec<(u32, str)> = []
+        for i in 0..p.sources[f].ast.nodes.len() {
+            let n = p.sources[f].ast.nodes[i]
+            if n.tag == .Namespace { spaces.push((n.tok, if n.a == 0 { "" } else { p.text(p.node(n.a).tok) })) }
+        }
+        p.spaces.push(move spaces)
         for i in 0..p.sources[f].ast.nodes.len() {
             let n = p.sources[f].ast.nodes[i]
             if n.tag == .Func && n.d & bloodpress.parse.CLOSURE == 0 {
                 let bits = p.ref_bits(n.a)
-                let name = p.lower(n.tok)
+                let name = if p.is_method(n) { p.lower(n.tok) } else { std.text.ascii_lower_str(p.declared_name(n.tok)).clone() }
                 if p.is_method(n) {
                     let old = p.method_refs.lookup(name) ?? 0
                     if old | bits != 0 { p.method_refs.insert(name.clone(), old | bits) }
                 } else {
                     let found = p.funcs.lookup(name)
-                    let code = mangled("f_", name)
+                    let code = function_code(name)
                     if found is .Some(old) {
                         p.funcs.insert(name.clone(), Func { code: old.code.clone(), refs: old.refs | bits, repeated: true })
                     } else {
@@ -506,9 +514,9 @@ fn Program.callee_refs(p: Program, n: bloodpress.parse.Node) -> u64 {
     let f = p.node(n.a)
     match f.tag {
         .Name => {
-            let name = p.lower(f.tok)
-            let bare = if name.starts_with("\\") { name[1..].clone() } else { name }
-            if p.funcs.lookup(bare) is .Some(known) { known.refs } else { php.builtin_refs(bare) }
+            let name = p.function_name(f.tok)
+            if php.is_builtin(name) { return php.builtin_refs(name) }
+            if p.funcs.lookup(name) is .Some(known) { known.refs } else { 0 }
         }
         .Prop | .ClassConst => if p.node(f.b).tag == .Name { p.method_refs.lookup(p.lower(p.node(f.b).tok)) ?? 0 } else { PERHAPS }
         _ => PERHAPS
@@ -891,7 +899,7 @@ fn Program.constant(mut p: Program, n: bloodpress.parse.Node) -> str fails { Uns
         "__file__" => return "r.path_of(${p.lit(p.sources[p.file].path)})"
         "__dir__" => return "r.path_of(${p.lit(std.path.parent(p.sources[p.file].path) ?? "")})"
         "__function__" => return p.lit(p.frame.title)
-        "__namespace__" => return p.lit("")
+        "__namespace__" => return p.lit(p.namespace_at(n.tok))
         "__class__" => return if p.frame.home.is_class { "r.class_title(${p.from()})" } else { p.lit("") }
         "__method__" => {
             if !p.frame.home.is_class { return p.lit(p.frame.title) }
@@ -901,9 +909,13 @@ fn Program.constant(mut p: Program, n: bloodpress.parse.Node) -> str fails { Uns
         _ => {}
     }
     let full = p.text(n.tok)
-    // A constant without its own namespace falls back to the global one.
-    let last = after_last(full)
-    "r.constant(${p.span(last)})?"
+    let space = p.namespace_at(n.tok)
+    if full.starts_with("\\") { return "r.constant(${p.span(full[1..].clone())})?" }
+    if full.contains("\\") { return "r.constant(${p.span(p.resolved(n.tok, full))})?" }
+    if p.import_of(full, 2) is .Some(target) { return "r.constant(${p.span(target)})?" }
+    if space.len() == 0 { return "r.constant(${p.span(full)})?" }
+    // A constant that its namespace does not have is a global one.
+    "r.constant_in(${p.span("$space\\$full")}, ${p.span(full)})?"
 }
 
 /// Arrays with at least this many constants are stored as data. As code, WordPress's largest one
@@ -1041,32 +1053,67 @@ fn Program.class_id(mut p: Program, id: u32) -> str fails { Unsupported } {
 
 /// A class name as PHP code writes it, with the file's imports applied.
 fn Program.class_name(p: Program, id: u32) -> str {
-    let full = p.text(p.node(id).tok)
+    let tok = p.node(id).tok
+    p.resolved(tok, p.text(tok))
+}
+
+/// What a class name, or any name with a backslash in it, stands for where it is written
+fn Program.resolved(p: Program, tok: u32, full: str) -> str {
     if full.starts_with("\\") { return full[1..].clone() }
-    let space = p.namespace_name()
+    let space = p.namespace_at(tok)
     let cut = std.text.find(full, "\\") catch { _ => full.len() }
     let first = full[..cut].clone()
-    if p.import_of(first) is .Some(target) {
+    if cut < full.len() && std.text.ascii_lower_str(first) == "namespace" {
+        let rest = full[cut + 1..].clone()
+        return if space.len() == 0 { rest } else { "$space\\$rest" }
+    }
+    if p.import_of(first, 0) is .Some(target) {
         if first.len() == full.len() { return target }
         return "$target${full[first.len()..]}"
     }
-    if space.len() == 0 { full } else { "$space\\$full" }
+    if space.len() == 0 { full.clone() } else { "$space\\$full" }
 }
 
-fn Program.namespace_name(p: Program) -> str {
-    for i in 0..p.sources[p.file].ast.nodes.len() {
-        let n = p.sources[p.file].ast.nodes[i]
-        if n.tag == .Namespace && n.a != 0 { return p.text(p.node(n.a).tok) }
+/// The function a call names, in lower case. A function that its namespace does not have is a
+/// global one, and every function of the program is known by now.
+fn Program.function_name(p: Program, tok: u32) -> str { std.text.ascii_lower_str(p.function_title(tok)).clone() }
+
+fn Program.function_title(p: Program, tok: u32) -> str {
+    let full = p.text(tok)
+    if full.contains("\\") { return p.resolved(tok, full) }
+    if p.import_of(full, 1) is .Some(target) { return target }
+    let space = p.namespace_at(tok)
+    if space.len() > 0 {
+        let own = "$space\\$full"
+        if p.funcs.contains(std.text.ascii_lower_str(own)) { return own }
     }
-    ""
+    full
 }
 
-/// What `use Foo\Bar as Baz` makes `Baz` mean in this file.
-fn Program.import_of(p: Program, name: str) -> Option<str> {
+/// The full name of what is declared with the word at `tok`
+fn Program.declared_name(p: Program, tok: u32) -> str {
+    let space = p.namespace_at(tok)
+    let word = p.text(tok)
+    if space.len() > 0 { "$space\\$word" } else { word }
+}
+
+/// The namespace that the code at `tok` is in
+fn Program.namespace_at(p: Program, tok: u32) -> str {
+    let found: u64 = 0
+    let all = p.spaces[p.file].view_of()
+    for i in 0..all.len() {
+        if all[i].0 <= tok { found = i + 1 }
+    }
+    if found == 0 { "" } else { all[found - 1].1.clone() }
+}
+
+/// What `use Foo\Bar as Baz` makes `Baz` mean in this file. `kind` is 0 for classes and
+/// namespaces, 1 for `use function` and 2 for `use const`.
+fn Program.import_of(p: Program, name: str, kind: u32) -> Option<str> {
     let wanted = std.text.ascii_lower_str(name)
     for i in 0..p.sources[p.file].ast.nodes.len() {
         let n = p.sources[p.file].ast.nodes[i]
-        if n.tag != .Import || n.b != 0 { continue }
+        if n.tag != .Import || n.b != kind { continue }
         let target = p.text(n.tok)
         if n.c != 0 { target = "${p.text(p.node(n.c).tok)}\\$target" }
         if target.starts_with("\\") { target = target[1..].clone() }
@@ -1393,7 +1440,7 @@ fn Program.call(mut p: Program, n: bloodpress.parse.Node) -> str fails { Unsuppo
 }
 
 fn Program.call_named(mut p: Program, n: bloodpress.parse.Node, bits: u64) -> str fails { Unsupported } {
-    let name = after_last(p.lower(p.node(n.a).tok))
+    let name = p.function_name(p.node(n.a).tok)
     // These read the caller, so they cannot be ordinary functions.
     match name {
         "compact" => return p.compact(n)?
@@ -1421,12 +1468,13 @@ fn Program.call_named(mut p: Program, n: bloodpress.parse.Node, bits: u64) -> st
         _ => {}
     }
     let args = p.args(n.b, bits)?
+    // PHP's own come first: WordPress only declares its versions where PHP has none.
+    if php.is_builtin(name) { return "php.${mangled("f_", name)}(mut r, $args)${if php.builtin_fails(name) { "?" } else { "" }}" }
     if p.funcs.lookup(name) is .Some(known) {
         if !known.repeated { return "${known.code}(mut r, php.Ctx {}, $args)?" }
-        return "r.call_name(r.text(${p.span(name)}), $args)?"
+        return "r.call_name(r.text(${p.span(p.function_title(p.node(n.a).tok))}), $args)?"
     }
-    if php.is_builtin(name) { return "php.${mangled("f_", name)}(mut r, $args)${if php.builtin_fails(name) { "?" } else { "" }}" }
-    "r.call_name(r.text(${p.span(name)}), $args)?"
+    "r.call_name(r.text(${p.span(p.function_title(p.node(n.a).tok))}), $args)?"
 }
 
 fn Program.compact(mut p: Program, n: bloodpress.parse.Node) -> str fails { Unsupported } {
@@ -1450,7 +1498,7 @@ fn Program.compact(mut p: Program, n: bloodpress.parse.Node) -> str fails { Unsu
 fn Program.callable_syntax(mut p: Program, n: bloodpress.parse.Node) -> str fails { Unsupported } {
     let f = p.node(n.a)
     let target = match f.tag {
-        .Name => p.lit(p.plain_name(n.a))
+        .Name => p.lit(p.function_name(f.tok))
         .Prop => {
             let object = p.value(f.a)?
             let name = p.member(f.b)?
@@ -2029,15 +2077,15 @@ fn Program.write_statement(mut p: Program, id: u32) fails { Unsupported } {
         }
         .Func => {
             // A function inside `if` or another function is only defined when it is reached.
-            let name = p.text(n.tok)
+            let name = p.declared_name(n.tok)
             let number = p.function(id)
-            p.put("r.define(\"$name\", $number)?")
+            p.put("r.define(${quoted(name)}, $number)?")
         }
         .Const => {
             for x in p.list(n.a) {
                 let item = p.node(x)
                 let v = p.stored(item.a)?
-                p.put("php.done(php.Val.Bool(r.set_constant(${p.span(p.text(item.tok))}, $v)))")
+                p.put("php.done(php.Val.Bool(r.set_constant(${p.span(p.declared_name(item.tok))}, $v)))")
             }
         }
         .Namespace => p.statements(n.c)
@@ -2102,7 +2150,7 @@ fn Program.expression_statement(mut p: Program, id: u32) fails { Unsupported } {
             // Not `let _ = ..`: the compiler nests one level deeper for every `let` in a function.
             let v = p.value(id)?
             // A plain call can stand as a statement by itself.
-            if v.starts_with("f_") && v.ends_with(")?") { v } else { "php.done($v)" }
+            if (v.starts_with("f_") || v.starts_with("g_")) && v.ends_with(")?") { v } else { "php.done($v)" }
         }
     }
     p.put(line)
@@ -2653,7 +2701,9 @@ fn Program.function(mut p: Program, id: u32) -> u64 {
         code = "l_${p.ids.len()}"
         title = "{closure}"
     } else {
-        code = mangled("f_", name)
+        title = p.declared_name(n.tok)
+        name = std.text.ascii_lower_str(title).clone()
+        code = function_code(name)
         let repeated = if p.funcs.get_view(name) is .Some(known) { known.repeated } else { false }
         if repeated { code = "${code}_${p.ids.len()}" }
     }
@@ -2871,7 +2921,7 @@ fn Program.class(mut p: Program, id: u32) -> u64 fails { Unsupported } {
 }
 
 fn Program.write_class(mut p: Program, n: bloodpress.parse.Node, decl: u64, anonymous: bool, parents: Vec<u32>, is_interface: bool) fails { Unsupported } {
-    let space = p.namespace_name()
+    let space = p.namespace_at(n.tok)
     let word = if anonymous { "class@anonymous$decl" } else { p.text(n.tok) }
     let title = if space.len() > 0 { "$space\\$word" } else { word }
     let parent = if parents.len() > 0 && !is_interface { p.class_name(parents[0]) } else { "" }
@@ -2978,7 +3028,7 @@ fn Program.source(mut p: Program, at: u64) -> str {
         let n = p.node(x)
         if n.tag == .Func {
             let number = p.function(x)
-            p.put("r.define(\"${p.text(n.tok)}\", $number)?")
+            p.put("r.define(${quoted(p.declared_name(n.tok))}, $number)?")
         }
     }
     let decls: Map<u32, u64> = Map.new()
@@ -2997,7 +3047,7 @@ fn Program.source(mut p: Program, at: u64) -> str {
         let wanted: Vec<str> = []
         for y in p.list(n.a) { wanted.push(p.span(p.class_name(y))) }
         for y in p.list(n.b) { wanted.push(p.span(p.class_name(y))) }
-        p.put("if r.can_declare(${p.span(p.class_name_here(n.tok))}, [${std.text.join(wanted, ", ")}]) { declare_$decl(mut r, c)? }")
+        p.put("if r.can_declare(${p.span(p.declared_name(n.tok))}, [${std.text.join(wanted, ", ")}]) { declare_$decl(mut r, c)? }")
     }
     let run: Vec<u32> = []
     for x in tops {
@@ -3026,12 +3076,6 @@ fn Program.source(mut p: Program, at: u64) -> str {
     p.out.push_bytes(top)
     p.out.push_bytes(p.later)
     std.text.from_utf8_lossy(p.out)
-}
-
-fn Program.class_name_here(p: Program, tok: u32) -> str {
-    let space = p.namespace_name()
-    let word = p.text(tok)
-    if space.len() > 0 { "$space\\$word" } else { word }
 }
 
 const GROUP: u64 = 100
