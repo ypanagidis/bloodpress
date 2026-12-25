@@ -1,0 +1,269 @@
+namespace bp.admin
+
+// Revision diffs and the `revision.php` comparison screen.
+
+// ---------------------------------------------------------------------------
+// Differences between texts
+// ---------------------------------------------------------------------------
+
+/// Larger comparisons show everything as replaced instead of holding up the server.
+priv const DIFF_CELLS: u64 = 4_000_000
+
+@derive(Copy, Eq)
+enum Edit { Same, Gone, New }
+
+/// The shortest way from `a` to `b`, as steps over their items.
+priv fn diff_steps(a: [str], b: [str]) -> Vec<(Edit, str)> {
+    let out: Vec<(Edit, str)> = []
+    let head: u64 = 0
+    while head < a.len() && head < b.len() && a[head] == b[head] {
+        out.push((Edit.Same, a[head].clone()))
+        head += 1
+    }
+    let ea = a.len()
+    let eb = b.len()
+    while ea > head && eb > head && a[ea - 1] == b[eb - 1] {
+        ea -= 1
+        eb -= 1
+    }
+    let n = ea - head
+    let m = eb - head
+    if n > 0 && m > 0 && n < DIFF_CELLS / m {
+        // `len[i * w + j]`: the longest common part of what follows `i` in `a` and `j` in `b`.
+        let w = m + 1
+        let len: Vec<u32> = Vec.filled((n + 1) * w, 0)
+        for x in 0..n {
+            let i = n - 1 - x
+            for y in 0..m {
+                let j = m - 1 - y
+                len[i * w + j] = if a[head + i] == b[head + j] { len[(i + 1) * w + j + 1] + 1 } else { std.num.max(len[(i + 1) * w + j], len[i * w + j + 1]) }
+            }
+        }
+        let i: u64 = 0
+        let j: u64 = 0
+        while i < n || j < m {
+            if i < n && j < m && a[head + i] == b[head + j] {
+                out.push((Edit.Same, a[head + i].clone()))
+                i += 1
+                j += 1
+            } else if j >= m || (i < n && len[(i + 1) * w + j] >= len[i * w + j + 1]) {
+                out.push((Edit.Gone, a[head + i].clone()))
+                i += 1
+            } else {
+                out.push((Edit.New, b[head + j].clone()))
+                j += 1
+            }
+        }
+    } else {
+        for k in head..ea { out.push((Edit.Gone, a[k].clone())) }
+        for k in head..eb { out.push((Edit.New, b[k].clone())) }
+    }
+    for k in ea..a.len() { out.push((Edit.Same, a[k].clone())) }
+    out
+}
+
+/// Words and the spaces between them.
+priv fn diff_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == ' ' {
+            if i > start { out.push(s[start..i].clone()) }
+            out.push(" ")
+            start = i + 1
+        }
+    }
+    if start < s.len() { out.push(s[start..].clone()) }
+    out
+}
+
+/// A changed line, old and new, with the changed words marked.
+priv fn word_diff(old: str, new: str) -> (str, str) {
+    let left = ""
+    let right = ""
+    for (kind, word) in diff_steps(diff_words(old), diff_words(new)) {
+        let w = esc_text(word)
+        if kind != Edit.New { left.push(if kind == Edit.Gone { "<del>$w</del>" } else { w.clone() }) }
+        if kind != Edit.Gone { right.push(if kind == Edit.New { "<ins>$w</ins>" } else { w }) }
+    }
+    (left.replace("</del><del>", ""), right.replace("</ins><ins>", ""))
+}
+
+fn esc_text(s: str) -> str {
+    let h = bp.core.HtmlBuf.new()
+    h.text(s)
+    h.into_str().replace("\"", "&quot;")
+}
+
+/// `wp_text_diff()` as a two-column table; empty when the texts are the same.
+priv fn text_diff(old: str, new: str) -> str {
+    let a = old.replace("\r\n", "\n").trim()
+    let b = new.replace("\r\n", "\n").trim()
+    if a == b { return "" }
+    let gone_cell = "<td class='diff-deletedline'><span aria-hidden='true' class='dashicons dashicons-minus'></span><span class='screen-reader-text'>Deleted: </span>"
+    let new_cell = "<td class='diff-addedline'><span aria-hidden='true' class='dashicons dashicons-plus'></span><span class='screen-reader-text'>Added: </span>"
+    let same_cell = "<td class='diff-context'><span class='screen-reader-text'>Unchanged: </span>"
+    let h = bp.core.HtmlBuf.new()
+    h.raw("<table class='diff is-split-view'>\n<thead><tr class='diff-sub-title'>\n\t<th>Removed</th>\n\t<th>Added</th>\n</tr>\n</thead>\n<tbody>\n")
+    let steps = diff_steps(a.split("\n"), b.split("\n"))
+    let at: u64 = 0
+    while at < steps.len() {
+        if steps[at].0 == Edit.Same {
+            let line = esc_text(steps[at].1)
+            h.raw("<tr>$same_cell$line</td>$same_cell$line</td></tr>\n")
+            at += 1
+            continue
+        }
+        let old_lines: Vec<str> = []
+        let new_lines: Vec<str> = []
+        while at < steps.len() && steps[at].0 != Edit.Same {
+            if steps[at].0 == Edit.Gone { old_lines.push(steps[at].1.clone()) } else { new_lines.push(steps[at].1.clone()) }
+            at += 1
+        }
+        for i in 0..std.num.max(old_lines.len(), new_lines.len()) {
+            if i < old_lines.len() && i < new_lines.len() {
+                let (l, r) = word_diff(old_lines[i], new_lines[i])
+                h.raw("<tr>$gone_cell$l</td>$new_cell$r</td></tr>\n")
+            } else if i < old_lines.len() {
+                h.raw("<tr>$gone_cell${esc_text(old_lines[i])}</td><td>&nbsp;</td></tr>\n")
+            } else {
+                h.raw("<tr><td>&nbsp;</td>$new_cell${esc_text(new_lines[i])}</td></tr>\n")
+            }
+        }
+    }
+    h.raw("\n</tbody>\n</table>")
+    h.into_str()
+}
+
+// ---------------------------------------------------------------------------
+// Revisions
+// ---------------------------------------------------------------------------
+
+/// `wp_get_revision_ui_diff()` as JSON. Without `from`, everything in `to` is new.
+fn revision_diff(from: Option<bp.core.Revision>, to: bp.core.Revision) -> bp.blocks.J {
+    let old = if from is .Some(r) { r.clone() } else { bp.core.Revision {} }
+    let out = bp.blocks.J.list()
+    let shown = if to.post_title.is_empty() { "(no title)" } else { to.post_title.clone() }
+    for (id, name, a, b) in [("post_title", "Title", old.post_title.clone(), shown.clone()), ("post_content", "Content", old.post_content.clone(), to.post_content.clone()), ("post_excerpt", "Excerpt", old.post_excerpt.clone(), to.post_excerpt.clone())] {
+        let diff = text_diff(a, b)
+        // The title is always there, so that one sees what is being compared.
+        if diff.is_empty() && id == "post_title" {
+            diff = "<table class=\"diff\"><colgroup><col class=\"content diffsplit left\"><col class=\"content diffsplit middle\"><col class=\"content diffsplit right\"></colgroup><tbody><tr><td>${esc_text(shown)}</td><td></td><td>${esc_text(shown)}</td></tr></tbody></table>"
+        }
+        if diff.is_empty() { continue }
+        let one = bp.blocks.J.obj()
+        one.set("id", bp.blocks.J.str(id))
+        one.set("name", bp.blocks.J.str(name))
+        one.set("diff", bp.blocks.J.str(diff))
+        out.items.push(one)
+    }
+    out
+}
+
+/// "3 hours": `human_time_diff()`.
+priv fn time_diff(from: i64, to: i64) -> str {
+    let s = if to > from { to - from } else { from - to }
+    let units: [(i64, str); 7] = [(31536000, "year"), (2592000, "month"), (604800, "week"), (86400, "day"), (3600, "hour"), (60, "minute"), (1, "second")]
+    for (size, name) in units {
+        if s >= size {
+            let n = (s + size / 2) / size
+            return "$n $name${if n == 1 { "" } else { "s" }}"
+        }
+    }
+    "1 second"
+}
+
+/// Everything saved for a post, oldest first.
+fn all_revisions(env: AdminEnv, post_id: i64) -> Vec<bp.core.Revision> needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    let out = bp.db.list_revisions(post_id)?
+    for a in bp.db.list_autosaves(post_id)? { out.push(a.clone()) }
+    out.sort_by { a, b => a.id.cmp(b.id) }
+    out
+}
+
+priv fn revision_json(env: AdminEnv, c: AdminCtx, post: bp.core.Post, r: bp.core.Revision, author: bp.core.User, current: bool) -> bp.blocks.J needs { bp.core.Secrets } {
+    let when = bp.core.iso_to_unix(r.created_at) ?? 0
+    let local = bp.core.unix_to_iso(when + c.tz_offset)
+    let j = bp.blocks.J.obj()
+    j.set("id", bp.blocks.J.int(r.id))
+    j.set("title", bp.blocks.J.str(post.post_title))
+    let who = bp.blocks.J.obj()
+    who.set("id", bp.blocks.J.int(r.author_id))
+    who.set("avatar", bp.blocks.J.str(if option(c, "show_avatars") == "1" { avatar(author.user_email, 32) } else { "" }))
+    who.set("name", bp.blocks.J.str(author.display_name))
+    j.set("author", who)
+    j.set("date", bp.blocks.J.str(php_date("M j, Y @ H:i", local)))
+    j.set("dateShort", bp.blocks.J.str(php_date("j M Y @ H:i", local)))
+    j.set("timeAgo", bp.blocks.J.str("${time_diff(when, c.now)} ago"))
+    j.set("autosave", bp.blocks.J.bool(r.is_autosave))
+    j.set("current", bp.blocks.J.bool(current))
+    j.set("restoreUrl", bp.blocks.J.str("${admin_url(env, "revision.php")}?revision=${r.id}&action=restore&_wpnonce=${nonce(env, c, "restore-post_${r.id}")}"))
+    j
+}
+
+/// `wp_prepare_revisions_for_js()`.
+priv fn revisions_settings(env: AdminEnv, c: AdminCtx, post: bp.core.Post, selected: bp.core.Revision, from: i64) -> str needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    let all = all_revisions(env, post.id)?
+    let newest: i64 = 0
+    for r in all {
+        if !r.is_autosave { newest = r.id }
+    }
+    let data = bp.blocks.J.list()
+    let ids = bp.blocks.J.list()
+    let previous: Option<bp.core.Revision> = .None
+    let last: Option<bp.core.Revision> = .None
+    let authors: Map<i64, bp.core.User> = Map.new()
+    for r in all {
+        if !authors.contains(r.author_id) { authors.insert(r.author_id, bp.db.get_user(r.author_id)? ?? bp.core.User {}) }
+        data.items.push(revision_json(env, c, post, r, authors.lookup(r.author_id) ?? bp.core.User {}, r.id == newest))
+        ids.items.push(bp.blocks.J.int(r.id))
+        if (from > 0 && r.id == from) || (from == 0 && r.id == selected.id) { previous = if from > 0 { .Some(r.clone()) } else { last.clone() } }
+        last = .Some(r.clone())
+    }
+    let before = if previous is .Some(p) { p.id } else { 0 }
+    let diffs = bp.blocks.J.list()
+    let one = bp.blocks.J.obj()
+    one.set("id", bp.blocks.J.str("$before:${selected.id}"))
+    one.set("fields", revision_diff(previous, selected))
+    diffs.items.push(one)
+    let j = bp.blocks.J.obj()
+    j.set("postId", bp.blocks.J.str("${post.id}"))
+    j.set("nonce", bp.blocks.J.str(nonce(env, c, "revisions-ajax-nonce")))
+    j.set("revisionData", data)
+    j.set("to", bp.blocks.J.str("${selected.id}"))
+    j.set("from", bp.blocks.J.str("$before"))
+    j.set("diffData", diffs)
+    j.set("baseUrl", bp.blocks.J.str("${site_path(env)}wp-admin/revision.php"))
+    j.set("compareTwoMode", bp.blocks.J.str(if from > 0 { "1" } else { "0" }))
+    j.set("revisionIds", ids)
+    "var _wpRevisionsSettings = ${script_json(j.encode())};"
+}
+
+fn handle_revision(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    let id = to_id(any_arg(c, "revision"))
+    if id == 0 { id = to_id(any_arg(c, "to")) }
+    let .Some(rev) = bp.db.get_revision(id)? else { return redirect(admin_url(env, "edit.php")) }
+    let .Some(post) = bp.db.get_post(rev.post_id)? else { return redirect(admin_url(env, "edit.php")) }
+    if !bp.core.user_can_edit_post(c.user, post) { return redirect(admin_url(env, "edit.php")) }
+    let edit_link = admin_url(env, "post.php?post=${post.id}&action=edit")
+    if any_arg(c, "action") == "restore" {
+        if check_lock(env, c, post.id)? is .Some(_) { return redirect(admin_url(env, "edit.php")) }
+        need_nonce(env, c, "restore-post_$id")?
+        let next = bp.core.Post { post_title: rev.post_title.clone(), post_content: rev.post_content.clone(), post_excerpt: rev.post_excerpt.clone(), ..post.clone() }
+        let _ = bp.db.update_post(post, next, true, c.user.id)?
+        return redirect("$edit_link&message=5&revision=$id")
+    }
+    let title = if post.post_title.is_empty() { "(no title)" } else { post.post_title.clone() }
+    let link = esc_url(edit_link)
+    render_admin_page(env, c, AdminPage {
+        title: "Revisions"
+        screen_id: "revision"
+        hook: "revision.php"
+        parent_file: list_file(post.post_type)
+        submenu_file: list_file(post.post_type)
+        scripts: ["revisions"]
+        extras: [("revisions", revisions_settings(env, c, post, rev, to_id(any_arg(c, "from")))?)]
+        content: "\n<div class=\"wrap\">\n\t<h1 class=\"long-header\">Compare Revisions of &#8220;<a href=\"$link\">${esc(title)}</a>&#8221;</h1>\n\t<a href=\"$link\">&larr; Go to editor</a></div>\n$REVISION_TEMPLATES"
+    })
+}
+

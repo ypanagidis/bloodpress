@@ -1,0 +1,303 @@
+namespace bp.admin
+
+// Cached editor metadata and REST API preloading.
+
+// ---------------------------------------------------------------------------
+// Cached parts of the editors
+// ---------------------------------------------------------------------------
+
+const STATIC_LIFE: u64 = 300_000_000_000
+priv const PRELOAD_LIFE: u64 = 60_000_000_000
+
+/// The options, which settings and answers are made from.
+fn options_key(c: AdminCtx) -> str {
+    let all: Vec<str> = []
+    for name in c.options.keys() {
+        all.push(name.clone())
+        all.push(option(c, name))
+    }
+    digest(key_of(all))
+}
+
+/// Everything a user's answers may depend on besides who they are: two users with the same roles
+/// and the same capabilities of their own are allowed the same things. Kept whole, not hashed.
+fn role_key(u: bp.core.User) -> str { key_of(["${u.id > 0}", key_of(u.roles), u.extra_caps_json.clone()]) }
+
+/// The types and taxonomies of the site, which plugins add to.
+fn types_key(env: AdminEnv) -> str {
+    let all: Vec<str> = ["${env.rest.render_env.registry.blocks.len()}"]
+    for t in env.rest.registry.post_types { all.push(t.slug.clone()) }
+    for t in env.rest.registry.taxonomies { all.push(t.slug.clone()) }
+    digest(key_of(all))
+}
+
+/// Parts that every editor page of the site has.
+priv struct EditorParts {
+    head: str = ""
+    block_css: str = ""
+    block_js: str = ""
+    classic: str = ""
+    media: str = ""
+    /// The categories, definitions and sources of blocks, as code that is safe to print.
+    blocks: str = ""
+}
+
+fn editor_parts(env: AdminEnv, c: AdminCtx) -> EditorParts needs { bp.rest.RestServices } {
+    let key = key_of(["parts", release_key(env, c), types_key(env)])
+    let now = std.sys.Clock.now()
+    if bp.db.ObjectCache.get("editor_static", key, now) is .Some(text) {
+        let x = text.split("\0")
+        if x.len() == 6 { return EditorParts { head: x[0].clone(), block_css: x[1].clone(), block_js: x[2].clone(), classic: x[3].clone(), media: x[4].clone(), blocks: x[5].clone() } }
+    }
+    let styles = block_styles(env)
+    let made = EditorParts { head: preset_styles(env), block_css: block_styles_css(styles), block_js: block_styles_js(styles), classic: fill(env, c, CLASSIC_L10N, Map.new()), media: media_footer(env, c), blocks: blocks_js(env) }
+    bp.db.ObjectCache.set("editor_static", key, std.text.join([made.head.clone(), made.block_css.clone(), made.block_js.clone(), made.classic.clone(), made.media.clone(), made.blocks.clone()], "\0"), STATIC_LIFE, now)
+    made
+}
+
+/// Code that cannot end the script element it is printed in.
+pub fn safe_js(code: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(code.len())
+    push_js(mut b, code)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// Tells the editor which blocks there are.
+priv fn blocks_js(env: AdminEnv) -> str {
+    let reg = env.rest.render_env.registry
+    let categories = "wp.blocks.setCategories( ${bp.blocks.categories_json(reg)} );"
+    let blocks = "wp.blocks.unstable__bootstrapServerSideBlockDefinitions(${bp.blocks.bootstrap_definitions_json(reg)});"
+    let sources = "for ( const source of [{\"name\":\"core/pattern-overrides\",\"label\":\"Pattern Overrides\",\"usesContext\":[\"pattern/overrides\"]},{\"name\":\"core/post-data\",\"label\":\"Post Data\",\"usesContext\":[\"postId\",\"postType\"]},{\"name\":\"core/post-meta\",\"label\":\"Post Meta\",\"usesContext\":[\"postId\",\"postType\"]},{\"name\":\"core/term-data\",\"label\":\"Term Data\",\"usesContext\":[\"termId\",\"taxonomy\"]}] ) { wp.blocks.registerBlockBindingsSource( source ); }"
+    safe_js("$categories\n$blocks\n$sources")
+}
+
+// ---------------------------------------------------------------------------
+// Preloading
+// ---------------------------------------------------------------------------
+
+/// The saved templates, template parts and styles of the site.
+priv struct ContentState {
+    /// Differs after every change to any of them: PostgreSQL gives each version of a row the number
+    /// of the transaction that wrote it.
+    version: str = ""
+    /// The post with the changed styles of the active theme.
+    styles_id: i64 = 0
+}
+
+priv fn read_state(env: AdminEnv, c: AdminCtx) -> ContentState needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    let sql = "WITH p AS (SELECT id, post_name, post_type, post_status, xmin::text AS x FROM bp_posts WHERE post_type IN ('wp_template', 'wp_template_part', 'wp_global_styles')) SELECT COALESCE((SELECT id FROM p WHERE post_name = $1 AND post_type = 'wp_global_styles' ORDER BY (post_status = 'publish') DESC, id DESC LIMIT 1), 0), md5(COALESCE((SELECT string_agg(id || ':' || x, ',' ORDER BY id) FROM p), '') || ';' || COALESCE((SELECT string_agg(r.object_id || ':' || r.term_taxonomy_id || ':' || r.xmin::text, ',' ORDER BY r.object_id, r.term_taxonomy_id) FROM bp_term_relationships r JOIN p ON p.id = r.object_id), ''))"
+    let res = bp.db.Database.query(sql, [bp.db.p_str(global_styles_slug(env, c))], 0)?
+    if res.rows.len() == 0 { fail .Db("the state of the templates returned no row") }
+    ContentState { styles_id: bp.db.col_i64(res.rows[0], 0), version: bp.db.col_str(res.rows[0], 1) }
+}
+
+fn content_state(env: AdminEnv, c: AdminCtx) -> ContentState needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    let s = read_state(env, c)?
+    if s.styles_id > 0 { return s }
+    let _ = global_styles_id(env, c)?
+    read_state(env, c)?
+}
+
+/// Answers for the preloading middleware, as the members of its two maps.
+struct Answers {
+    gets: str = ""
+    options: str = ""
+    /// Whether no answer is missing for a reason that may be gone at the next request.
+    settled: bool = true
+}
+
+/// `rest_preload_api_request()` over (method, path) pairs: successful answers by path, and those
+/// to OPTIONS in a map of their own.
+fn answer_paths(env: AdminEnv, c: AdminCtx, paths: [(str, str)]) -> Answers needs { bp.rest.RestServices } {
+    let auth = bp.core.AuthContext { user: .Some(c.user.clone()), token: c.token.clone(), auth_method: "cookie", nonce_valid: true }
+    let gets: Vec<str> = []
+    let options: Vec<str> = []
+    let settled = true
+    for p in paths {
+        let r = bp.rest.preload(env.rest, auth, p.0, p.1)
+        if r.status >= 500 || r.status == 429 { settled = false }
+        if r.status != 200 || r.body.is_empty() { continue }
+        let entry = "${js_str(p.1)}:{\"body\":${script_json(r.body)},\"headers\":${headers_json(r.headers)}}"
+        if p.0 == "OPTIONS" { options.push(entry) } else { gets.push(entry) }
+    }
+    Answers { gets: std.text.join(gets, ","), options: std.text.join(options, ","), settled }
+}
+
+/// The key of answers that are the same for everyone who may do the same things. It names the
+/// role and its capabilities, so nobody is shown what was prepared for someone who may see more.
+fn preload_key(env: AdminEnv, c: AdminCtx, state: ContentState, paths: [(str, str)]) -> str {
+    let all: Vec<str> = []
+    for p in paths {
+        all.push(p.0.clone())
+        all.push(p.1.clone())
+    }
+    key_of([role_key(c.user), release_key(env, c), types_key(env), options_key(c), state.version.clone(), key_of(all)])
+}
+
+/// Answers to `paths` from the cache, or from the API for a minute to come.
+priv fn shared_answers(env: AdminEnv, c: AdminCtx, state: ContentState, paths: [(str, str)]) -> Answers needs { bp.rest.RestServices } {
+    let key = preload_key(env, c, state, paths)
+    let now = std.sys.Clock.now()
+    if bp.db.ObjectCache.get("editor_preload", key, now) is .Some(text) {
+        let parts = text.split("\0")
+        if parts.len() == 2 { return Answers { gets: parts[0].clone(), options: parts[1].clone() } }
+    }
+    let a = answer_paths(env, c, paths)
+    if a.settled { bp.db.ObjectCache.set("editor_preload", key, "${a.gets}\0${a.options}", PRELOAD_LIFE, now) }
+    a
+}
+
+/// The preloading middleware. The answers to the paths in `own` belong to this user or this post
+/// and are always asked for; those to the rest are shared.
+fn editor_answers(env: AdminEnv, c: AdminCtx, state: ContentState, paths: [(str, str)], own: [str]) -> ReadyScript needs { bp.rest.RestServices } {
+    let mine: Vec<(str, str)> = []
+    let shared: Vec<(str, str)> = []
+    for p in paths { if in_list(own, p.1) { mine.push((p.0.clone(), p.1.clone())) } else { shared.push((p.0.clone(), p.1.clone())) } }
+    let a = answer_paths(env, c, mine)
+    let b = shared_answers(env, c, state, shared)
+    let members: Vec<str> = []
+    for x in [a.gets, b.gets] { if !x.is_empty() { members.push(x.clone()) } }
+    let options: Vec<str> = []
+    for x in [a.options, b.options] { if !x.is_empty() { options.push(x.clone()) } }
+    if !options.is_empty() { members.push("\"OPTIONS\":{${std.text.join(options, ",")}}") }
+    let json = if members.is_empty() { "[]" } else { "{${std.text.join(members, ",")}}" }
+    // Every `<` of the answers is escaped already, see `script_json`.
+    ReadyScript { handle: "wp-api-fetch", pieces: ["wp.apiFetch.use( wp.apiFetch.createPreloadingMiddleware( ", json, " ) );"] }
+}
+
+/// The paths of `post_preload_paths` whose answers are about this post or this user.
+fn own_paths(post: bp.core.Post, route: str) -> Vec<str> {
+    let out: Vec<str> = ["/wp/v2/users/me", "$route?context=edit", "$route/autosaves?context=edit"]
+    if !post.post_name.is_empty() { out.push("/wp/v2/templates/lookup?slug=${lookup_slug(post.post_type, post)}") }
+    out
+}
+
+/// The name of the most specific template for a post.
+priv fn lookup_slug(post_type: str, post: bp.core.Post) -> str {
+    let base = if post_type == "page" { "page" } else { "single-$post_type" }
+    if post.post_name.is_empty() { base } else { "$base-${post.post_name}" }
+}
+
+priv fn headers_json(headers: [(str, str)]) -> str {
+    let out: Vec<str> = []
+    for h in headers {
+        // The browser's own fetch would not show the rest to the editor either.
+        if h.0 == "Allow" || h.0 == "Link" || h.0.starts_with("X-WP-") { out.push("${js_str(h.0)}:${js_str(h.1)}") }
+    }
+    if out.is_empty() { "[]" } else { "{${std.text.join(out, ",")}}" }
+}
+
+/// The fields of the site index the editor asks for. The address must match its request exactly.
+priv fn index_fields(env: AdminEnv) -> str {
+    let v = env.assets.version.clone()
+    // 6.9 did not resize images in the browser yet.
+    let images = if v.major < 7 { "" } else { "image_max_bit_depth,image_sizes,image_size_threshold,image_strip_meta," }
+    let animated = if v.is_7_2_or_newer { "generate_animated_image_subsizes," } else { "" }
+    "/?_fields=description,${animated}gmt_offset,home,${images}name,site_icon,site_icon_url,site_logo,timezone_string,url,page_for_posts,page_on_front,show_on_front"
+}
+
+fn get(mut out: Vec<(str, str)>, path: str) { out.push(("GET", path.clone())) }
+priv fn options_of(mut out: Vec<(str, str)>, path: str) { out.push(("OPTIONS", path.clone())) }
+
+/// What `edit-form-blocks.php` preloads, by release.
+fn post_preload_paths(env: AdminEnv, c: AdminCtx, t: bp.core.PostTypeDef, post: bp.core.Post, route: str, styles: i64) -> Vec<(str, str)> {
+    let theme = theme_slug(env, c)
+    let v = env.assets.version.clone()
+    let out: Vec<(str, str)> = []
+    get(mut out, "/wp/v2/types?context=view")
+    get(mut out, "/wp/v2/taxonomies?context=view")
+    get(mut out, "$route?context=edit")
+    get(mut out, "/wp/v2/types/${t.slug}?context=edit")
+    get(mut out, "/wp/v2/users/me")
+    for base in ["media", "pages", "blocks", "templates"] { options_of(mut out, "/wp/v2/$base") }
+    get(mut out, "$route/autosaves?context=edit")
+    get(mut out, "/wp/v2/settings")
+    options_of(mut out, "/wp/v2/settings")
+    get(mut out, "/wp/v2/global-styles/themes/$theme?context=view")
+    get(mut out, "/wp/v2/global-styles/themes/$theme/variations?context=view")
+    get(mut out, "/wp/v2/themes?context=edit&status=active")
+    options_of(mut out, "/wp/v2/global-styles/$styles")
+    get(mut out, "/wp/v2/global-styles/$styles?context=${if can(c, "edit_theme_options") { "edit" } else { "view" }}")
+    get(mut out, "/wp/v2/block-patterns/categories")
+    get(mut out, index_fields(env))
+    get(mut out, "/wp/v2/templates/lookup?slug=${lookup_slug(t.slug, post)}")
+    if v.major >= 7 {
+        get(mut out, "/wp/v2/templates/lookup?slug=front-page")
+        get(mut out, "/wp/v2/taxonomies?context=edit")
+        options_of(mut out, "/wp/v2/${t.rest_base}")
+    }
+    if v.is_7_2_or_newer {
+        get(mut out, "/wp/v2/view-config?kind=postType&name=${t.slug}&_fields=form")
+        get(mut out, "/wp/v2/entity-actions?kind=postType&name=${t.slug}")
+        get(mut out, "/wp/v2/entity-fields?kind=postType&name=${t.slug}")
+    }
+    out
+}
+
+/// What `site-editor.php` preloads. `post` is the post or page the address names.
+fn site_preload_paths(env: AdminEnv, c: AdminCtx, post: Option<bp.core.Post>, styles: i64) -> Vec<(str, str)> {
+    let theme = theme_slug(env, c)
+    let out: Vec<(str, str)> = []
+    options_of(mut out, "/wp/v2/media")
+    options_of(mut out, "/wp/v2/pages")
+    get(mut out, "/wp/v2/types?context=view")
+    get(mut out, "/wp/v2/types/wp_template?context=edit")
+    get(mut out, "/wp/v2/types/wp_template_part?context=edit")
+    get(mut out, "/wp/v2/templates?context=edit&per_page=-1")
+    get(mut out, "/wp/v2/template-parts?context=edit&per_page=-1")
+    get(mut out, "/wp/v2/themes?context=edit&status=active")
+    get(mut out, "/wp/v2/global-styles/$styles?context=edit")
+    options_of(mut out, "/wp/v2/global-styles/$styles")
+    get(mut out, "/wp/v2/global-styles/themes/$theme?context=view")
+    get(mut out, "/wp/v2/global-styles/themes/$theme/variations?context=view")
+    options_of(mut out, "/wp/v2/navigation")
+    get(mut out, NAVIGATION_PATH)
+    get(mut out, "/wp/v2/settings")
+    options_of(mut out, "/wp/v2/settings")
+    get(mut out, "/wp/v2/block-patterns/categories")
+    get(mut out, index_fields(env))
+    if post is .Some(p) {
+        if env.rest.registry.get_post_type(p.post_type) is .Some(d) { get(mut out, "/wp/v2/${d.rest_base}/${p.id}?context=edit") }
+        if p.post_type == "page" {
+            get(mut out, "/wp/v2/templates/lookup?slug=${if p.post_name.is_empty() { "page" } else { "page-${p.post_name}" }}")
+        }
+    } else {
+        get(mut out, "/wp/v2/templates/lookup?slug=front-page")
+        get(mut out, "/wp/v2/templates/lookup?slug=home")
+    }
+    out
+}
+
+/// The menus, whose blocks may show pages: their answer changes with other content.
+priv const NAVIGATION_PATH: str = "/wp/v2/navigation?context=edit&per_page=100&order=desc&orderby=date&status[0]=publish&status[1]=draft"
+
+/// The paths of `site_preload_paths` whose answers are about one post, or change with the content.
+fn own_site_paths(env: AdminEnv, post: Option<bp.core.Post>) -> Vec<str> {
+    let out: Vec<str> = [NAVIGATION_PATH]
+    if post is .Some(p) {
+        if env.rest.registry.get_post_type(p.post_type) is .Some(d) { out.push("/wp/v2/${d.rest_base}/${p.id}?context=edit") }
+        if !p.post_name.is_empty() { out.push("/wp/v2/templates/lookup?slug=page-${p.post_name}") }
+    }
+    out
+}
+
+priv fn global_styles_slug(env: AdminEnv, c: AdminCtx) -> str { "wp-global-styles-${bp.core.url_encode(theme_slug(env, c))}" }
+
+/// The post that holds the user's global styles for the active theme; made when it is missing,
+/// as `WP_Theme_JSON_Resolver::get_user_global_styles_post_id()` does.
+priv fn global_styles_id(env: AdminEnv, c: AdminCtx) -> i64 needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    let slug = global_styles_slug(env, c)
+    if bp.db.get_post_by_slug(slug, "wp_global_styles")? is .Some(p) { return p.id }
+    let made = bp.db.create_post(bp.core.Post {
+        post_author: c.user.id
+        post_type: "wp_global_styles"
+        post_status: "publish"
+        post_title: "Custom Styles"
+        post_name: slug
+        post_content: "{\"version\": 3, \"isGlobalStylesUserThemeJSON\": true }"
+        comment_status: "closed"
+        ping_status: "closed"
+    })?
+    made.id
+}
+

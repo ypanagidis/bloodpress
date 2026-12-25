@@ -105,7 +105,7 @@ pub struct ReadyScript {
 // Requests
 // ---------------------------------------------------------------------------
 
-priv fn make_request(method: str, path: str, query: str, headers: [(str, str)], body: [u8], is_secure: bool) -> AdminRequest {
+fn make_request(method: str, path: str, query: str, headers: [(str, str)], body: [u8], is_secure: bool) -> AdminRequest {
     let hs: Vec<(str, str)> = []
     for h in headers { hs.push(h.clone()) }
     let r = AdminRequest { method: std.text.ascii_upper_str(method), path: path.clone(), query: query.clone(), headers: hs, is_secure }
@@ -130,7 +130,7 @@ priv fn script_of(path: str) -> str {
     if name.contains("/") || !name.ends_with(".php") { "" } else { name }
 }
 
-priv fn header_of(r: AdminRequest, name: str) -> str {
+fn header_of(r: AdminRequest, name: str) -> str {
     for h in r.headers {
         if std.text.ascii_lower_str(h.0) == name { return h.1.clone() }
     }
@@ -138,7 +138,7 @@ priv fn header_of(r: AdminRequest, name: str) -> str {
 }
 
 /// The value of a cookie as the browser sent it, still URL-encoded.
-priv fn cookie_of(r: AdminRequest, name: str) -> Option<str> {
+fn cookie_of(r: AdminRequest, name: str) -> Option<str> {
     for h in r.headers {
         if std.text.ascii_lower_str(h.0) != "cookie" { continue }
         for part in h.1.split(";") {
@@ -192,16 +192,16 @@ pub fn any_list(c: AdminCtx, name: str) -> Vec<str> {
 pub fn is_post(c: AdminCtx) -> bool { c.req.method == "POST" }
 
 /// `absint()`: 0 for anything that is not a positive number.
-priv fn to_id(s: str) -> i64 {
+fn to_id(s: str) -> i64 {
     let n = std.num.parse_i64(s.trim()) catch { std.Malformed { .. } | std.Overflow { .. } => return 0 }
     if n < 0 { 0 } else { n }
 }
 
-priv fn to_int(s: str, fallback: i64) -> i64 {
+fn to_int(s: str, fallback: i64) -> i64 {
     std.num.parse_i64(s.trim()) catch { std.Malformed { .. } | std.Overflow { .. } => fallback }
 }
 
-priv fn to_ids(xs: [str]) -> Vec<i64> {
+fn to_ids(xs: [str]) -> Vec<i64> {
     let out: Vec<i64> = []
     for x in xs {
         let n = to_id(x)
@@ -242,14 +242,14 @@ pub fn esc_url(s: str) -> str { esc(s).replace("&amp;", "&#038;") }
 
 /// A link from a comment or a profile. Anything but http, https and mailto becomes empty, so
 /// `javascript:` cannot get into a page.
-priv fn esc_foreign_url(s: str) -> str {
+fn esc_foreign_url(s: str) -> str {
     let t = s.trim()
     let low = std.text.ascii_lower_str(t)
     if low.starts_with("http://") || low.starts_with("https://") || low.starts_with("mailto:") { esc_url(t) } else { "" }
 }
 
 /// JSON for a script: `<` and `>` are escaped, as with JSON_HEX_TAG.
-priv fn script_json(json: str) -> str { json.replace("<", "\\u003C").replace(">", "\\u003E") }
+fn script_json(json: str) -> str { json.replace("<", "\\u003C").replace(">", "\\u003E") }
 
 /// A string as a JavaScript literal.
 pub fn js_str(s: str) -> str {
@@ -271,7 +271,7 @@ pub fn num(n: i64) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-priv fn plural(n: i64, one: str, many: str) -> str { if n == 1 { one.clone() } else { many.clone() } }
+fn plural(n: i64, one: str, many: str) -> str { if n == 1 { one.clone() } else { many.clone() } }
 
 // ---------------------------------------------------------------------------
 // Dates
@@ -281,7 +281,7 @@ priv const MONTH_NAMES: [str; 12] = ["January", "February", "March", "April", "M
 priv const DAY_NAMES: [str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
 
 /// The number at `from..from + n` of an ISO date, 0 when it is too short.
-priv fn iso_part(iso: str, from: u64, n: u64) -> i64 {
+fn iso_part(iso: str, from: u64, n: u64) -> i64 {
     if from + n > iso.len() { return 0 }
     let out: i64 = 0
     for i in from..from + n {
@@ -292,7 +292,7 @@ priv fn iso_part(iso: str, from: u64, n: u64) -> i64 {
     out
 }
 
-priv fn month_name(m: i64) -> str {
+fn month_name(m: i64) -> str {
     if m < 1 || m > 12 { "" } else { MONTH_NAMES[(m - 1).to_u64()].clone() }
 }
 
@@ -400,7 +400,7 @@ pub fn no_slash(s: str) -> str {
 }
 
 /// The path part of the site's address: "/" or "/blog/".
-priv fn site_path(env: AdminEnv) -> str {
+fn site_path(env: AdminEnv) -> str {
     let url = site_url(env)
     let host = (url.find("://") ?? 0) + 3
     let slash = url.find_from("/", std.num.min(host, url.len())) ?? url.len()
@@ -431,7 +431,7 @@ pub fn need_cap(c: AdminCtx, cap: str) fails { bp.core.BpError } {
 }
 
 /// The site's configuration with the options as they are now: the server read its copy at start.
-priv fn live_config(env: AdminEnv, c: AdminCtx) -> bp.core.SiteConfig {
+fn live_config(env: AdminEnv, c: AdminCtx) -> bp.core.SiteConfig {
     let cfg = env.rest.config.clone()
     if c.options.contains_str("permalink_structure") { cfg.permalink_structure = option(c, "permalink_structure") }
     cfg
@@ -452,12 +452,12 @@ pub fn permalink(env: AdminEnv, c: AdminCtx, p: bp.core.Post) -> str {
 }
 
 /// Gravatar's address for an email address. The browser fetches it; this server does not.
-priv fn avatar_url(email: str, size: i64) -> str {
+fn avatar_url(email: str, size: i64) -> str {
     let hash = bp.core.sha256_hex(std.bytes.of_str(std.text.ascii_lower_str(email.trim())))
     "https://secure.gravatar.com/avatar/$hash?s=$size&d=mm&r=g"
 }
 
-priv fn avatar(email: str, size: i64) -> str {
+fn avatar(email: str, size: i64) -> str {
     let one = esc_url(avatar_url(email, size))
     let two_x = esc_url(avatar_url(email, size * 2))
     "<img alt='' src='$one' srcset='$two_x 2x' class='avatar avatar-$size photo' height='$size' width='$size' loading='lazy' decoding='async'/>"
@@ -496,7 +496,7 @@ priv fn referer_field(c: AdminCtx) -> str {
 }
 
 /// The address of this request, without the arguments that only report what was just done.
-priv fn request_uri(c: AdminCtx) -> str {
+fn request_uri(c: AdminCtx) -> str {
     if c.req.query.is_empty() { return c.req.path.clone() }
     let keep: Vec<str> = []
     for pair in c.req.query.split("&") {
@@ -516,7 +516,7 @@ priv fn request_uri(c: AdminCtx) -> str {
 ///  - `[[date_opt:x]]`: now, in the format the option `x` holds
 ///  - `[[checked:x=v]]`, `[[sel:x=v]]`: `checked='checked'` or `selected` when `x` is `v`
 ///  - `[[options:x]]...[[end]]`: marks the `<option>` whose value is `x`
-priv fn fill(env: AdminEnv, c: AdminCtx, tpl: str, vals: Map<str, str>) -> str needs { bp.core.Secrets } {
+fn fill(env: AdminEnv, c: AdminCtx, tpl: str, vals: Map<str, str>) -> str needs { bp.core.Secrets } {
     let out = std.bytes.Bytes.with_capacity(tpl.len() + 1024)
     let at: u64 = 0
     while true {
@@ -567,7 +567,7 @@ priv fn is_value(c: AdminCtx, vals: Map<str, str>, key: str) -> bool {
 }
 
 /// Selects the `<option>` with this value. An option without a `value` is worth its text.
-priv fn mark_option(html: str, value: str) -> str {
+fn mark_option(html: str, value: str) -> str {
     let want = esc(value)
     for q in ["\"", "'"] {
         let hit = " value=$q$want$q"
@@ -584,18 +584,18 @@ priv fn mark_option(html: str, value: str) -> str {
 // Responses
 // ---------------------------------------------------------------------------
 
-priv const ADMIN_HEADERS: str = "Expires: Wed, 11 Jan 1984 05:00:00 GMT\r\nCache-Control: no-cache, must-revalidate, max-age=0, no-store, private\r\nX-Frame-Options: SAMEORIGIN\r\nContent-Security-Policy: frame-ancestors 'self';\r\nReferrer-Policy: strict-origin-when-cross-origin\r\n"
+const ADMIN_HEADERS: str = "Expires: Wed, 11 Jan 1984 05:00:00 GMT\r\nCache-Control: no-cache, must-revalidate, max-age=0, no-store, private\r\nX-Frame-Options: SAMEORIGIN\r\nContent-Security-Policy: frame-ancestors 'self';\r\nReferrer-Policy: strict-origin-when-cross-origin\r\n"
 
 pub fn respond(status: u16, content_type: str, move body: str) -> http.Response {
     http.Response { status, content_type: content_type.clone(), headers: ADMIN_HEADERS, body: .Text(body) }
 }
 
-priv fn html_page(status: u16, move body: str) -> http.Response {
+fn html_page(status: u16, move body: str) -> http.Response {
     respond(status, "text/html; charset=UTF-8", move body)
 }
 
 /// Text for a header line: control characters would start a new header.
-priv fn header_text(s: str) -> str {
+fn header_text(s: str) -> str {
     let out = std.bytes.Bytes.new()
     for i in 0..s.len() {
         let b = s.byte(i)
@@ -604,7 +604,7 @@ priv fn header_text(s: str) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-priv fn redirect_with(location: str, cookies: str) -> http.Response {
+fn redirect_with(location: str, cookies: str) -> http.Response {
     let headers = "$ADMIN_HEADERS${cookies}X-Redirect-By: WordPress\r\nLocation: ${header_text(location)}\r\n"
     http.Response { status: 302, content_type: "text/html; charset=UTF-8", headers, body: .Empty }
 }
@@ -612,7 +612,7 @@ priv fn redirect_with(location: str, cookies: str) -> http.Response {
 pub fn redirect(location: str) -> http.Response { redirect_with(location, "") }
 
 /// Where a form may send the browser afterwards (`wp_validate_redirect()`): this site only.
-priv fn safe_target(env: AdminEnv, target: str, fallback: str) -> str {
+fn safe_target(env: AdminEnv, target: str, fallback: str) -> str {
     let t = target.trim()
     for i in 0..t.len() {
         let b = t.byte(i)
@@ -647,7 +647,7 @@ pub fn in_list(xs: [str], s: str) -> bool {
 }
 
 /// A URL without the named query arguments.
-priv fn without_args(url: str, names: [str]) -> str {
+fn without_args(url: str, names: [str]) -> str {
     let mark = url.find("?") ?? return url.clone()
     let keep: Vec<str> = []
     for pair in url[mark + 1..].clone().split("&") {
@@ -666,7 +666,7 @@ pub fn die_page(status: u16, title: str, html: str) -> http.Response {
 }
 
 /// The page for a failure. What the database said stays out of it.
-priv fn error_page(e: bp.core.BpError) -> http.Response {
+fn error_page(e: bp.core.BpError) -> http.Response {
     let status = e.status_code()
     if status >= 500 { return die_page(500, "WordPress &rsaquo; Error", "<p>There has been a critical error on this website.</p>") }
     let back = if status == 403 { "" } else { "\n<p><a href='javascript:history.back()'>&laquo; Back</a></p>" }
@@ -690,7 +690,7 @@ priv fn session_user(env: AdminEnv, raw: str, scheme: str, now: i64) -> Option<(
 
 /// Checks the admin cookie, then the site-wide one. Over HTTPS only the secure admin cookie will
 /// do for screens, since the site-wide one may also travel over plain HTTP.
-priv fn find_user(env: AdminEnv, r: AdminRequest, now: i64, any_cookie: bool) -> Option<(bp.core.User, str)> needs { bp.rest.RestServices } fails { bp.core.BpError } {
+fn find_user(env: AdminEnv, r: AdminRequest, now: i64, any_cookie: bool) -> Option<(bp.core.User, str)> needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let site = env.rest.config.site_url.clone()
     let (name, scheme) = if r.is_secure { (bp.core.secure_auth_cookie_name(site), "secure_auth") } else { (bp.core.auth_cookie_name(site), "auth") }
     if cookie_of(r, name) is .Some(raw) {
@@ -701,17 +701,17 @@ priv fn find_user(env: AdminEnv, r: AdminRequest, now: i64, any_cookie: bool) ->
     .None
 }
 
-priv fn unix_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+fn unix_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
 
 /// A context for someone who is not logged in.
-priv fn guest_ctx(env: AdminEnv, move r: AdminRequest) -> AdminCtx needs { bp.rest.RestServices } fails { bp.core.BpError } {
+fn guest_ctx(env: AdminEnv, move r: AdminRequest) -> AdminCtx needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let options = bp.db.load_autoload_options()?
     let tz_offset = zone_offset(env, options)
     AdminCtx { req: r, now: unix_now(), tz_offset, options }
 }
 
 /// The context of a logged-in user, or none.
-priv fn user_ctx(env: AdminEnv, move r: AdminRequest, any_cookie: bool) -> Option<AdminCtx> needs { bp.rest.RestServices } fails { bp.core.BpError } {
+fn user_ctx(env: AdminEnv, move r: AdminRequest, any_cookie: bool) -> Option<AdminCtx> needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let now = unix_now()
     let .Some(found) = find_user(env, r, now, any_cookie)? else { return .None }
     let c = guest_ctx(env, move r)?
@@ -723,36 +723,24 @@ priv fn user_ctx(env: AdminEnv, move r: AdminRequest, any_cookie: bool) -> Optio
 }
 
 /// `auth_redirect()`: to the login form, and back here afterwards.
-priv fn login_redirect(env: AdminEnv, r: AdminRequest) -> http.Response {
+fn login_redirect(env: AdminEnv, r: AdminRequest) -> http.Response {
     let here = "${site_scheme_host(env)}${r.path}${if r.query.is_empty() { "" } else { "?${r.query}" }}"
     redirect("${site_url(env)}/wp-login.php?redirect_to=${bp.core.url_encode(here)}&reauth=1")
 }
 
-priv fn site_scheme_host(env: AdminEnv) -> str {
+fn site_scheme_host(env: AdminEnv) -> str {
     let url = site_url(env)
     let scheme = url[..(url.find("://") ?? 0)].clone()
     if scheme.is_empty() { url } else { "$scheme://${site_host(env)}" }
 }
 
 // ---------------------------------------------------------------------------
-// Icons
-// ---------------------------------------------------------------------------
-
-/// `wp_get_icon()`, new in 7.2.
-priv fn icon(name: str, size: i64) -> str {
-    let look = if name == "bar-wp-logo" { "fill=\"currentColor\"" } else { "style=\"fill: none\" stroke=\"currentColor\" stroke-width=\"1.5\"" }
-    "<svg aria-hidden=\"true\" focusable=\"false\" height=\"$size\" width=\"$size\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" $look>${icon_paths(name)}</svg>\n"
-}
-
-priv fn has_icons(env: AdminEnv) -> bool { env.assets.version.is_7_2_or_newer }
-
-// ---------------------------------------------------------------------------
 // Menu
 // ---------------------------------------------------------------------------
 
-priv struct SubItem { title: str, file: str, class: str = "" }
+struct SubItem { title: str, file: str, class: str = "" }
 
-priv struct MenuItem {
+struct MenuItem {
     position: i64
     title: str = ""
     file: str = ""
@@ -765,7 +753,7 @@ priv struct MenuItem {
 }
 
 /// Post types of core that show their screens somewhere else than in a menu of their own.
-priv fn has_own_menu(t: bp.core.PostTypeDef) -> bool {
+fn has_own_menu(t: bp.core.PostTypeDef) -> bool {
     if !t.show_ui { return false }
     match t.slug {
         "post" | "page" => true
@@ -774,13 +762,13 @@ priv fn has_own_menu(t: bp.core.PostTypeDef) -> bool {
     }
 }
 
-priv fn has_screens(t: bp.core.TaxonomyDef) -> bool {
+fn has_screens(t: bp.core.TaxonomyDef) -> bool {
     t.show_ui && t.slug != "nav_menu" && t.slug != "link_category" && t.slug != "post_format" && t.slug != "wp_theme" && t.slug != "wp_template_part_area" && t.slug != "wp_pattern_category"
 }
 
-priv fn taxonomy_cap(slug: str) -> str { if slug == "post_tag" { "manage_post_tags" } else { "manage_categories" } }
+fn taxonomy_cap(slug: str) -> str { if slug == "post_tag" { "manage_post_tags" } else { "manage_categories" } }
 
-priv fn sub(mut m: MenuItem, ok: bool, title: str, file: str) {
+fn sub(mut m: MenuItem, ok: bool, title: str, file: str) {
     if ok { m.subs.push(SubItem { title: title.clone(), file: file.clone() }) }
 }
 
@@ -807,7 +795,7 @@ priv fn post_type_menu(env: AdminEnv, c: AdminCtx, t: bp.core.PostTypeDef, posit
     m
 }
 
-priv fn awaiting(n: i64) -> str {
+fn awaiting(n: i64) -> str {
     "${num(n)} ${plural(n, "Comment", "Comments")} in moderation"
 }
 
@@ -848,7 +836,7 @@ priv fn build_menu(env: AdminEnv, c: AdminCtx) -> Vec<MenuItem> {
     out
 }
 
-priv fn menu_taken(xs: [MenuItem], at: i64) -> bool {
+fn menu_taken(xs: [MenuItem], at: i64) -> bool {
     // Positions core keeps, whether this user sees those menus or not.
     let core: [i64; 13] = [2, 4, 5, 10, 20, 25, 59, 60, 65, 70, 75, 80, 99]
     for p in core {
@@ -1060,281 +1048,8 @@ priv fn push_admin_bar(mut h: bp.core.HtmlBuf, env: AdminEnv, c: AdminCtx, view_
 }
 
 /// The address that ends the session, not escaped.
-priv fn logout_url(env: AdminEnv, c: AdminCtx) -> str needs { bp.core.Secrets } {
+fn logout_url(env: AdminEnv, c: AdminCtx) -> str needs { bp.core.Secrets } {
     "${site_url(env)}/wp-login.php?action=logout&_wpnonce=${nonce(env, c, "log-out")}"
-}
-
-// ---------------------------------------------------------------------------
-// Script data
-// ---------------------------------------------------------------------------
-
-/// The data WordPress prints before a script (`wp_localize_script()`), empty for none.
-priv fn script_extra(env: AdminEnv, c: AdminCtx, handle: str) -> str needs { bp.core.Secrets } {
-    let ajax = "${site_path(env)}wp-admin/admin-ajax.php"
-    match handle {
-        "utils" => "var userSettings = {\"url\":${js_str(site_path(env))},\"uid\":\"${c.user.id}\",\"time\":\"${c.now}\",\"secure\":\"${if c.req.is_secure { "1" } else { "" }}\"};"
-        "common" => "var bulkActionObserverIds = {\"bulk_action\":\"action\",\"changeit\":\"new_role\"};"
-        "heartbeat" => "var heartbeatSettings = {\"nonce\":\"${nonce(env, c, "heartbeat-nonce")}\"};"
-        "wp-util" => "var _wpUtilSettings = {\"ajax\":{\"url\":${js_str(ajax)}}};"
-        "wp-api-request" => "var wpApiSettings = {\"root\":${js_str(rest_root(env))},\"nonce\":\"${nonce(env, c, "wp_rest")}\",\"versionString\":\"wp/v2/\"};"
-        "wp-ajax-response" => "var wpAjax = {\"noPerm\":\"Sorry, you are not allowed to do that.\",\"broken\":\"An error occurred while processing your request. Please try again later.\"};"
-        "admin-comments" => "var adminCommentsSettings = {\"hotkeys_highlight_first\":\"${esc(get_arg(c, "hotkeys_highlight_first"))}\",\"hotkeys_highlight_last\":\"${esc(get_arg(c, "hotkeys_highlight_last"))}\"};"
-        "updates" => "var _wpUpdatesSettings = {\"ajax_nonce\":\"${nonce(env, c, "updates")}\"};"
-        "user-profile" => "var userProfileL10n = {\"user_id\":\"0\",\"nonce\":\"${nonce(env, c, "reset-password-for-0")}\"};"
-        "zxcvbn-async" => "var _zxcvbnSettings = {\"src\":${js_str("${site_url(env)}/wp-includes/js/zxcvbn.min.js")}};"
-        "password-strength-meter" => PWS_L10N
-        "quicktags" => QUICKTAGS_L10N
-        "wplink" => WPLINK_L10N
-        "mce-view" => MCE_VIEW_L10N
-        "mediaelement" => MEJS_SETTINGS
-        "plupload-handlers" => PLUPLOAD_L10N
-        "wp-plupload" => "$PLUPLOAD_L10N\n${fill(env, c, PLUPLOAD_SETTINGS, max_upload_vals())}"
-        "media-models" => "var _wpMediaModelsL10n = {\"settings\":{\"ajaxurl\":${js_str(ajax)},\"post\":{\"id\":0}}};"
-        "media-grid" => "var _wpMediaGridSettings = {\"adminUrl\":${js_str("${site_path(env)}wp-admin/")},\"queryVars\":{}};"
-        "media-views" => media_views_extra(env, c, "{\"id\":0}", [])
-        "thickbox" => "var thickboxL10n = {\"next\":\"Next \\u003E\",\"prev\":\"\\u003C Prev\",\"image\":\"Image\",\"of\":\"of\",\"close\":\"Close\",\"noiframes\":\"This feature requires inline frames. You have iframes disabled or your browser does not support them.\",\"loadingAnimation\":${js_str("${site_url(env)}/wp-includes/js/thickbox/loadingAnimation.gif")}};"
-        _ => ""
-    }
-}
-
-priv fn max_upload_vals() -> Map<str, str> {
-    let v: Map<str, str> = Map.new()
-    v.insert("max_upload", "$MAX_UPLOAD_BYTES")
-    v
-}
-
-/// `post` is a JSON object with the post media is added to.
-priv fn media_views_extra(env: AdminEnv, c: AdminCtx, post: str, months: [bp.core.MonthCount]) -> str needs { bp.core.Secrets } {
-    let ms: Vec<str> = []
-    for m in months { ms.push("{\"year\":\"${m.year}\",\"month\":\"${m.month}\",\"text\":\"${month_name(m.month)} ${m.year}\"}") }
-    let docs = "\"application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.ms-word.document.macroEnabled.12,application/vnd.ms-word.template.macroEnabled.12,application/vnd.oasis.opendocument.text,application/vnd.apple.pages,application/pdf,application/vnd.ms-xpsdocument,application/oxps,application/rtf,application/wordperfect,application/octet-stream\":\"Documents\",\"application/vnd.apple.numbers,application/vnd.oasis.opendocument.spreadsheet,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel.sheet.macroEnabled.12,application/vnd.ms-excel.sheet.binary.macroEnabled.12\":\"Spreadsheets\",\"application/x-gzip,application/rar,application/x-tar,application/zip,application/x-7z-compressed\":\"Archives\""
-    let embed = "\"embedExts\":[\"mp3\",\"ogg\",\"flac\",\"m4a\",\"wav\",\"mp4\",\"m4v\",\"webm\",\"ogv\",\"flv\"],\"embedMimes\":{\"mp3\":\"audio/mpeg\",\"ogg\":\"audio/ogg\",\"flac\":\"audio/flac\",\"m4a\":\"audio/mpeg\",\"wav\":\"audio/wav\",\"mp4\":\"video/mp4\",\"m4v\":\"video/mp4\",\"webm\":\"video/webm\",\"ogv\":\"video/ogg\",\"flv\":\"video/x-flv\"}"
-    let align = js_str(option(c, "image_default_align"))
-    let size = js_str(option(c, "image_default_size"))
-    let settings = "{\"tabs\":[],\"tabUrl\":${js_str(admin_url(env, "media-upload.php?chromeless=1"))},\"mimeTypes\":{\"image\":\"Images\",\"audio\":\"Audio\",\"video\":\"Video\",$docs},\"captions\":true,\"nonce\":{\"sendToEditor\":\"${nonce(env, c, "media-send-to-editor")}\",\"setAttachmentThumbnail\":\"${nonce(env, c, "set-attachment-thumbnail")}\"},\"post\":$post,\"defaultProps\":{\"link\":${js_str(option(c, "image_default_link_type"))},\"align\":$align,\"size\":$size},\"attachmentCounts\":{\"audio\":1,\"video\":1},\"oEmbedProxyUrl\":${js_str("${rest_root(env)}oembed/1.0/proxy")},$embed,\"contentWidth\":null,\"months\":[${std.text.join(ms, ",")}],\"mediaTrash\":0,\"infiniteScrolling\":1}"
-    MEDIA_VIEWS_L10N.replace("[[raw:settings]]", settings)
-}
-
-pub fn rest_root(env: AdminEnv) -> str { "${home_url(env)}/wp-json/" }
-
-priv const MONTHS_JS: str = "\"months\":[\"January\",\"February\",\"March\",\"April\",\"May\",\"June\",\"July\",\"August\",\"September\",\"October\",\"November\",\"December\"],\"monthsShort\":[\"Jan\",\"Feb\",\"Mar\",\"Apr\",\"May\",\"Jun\",\"Jul\",\"Aug\",\"Sep\",\"Oct\",\"Nov\",\"Dec\"],\"weekdays\":[\"Sunday\",\"Monday\",\"Tuesday\",\"Wednesday\",\"Thursday\",\"Friday\",\"Saturday\"],\"weekdaysShort\":[\"Sun\",\"Mon\",\"Tue\",\"Wed\",\"Thu\",\"Fri\",\"Sat\"]"
-
-/// Hours as WordPress prints them: 2, -3.5.
-priv fn hours(offset: i64) -> str {
-    let s = ""
-    std.text.push_f64_shortest_compact(mut s, offset.to_f64() / 3600.0)
-    std.text.strip_suffix(s, ".0") ?? s
-}
-
-priv fn hours_formatted(offset: i64) -> str {
-    let minutes = (if offset < 0 { 0 - offset } else { offset }) % 3600 / 60
-    if minutes == 0 { hours(offset) } else { "${offset / 3600}:${two(minutes)}" }
-}
-
-/// The code attached to scripts on every screen, after the text core attaches itself.
-priv fn default_inlines(env: AdminEnv, c: AdminCtx, menu: [MenuItem]) -> Vec<InlineScript> needs { bp.rest.RestServices } {
-    let date = js_str(option(c, "date_format"))
-    let time = js_str(option(c, "time_format"))
-    let both = js_str("${option(c, "date_format")} ${option(c, "time_format")}")
-    let dow = to_id(option(c, "start_of_week"))
-    let zone = option(c, "timezone_string")
-    let abbr = if zone == "UTC" { "UTC" } else { "" }
-    let prefs = (try bp.db.get_usermeta(c.user.id, "${env.rest.config.table_prefix}persisted_preferences")).ok() ?? []
-    if prefs.is_empty() { prefs = (try bp.db.get_usermeta(c.user.id, "persisted_preferences")).ok() ?? [] }
-    let saved = if prefs.is_empty() { "[]" } else { prefs[0].clone() }
-    let server_data = if bp.blocks.J.parse(saved) is .Some(j) && j.is_arr() { script_json(j.encode()) } else { "[]" }
-    let root = js_str(rest_root(env))
-    let out: Vec<InlineScript> = [
-        InlineScript { handle: "wp-i18n", after: ["wp.i18n.setLocaleData( { 'text direction\\u0004ltr': [ 'ltr' ] } );"] },
-        InlineScript { handle: "mediaelement-core", before: [MEJS_L10N] },
-        InlineScript { handle: "moment", after: ["moment.updateLocale( 'en_US', {$MONTHS_JS,\"week\":{\"dow\":$dow},\"longDateFormat\":{\"LT\":$time,\"LTS\":null,\"L\":null,\"LL\":$date,\"LLL\":$both,\"LLLL\":null}} );"] },
-        InlineScript { handle: "wp-date", after: ["wp.date.setSettings( {\"l10n\":{\"locale\":\"en_US\",$MONTHS_JS,\"meridiem\":{\"am\":\"am\",\"pm\":\"pm\",\"AM\":\"AM\",\"PM\":\"PM\"},\"relative\":{\"future\":\"%s from now\",\"past\":\"%s ago\",\"s\":\"a second\",\"ss\":\"%d seconds\",\"m\":\"a minute\",\"mm\":\"%d minutes\",\"h\":\"an hour\",\"hh\":\"%d hours\",\"d\":\"a day\",\"dd\":\"%d days\",\"M\":\"a month\",\"MM\":\"%d months\",\"y\":\"a year\",\"yy\":\"%d years\"},\"startOfWeek\":$dow},\"formats\":{\"time\":$time,\"date\":$date,\"datetime\":$both,\"datetimeAbbreviated\":\"M j, Y g:i a\"},\"timezone\":{\"offset\":${hours(c.tz_offset)},\"offsetFormatted\":\"${hours_formatted(c.tz_offset)}\",\"string\":${js_str(zone)},\"abbr\":\"$abbr\"}} );"] },
-        InlineScript { handle: "wp-data", after: ["( function() {\n\tvar userId = ${c.user.id};\n\tvar storageKey = \"WP_DATA_USER_\" + userId;\n\twp.data\n\t\t.use( wp.data.plugins.persistence, { storageKey: storageKey } );\n} )();"] },
-        InlineScript { handle: "wp-api-fetch", after: ["wp.apiFetch.use( wp.apiFetch.createRootURLMiddleware( $root ) );\nwp.apiFetch.nonceMiddleware = wp.apiFetch.createNonceMiddleware( \"${nonce(env, c, "wp_rest")}\" );\nwp.apiFetch.use( wp.apiFetch.nonceMiddleware );\nwp.apiFetch.use( wp.apiFetch.mediaUploadMiddleware );\nwp.apiFetch.nonceEndpoint = ${js_str(admin_url(env, "admin-ajax.php?action=rest-nonce"))};"] },
-        InlineScript { handle: "wp-preferences", after: ["( function() {\n\t\t\t\tvar serverData = $server_data;\n\t\t\t\tvar userId = \"${c.user.id}\";\n\t\t\t\tvar persistenceLayer = wp.preferencesPersistence.__unstableCreatePersistenceLayer( serverData, userId );\n\t\t\t\tvar preferencesStore = wp.preferences.store;\n\t\t\t\twp.data.dispatch( preferencesStore ).setPersistenceLayer( persistenceLayer );\n\t\t\t} ) ();"] },
-        InlineScript { handle: "wp-core-commands", after: ["wp.coreCommands.initializeCommandPalette( {\"is_network_admin\":false,\"menu_commands\":${menu_commands(menu)}} );"] },
-    ]
-    out
-}
-
-/// Every menu entry as a command for the palette.
-priv fn menu_commands(menu: [MenuItem]) -> str {
-    let out: Vec<str> = []
-    for m in menu {
-        if m.separator { continue }
-        let title = menu_label(m.title)
-        out.push("{\"label\":${js_str(title)},\"url\":${js_str(m.file)},\"name\":${js_str(m.file)}}")
-        for s in m.subs {
-            let url = s.file.replace("&amp;", "&")
-            out.push("{\"label\":${js_str("$title > ${menu_label(s.title)}")},\"url\":${js_str(url)},\"name\":${js_str("${m.file}-$url")}}")
-        }
-    }
-    "[${std.text.join(out, ",")}]"
-}
-
-/// The words of a menu title, without its counter.
-priv fn menu_label(title: str) -> str {
-    bp.core.decode_entities(title[..title.find("<") ?? title.len()].trim())
-}
-
-// ---------------------------------------------------------------------------
-// Cached parts
-// ---------------------------------------------------------------------------
-//
-// Large parts of a page are the same on every request. They are kept in the object cache, under
-// keys that name everything the part is made from, so a change gives a new key instead of a stale
-// page. Nothing that belongs to a person or a session (nonces, ids, times) may go in.
-
-/// Raise this when a cached part changes its form: a shared Redis outlives the program.
-priv const PARTS_FORMAT: str = "1"
-
-priv const ASSETS_LIFE: u64 = 300_000_000_000
-
-/// One key for a list of texts. The lengths keep different lists apart whatever the texts hold.
-pub fn key_of(parts: [str]) -> str {
-    let out = ""
-    for p in parts { out.push("${p.len()}:$p,") }
-    out
-}
-
-/// A short stand-in for a long text. Not for texts that decide what someone may see.
-priv fn digest(text: str) -> str {
-    let b = std.bytes.of_str(text)
-    "${b.len()}.${std.hash.xxh64(b, 0)}.${std.hash.xxh64(b, 1)}"
-}
-
-/// The program, the WordPress files, the theme and the addresses that cached markup is made from.
-priv fn release_key(env: AdminEnv, c: AdminCtx) -> str {
-    let a = env.assets
-    key_of([PARTS_FORMAT, bp.core.VERSION, a.version.version.clone(), "${a.scripts.len()}.${a.styles.len()}.${a.modules.len()}", site_url(env), home_url(env), env.rest.config.wp_assets_dir.clone(), env.rest.config.theme_dir.clone(), theme_slug(env, c)])
-}
-
-/// The stylesheets, import map and script tags of a page.
-priv struct PageAssets {
-    /// Up to the colour scheme.
-    styles: str = ""
-    late_styles: str = ""
-    fonts: str = ""
-    prefetch: str = ""
-    modules: str = ""
-    /// Finished tags and the handles of scripts with data of their own, in turn; see `tag_runs`.
-    head: Vec<str> = []
-    foot: Vec<str> = []
-}
-
-priv fn PageAssets.pack(a: PageAssets) -> str {
-    let parts: Vec<str> = [a.styles.clone(), a.late_styles.clone(), a.fonts.clone(), a.prefetch.clone(), a.modules.clone(), "${a.head.len()}"]
-    for x in a.head { parts.push(x.clone()) }
-    for x in a.foot { parts.push(x.clone()) }
-    std.text.join(parts, "\0")
-}
-
-priv fn PageAssets.unpack(text: str) -> Option<PageAssets> {
-    let parts = text.split("\0")
-    if parts.len() < 6 { return .None }
-    let n = std.num.parse_u64(parts[5]) ?? return .None
-    if n > parts.len() - 6 { return .None }
-    let out = PageAssets { styles: parts[0].clone(), late_styles: parts[1].clone(), fonts: parts[2].clone(), prefetch: parts[3].clone(), modules: parts[4].clone() }
-    for i in 6..parts.len() { if i < 6 + n { out.head.push(parts[i].clone()) } else { out.foot.push(parts[i].clone()) } }
-    .Some(out)
-}
-
-/// Splits the tags of `scripts` at those that get data or code on this page: finished markup, a
-/// handle, finished markup, a handle, and so on. `own` names the scripts the page adds code to.
-priv fn tag_runs(env: AdminEnv, c: AdminCtx, scripts: [ScriptDef], own: [str]) -> Vec<str> needs { bp.core.Secrets } {
-    let out: Vec<str> = []
-    let run = ""
-    for s in scripts {
-        if in_list(own, s.handle) || !script_extra(env, c, s.handle).is_empty() {
-            out.push(run)
-            out.push(s.handle.clone())
-            run = ""
-        } else {
-            run.push(render_scripts_html(env.assets, [s.clone()], [], site_url(env)))
-        }
-    }
-    out.push(run)
-    out
-}
-
-/// `@wordpress/a11y` speaks through these.
-priv const A11Y_REGIONS: str = "<div style=\"position:absolute;margin:-1px;padding:0;height:1px;width:1px;overflow:hidden;clip-path:inset(50%);border:0;word-wrap:normal !important;\"><p id=\"a11y-speak-intro-text\" class=\"a11y-speak-intro-text\" hidden>Notifications</p><div id=\"a11y-speak-assertive\" class=\"a11y-speak-region\" aria-live=\"assertive\" aria-relevant=\"additions text\" aria-atomic=\"true\"></div><div id=\"a11y-speak-polite\" class=\"a11y-speak-region\" aria-live=\"polite\" aria-relevant=\"additions text\" aria-atomic=\"true\"></div></div>"
-
-/// The import map, the modules the page starts and what they need in the page. `imported` are
-/// modules that scripts import by names they get from the server.
-priv fn modules_html(env: AdminEnv, reg: AssetRegistry, handles: [str], page: AdminPage) -> str {
-    let roots: Vec<str> = []
-    for id in page.modules { roots.push(id.clone()) }
-    let map = reg.resolve_import_map(handles, roots)
-    // `resolve_import_map` leaves out the modules it is given, as they usually get a tag.
-    let known: Vec<str> = [m.id.clone() for m in map]
-    for m in env.assets.resolve_import_map([], page.imported) { if !known.contains(m.id) { map.push(m.clone()) } }
-    for id in page.imported { if env.assets.module(id) is .Some(m) { map.push(m) } }
-    let out = render_import_map_html(map, site_url(env))
-    for id in page.modules {
-        if env.assets.module(id) is .Some(m) { out.push("<script id=\"${esc(m.id)}-js-module\" src=\"${esc_url(asset_url(site_url(env), m.src, m.ver))}\" type=\"module\"></script>\n") }
-    }
-    for m in map { if m.id == "@wordpress/a11y" { return "$out$A11Y_REGIONS" } }
-    out
-}
-
-/// WordPress's scripts and styles together with those of the page; none when those are all.
-priv fn page_registry(env: AdminEnv, c: AdminCtx, page: AdminPage) -> Option<AssetRegistry> needs { std.sys.Fs } {
-    let classic = page.is_block_editor && page.hook != "site-editor.php" && is_classic_layout(env, c)
-    if !classic && page.more_scripts.is_empty() && page.more_styles.is_empty() { return .None }
-    let reg = env.assets.clone()
-    if classic { let _ = reg.add_style_deps("wp-edit-blocks", classic_block_styles(env)) }
-    for s in page.more_scripts { let _ = reg.add_script(s.clone()) }
-    for s in page.more_styles { let _ = reg.add_style(s.clone()) }
-    .Some(reg)
-}
-
-priv fn make_assets(env: AdminEnv, reg: AssetRegistry, c: AdminCtx, page: AdminPage, handles: [str], sheets: [str], own: [str]) -> PageAssets needs { bp.core.Secrets } {
-    let scripts = reg.resolve_scripts(handles)
-    let styles = reg.resolve_styles(sheets)
-    set_admin_color(mut styles, c.user.admin_color)
-    let inline: Vec<InlineScript> = [InlineScript { handle: "admin-bar", after: ["@media print { #wpadminbar { display:none; } }"] }]
-    for s in page.inline_styles { inline.push(s.clone()) }
-    // The transitions come right after the colours, before the styles that are asked for late.
-    let early: Vec<StyleDef> = []
-    let late: Vec<StyleDef> = []
-    let past = false
-    for s in styles {
-        if past { late.push(s.clone()) } else { early.push(s.clone()) }
-        past = past || s.handle == "colors"
-    }
-    PageAssets {
-        styles: render_styles_html(early, inline, site_url(env))
-        late_styles: render_styles_html(late, inline, site_url(env))
-        fonts: font_faces(env, c)
-        prefetch: if has_icons(env) && (page.hook == "index.php" || page.hook == "edit.php") { prefetch_html(env, styles) } else { "" }
-        modules: modules_html(env, reg, handles, page)
-        head: tag_runs(env, c, scripts_in_group(scripts, false), own)
-        foot: tag_runs(env, c, scripts_in_group(scripts, true), own)
-    }
-}
-
-/// Everything `make_assets` makes something from.
-priv fn assets_key(env: AdminEnv, c: AdminCtx, page: AdminPage, handles: [str], sheets: [str], own: [str]) -> str {
-    let styles: Vec<str> = []
-    for s in page.inline_styles {
-        styles.push(s.handle.clone())
-        for x in s.after { styles.push(x.clone()) }
-    }
-    let more: Vec<str> = []
-    more.push("${c.classic_layout}")
-    for s in page.more_scripts { more.push(key_of([s.handle.clone(), s.src.clone(), s.ver.clone(), key_of(s.deps)])) }
-    for s in page.more_styles { more.push(key_of([s.handle.clone(), s.src.clone(), s.ver.clone(), key_of(s.deps)])) }
-    digest(key_of([release_key(env, c), page.hook.clone(), c.user.admin_color.clone(), key_of(handles), key_of(sheets), key_of(own), key_of(page.modules), key_of(page.imported), key_of(styles), key_of(more)]))
-}
-
-priv fn page_assets(env: AdminEnv, c: AdminCtx, page: AdminPage, handles: [str], sheets: [str], own: [str]) -> PageAssets needs { bp.rest.RestServices } {
-    let key = "${page.hook}.${assets_key(env, c, page, handles, sheets, own)}"
-    let now = std.sys.Clock.now()
-    if bp.db.ObjectCache.get("admin_assets", key, now) is .Some(text) { if PageAssets.unpack(text) is .Some(a) { return a } }
-    let made = if page_registry(env, c, page) is .Some(reg) { make_assets(env, reg, c, page, handles, sheets, own) } else { make_assets(env, env.assets, c, page, handles, sheets, own) }
-    bp.db.ObjectCache.set("admin_assets", key, made.pack(), ASSETS_LIFE, now)
-    made
 }
 
 // ---------------------------------------------------------------------------
@@ -1342,7 +1057,7 @@ priv fn page_assets(env: AdminEnv, c: AdminCtx, page: AdminPage, handles: [str],
 // ---------------------------------------------------------------------------
 
 /// `<script>` tags with each script's data in front of it.
-priv fn scripts_html(env: AdminEnv, c: AdminCtx, scripts: [ScriptDef], extras: [(str, str)], inlines: [InlineScript]) -> str needs { bp.core.Secrets } {
+fn scripts_html(env: AdminEnv, c: AdminCtx, scripts: [ScriptDef], extras: [(str, str)], inlines: [InlineScript]) -> str needs { bp.core.Secrets } {
     let h = bp.core.HtmlBuf.new()
     for s in scripts { push_script(mut h, env, c, s, extras, inlines, []) }
     h.into_str()
@@ -1409,7 +1124,7 @@ priv fn body_classes(env: AdminEnv, c: AdminCtx, page: AdminPage) -> str {
 /// "7.1.5" as "7-1-5", without a suffix such as "-RC1".
 priv fn version_class(v: str) -> str { v[..v.find("-") ?? v.len()].clone().replace(".", "-") }
 
-priv fn theme_slug(env: AdminEnv, c: AdminCtx) -> str {
+fn theme_slug(env: AdminEnv, c: AdminCtx) -> str {
     let s = option(c, "stylesheet")
     if s.is_empty() { env.rest.config.active_theme.clone() } else { s }
 }
@@ -1464,12 +1179,12 @@ priv fn scheme_icons(scheme: str) -> str {
 }
 
 /// Lets the browser fetch the editor's stylesheets before someone opens it.
-priv fn prefetch_html(env: AdminEnv, have: [StyleDef]) -> str {
+fn prefetch_html(env: AdminEnv, have: [StyleDef]) -> str {
     prefetch_links(env, "", ["wp-edit-post", "wp-block-directory", "wp-format-library", "editor-buttons", "media-views", "imgareaselect"], have)
 }
 
 /// `<link rel=prefetch>` for stylesheets the page does not have, after those in `first`.
-priv fn prefetch_links(env: AdminEnv, first: str, handles: [str], have: [StyleDef]) -> str {
+fn prefetch_links(env: AdminEnv, first: str, handles: [str], have: [StyleDef]) -> str {
     let out = first.clone()
     for s in env.assets.resolve_styles(handles) {
         let known = s.src.is_empty()
@@ -1570,296 +1285,3 @@ pub fn render_admin_page(env: AdminEnv, c: AdminCtx, page: AdminPage) -> http.Re
     html_page(200, h.into_str())
 }
 
-// ---- Markup of WordPress 7.2 (GPL-2.0-or-later) ----
-
-/// The icons of WordPress 7.2, without the `<svg>` tag they share.
-priv fn icon_paths(name: str) -> str {
-    match name {
-        "bar-command-palette" => r#"
-	<path d="M5 19L9.28769 14.7123M18.25 11C18.25 13.8995 15.8995 16.25 13 16.25C10.1005 16.25 7.75 13.8995 7.75 11C7.75 8.10051 10.1005 5.75 13 5.75C15.8995 5.75 18.25 8.10051 18.25 11Z" />
-"#
-        "bar-menu-toggle" => r#"
-	<path d="M5 12H19M5 18.25H19M5 5.75H19" />
-"#
-        "bar-new-content" => r#"
-	<path d="M12 18V6M18 12H6" />
-"#
-        "bar-site-name" => r#"
-	<path d="M13.75 19.25H19.25V8.5L12 5L4.75 8.5V19.25H10.25M13.75 19.25V13.7H10.25V19.25M13.75 19.25H10.25" />
-"#
-        "bar-wp-logo" => r#"
-	<path d="M 22 12 C 22 6.49 17.51 2 12 2 C 6.48 2 2 6.49 2 12 C 2 17.52 6.48 22 12 22 C 17.51 22 22 17.52 22 12 M 9.78 17.37 L 6.37 8.22 C 6.92 8.2 7.54 8.14 7.54 8.14 C 8.04 8.08 7.98 7.01 7.48 7.03 C 7.48 7.03 6.03 7.14 5.11 7.14 C 4.93 7.14 4.74 7.14 4.53 7.13 C 6.12 4.69 8.87 3.11 12 3.11 C 14.33 3.11 16.45 3.98 18.05 5.45 C 17.37 5.34 16.4 5.84 16.4 7.03 C 16.4 7.77 16.85 8.39 17.3 9.13 C 17.65 9.74 17.85 10.49 17.85 11.59 C 17.85 13.08 16.45 16.59 16.45 16.59 L 13.42 8.22 C 13.96 8.2 14.24 8.05 14.24 8.05 C 14.74 8 14.68 6.8 14.18 6.83 C 14.18 6.83 12.74 6.95 11.8 6.95 C 10.93 6.95 9.47 6.83 9.47 6.83 C 8.97 6.8 8.91 8.03 9.41 8.05 L 10.33 8.13 L 11.59 11.54 L 9.78 17.37 M 19.41 12 C 19.65 11.36 20.15 10.13 19.84 7.75 C 20.54 9.04 20.89 10.46 20.89 12 C 20.89 15.29 19.16 18.24 16.49 19.78 C 17.46 17.19 18.43 14.58 19.41 12 M 8.1 20.09 C 5.12 18.65 3.11 15.53 3.11 12 C 3.11 10.7 3.34 9.52 3.83 8.41 C 5.25 12.3 6.67 16.2 8.1 20.09 M 12.13 13.46 L 14.71 20.44 C 13.85 20.73 12.95 20.89 12 20.89 C 11.21 20.89 10.43 20.78 9.71 20.56 C 10.52 18.18 11.33 15.82 12.13 13.46 L 12.13 13.46" />
-"#
-        "collapse" => r#"
-	<path d="M14 6.5L9 12L14 17.5" />
-"#
-        "comments-moderate" => r#"
-	<path d="M12.5 4H6C5.30964 4 4.75 4.5596 4.75 5.25V10.541V12.6662C4.75 13.1282 5.32306 13.343 5.6268 12.9948L7.76724 10.541H12.5C13.1904 10.541 13.75 9.9813 13.75 9.291V5.25C13.75 4.5596 13.1904 4 12.5 4Z" />
-	<path d="M12 13H18.5C19.1904 13 19.75 13.5596 19.75 14.25V19.541V21.6662C19.75 22.1282 19.1769 22.343 18.8732 21.9948L16.7328 19.541H12C11.3096 19.541 10.75 18.9813 10.75 18.291V14.25C10.75 13.5596 11.3096 13 12 13Z" />
-"#
-        "menu-appearance" => r#"
-	<path d="M17 15.25L17.5858 14.6642C18.3668 13.8832 18.3668 12.6168 17.5858 11.8358L16.7071 10.9571C16.3166 10.5666 16.3166 9.93342 16.7071 9.54289L20 6.25C20.5523 5.69772 20.5523 4.80228 20 4.25C19.4477 3.69772 18.5523 3.69771 18 4.25L14.7071 7.54289C14.3166 7.93342 13.6834 7.93342 13.2929 7.54289L12.4142 6.66421C11.6332 5.88316 10.3668 5.88316 9.58579 6.66421L9 7.25M17 15.25L14.1213 18.1287C12.9497 19.3003 11.0503 19.3003 9.87868 18.1287L8 16.25M17 15.25L9 7.25M9 7.25L4 12.25L6 14.25M6 14.25L8 12.25M6 14.25L8 16.25M8 16.25L10 14.25" />
-"#
-        "menu-comments" => r#"
-	<path d="M18 5.5H6C5.30964 5.5 4.75 6.05964 4.75 6.75V16V18.4096C4.75 18.8725 5.32471 19.0869 5.62784 18.7371L8 16H18C18.6904 16 19.25 15.4404 19.25 14.75V6.75C19.25 6.05964 18.6904 5.5 18 5.5Z" />
-"#
-        "menu-dashboard" => r#"
-	<path d="M18 6L12.5303 11.4697M12.5303 11.4697C12.3946 11.3339 12.2071 11.25 12 11.25C11.5858 11.25 11.25 11.5858 11.25 12C11.25 12.4142 11.5858 12.75 12 12.75C12.4142 12.75 12.75 12.4142 12.75 12C12.75 11.7929 12.6661 11.6054 12.5303 11.4697ZM18.2798 8.37444C18.8968 9.44094 19.25 10.6792 19.25 12C19.25 14.002 18.4385 15.8145 17.1266 17.1265M15.6256 5.72029C14.5591 5.1032 13.3208 4.75 12 4.75C7.99594 4.75 4.75 7.99594 4.75 12C4.75 14.002 5.5615 15.8146 6.87351 17.1266" stroke-linejoin="round" />
-"#
-        "menu-media" => r#"
-	<path d="M14 12.375V6.51534C14 6.21609 13.7879 5.95882 13.4941 5.9018L11.8239 5.57758C11.5677 5.52784 11.341 5.37988 11.1924 5.1653L10.3985 4.01913C10.2818 3.85057 10.0898 3.75 9.88474 3.75H8.11526C7.91022 3.75 7.71822 3.85057 7.60147 4.01913L6.80758 5.1653C6.65896 5.37988 6.43232 5.52784 6.17608 5.57758L4.5059 5.9018C4.21213 5.95882 4 6.21609 4 6.51534V12.375C4 12.7202 4.27982 13 4.625 13H13.375C13.7202 13 14 12.7202 14 12.375Z" />
-	<circle cx="9" cy="9" r="1" fill="currentColor" />
-	<path d="M20 17.25V9" />
-	<path d="M17 10H20V9H17V10Z" fill="currentColor" />
-	<path d="M11.75 18.5C12.4404 18.5 13 17.9404 13 17.25V16H11.75C11.0596 16 10.5 16.5596 10.5 17.25C10.5 17.9404 11.0596 18.5 11.75 18.5Z" fill="currentColor" />
-	<path d="M18.75 18.5C19.4404 18.5 20 17.9404 20 17.25V16H18.75C18.0596 16 17.5 16.5596 17.5 17.25C17.5 17.9404 18.0596 18.5 18.75 18.5Z" fill="currentColor" />
-"#
-        "menu-pages" => r#"
-	<path d="M8.5 8.25H15.5M8.5 11.75H15.5M8.5 15.25H15.5M18.25 18V6C18.25 5.30964 17.6904 4.75 17 4.75H7C6.30964 4.75 5.75 5.30964 5.75 6L5.75 18C5.75 18.6904 6.30964 19.25 7 19.25H17C17.6904 19.25 18.25 18.6904 18.25 18Z" />
-"#
-        "menu-plugins" => r#"
-	<path d="M15.3995 11.5711L12.2175 8.38909L10.273 6.44454L7.67678 9.04074C7.3017 9.41581 7.09099 9.92452 7.09099 10.455L7.09099 13.455C7.09099 13.7202 6.98563 13.9745 6.7981 14.1621L5.14645 15.8137C4.95118 16.009 4.95118 16.3256 5.14645 16.5208L7.26777 18.6421C7.46303 18.8374 7.77961 18.8374 7.97487 18.6421L9.62652 16.9905C9.81406 16.8029 10.0684 16.6976 10.3336 16.6976H13.3336C13.8641 16.6976 14.3728 16.4869 14.7478 16.1118L17.344 13.5156L15.3995 11.5711ZM12.2175 8.38909L16.1066 4.5M15.3995 11.5711L19.2886 7.68198" />
-"#
-        "menu-posts" => r#"
-	<path d="M5 19L10 14M13.5355 17.5355L6.46447 10.4645C7.731 9.19794 9.50794 8.75292 11.1332 9.12941L14.5 4.50002L19.5 9.50002L14.8706 12.8669C15.2471 14.4921 14.8021 16.269 13.5355 17.5355Z" />
-"#
-        "menu-settings" => r#"
-	<path d="M5 8H19M19 16H5M10.75 8C10.75 8.82843 10.0784 9.5 9.25 9.5C8.42157 9.5 7.75 8.82843 7.75 8C7.75 7.17157 8.42157 6.5 9.25 6.5C10.0784 6.5 10.75 7.17157 10.75 8ZM16.25 16C16.25 16.8284 15.5784 17.5 14.75 17.5C13.9216 17.5 13.25 16.8284 13.25 16C13.25 15.1716 13.9216 14.5 14.75 14.5C15.5784 14.5 16.25 15.1716 16.25 16Z" />
-"#
-        "menu-tools" => r#"
-	<path d="M14.5 13.25C16.5711 13.25 18.25 11.5711 18.25 9.5C18.25 9.03597 18.1657 8.59162 18.0116 8.18143C17.9867 8.11497 17.9017 8.09828 17.8515 8.14848L15.7071 10.2929C15.3166 10.6834 14.6834 10.6834 14.2929 10.2929L13.7071 9.70711C13.3166 9.31658 13.3166 8.68342 13.7071 8.29289L15.8515 6.14848C15.9017 6.09828 15.885 6.01334 15.8186 5.98838C15.4084 5.83428 14.964 5.75 14.5 5.75C12.4289 5.75 10.75 7.42893 10.75 9.5C10.75 10.0166 10.8545 10.5088 11.0434 10.9566L5.70711 16.2929C5.31658 16.6834 5.31658 17.3166 5.70711 17.7071L6.2929 18.2929C6.68342 18.6834 7.31658 18.6834 7.70711 18.2929L13.0434 12.9566C13.4912 13.1455 13.9834 13.25 14.5 13.25Z" />
-"#
-        "menu-users" => r#"
-	<path d="M4.5 17V15C4.5 13.8954 5.39543 13 6.5 13H10.5C11.6046 13 12.5 13.8954 12.5 15V17M15 13H17.5C18.6046 13 19.5 13.8954 19.5 15V17M10.25 8.5C10.25 9.4665 9.4665 10.25 8.5 10.25C7.5335 10.25 6.75 9.4665 6.75 8.5C6.75 7.5335 7.5335 6.75 8.5 6.75C9.4665 6.75 10.25 7.5335 10.25 8.5ZM17.25 8.5C17.25 9.4665 16.4665 10.25 15.5 10.25C14.5335 10.25 13.75 9.4665 13.75 8.5C13.75 7.5335 14.5335 6.75 15.5 6.75C16.4665 6.75 17.25 7.5335 17.25 8.5Z" />
-"#
-        _ => ""
-    }
-}
-
-priv const PREFETCH_JS: str = r#"<script>
-( /**
- * Prefetches the page's rel=prefetch links with fetch() in browsers that do not support rel=prefetch.
- *
- * @link https://caniuse.com/link-rel-prefetch
- */
-() => {
-	if ( document.createElement( 'link' ).relList?.supports?.( 'prefetch' ) ) {
-		return;
-	}
-
-	const prefetch = () => {
-		for ( const link of /** @type {NodeListOf<HTMLLinkElement>} */ ( document.querySelectorAll( 'link[rel~="prefetch"][href]' ) ) ) {
-			fetch( link.href, { mode: 'no-cors', credentials: 'include', priority: 'low' } )
-				.then( ( response ) => response.blob() )
-				.catch( () => {} );
-		}
-	};
-
-	const schedule = () => {
-		if ( 'requestIdleCallback' in window ) {
-			window.requestIdleCallback( prefetch );
-		} else {
-			setTimeout( prefetch, 0 );
-		}
-	};
-
-	if ( 'complete' === document.readyState ) {
-		schedule();
-	} else {
-		window.addEventListener( 'load', schedule, { once: true } );
-	}
-} )();
-//# sourceURL=wp_prefetch_admin_assets
-</script>
-"#
-
-priv const CUSTOMIZE_JS: str = r#"<script>
-		(function() {
-			var request, b = document.body, c = 'className', cs = 'customize-support', rcs = new RegExp('(^|\\s+)(no-)?'+cs+'(\\s+|$)');
-
-				request = true;
-	
-			b[c] = b[c].replace( rcs, ' ' );
-			// The customizer requires postMessage and CORS (if the site is cross domain).
-			b[c] += ( window.postMessage && request ? ' ' : ' no-' ) + cs;
-		}());
-	
-//# sourceURL=wp_customize_support_script
-</script>
-"#
-
-priv const PALETTE_JS: str = r#"<script>
-( 	( applePattern, appleOSLabel ) => {
-		if ( ! ( new RegExp( applePattern, 'i' ) ).test( navigator.userAgent ) ) {
-			return;
-		}
-		const kbd = document.querySelector( '#wp-admin-bar-command-palette .ab-label kbd' );
-		if ( kbd ) {
-			kbd.textContent = appleOSLabel;
-		}
-	} )( "Macintosh|Mac OS X|Mac_PowerPC", "\u2318K" );
-//# sourceURL=wp_admin_bar_command_palette_menu
-</script>
-"#
-
-priv const LOAD_EVENT_JS: str = r#"<script>
-function addLoadEvent( func ) {
-	if ( typeof jQuery !== 'undefined' ) {
-		jQuery( function () {
-			func();
-		} );
-	} else if ( typeof wpOnload !== 'function' ) {
-		window.wpOnload = func;
-	} else {
-		const oldOnload = window.wpOnload;
-		window.wpOnload = function () {
-			oldOnload();
-			func();
-		};
-	}
-}
-</script>
-"#
-
-priv const VIEW_TRANSITIONS_CSS: str = r#"/*! This file is auto-generated */
-@media (prefers-reduced-motion:no-preference){@view-transition{navigation:auto}#adminmenu>.menu-top{view-transition-name:attr(id type(<custom-ident>),none);view-transition-class:wp-menu-top}#collapse-menu{view-transition-name:collapse-menu}::view-transition-image-pair(.wp-menu-top){overflow:clip}@media screen and (min-width:783px){#adminmenu>.wp-not-current-submenu.opensub>.wp-submenu,#adminmenu>.wp-not-current-submenu>a.menu-top:focus+.wp-submenu,.folded #adminmenu>.menu-top>a.menu-top:focus+.wp-submenu,.folded #adminmenu>.opensub>.wp-submenu{view-transition-name:match-element;view-transition-group:nearest}}@media screen and (min-width:783px) and (max-width:960px){.auto-fold #adminmenu>.menu-top>a.menu-top:focus+.wp-submenu,.auto-fold #adminmenu>.opensub>.wp-submenu{view-transition-name:match-element;view-transition-group:nearest}}}"#
-
-priv const EMOJI_CSS: str = r#"<style id="wp-emoji-styles-inline-css">
-
-	img.wp-smiley, img.emoji {
-		display: inline !important;
-		border: none !important;
-		box-shadow: none !important;
-		height: 1em !important;
-		width: 1em !important;
-		margin: 0 0.07em !important;
-		vertical-align: -0.1em !important;
-		background: none !important;
-		padding: 0 !important;
-	}
-/*# sourceURL=wp-emoji-styles-inline-css */
-</style>
-"#
-
-priv const MEJS_L10N: str = r#"var mejsL10n = {"language":"en","strings":{"mejs.download-file":"Download File","mejs.install-flash":"You are using a browser that does not have Flash player enabled or installed. Please turn on your Flash player plugin or download the latest version from https://get.adobe.com/flashplayer/","mejs.fullscreen":"Fullscreen","mejs.play":"Play","mejs.pause":"Pause","mejs.time-slider":"Time Slider","mejs.time-help-text":"Use Left/Right Arrow keys to advance one second, Up/Down arrows to advance ten seconds.","mejs.live-broadcast":"Live Broadcast","mejs.volume-help-text":"Use Up/Down Arrow keys to increase or decrease volume.","mejs.unmute":"Unmute","mejs.mute":"Mute","mejs.volume-slider":"Volume Slider","mejs.video-player":"Video Player","mejs.audio-player":"Audio Player","mejs.captions-subtitles":"Captions/Subtitles","mejs.captions-chapters":"Chapters","mejs.none":"None","mejs.afrikaans":"Afrikaans","mejs.albanian":"Albanian","mejs.arabic":"Arabic","mejs.belarusian":"Belarusian","mejs.bulgarian":"Bulgarian","mejs.catalan":"Catalan","mejs.chinese":"Chinese","mejs.chinese-simplified":"Chinese (Simplified)","mejs.chinese-traditional":"Chinese (Traditional)","mejs.croatian":"Croatian","mejs.czech":"Czech","mejs.danish":"Danish","mejs.dutch":"Dutch","mejs.english":"English","mejs.estonian":"Estonian","mejs.filipino":"Filipino","mejs.finnish":"Finnish","mejs.french":"French","mejs.galician":"Galician","mejs.german":"German","mejs.greek":"Greek","mejs.haitian-creole":"Haitian Creole","mejs.hebrew":"Hebrew","mejs.hindi":"Hindi","mejs.hungarian":"Hungarian","mejs.icelandic":"Icelandic","mejs.indonesian":"Indonesian","mejs.irish":"Irish","mejs.italian":"Italian","mejs.japanese":"Japanese","mejs.korean":"Korean","mejs.latvian":"Latvian","mejs.lithuanian":"Lithuanian","mejs.macedonian":"Macedonian","mejs.malay":"Malay","mejs.maltese":"Maltese","mejs.norwegian":"Norwegian","mejs.persian":"Persian","mejs.polish":"Polish","mejs.portuguese":"Portuguese","mejs.romanian":"Romanian","mejs.russian":"Russian","mejs.serbian":"Serbian","mejs.slovak":"Slovak","mejs.slovenian":"Slovenian","mejs.spanish":"Spanish","mejs.swahili":"Swahili","mejs.swedish":"Swedish","mejs.tagalog":"Tagalog","mejs.thai":"Thai","mejs.turkish":"Turkish","mejs.ukrainian":"Ukrainian","mejs.vietnamese":"Vietnamese","mejs.welsh":"Welsh","mejs.yiddish":"Yiddish"}};"#
-
-priv const QUICKTAGS_L10N: str = r#"var quicktagsL10n = {"closeAllOpenTags":"Close all open tags","closeTags":"close tags","enterURL":"Enter the URL","enterImageURL":"Enter the URL of the image","enterImageDescription":"Enter a description of the image","textdirection":"text direction","toggleTextdirection":"Switch Editor Text Direction","dfw":"Distraction-free writing mode","strong":"Bold","strongClose":"Close bold tag","em":"Italic","emClose":"Close italic tag","link":"Insert link","blockquote":"Blockquote","blockquoteClose":"Close blockquote tag","del":"Deleted text (strikethrough)","delClose":"Close deleted text tag","ins":"Inserted text","insClose":"Close inserted text tag","image":"Insert image","ul":"Bulleted list","ulClose":"Close bulleted list tag","ol":"Numbered list","olClose":"Close numbered list tag","li":"List item","liClose":"Close list item tag","code":"Code","codeClose":"Close code tag","more":"Insert Read More tag"};"#
-
-priv const WPLINK_L10N: str = r#"var wpLinkL10n = {"title":"Insert/edit link","update":"Update","save":"Add Link","noTitle":"(no title)","noMatchesFound":"No results found.","linkSelected":"Link selected.","linkInserted":"Link inserted.","minInputLength":"3"};"#
-
-priv const PWS_L10N: str = r#"var pwsL10n = {"unknown":"Password strength unknown","short":"Very weak","bad":"Weak","good":"Medium","strong":"Strong","mismatch":"Mismatch"};"#
-
-priv const MCE_VIEW_L10N: str = r#"var mceViewL10n = {"shortcodes":["wp_caption","caption","gallery","playlist","audio","video","embed"]};"#
-
-priv const MEJS_SETTINGS: str = r#"var _wpmejsSettings = {"pluginPath":"/wp-includes/js/mediaelement/","classPrefix":"mejs-","stretching":"responsive","audioShortcodeLibrary":"mediaelement","videoShortcodeLibrary":"mediaelement"};"#
-
-priv const PLUPLOAD_L10N: str = r#"var pluploadL10n = {"queue_limit_exceeded":"You have attempted to queue too many files.","file_exceeds_size_limit":"%s exceeds the maximum upload size for this site.","zero_byte_file":"This file is empty. Please try another.","invalid_filetype":"This file cannot be processed by the web server.","not_an_image":"This file is not an image. Please try another.","image_memory_exceeded":"Memory exceeded. Please try another smaller file.","image_dimensions_exceeded":"This is larger than the maximum size. Please try another.","default_error":"An error occurred in the upload. Please try again later.","missing_upload_url":"There was a configuration error. Please contact the server administrator.","upload_limit_exceeded":"You may only upload 1 file.","http_error":"Unexpected response from the server. The file may have been uploaded successfully. Check in the Media Library or reload the page.","http_error_image":"The server cannot process the image. This can happen if the server is busy or does not have enough resources to complete the task. Uploading a smaller image may help. Suggested maximum size is 2560 pixels.","upload_failed":"Upload failed.","big_upload_failed":"Please try uploading this file with the %1$sbrowser uploader%2$s.","big_upload_queued":"%s exceeds the maximum upload size for the multi-file uploader when used in your browser.","io_error":"IO error.","security_error":"Security error.","file_cancelled":"File canceled.","upload_stopped":"Upload stopped.","dismiss":"Dismiss","crunching":"Crunching\u2026","deleted":"moved to the Trash.","error_uploading":"\u201c%s\u201d has failed to upload.","unsupported_image":"The server cannot process HEIC images. Convert it to JPEG before uploading.","noneditable_image":"The web server cannot generate responsive image sizes for this image. Convert it to JPEG or PNG before uploading.","file_url_copied":"The file URL has been copied to your clipboard"};"#
-
-priv const PLUPLOAD_SETTINGS: str = r#"var _wpPluploadSettings = {"defaults":{"file_data_name":"async-upload","url":"/wp-admin/async-upload.php","filters":{"max_file_size":"[[raw:max_upload]]b","mime_types":[{"extensions":"jpg,jpeg,jpe,gif,png,bmp,tiff,tif,webp,avif,ico,heic,heif,heics,heifs,asf,asx,wmv,wmx,wm,avi,divx,flv,mov,qt,mpeg,mpg,mpe,mp4,m4v,ogv,webm,mkv,3gp,3gpp,3g2,3gp2,txt,asc,c,cc,h,srt,csv,tsv,ics,rtx,css,htm,html,vtt,dfxp,mp3,m4a,m4b,aac,ra,ram,wav,x-wav,ogg,oga,flac,mid,midi,wma,wax,mka,rtf,js,pdf,class,tar,zip,gz,gzip,rar,7z,psd,xcf,doc,pot,pps,ppt,wri,xla,xls,xlt,xlw,mdb,mpp,docx,docm,dotx,dotm,xlsx,xlsm,xlsb,xltx,xltm,xlam,pptx,pptm,ppsx,ppsm,potx,potm,ppam,sldx,sldm,onetoc,onetoc2,onetmp,onepkg,oxps,xps,odt,odp,ods,odg,odc,odb,odf,wp,wpd,key,numbers,pages"}]},"multipart_params":{"action":"upload-attachment","_wpnonce":"[[nonce:media-form]]"}},"browser":{"mobile":false,"supported":true},"limitExceeded":false};"#
-
-priv const MEDIA_VIEWS_L10N: str = r#"var _wpMediaViewsL10n = {"mediaFrameDefaultTitle":"Media","url":"URL","addMedia":"Add media","search":"Search","select":"Select","cancel":"Cancel","update":"Update","replace":"Replace","remove":"Remove","back":"Back","selected":"%d selected","dragInfo":"Drag and drop to reorder media files.","uploadFilesTitle":"Upload files","uploadImagesTitle":"Upload images","mediaLibraryTitle":"Media Library","insertMediaTitle":"Add media","createNewGallery":"Create a new gallery","createNewPlaylist":"Create a new playlist","createNewVideoPlaylist":"Create a new video playlist","returnToLibrary":"\u2190 Go to library","allMediaItems":"All media items","allDates":"All dates","noItemsFound":"No items found.","insertIntoPost":"Insert into post","unattached":"Unattached","mine":"Mine","trash":"Trash","uploadedToThisPost":"Uploaded to this post","warnDelete":"You are about to permanently delete this item from your site.\nThis action cannot be undone.\n 'Cancel' to stop, 'OK' to delete.","warnBulkDelete":"You are about to permanently delete these items from your site.\nThis action cannot be undone.\n 'Cancel' to stop, 'OK' to delete.","warnBulkTrash":"You are about to trash these items.\n  'Cancel' to stop, 'OK' to delete.","bulkSelect":"Bulk select","trashSelected":"Move to Trash","restoreSelected":"Restore from Trash","deletePermanently":"Delete permanently","errorDeleting":"Error in deleting the attachment.","apply":"Apply","filterByDate":"Filter by date","filterByType":"Filter by type","searchLabel":"Search media","searchMediaLabel":"Search media","searchMediaPlaceholder":"Search media items...","mediaFound":"Number of media items found: %d","noMedia":"No media items found.","noMediaTryNewSearch":"No media items found. Try a different search.","mediaItemViewed":"Viewing media item: %s","attachmentDetails":"Attachment details","insertFromUrlTitle":"Insert from URL","setFeaturedImageTitle":"Featured image","setFeaturedImage":"Set featured image","createGalleryTitle":"Create gallery","editGalleryTitle":"Edit gallery","cancelGalleryTitle":"\u2190 Cancel gallery","insertGallery":"Insert gallery","updateGallery":"Update gallery","addToGallery":"Add to gallery","addToGalleryTitle":"Add to gallery","reverseOrder":"Reverse order","imageDetailsTitle":"Image details","imageReplaceTitle":"Replace image","imageDetailsCancel":"Cancel edit","editImage":"Edit image","chooseImage":"Choose image","selectAndCrop":"Select and crop","skipCropping":"Skip cropping","cropImage":"Crop image","cropYourImage":"Crop your image","cropping":"Cropping\u2026","suggestedDimensions":"Suggested image dimensions: %1$s by %2$s pixels.","cropError":"There has been an error cropping your image.","audioDetailsTitle":"Audio details","audioReplaceTitle":"Replace audio","audioAddSourceTitle":"Add audio source","audioDetailsCancel":"Cancel edit","videoDetailsTitle":"Video details","videoReplaceTitle":"Replace video","videoAddSourceTitle":"Add video source","videoDetailsCancel":"Cancel edit","videoSelectPosterImageTitle":"Select poster image","videoAddTrackTitle":"Add subtitles","playlistDragInfo":"Drag and drop to reorder tracks.","createPlaylistTitle":"Create audio playlist","editPlaylistTitle":"Edit audio playlist","cancelPlaylistTitle":"\u2190 Cancel audio playlist","insertPlaylist":"Insert audio playlist","updatePlaylist":"Update audio playlist","addToPlaylist":"Add to audio playlist","addToPlaylistTitle":"Add to Audio Playlist","videoPlaylistDragInfo":"Drag and drop to reorder videos.","createVideoPlaylistTitle":"Create video playlist","editVideoPlaylistTitle":"Edit video playlist","cancelVideoPlaylistTitle":"\u2190 Cancel video playlist","insertVideoPlaylist":"Insert video playlist","updateVideoPlaylist":"Update video playlist","addToVideoPlaylist":"Add to video playlist","addToVideoPlaylistTitle":"Add to video Playlist","filterAttachments":"Filter media","attachmentsList":"Media list","settings":[[raw:settings]]};"#
-
-priv const DIE_CSS: str = r#"<style>
-		html {
-			background: #f1f1f1;
-		}
-		body {
-			background: #fff;
-			border: 1px solid #ccd0d4;
-			color: #444;
-			font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen-Sans, Ubuntu, Cantarell, "Helvetica Neue", sans-serif;
-			margin: 2em auto;
-			padding: 1em 2em;
-			max-width: 700px;
-			-webkit-box-shadow: 0 1px 1px rgba(0, 0, 0, .04);
-			box-shadow: 0 1px 1px rgba(0, 0, 0, .04);
-		}
-		h1 {
-			border-bottom: 1px solid #dadada;
-			clear: both;
-			color: #666;
-			font-size: 24px;
-			margin: 30px 0 0 0;
-			padding: 0;
-			padding-bottom: 7px;
-		}
-		#error-page {
-			margin-top: 50px;
-		}
-		#error-page p,
-		#error-page .wp-die-message {
-			font-size: 14px;
-			line-height: 1.5;
-			margin: 25px 0 20px;
-		}
-		#error-page code {
-			font-family: Consolas, Monaco, monospace;
-		}
-		ul li {
-			margin-bottom: 10px;
-			font-size: 14px ;
-		}
-		a {
-			color: #3858e9;
-		}
-		a:hover,
-		a:active {
-			color: #183ad6;
-		}
-		a:focus {
-			color: #183ad6;
-			box-shadow: 0 0 0 var(--wp-admin-border-width-focus, 1.5px) var(--wp-admin-theme-color, #3858e9);
-			outline: 2px solid transparent;
-		}
-		.button {
-			background: #f3f5f6;
-			border: 1px solid #016087;
-			color: #016087;
-			display: inline-block;
-			text-decoration: none;
-			font-size: 13px;
-			line-height: 2;
-			height: 28px;
-			margin: 0;
-			padding: 0 10px 1px;
-			cursor: pointer;
-			-webkit-border-radius: 3px;
-			-webkit-appearance: none;
-			border-radius: 3px;
-			white-space: nowrap;
-			-webkit-box-sizing: border-box;
-			-moz-box-sizing:    border-box;
-			box-sizing:         border-box;
-
-			vertical-align: top;
-		}
-
-		.button.button-large {
-			line-height: 2.30769231;
-			min-height: 32px;
-			padding: 0 12px;
-		}
-
-		.button:hover,
-		.button:focus {
-			background: #f1f1f1;
-		}
-
-		.button:focus {
-			background: #f3f5f6;
-			border-color: #007cba;
-			-webkit-box-shadow: 0 0 0 1px #007cba;
-			box-shadow: 0 0 0 1px #007cba;
-			color: #016087;
-			outline: 2px solid transparent;
-			outline-offset: 0;
-		}
-
-		.button:active {
-			background: #f3f5f6;
-			border-color: #7e8993;
-			-webkit-box-shadow: none;
-			box-shadow: none;
-		}
-	</style>
-"#
