@@ -1,0 +1,1084 @@
+namespace bp.admin
+
+// Site Health, Themes, Plugins, Tools, Import, and Export screens.
+
+// ---------------------------------------------------------------------------
+// Site Health
+// ---------------------------------------------------------------------------
+
+priv struct HealthTest { name: str, label: str, status: str, badge: str, text: str }
+
+/// Checks of what this server actually depends on.
+fn health_tests(env: AdminEnv, c: AdminCtx) -> Vec<HealthTest> needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    let out: Vec<HealthTest> = []
+    let version = env.assets.version.version.clone()
+    out.push(HealthTest { name: "wordpress_version", label: "The interface is that of WordPress $version", status: "good", badge: "Performance", text: "Scripts, styles and blocks come from this release." })
+    let pg = bp.db.first_i64(bp.db.Database.query("SELECT current_setting('server_version_num')::bigint", [], 0)?) / 10000
+    out.push(HealthTest { name: "sql_server", label: if pg >= 18 { "PostgreSQL is up to date" } else { "PostgreSQL is older than this site needs" }, status: if pg >= 18 { "good" } else { "critical" }, badge: "Performance", text: "The database runs PostgreSQL $pg; version 18 or newer is required." })
+    let secure = site_url(env).starts_with("https://")
+    out.push(HealthTest { name: "https_status", label: if secure { "Your website is using an active HTTPS connection" } else { "Your website does not use HTTPS" }, status: if secure { "good" } else { "recommended" }, badge: "Security", text: "An HTTPS connection is a more secure way of browsing the web. Many services now have HTTPS as a requirement." })
+    let public = option(c, "blog_public") != "0"
+    out.push(HealthTest { name: "search_engine_visibility", label: if public { "Search engines may index this site" } else { "Search engines are discouraged from indexing this site" }, status: if public { "good" } else { "recommended" }, badge: "Privacy", text: "This is the Search engine visibility setting on the Reading screen." })
+    let writable = (try std.sys.Fs.stat(env.rest.config.uploads_dir)).is_ok()
+    out.push(HealthTest { name: "file_uploads", label: if writable { "Files can be uploaded" } else { "The uploads directory is missing" }, status: if writable { "good" } else { "critical" }, badge: "Performance", text: "Media files are kept in the uploads directory of this server." })
+    let weak = !bp.core.Secrets.is_strong()
+    out.push(HealthTest { name: "secret_keys", label: if weak { "The secret keys are still the ones from the example" } else { "The secret keys are your own" }, status: if weak { "critical" } else { "good" }, badge: "Security", text: "Logins and forms are signed with these keys. Anyone who knows them can log in as anyone." })
+    out
+}
+
+fn health_extra(env: AdminEnv, c: AdminCtx, screen: str, tests: [HealthTest]) -> str needs { bp.core.Secrets } {
+    let list: Vec<str> = []
+    let good: i64 = 0
+    let critical: i64 = 0
+    for t in tests {
+        if t.status == "good" { good += 1 }
+        if t.status == "critical" { critical += 1 }
+        list.push("{\"label\":${js_str(t.label)},\"status\":\"${t.status}\",\"badge\":{\"label\":\"${t.badge}\",\"color\":\"blue\"},\"description\":${js_str("<p>${esc(t.text)}</p>")},\"actions\":\"\",\"test\":\"${t.name}\"}")
+    }
+    let direct = if screen == "dashboard" { "" } else { std.text.join(list, ",") }
+    "var SiteHealth = {\"screen\":\"$screen\",\"nonce\":{\"site_status\":\"${nonce(env, c, "health-check-site-status")}\",\"site_status_result\":\"${nonce(env, c, "health-check-site-status-result")}\"},\"site_status\":{\"direct\":[$direct],\"async\":[],\"issues\":{\"good\":\"$good\",\"recommended\":\"${tests.len().to_i64() - good - critical}\",\"critical\":\"$critical\"}}};"
+}
+
+fn handle_site_health(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    need_cap(c, "view_site_health_checks")?
+    let debug = get_arg(c, "tab") == "debug"
+    let v: Map<str, str> = Map.new()
+    v.insert("tab_status", if debug { "" } else { "active" })
+    v.insert("tab_info", if debug { "active" } else { "" })
+    render_admin_page(env, c, AdminPage {
+        title: if debug { "Site Health - Info" } else { "Site Health - Status" }
+        screen_id: "site-health"
+        hook: "site-health.php"
+        parent_file: "tools.php"
+        submenu_file: "site-health.php"
+        body_class: "site-health"
+        styles: ["site-health"]
+        scripts: ["site-health"]
+        extras: [("site-health", health_extra(env, c, "site-health", health_tests(env, c)?))]
+        content: "${fill(env, c, HEALTH_HEAD, v)}${if debug { health_info(env, c)? } else { HEALTH_STATUS }}"
+    })
+}
+
+/// The Info tab.
+priv fn health_info(env: AdminEnv, c: AdminCtx) -> str needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    let pg = bp.db.Database.query("SELECT version(), pg_size_pretty(pg_database_size(current_database()))", [], 0)?
+    let pg_text = if pg.rows.len() > 0 { bp.db.col_str(pg.rows[0], 0) } else { "" }
+    let pg_size = if pg.rows.len() > 0 { bp.db.col_str(pg.rows[0], 1) } else { "" }
+    let stats = bp.db.Database.pool_stats()
+    let _ = stats
+    let sections: Vec<(str, str, Vec<(str, str)>)> = [
+        ("wp-core", "WordPress", [("Version", env.assets.version.version.clone()), ("BloodPress version", bp.core.VERSION), ("Site Language", "en_US"), ("Home URL", home_url(env)), ("Site URL", site_url(env)), ("Permalink structure", option(c, "permalink_structure")), ("Is this site using HTTPS?", if site_url(env).starts_with("https://") { "Yes" } else { "No" }), ("Can anyone register on this site?", if option(c, "users_can_register") == "1" { "Yes" } else { "No" }), ("Default comment status", option(c, "default_comment_status"))]),
+        ("wp-active-theme", "Active Theme", [("Name", theme_info(env, theme_slug(env, c)).name.clone()), ("Version", theme_info(env, theme_slug(env, c)).version.clone()), ("Theme directory location", env.rest.config.theme_dir.clone())]),
+        ("wp-media", "Media Handling", [("Max size of an uploaded file", size_text(MAX_UPLOAD_BYTES)), ("Formats with generated sizes", "JPEG, PNG, GIF, WebP")]),
+        ("wp-database", "Database", [("Server version", pg_text), ("Size", pg_size)]),
+    ]
+    let h = bp.core.HtmlBuf.new()
+    h.raw("<div class=\"health-check-body health-check-debug-tab hide-if-no-js\">\n\t<h2>Site Health Info</h2>\n\t<p>This page can show you every detail about the configuration of your WordPress website.</p>\n\t<div id=\"health-check-debug\" class=\"health-check-accordion\">\n")
+    for (id, title, rows) in sections {
+        h.raw("\t<h3 class=\"health-check-accordion-heading\">\n\t\t<button aria-expanded=\"false\" class=\"health-check-accordion-trigger\" aria-controls=\"health-check-accordion-block-$id\" type=\"button\">\n\t\t\t<span class=\"title\">$title</span>\n\t\t\t<span class=\"icon\"></span>\n\t\t</button>\n\t</h3>\n\t<div id=\"health-check-accordion-block-$id\" class=\"health-check-accordion-panel\" hidden=\"hidden\">\n\t\t<table class=\"widefat striped health-check-table\" role=\"presentation\">\n\t\t\t<tbody>\n")
+        for (label, value) in rows { h.raw("\t\t\t<tr><th scope=\"row\">$label</th><td>${esc(value)}</td></tr>\n") }
+        h.raw("\t\t\t</tbody>\n\t\t</table>\n\t</div>\n")
+    }
+    h.raw("\t</div>\n</div>\n")
+    h.into_str()
+}
+
+// ---------------------------------------------------------------------------
+// Themes
+// ---------------------------------------------------------------------------
+
+priv struct ThemeInfo { slug: str = "", name: str = "", version: str = "", author: str = "", author_uri: str = "", description: str = "", tags: str = "", screenshot: str = "", is_block: bool = false }
+
+/// The themes live next to the active one.
+priv fn themes_root(env: AdminEnv) -> str {
+    let dir = no_slash(env.rest.config.theme_dir)
+    let cut_at = std.text.rfind(dir, "/") ?? 0
+    dir[..cut_at].clone()
+}
+
+/// The headers of `style.css`.
+fn theme_info(env: AdminEnv, slug: str) -> ThemeInfo needs { std.sys.Fs } {
+    let t = ThemeInfo { slug: slug.clone() }
+    // The name comes from the address of a link, so it must be one directory name.
+    if slug.is_empty() || slug.contains("/") || slug.contains("\\") || slug.starts_with(".") { return t }
+    let dir = if slug == env.rest.config.active_theme { env.rest.config.theme_dir.clone() } else { "${themes_root(env)}/$slug" }
+    let css = text_file("$dir/style.css")
+    let head = cut(css, 8192)
+    for line in head.split("\n") {
+        let l = std.text.strip_prefix(line.trim(), "* ") ?? line.trim()
+        let colon = l.find(":") ?? continue
+        let value = l[colon + 1..].trim()
+        match l[..colon].clone() {
+            "Theme Name" => { t.name = value }
+            "Version" => { t.version = value }
+            "Author" => { t.author = value }
+            "Author URI" => { t.author_uri = value }
+            "Description" => { t.description = value }
+            "Tags" => { t.tags = value }
+            _ => {}
+        }
+    }
+    for ext in ["png", "jpg", "jpeg", "webp"] {
+        if t.screenshot.is_empty() && is_file("$dir/screenshot.$ext") { t.screenshot = "screenshot.$ext" }
+    }
+    t.is_block = is_file("$dir/templates/index.html")
+    t
+}
+
+priv fn installed_themes(env: AdminEnv) -> Vec<ThemeInfo> needs { std.sys.Fs } {
+    let out: Vec<ThemeInfo> = []
+    let list = (try std.sys.Fs.list(themes_root(env))).ok() ?? []
+    for e in list {
+        let t = theme_info(env, e.name)
+        if !t.name.is_empty() { out.push(t) }
+    }
+    out.sort_by { a, b => a.name.cmp(b.name) }
+    out
+}
+
+/// Theme tags by the name that people see: `get_theme_feature_list()` and older ones.
+/// Others are shown as they are.
+priv const THEME_TAGS: [(str, str); 58] = [
+    ("blog", "Blog"), ("e-commerce", "E-Commerce"), ("education", "Education"), ("entertainment", "Entertainment"), ("food-and-drink", "Food & Drink"),
+    ("holiday", "Holiday"), ("news", "News"), ("photography", "Photography"), ("portfolio", "Portfolio"), ("accessibility-ready", "Accessibility Ready"),
+    ("block-patterns", "Block Editor Patterns"), ("block-styles", "Block Editor Styles"), ("custom-background", "Custom Background"), ("custom-colors", "Custom Colors"), ("custom-header", "Custom Header"),
+    ("custom-logo", "Custom Logo"), ("editor-style", "Editor Style"), ("featured-image-header", "Featured Image Header"), ("featured-images", "Featured Images"), ("footer-widgets", "Footer Widgets"),
+    ("full-site-editing", "Site Editor"), ("full-width-template", "Full Width Template"), ("post-formats", "Post Formats"), ("sticky-post", "Sticky Post"), ("style-variations", "Style Variations"),
+    ("template-editing", "Template Editing"), ("theme-options", "Theme Options"), ("grid-layout", "Grid Layout"), ("one-column", "One Column"), ("two-columns", "Two Columns"),
+    ("three-columns", "Three Columns"), ("four-columns", "Four Columns"), ("left-sidebar", "Left Sidebar"), ("right-sidebar", "Right Sidebar"), ("wide-blocks", "Wide Blocks"),
+    ("black", "Black"), ("blue", "Blue"), ("brown", "Brown"), ("gray", "Gray"), ("green", "Green"),
+    ("orange", "Orange"), ("pink", "Pink"), ("purple", "Purple"), ("red", "Red"), ("silver", "Silver"),
+    ("tan", "Tan"), ("white", "White"), ("yellow", "Yellow"), ("fixed-layout", "Fixed Layout"), ("fluid-layout", "Fluid Layout"),
+    ("responsive-layout", "Responsive Layout"), ("blavatar", "Blavatar"), ("photoblogging", "Photoblogging"), ("seasonal", "Seasonal"), ("dark", "Dark"),
+    ("light", "Light"), ("fixed-width", "Fixed Layout"), ("flexible-width", "Fluid Layout"),
+]
+
+priv fn theme_tags(tags: str) -> str {
+    let out: Vec<str> = []
+    for tag in tags.split(",") {
+        let shown = tag.trim()
+        if shown.is_empty() { continue }
+        for (slug, name) in THEME_TAGS {
+            if slug == shown {
+                shown = name.clone()
+                break
+            }
+        }
+        out.push(shown)
+    }
+    std.text.join(out, ", ")
+}
+
+/// Where "Customize" and "Live Preview" lead: the site editor for block themes, the customizer for
+/// others.
+priv fn theme_customize_url(env: AdminEnv, c: AdminCtx, t: ThemeInfo, active: bool) -> Option<str> {
+    if !can(c, "edit_theme_options") || (!t.is_block && !can(c, "customize")) { return .None }
+    let slug = bp.core.url_encode(t.slug)
+    let url = if !t.is_block { "customize.php?theme=$slug" } else if active { "site-editor.php" } else { "site-editor.php?wp_theme_preview=$slug" }
+    let back = bp.core.url_encode(without_args(request_uri(c), ["activated", "deleted", "error"]))
+    .Some(esc_url("${admin_url(env, url)}${if url.contains("?") { "&" } else { "?" }}return=$back"))
+}
+
+/// `wp_die()` for a screen that the active theme has no use for.
+priv fn unsupported_by_theme(html: str) -> http.Response {
+    let r = die_page(500, "WordPress › Error", html)
+    // WordPress spells the title with an entity, and leaves room for right-to-left styles and after
+    // the page.
+    if r.body is .Text(text) { r.body = .Text("${text.replace("<title>WordPress › Error", "<title>WordPress &rsaquo; Error").replace("\t</style>", "\n\t\t\t</style>")}\t") }
+    r
+}
+
+/// Block themes have no sidebars, so WordPress refuses this screen. For other themes the site editor
+/// is all there is here.
+fn handle_widgets(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } {
+    if !can(c, "edit_theme_options") { return die_page(403, "WordPress › Error", "<h1>You need a higher level of permission.</h1><p>Sorry, you are not allowed to edit theme options on this site.</p>") }
+    if !theme_info(env, theme_slug(env, c)).is_block { return redirect(admin_url(env, "site-editor.php")) }
+    unsupported_by_theme("The theme you are currently using is not widget-aware, meaning that it has no sidebars that you are able to change. For information on making your theme widget-aware, please <a href=\"https://developer.wordpress.org/themes/functionality/widgets/\">follow these instructions</a>.")
+}
+
+fn handle_nav_menus(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } {
+    if theme_info(env, theme_slug(env, c)).is_block { return unsupported_by_theme("Your theme does not support navigation menus or widgets.") }
+    if !can(c, "edit_theme_options") { return die_page(403, "WordPress › Error", "<h1>You need a higher level of permission.</h1><p>Sorry, you are not allowed to edit theme options on this site.</p>") }
+    redirect(admin_url(env, "site-editor.php"))
+}
+
+fn handle_themes(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    if !can(c, "switch_themes") && !can(c, "edit_theme_options") { fail .Forbidden("Sorry, you are not allowed to access this page.") }
+    let slug = get_arg(c, "stylesheet")
+    if get_arg(c, "action") == "activate" {
+        need_nonce(env, c, "switch-theme_$slug")?
+        need_cap(c, "switch_themes")?
+        let t = theme_info(env, slug)
+        if t.name.is_empty() { fail .NotFound("The requested theme does not exist.") }
+        for (name, value) in [("template", slug.clone()), ("stylesheet", slug.clone()), ("current_theme", t.name.clone())] { bp.db.set_option(name, value, true)? }
+        return redirect(admin_url(env, "themes.php?activated=true"))
+    }
+    let active = theme_slug(env, c)
+    let themes = installed_themes(env)
+    themes.sort_by { a, b => (b.slug == active).cmp(a.slug == active) }
+    let cards = ""
+    let data: Vec<str> = []
+    for t in themes {
+        cards.push(theme_card(env, c, t, t.slug == active))
+        data.push(theme_json(env, c, t, t.slug == active))
+    }
+    let done = if get_arg(c, "activated").is_empty() { "" } else { notice("success", "New theme activated. Restart the server to serve it. <a href=\"${home_url(env)}/\">Visit site</a>") }
+    let rest = fill(env, c, THEME_SETTINGS, Map.new())
+    let add = if can(c, "install_themes") { "\t\t\t<a href=\"${admin_url(env, "theme-install.php")}\" class=\"hide-if-no-js page-title-action\">Add Theme</a>\n" } else { "" }
+    let html = "\n<div class=\"wrap\">\n\t<h1 class=\"wp-heading-inline\">Themes\t\t<span class=\"title-count theme-count\">${themes.len()}</span>\n\t</h1>\n$add\t\t<hr class=\"wp-header-end\">\n$done\t<form class=\"search-form search-themes\"><p class=\"search-box\"></p></form>\n\n<div class=\"theme-browser\">\n\t<div class=\"themes wp-clearfix\">\n\n$cards\t</div>\n</div>\n<div class=\"theme-overlay theme-overlay-initial\" tabindex=\"0\" role=\"dialog\" aria-label=\"Theme Details\"></div>\n\n<p class=\"no-themes\">No themes found. Try a different search.</p>\n\n</div><!-- .wrap -->\n\n${fill(env, c, THEME_TEMPLATES, Map.new())}"
+    render_admin_page(env, c, AdminPage {
+        title: "Themes"
+        screen_id: "themes"
+        hook: "themes.php"
+        parent_file: "themes.php"
+        submenu_file: "themes.php"
+        styles: ["thickbox"]
+        scripts: ["thickbox", "customize-base", "theme", "updates"]
+        extras: [("theme", "var _wpThemeSettings = {\"themes\":[${std.text.join(data, ",")}],${rest[std.num.min(1, rest.len())..]};"), ("updates", "var _wpUpdatesSettings = {\"ajax_nonce\":\"${nonce(env, c, "updates")}\"};\nvar _wpUpdatesItemCounts = {\"totals\":{\"counts\":{\"plugins\":0,\"themes\":0,\"wordpress\":0,\"translations\":0,\"total\":0},\"title\":\"\"}};")]
+        content: html
+    })
+}
+
+priv fn theme_card(env: AdminEnv, c: AdminCtx, t: ThemeInfo, active: bool) -> str needs { bp.core.Secrets } {
+    let id = clean_key(t.slug)
+    let name = esc(t.name)
+    let shot = if t.screenshot.is_empty() { "\t\t\t<div class=\"theme-screenshot blank\"></div>\n" } else { "\t\t\t<div class=\"theme-screenshot\">\n\t\t\t<img src=\"${esc_url("${site_url(env)}/wp-content/themes/${t.slug}/${t.screenshot}?ver=${t.version}")}\" alt=\"\" />\n\t\t</div>\n" }
+    let customize = theme_customize_url(env, c, t, active)
+    let action = ""
+    if active {
+        if customize is .Some(url) { action = "\t\t\t\t\t\t\t\t\t<a class=\"button button-compact button-primary customize load-customize hide-if-no-customize\"\n\t\t\t\t\thref=\"$url\"\n\t\t\t\t\taria-label=\"Customize $name\"\n\t\t\t\t>Customize</a>\n" }
+    } else {
+        // The labels are what WordPress prints here. Its script draws the cards again with the names.
+        if can(c, "switch_themes") { action = "\t\t\t\t\t\t\t\t<a class=\"button button-compact activate\"\n\t\t\t\thref=\"${theme_activate_url(env, c, t)}\"\n\t\t\t\taria-label=\"Activate {{ data.name }}\"\n\t\t\t>Activate</a>\n" }
+        if customize is .Some(url) { action.push("\n\t\t\t\t\t\t\t<a class=\"button button-compact button-primary load-customize hide-if-no-customize\"\n\t\t\t\t\thref=\"$url\"\n\t\t\t\t\taria-label=\"Live Preview {{ data.name }}\"\n\t\t\t\t>Live Preview</a>\n") }
+    }
+    "<div class=\"theme${if active { " active" } else { "" }}\">\n$shot\t\n\t\t<button type=\"button\" class=\"more-details\" id=\"$id-action\"\n\t\taria-label=\"View Theme Details for $name\"\n\t>Theme Details</button>\n\t<div class=\"theme-author\">\n\t\tBy ${esc(t.author)}\t</div>\n\n\t<div class=\"theme-id-container\">\n\t\t\t\t\t<h2 class=\"theme-name\" id=\"$id-name\">${if active { "\n\t\t\t\t<span>Active:</span> $name\t\t\t" } else { name }}</h2>\n\t\t\n\t\t<div class=\"theme-actions\">\n$action\t\t\t\t\t\n\t\t</div>\n\t</div>\n</div>\n"
+}
+
+priv fn theme_activate_url(env: AdminEnv, c: AdminCtx, t: ThemeInfo) -> str needs { bp.core.Secrets } {
+    esc_url("${admin_url(env, "themes.php")}?action=activate&stylesheet=${bp.core.url_encode(t.slug)}&_wpnonce=${nonce(env, c, "switch-theme_${t.slug}")}")
+}
+
+priv fn theme_json(env: AdminEnv, c: AdminCtx, t: ThemeInfo, active: bool) -> str needs { bp.core.Secrets } {
+    let shot = if t.screenshot.is_empty() { "false" } else { "[${js_str("${site_url(env)}/wp-content/themes/${t.slug}/${t.screenshot}")}]" }
+    let uri = esc_foreign_url(t.author_uri)
+    let author = if uri.is_empty() { esc(t.author) } else { "<a href=\"$uri\">${esc(t.author)}</a>" }
+    let activate = if can(c, "switch_themes") { js_str(theme_activate_url(env, c, t).replace("&#038;", "&amp;")) } else { "null" }
+    let customize = if theme_customize_url(env, c, t, active) is .Some(url) { js_str(url) } else { "null" }
+    "{\"id\":${js_str(t.slug)},\"name\":${js_str(esc(t.name))},\"screenshot\":$shot,\"description\":${js_str(bp.core.wptexturize(bp.core.kses_post(t.description)))},\"author\":${js_str(esc(t.author))},\"authorAndUri\":${js_str(author)},\"tags\":${js_str(theme_tags(t.tags))},\"version\":${js_str(t.version)},\"compatibleWP\":true,\"compatiblePHP\":true,\"updateResponse\":{\"compatibleWP\":true,\"compatiblePHP\":true},\"parent\":false,\"active\":$active,\"hasUpdate\":false,\"hasPackage\":false,\"update\":\"\",\"autoupdate\":{\"enabled\":false,\"supported\":false,\"forced\":null},\"actions\":{\"activate\":$activate,\"customize\":$customize,\"delete\":null,\"autoupdate\":null},\"blockTheme\":${t.is_block}}"
+}
+
+// ---------------------------------------------------------------------------
+// Plugins
+// ---------------------------------------------------------------------------
+
+priv fn save_plugins(env: AdminEnv, files: [str]) needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    let j = bp.blocks.J.list()
+    for f in files { j.items.push(bp.blocks.J.str(f)) }
+    bp.db.set_option("active_plugins", j.encode(), true)?
+}
+
+fn handle_plugins(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices, AdminPlugins } fails { bp.core.BpError } {
+    need_cap(c, "activate_plugins")?
+    let all = AdminPlugins.plugins_list()
+    let active = plugin_files(option(c, "active_plugins"))
+    let status = clean_key(get_arg(c, "plugin_status"))
+    if status != "active" && status != "inactive" { status = "all" }
+    let action = bulk_action(c)
+    let picked = any_list(c, "checked")
+    let one = any_arg(c, "plugin")
+    if !action.is_empty() && !any_arg(c, "_wpnonce").is_empty() {
+        let on = action == "activate" || action == "activate-selected"
+        if !on && action != "deactivate" && action != "deactivate-selected" { fail .BadRequest("These plugins are part of the server, so they can only be switched on and off.") }
+        if action == "activate" || action == "deactivate" {
+            need_nonce(env, c, "$action-plugin_$one")?
+            picked = [one]
+        } else {
+            need_nonce(env, c, "bulk-plugins")?
+        }
+        for f in picked {
+            let .Some(p) = [x.clone() for x in all if x.file == f].get_cloned(0) else { fail .NotFound("Plugin file does not exist.") }
+            active.retain { x => x != f && !p.aliases.contains(x) }
+            if on { active.push(f.clone()) }
+        }
+        active.sort()
+        save_plugins(env, active)?
+        return redirect(admin_url(env, "plugins.php?${if on { "activate" } else { "deactivate" }}=true&plugin_status=$status"))
+    }
+    let rows = ""
+    let total: i64 = 0
+    let n_active: i64 = 0
+    let search = std.text.ascii_lower_str(get_arg(c, "s").trim())
+    for p in all {
+        let on = plugin_is_active(c.options, p)
+        if on { n_active += 1 }
+        if (status == "active" && !on) || (status == "inactive" && on) || !std.text.ascii_lower_str("${p.name} ${p.description}").contains(search) { continue }
+        total += 1
+        rows.push(plugin_row(env, c, p, on))
+    }
+    let count = all.len().to_i64()
+    let views: Vec<(str, str, bool, str)> = [("all", "plugins.php?plugin_status=all", status == "all", "All ${count_span(count)}")]
+    if n_active > 0 { views.push(("active", "plugins.php?plugin_status=active", status == "active", "Active ${count_span(n_active)}")) }
+    if n_active < count { views.push(("inactive", "plugins.php?plugin_status=inactive", status == "inactive", "Inactive ${count_span(count - n_active)}")) }
+    let table = ListTable { class: "plugins", heading: "Plugins list", cols: [Col { id: "name", label: "Plugin" }, Col { id: "description", label: "Description" }], primary: "name", rows, empty: if all.is_empty() { "No plugins are currently available." } else { "No plugins found." }, bulk: [("activate-selected", "Activate", ""), ("deactivate-selected", "Deactivate", "")], total, url: admin_url(env, "plugins.php") }
+    let done = if !get_arg(c, "activate").is_empty() { notice("success", "Plugin activated.") } else if !get_arg(c, "deactivate").is_empty() { notice("success", "Plugin deactivated.") } else { "" }
+    let html = "\n<div class=\"wrap\">\n<h1 class=\"wp-heading-inline\">\nPlugins</h1>\n\n<hr class=\"wp-header-end\">\n$done\n\n${view_links("Filter plugins list", views)}<form class=\"search-form search-plugins\" method=\"get\">\n\t\t<p class=\"search-box\">\n\t\t\t<label for=\"plugin-search-input\">Search installed plugins</label>\n\t\t\t<input type=\"search\" id=\"plugin-search-input\" class=\"wp-filter-search\" name=\"s\" value=\"${esc(get_arg(c, "s"))}\" />\n\t\t\t<input type=\"submit\" id=\"search-submit\" class=\"button hide-if-js\" value=\"Search installed plugins\"  />\t\t</p>\n\t\t</form>\n\n<form method=\"post\" id=\"bulk-action-form\">\n\n<input type=\"hidden\" name=\"plugin_status\" value=\"$status\" />\n<input type=\"hidden\" name=\"paged\" value=\"1\" />\n\n${nonce_field(env, c, "bulk-plugins", "_wpnonce")}${list_table(table)}</form>\n\n\t<span class=\"spinner\"></span>\n</div>\n"
+    render_admin_page(env, c, AdminPage { title: "Plugins", screen_id: "plugins", hook: "plugins.php", parent_file: "plugins.php", submenu_file: "plugins.php", styles: ["thickbox"], scripts: ["updates"], screen_options: list_options([Col { id: "name", label: "Plugin" }, Col { id: "description", label: "Description" }], hidden_columns(env, c, "plugins"), "name", "plugins_per_page", 999, ""), content: html })
+}
+
+priv fn plugin_row(env: AdminEnv, c: AdminCtx, p: PluginDescriptor, on: bool) -> str needs { bp.core.Secrets } {
+    let file = esc(p.file)
+    let slug = file[..file.find("/") ?? 0].clone()
+    let hash = bp.core.md5_hex(std.bytes.of_str(p.name))
+    let label = esc(p.name)
+    let verb = if on { "deactivate" } else { "activate" }
+    let text = if on { "Deactivate" } else { "Activate" }
+    let url = nonce_url(env, c, "plugins.php?action=$verb&plugin=${bp.core.url_encode(p.file)}&plugin_status=all&paged=1&s", "$verb-plugin_${p.file}")
+    let switch = if p.always_on { "" } else { "<div class=\"row-actions visible\"><span class='$verb'><a href=\"$url\" id=\"$verb-$slug\" class=\"edit\" aria-label=\"$text $label\">$text</a></span></div>" }
+    "\t\t<tr class=\"${if on { "active" } else { "inactive" }}\" data-slug=\"$slug\" data-plugin=\"$file\"><td class='check-column'><label class=\"label-covers-full-cell\" for=\"checkbox_$hash\"><span class=\"screen-reader-text\">Select $label</span></label><input type=\"checkbox\" name=\"checked[]\" value=\"$file\" id=\"checkbox_$hash\" /></td><th scope='row' class='plugin-title column-primary' aria-label='$label'><strong>$label</strong>$switch${toggle_row()}</th><td class='column-description desc'>\n\t\t\t\t\t\t<div class='plugin-description'><p>${esc(p.description)}</p></div>\n\t\t\t\t\t\t<div class='${if on { "active" } else { "inactive" }} second plugin-version-author-uri'>Version ${esc(p.version)} | Part of this server</div></td></tr>"
+}
+
+// ---------------------------------------------------------------------------
+// Tools, import and export
+// ---------------------------------------------------------------------------
+
+fn handle_tools(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    need_cap(c, "edit_posts")?
+    render_admin_page(env, c, AdminPage { title: "Tools", screen_id: "tools", hook: "tools.php", parent_file: "tools.php", submenu_file: "tools.php", content: "\n${fill(env, c, TOOLS, Map.new())}" })
+}
+
+priv const IMPORTERS: [(str, str, str); 7] = [
+    ("Blogger", "blogger-importer", "Import posts, comments, and users from a Blogger blog."),
+    ("Categories and Tags Converter", "wpcat2tag-importer", "Convert existing categories to tags or tags to categories, selectively."),
+    ("LiveJournal", "livejournal-importer", "Import posts from LiveJournal using their API."),
+    ("Movable Type and TypePad", "movabletype-importer", "Import posts and comments from a Movable Type or TypePad blog."),
+    ("RSS", "rss-importer", "Import posts from an RSS feed."),
+    ("Tumblr", "tumblr-importer", "Import posts & media from Tumblr using their API."),
+    ("WordPress", "wordpress-importer", "Import posts, pages, comments, custom fields, categories, and tags from a WordPress export file."),
+]
+
+/// WordPress installs importers as plugins from wordpress.org. They are PHP, so here they are
+/// listed with where to get them, without an install button that could not work.
+fn handle_import(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    need_cap(c, "import")?
+    let rows = "\n\n\t\n"
+    for (name, slug, about) in IMPORTERS {
+        rows.push("\t\t\t<tr class='importer-item'>\n\t\t\t\t<td class='import-system'>\n\t\t\t\t\t<span class='importer-title'>${esc(name)}</span>\n\t\t\t\t\t<span class='importer-action'><a href=\"https://wordpress.org/plugins/$slug/\" aria-label=\"More information about ${esc(name)}\">Details</a></span>\n\t\t\t\t</td>\n\t\t\t\t<td class='desc'>\n\t\t\t\t\t<span class='importer-desc'>${esc(about)}</span>\n\t\t\t\t</td>\n\t\t\t</tr>\n")
+    }
+    let v: Map<str, str> = Map.new()
+    v.insert("rows", rows)
+    render_admin_page(env, c, AdminPage { title: "Import", screen_id: "import", hook: "import.php", parent_file: "tools.php", submenu_file: "import.php", styles: ["thickbox"], scripts: ["thickbox"], content: "\n${fill(env, c, IMPORT, v)}" })
+}
+
+/// More than this has to be exported in parts, by date or kind.
+priv const EXPORT_LIMIT: i64 = 5000
+
+fn handle_export(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    need_cap(c, "export")?
+    if has_field(c.req.get, "download") { return export_file(env, c)? }
+    let v: Map<str, str> = Map.new()
+    let authors = "\n\t<option value='0'>All</option>\n${author_options(env, 0)?}"
+    v.insert("content", "all")
+    v.insert("opts_cat", "\n\t<option value='0'>All</option>\n${term_options(env, "category", 0, 0)?}")
+    v.insert("opts_post_author", authors.clone())
+    v.insert("opts_page_author", authors)
+    for kind in ["post", "page", "attachment"] {
+        let months = ""
+        for m in bp.db.get_month_counts(kind)? { months.push("<option value=\"${m.year}-${two(m.month)}\">${month_name(m.month)} ${m.year}</option>") }
+        v.insert("months_$kind", months)
+    }
+    let custom = ""
+    for t in env.rest.registry.post_types {
+        if has_own_menu(t) && t.slug != "post" && t.slug != "page" { custom.push("<p><label><input type=\"radio\" name=\"content\" value=\"${t.slug}\" /> ${esc(t.name)}</label></p>\n") }
+    }
+    v.insert("custom_types", custom)
+    render_admin_page(env, c, AdminPage { title: "Export", screen_id: "export", hook: "export.php", parent_file: "tools.php", submenu_file: "export.php", content: "\n${fill(env, c, EXPORT, v)}", head_js: "$EXPORT_JS" })
+}
+
+fn cdata(s: str) -> str { "<![CDATA[${s.replace("]]>", "]]]]><![CDATA[>")}]]>" }
+
+priv fn export_query(env: AdminEnv, c: AdminCtx) -> bp.core.PostQuery fails { bp.core.BpError } {
+    let kind = get_arg(c, "content")
+    let q = bp.core.PostQuery { statuses: ["publish", "future", "draft", "pending", "private", "inherit"], orderby: "id", order: "asc", per_page: 200 }
+    let prefix = "post"
+    match kind {
+        "all" | "" => {
+            q.post_type = "any"
+            for t in env.rest.registry.post_types {
+                if t.slug != "wp_global_styles" { q.post_types.push(t.slug.clone()) }
+            }
+            return q
+        }
+        "posts" => { q.post_type = "post" }
+        "pages" => {
+            q.post_type = "page"
+            prefix = "page"
+        }
+        "attachment" => {
+            q.post_type = "attachment"
+            prefix = "attachment"
+        }
+        t => {
+            let def = env.rest.registry.get_post_type(t) ?? fail .BadRequest("Invalid post type.")
+            q.post_type = def.slug.clone()
+            return q
+        }
+    }
+    let status = get_arg(c, "${prefix}_status")
+    if in_list(shown_statuses(), status) { q.statuses = [status] }
+    if to_id(get_arg(c, "${prefix}_author")) > 0 { q.author = .Some(to_id(get_arg(c, "${prefix}_author"))) }
+    if prefix == "post" && to_id(get_arg(c, "cat")) > 0 { q.categories = [to_id(get_arg(c, "cat"))] }
+    for (name, is_start) in [("start", true), ("end", false)] {
+        let m = get_arg(c, "${prefix}_${name}_date")
+        if m.len() != 7 || iso_part(m, 0, 4) == 0 || month_name(iso_part(m, 5, 2)).is_empty() { continue }
+        let y = iso_part(m, 0, 4)
+        let mo = iso_part(m, 5, 2)
+        if is_start {
+            q.after = .Some(bp.core.unix_to_iso((bp.core.iso_to_unix("$y-${two(mo)}-01T00:00:00") ?? 1) - 1))
+        } else {
+            q.before = .Some(if mo == 12 { "${y + 1}-01-01T00:00:00" } else { "$y-${two(mo + 1)}-01T00:00:00" })
+        }
+    }
+    q
+}
+
+/// `export_wp()`: a WXR 1.2 file.
+priv fn export_file(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    let q = export_query(env, c)?
+    let page = bp.db.query_posts(q)?
+    if page.total > EXPORT_LIMIT { fail .BadRequest("That is ${num(page.total)} items. An export file holds up to ${num(EXPORT_LIMIT)}; choose a kind of content and a shorter date range.") }
+    let h = bp.core.HtmlBuf.with_capacity(1048576)
+    let blog = esc(blog_name(c, env))
+    h.raw("<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n<!-- This is a WordPress eXtended RSS file generated by WordPress as an export of your site. -->\n<!-- generator=\"WordPress/${env.assets.version.version}\" created=\"${local_now(c).replace("T", " ")}\" -->\n<rss version=\"2.0\"\n\txmlns:excerpt=\"http://wordpress.org/export/1.2/excerpt/\"\n\txmlns:content=\"http://purl.org/rss/1.0/modules/content/\"\n\txmlns:wfw=\"http://wellformedweb.org/CommentAPI/\"\n\txmlns:dc=\"http://purl.org/dc/elements/1.1/\"\n\txmlns:wp=\"http://wordpress.org/export/1.2/\"\n>\n\n<channel>\n\t<title>$blog</title>\n\t<link>${esc(home_url(env))}</link>\n\t<description>${esc(option(c, "blogdescription"))}</description>\n\t<pubDate>${bp.core.unix_to_rfc2822(c.now)}</pubDate>\n\t<language>en-US</language>\n\t<wp:wxr_version>1.2</wp:wxr_version>\n\t<wp:base_site_url>${esc(site_url(env))}</wp:base_site_url>\n\t<wp:base_blog_url>${esc(home_url(env))}</wp:base_blog_url>\n\n")
+    let logins: Map<i64, str> = Map.new()
+    let people = bp.db.Database.query("SELECT DISTINCT u.id, u.user_login, u.user_email, u.display_name, u.first_name, u.last_name FROM bp_users u JOIN bp_post_author_counts n ON n.post_author = u.id AND n.total > 0 ORDER BY u.id", [], 0)?
+    for r in people.rows {
+        logins.insert(bp.db.col_i64(r, 0), bp.db.col_str(r, 1))
+        h.raw("\t<wp:author><wp:author_id>${bp.db.col_i64(r, 0)}</wp:author_id><wp:author_login>${cdata(bp.db.col_str(r, 1))}</wp:author_login><wp:author_email>${cdata(bp.db.col_str(r, 2))}</wp:author_email><wp:author_display_name>${cdata(bp.db.col_str(r, 3))}</wp:author_display_name><wp:author_first_name>${cdata(bp.db.col_str(r, 4))}</wp:author_first_name><wp:author_last_name>${cdata(bp.db.col_str(r, 5))}</wp:author_last_name></wp:author>\n")
+    }
+    if q.post_type == "any" { export_terms(env, mut h)? }
+    let at: i64 = 1
+    while true {
+        for p in page.items { export_item(env, c, p, logins.lookup(p.post_author) ?? "", mut h)? }
+        if at >= page.total_pages || page.items.is_empty() { break }
+        at += 1
+        page = bp.db.query_posts(bp.core.PostQuery { page: at, ..q.clone() })?
+    }
+    h.raw("\t\t\t\t</channel>\n</rss>\n")
+    let name = bp.core.sanitize_title(blog_name(c, env))
+    let r = respond(200, "text/xml; charset=UTF-8", h.into_str())
+    r.headers.push("Content-Description: File Transfer\r\nContent-Disposition: attachment; filename=${header_text(if name.is_empty() { "wordpress" } else { name })}.WordPress.${cut(local_now(c), 10)}.xml\r\n")
+    r
+}
+
+priv fn export_terms(env: AdminEnv, mut h: bp.core.HtmlBuf) needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    for x in env.rest.registry.taxonomies {
+        let at: i64 = 1
+        while true {
+            let found = bp.db.list_terms(x.slug, .None, .None, false, "id", "asc", at, 500)?
+            for t in found.items {
+                let parent_slug = ""
+                if t.parent > 0 && bp.db.get_term(t.parent, x.slug)? is .Some(p) { parent_slug = p.slug.clone() }
+                h.raw(match x.slug {
+                    "category" => "\t<wp:category><wp:term_id>${t.term_id}</wp:term_id><wp:category_nicename>${cdata(t.slug)}</wp:category_nicename><wp:category_parent>${cdata(parent_slug)}</wp:category_parent><wp:cat_name>${cdata(t.name)}</wp:cat_name></wp:category>\n"
+                    "post_tag" => "\t<wp:tag><wp:term_id>${t.term_id}</wp:term_id><wp:tag_slug>${cdata(t.slug)}</wp:tag_slug><wp:tag_name>${cdata(t.name)}</wp:tag_name></wp:tag>\n"
+                    s => "\t<wp:term><wp:term_id>${t.term_id}</wp:term_id><wp:term_taxonomy>${cdata(s)}</wp:term_taxonomy><wp:term_slug>${cdata(t.slug)}</wp:term_slug><wp:term_parent>${cdata(parent_slug)}</wp:term_parent><wp:term_name>${cdata(t.name)}</wp:term_name></wp:term>\n"
+                })
+            }
+            if at >= found.total_pages || found.items.is_empty() { break }
+            at += 1
+        }
+    }
+}
+
+priv fn export_item(env: AdminEnv, c: AdminCtx, p: bp.core.Post, login: str, mut h: bp.core.HtmlBuf) needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    h.raw("\t\t<item>\n\t\t<title>${cdata(p.post_title)}</title>\n\t\t<link>${esc(permalink(env, c, p))}</link>\n\t\t<pubDate>${bp.core.unix_to_rfc2822(bp.core.iso_to_unix(p.post_date_gmt) ?? 0)}</pubDate>\n\t\t<dc:creator>${cdata(login)}</dc:creator>\n\t\t<guid isPermaLink=\"false\">${esc(p.guid)}</guid>\n\t\t<description></description>\n\t\t<content:encoded>${cdata(p.post_content)}</content:encoded>\n\t\t<excerpt:encoded>${cdata(p.post_excerpt)}</excerpt:encoded>\n\t\t<wp:post_id>${p.id}</wp:post_id>\n")
+    for (tag, value) in [("post_date", p.post_date.replace("T", " ")), ("post_date_gmt", p.post_date_gmt.replace("T", " ")), ("post_modified", p.post_modified.replace("T", " ")), ("post_modified_gmt", p.post_modified_gmt.replace("T", " ")), ("comment_status", p.comment_status.clone()), ("ping_status", p.ping_status.clone()), ("post_name", p.post_name.clone()), ("status", p.post_status.clone())] {
+        h.raw("\t\t<wp:$tag>${cdata(value)}</wp:$tag>\n")
+    }
+    h.raw("\t\t<wp:post_parent>${p.post_parent}</wp:post_parent>\n\t\t<wp:menu_order>${p.menu_order}</wp:menu_order>\n\t\t<wp:post_type>${cdata(p.post_type)}</wp:post_type>\n\t\t<wp:post_password>${cdata(p.post_password)}</wp:post_password>\n\t\t<wp:is_sticky>${if p.is_sticky { "1" } else { "0" }}</wp:is_sticky>\n")
+    if p.post_type == "attachment" { h.raw("\t\t<wp:attachment_url>${cdata(load_media(env, p)?.url)}</wp:attachment_url>\n") }
+    for x in env.rest.registry.taxonomies {
+        if !x.object_types.contains(p.post_type) { continue }
+        for t in bp.db.get_post_terms(p.id, x.slug)? { h.raw("\t\t<category domain=\"${x.slug}\" nicename=\"${esc(t.slug)}\">${cdata(t.name)}</category>\n") }
+    }
+    if p.featured_media > 0 { h.raw("\t\t<wp:postmeta>\n\t\t<wp:meta_key>${cdata("_thumbnail_id")}</wp:meta_key>\n\t\t<wp:meta_value>${cdata("${p.featured_media}")}</wp:meta_value>\n\t\t</wp:postmeta>\n") }
+    for m in bp.db.get_all_postmeta(p.id)? {
+        if m.meta_key == "_edit_lock" { continue }
+        h.raw("\t\t<wp:postmeta>\n\t\t<wp:meta_key>${cdata(m.meta_key)}</wp:meta_key>\n\t\t<wp:meta_value>${cdata(m.meta_value)}</wp:meta_value>\n\t\t</wp:postmeta>\n")
+    }
+    let at: i64 = 1
+    while p.comment_count > 0 {
+        let found = bp.db.list_comments(bp.db.CommentQuery { post_id: .Some(p.id), status: "any", orderby: "id", order: "asc", page: at, per_page: 200 })?
+        for cm in found.items {
+            if cm.comment_approved == "spam" { continue }
+            h.raw("\t\t<wp:comment>\n\t\t\t<wp:comment_id>${cm.comment_id}</wp:comment_id>\n\t\t\t<wp:comment_author>${cdata(cm.comment_author)}</wp:comment_author>\n\t\t\t<wp:comment_author_email>${cdata(cm.comment_author_email)}</wp:comment_author_email>\n\t\t\t<wp:comment_author_url>${esc(cm.comment_author_url)}</wp:comment_author_url>\n\t\t\t<wp:comment_author_IP>${cdata(cm.comment_author_ip)}</wp:comment_author_IP>\n\t\t\t<wp:comment_date>${cdata(cm.comment_date.replace("T", " "))}</wp:comment_date>\n\t\t\t<wp:comment_date_gmt>${cdata(cm.comment_date_gmt.replace("T", " "))}</wp:comment_date_gmt>\n\t\t\t<wp:comment_content>${cdata(cm.comment_content)}</wp:comment_content>\n\t\t\t<wp:comment_approved>${cdata(cm.comment_approved)}</wp:comment_approved>\n\t\t\t<wp:comment_type>${cdata(cm.comment_type)}</wp:comment_type>\n\t\t\t<wp:comment_parent>${cm.comment_parent}</wp:comment_parent>\n\t\t\t<wp:comment_user_id>${cm.user_id}</wp:comment_user_id>\n\t\t</wp:comment>\n")
+        }
+        if at >= found.total_pages || found.items.is_empty() { break }
+        at += 1
+    }
+    h.raw("\t\t\t\t</item>\n")
+}
+
+
+// ---- Site screen templates ----
+
+priv const EXPORT_JS: str = r#"<script>
+	jQuery( function($) {
+		var form = $('#export-filters'),
+			filters = form.find('.export-filters');
+		filters.hide();
+		form.find('input:radio').on( 'change', function() {
+			filters.slideUp('fast');
+			switch ( $(this).val() ) {
+				case 'attachment': $('#attachment-filters').slideDown(); break;
+				case 'posts': $('#post-filters').slideDown(); break;
+				case 'pages': $('#page-filters').slideDown(); break;
+			}
+		});
+	} );
+</script>
+"#
+
+
+priv const THEME_SETTINGS: str = r#"{"settings":{"canInstall":true,"installURI":"[[site]]/wp-admin/theme-install.php","confirmDelete":"Are you sure you want to delete this theme?\n\nClick 'Cancel' to go back, 'OK' to confirm the delete.","adminUrl":"/wp-admin/"},"l10n":{"addNew":"Add Theme","search":"Search installed themes","themesFound":"Number of Themes found: %d","noThemesFound":"No themes found. Try a different search.","themeViewed":"Theme details: %s"}}"#
+
+
+priv const TOOLS: str = r#"<div class="wrap">
+<h1>Tools</h1>
+		<div class="card">
+			<h2 class="title">Categories and Tags Converter</h2>
+			<p>
+			If you want to convert your categories to tags (or vice versa), use the <a href="import.php">Categories and Tags Converter</a> available from the Import screen.			</p>
+		</div>
+		</div>
+"#
+
+
+priv const IMPORT: str = r#"<div class="wrap">
+<h1>Import</h1>
+<p>If you have posts or comments in another system, WordPress can import those into this site. To get started, choose a system to import from below:</p>
+
+<table class="widefat importers striped">[[raw:rows]]</table>
+	<p>If the importer you need is not listed, <a href="[[site]]/wp-admin/plugin-install.php?tab=search&#038;type=tag&#038;s=importer">search the plugin directory</a> to see if an importer is available.</p>
+</div>
+
+	<script id="tmpl-wp-updates-admin-notice" type="text/html">
+		<div <# if ( data.id ) { #>id="{{ data.id }}"<# } #> class="notice {{ data.className }}"><p>{{{ data.message }}}</p></div>
+	</script>
+	<script id="tmpl-wp-bulk-updates-admin-notice" type="text/html">
+		<div id="{{ data.id }}" class="{{ data.className }} notice <# if ( data.errorMessage ) { #>notice-error<# } else { #>notice-success<# } #>">
+			<p>
+				<# if ( data.successMessage ) { #>
+					{{{ data.successMessage }}}
+				<# } #>
+				<# if ( data.errorMessage ) { #>
+					<button class="button-link bulk-action-errors-collapsed" aria-expanded="false">
+						{{{ data.errorMessage }}}
+						<span class="screen-reader-text">
+							Show more details						</span>
+						<span class="toggle-indicator" aria-hidden="true"></span>
+					</button>
+				<# } #>
+			</p>
+			<# if ( data.errorMessages ) { #>
+				<ul class="bulk-action-errors hidden">
+					<# _.each( data.errorMessages, function( errorMessage ) { #>
+						<li>{{ errorMessage }}</li>
+					<# } ); #>
+				</ul>
+			<# } #>
+		</div>
+	</script>
+"#
+
+
+priv const EXPORT: str = r#"<div class="wrap">
+<h1>Export</h1>
+
+<p>When you click the button below WordPress will create an XML file for you to save to your computer.</p>
+<p>This format, which is called WordPress eXtended RSS or WXR, will contain your posts, pages, comments, custom fields, categories, and tags.</p>
+<p>Once you&#8217;ve saved the download file, you can use the Import function in another WordPress installation to import the content from this site.</p>
+
+<h2>Choose what to export</h2>
+<form method="get" id="export-filters">
+<fieldset>
+<legend class="screen-reader-text">
+	Content to export</legend>
+<input type="hidden" name="download" value="true" />
+<p><label><input type="radio" name="content" value="all" aria-describedby="all-content-desc"[[checked:content=all]] /> All content</label></p>
+<p class="description" id="all-content-desc">This will contain all of your posts, pages, comments, custom fields, terms, navigation menus, and custom posts.</p>
+
+<p><label><input type="radio" name="content" value="posts"[[checked:content=posts]] /> Posts</label></p>
+<ul id="post-filters" class="export-filters">
+	<li>
+		<label><span class="label-responsive">Categories:</span>
+		<select  name='cat' id='cat' class='postform'>[[options:cat]][[raw:opts_cat]][[end]]</select>
+		</label>
+	</li>
+	<li>
+		<label><span class="label-responsive">Authors:</span>
+		<select name='post_author' class=''>[[options:post_author]][[raw:opts_post_author]][[end]]</select>		</label>
+	</li>
+	<li>
+		<fieldset>
+		<legend class="screen-reader-text">
+			Date range:		</legend>
+		<label for="post-start-date" class="label-responsive">Start date:</label>
+		<select name="post_start_date" id="post-start-date">[[options:post_start_date]]
+			<option value="0">&mdash; Select &mdash;</option>
+			[[raw:months_post]][[end]]</select>
+		<label for="post-end-date" class="label-responsive">End date:</label>
+		<select name="post_end_date" id="post-end-date">[[options:post_end_date]]
+			<option value="0">&mdash; Select &mdash;</option>
+			[[raw:months_post]][[end]]</select>
+		</fieldset>
+	</li>
+	<li>
+		<label for="post-status" class="label-responsive">Status:</label>
+		<select name="post_status" id="post-status">[[options:post_status]]
+			<option value="0">All</option>
+						<option value="publish">Published</option>
+						<option value="future">Scheduled</option>
+						<option value="draft">Draft</option>
+						<option value="pending">Pending</option>
+						<option value="private">Private</option>
+					[[end]]</select>
+	</li>
+</ul>
+
+<p><label><input type="radio" name="content" value="pages"[[checked:content=pages]] /> Pages</label></p>
+<ul id="page-filters" class="export-filters">
+	<li>
+		<label><span class="label-responsive">Authors:</span>
+		<select name='page_author' class=''>[[options:page_author]][[raw:opts_page_author]][[end]]</select>		</label>
+	</li>
+	<li>
+		<fieldset>
+		<legend class="screen-reader-text">
+			Date range:		</legend>
+		<label for="page-start-date" class="label-responsive">Start date:</label>
+		<select name="page_start_date" id="page-start-date">[[options:page_start_date]]
+			<option value="0">&mdash; Select &mdash;</option>
+			[[raw:months_page]][[end]]</select>
+		<label for="page-end-date" class="label-responsive">End date:</label>
+		<select name="page_end_date" id="page-end-date">[[options:page_end_date]]
+			<option value="0">&mdash; Select &mdash;</option>
+			[[raw:months_page]][[end]]</select>
+		</fieldset>
+	</li>
+	<li>
+		<label for="page-status" class="label-responsive">Status:</label>
+		<select name="page_status" id="page-status">[[options:page_status]]
+			<option value="0">All</option>
+						<option value="publish">Published</option>
+						<option value="future">Scheduled</option>
+						<option value="draft">Draft</option>
+						<option value="pending">Pending</option>
+						<option value="private">Private</option>
+					[[end]]</select>
+	</li>
+</ul>
+
+
+[[raw:custom_types]]<p><label><input type="radio" name="content" value="attachment"[[checked:content=attachment]] /> Media</label></p>
+<ul id="attachment-filters" class="export-filters">
+	<li>
+		<fieldset>
+		<legend class="screen-reader-text">
+			Date range:		</legend>
+		<label for="attachment-start-date" class="label-responsive">Start date:</label>
+		<select name="attachment_start_date" id="attachment-start-date">[[options:attachment_start_date]]
+			<option value="0">&mdash; Select &mdash;</option>
+					[[raw:months_attachment]][[end]]</select>
+		<label for="attachment-end-date" class="label-responsive">End date:</label>
+		<select name="attachment_end_date" id="attachment-end-date">[[options:attachment_end_date]]
+			<option value="0">&mdash; Select &mdash;</option>
+					[[raw:months_attachment]][[end]]</select>
+		</fieldset>
+	</li>
+</ul>
+
+</fieldset>
+
+<p class="submit"><input type="submit" name="submit" id="submit" class="button button-primary" value="Download Export File"  /></p></form>
+</div>
+"#
+
+
+priv const HEALTH_HEAD: str = r#"<div class="health-check-header">
+	<div class="health-check-title-section">
+		<h1>
+			Site Health		</h1>
+	</div>
+
+	
+	<div class="health-check-title-section site-health-progress-wrapper loading hide-if-no-js">
+		<div class="site-health-progress">
+			<svg aria-hidden="true" focusable="false" width="100%" height="100%" viewBox="0 0 200 200" version="1.1" xmlns="http://www.w3.org/2000/svg">
+				<circle r="90" cx="100" cy="100" fill="transparent" stroke-dasharray="565.48" stroke-dashoffset="0"></circle>
+				<circle id="bar" r="90" cx="100" cy="100" fill="transparent" stroke-dasharray="565.48" stroke-dashoffset="0"></circle>
+			</svg>
+		</div>
+		<div class="site-health-progress-label">
+			Results are still loading&hellip;		</div>
+	</div>
+
+	<nav class="health-check-tabs-wrapper hide-if-no-js tab-count-2" aria-label="Secondary menu">
+		<a href="[[site]]/wp-admin/site-health.php?tab" class="health-check-tab [[raw:tab_status]]">Status</a><a href="[[site]]/wp-admin/site-health.php?tab=debug" class="health-check-tab [[raw:tab_info]]">Info</a>
+			</nav>
+</div>
+
+<hr class="wp-header-end">
+
+<div class="notice notice-error hide-if-js"><p>The Site Health check requires JavaScript.</p></div>
+"#
+
+
+priv const HEALTH_STATUS: str = r#"<div class="health-check-body health-check-status-tab hide-if-no-js">
+	<div class="site-status-all-clear hide">
+		<p class="icon">
+			<span class="dashicons dashicons-smiley" aria-hidden="true"></span>
+		</p>
+
+		<p class="encouragement">
+			Great job!		</p>
+
+		<p>
+			Everything is running smoothly here.		</p>
+	</div>
+
+	<div class="site-status-has-issues">
+		<h2>
+			Site Health Status		</h2>
+
+		<p>The site health check shows information about your WordPress configuration and items that may need your attention.</p>
+
+		<div class="site-health-issues-wrapper hidden" id="health-check-issues-critical">
+			<h3 class="site-health-issue-count-title">
+				<span class="issue-count">0</span> critical issues			</h3>
+
+			<p>Critical issues are items that may have a high impact on your site&#8217;s performance or security. Resolving these issues should be prioritized.</p>
+
+			<div id="health-check-site-status-critical" class="health-check-accordion issues"></div>
+		</div>
+
+		<div class="site-health-issues-wrapper hidden" id="health-check-issues-recommended">
+			<h3 class="site-health-issue-count-title">
+				<span class="issue-count">0</span> recommended improvements			</h3>
+
+			<p>Recommended items are considered beneficial to your site, although not as important to prioritize as a critical issue. They may include improvements in areas such as security, performance, and user experience.</p>
+
+			<div id="health-check-site-status-recommended" class="health-check-accordion issues"></div>
+		</div>
+	</div>
+
+	<div class="site-health-view-more">
+		<button type="button" class="button site-health-view-passed" aria-expanded="false" aria-controls="health-check-issues-good">
+			Passed tests			<span class="icon"></span>
+		</button>
+	</div>
+
+	<div class="site-health-issues-wrapper hidden" id="health-check-issues-good">
+		<h3 class="site-health-issue-count-title">
+			<span class="issue-count">0</span> items with no issues detected		</h3>
+
+		<div id="health-check-site-status-good" class="health-check-accordion issues"></div>
+	</div>
+</div>
+
+<script id="tmpl-health-check-issue" type="text/template">
+	<h4 class="health-check-accordion-heading">
+		<button aria-expanded="false" class="health-check-accordion-trigger" aria-controls="health-check-accordion-block-{{ data.test }}" type="button">
+			<span class="title">{{ data.label }}</span>
+			<# if ( data.badge ) { #>
+				<span class="badge {{ data.badge.color }}">{{ data.badge.label }}</span>
+			<# } #>
+			<span class="icon"></span>
+		</button>
+	</h4>
+	<div id="health-check-accordion-block-{{ data.test }}" class="health-check-accordion-panel" hidden="hidden">
+		{{{ data.description }}}
+		<# if ( data.actions ) { #>
+			<div class="actions">
+				{{{ data.actions }}}
+			</div>
+		<# } #>
+	</div>
+</script>
+
+	
+"#
+
+
+priv const THEME_TEMPLATES: str = r#"<script id="tmpl-theme" type="text/template">
+	<# if ( data.screenshot[0] ) { #>
+		<div class="theme-screenshot">
+			<img src="{{ data.screenshot[0] }}?ver={{ data.version }}" alt="" />
+		</div>
+	<# } else { #>
+		<div class="theme-screenshot blank"></div>
+	<# } #>
+
+	<# if ( data.hasUpdate ) { #>
+		<# if ( data.updateResponse.compatibleWP && data.updateResponse.compatiblePHP ) { #>
+			<div class="update-message notice inline notice-warning notice-alt"><p>
+				<# if ( data.hasPackage ) { #>
+					New version available. <button class="button-link" type="button">Update now</button>				<# } else { #>
+					New version available.				<# } #>
+			</p></div>
+		<# } else { #>
+			<div class="update-message notice inline notice-error notice-alt"><p>
+				<# if ( ! data.updateResponse.compatibleWP && ! data.updateResponse.compatiblePHP ) { #>
+					There is a new version of {{{ data.name }}} available, but it does not work with your versions of WordPress and PHP. <a href="[[site]]/wp-admin/update-core.php">Please update WordPress</a>, and then <a href="https://wordpress.org/support/update-php/">learn more about updating PHP</a>.				<# } else if ( ! data.updateResponse.compatibleWP ) { #>
+					There is a new version of {{{ data.name }}} available, but it does not work with your version of WordPress. <a href="[[site]]/wp-admin/update-core.php">Please update WordPress</a>.				<# } else if ( ! data.updateResponse.compatiblePHP ) { #>
+					There is a new version of {{{ data.name }}} available, but it does not work with your version of PHP. <a href="https://wordpress.org/support/update-php/">Learn more about updating PHP</a>.				<# } #>
+			</p></div>
+		<# } #>
+	<# } #>
+
+	<# if ( ! data.compatibleWP || ! data.compatiblePHP ) { #>
+		<div class="notice notice-error notice-alt"><p>
+			<# if ( ! data.compatibleWP && ! data.compatiblePHP ) { #>
+				This theme does not work with your versions of WordPress and PHP. <a href="[[site]]/wp-admin/update-core.php">Please update WordPress</a>, and then <a href="https://wordpress.org/support/update-php/">learn more about updating PHP</a>.			<# } else if ( ! data.compatibleWP ) { #>
+				This theme does not work with your version of WordPress. <a href="[[site]]/wp-admin/update-core.php">Please update WordPress</a>.			<# } else if ( ! data.compatiblePHP ) { #>
+				This theme does not work with your version of PHP. <a href="https://wordpress.org/support/update-php/">Learn more about updating PHP</a>.			<# } #>
+		</p></div>
+	<# } #>
+
+		<button type="button" class="more-details" id="{{ data.id }}-action"
+		aria-label="View Theme Details for {{ data.name }}"
+	>Theme Details</button>
+	<div class="theme-author">
+		By {{{ data.author }}}	</div>
+
+	<div class="theme-id-container">
+		<# if ( data.active ) { #>
+			<h2 class="theme-name" id="{{ data.id }}-name">
+				<span>Active:</span> {{{ data.name }}}
+			</h2>
+		<# } else { #>
+			<h2 class="theme-name" id="{{ data.id }}-name">{{{ data.name }}}</h2>
+		<# } #>
+
+		<div class="theme-actions">
+			<# if ( data.active ) { #>
+				<# if ( data.actions.customize ) { #>
+										<a class="button button-compact button-primary customize load-customize hide-if-no-customize"
+						href="{{{ data.actions.customize }}}"
+						aria-label="Customize {{ data.name }}"
+					>Customize</a>
+				<# } #>
+			<# } else { #>
+				<# if ( data.compatibleWP && data.compatiblePHP ) { #>
+										<a class="button button-compact activate"
+						href="{{{ data.actions.activate }}}"
+						aria-label="Activate {{ data.name }}"
+					>Activate</a>
+
+										<a class="button button-compact button-primary load-customize hide-if-no-customize"
+						href="{{{ data.actions.customize }}}"
+						aria-label="Live Preview {{ data.name }}"
+					>Live Preview</a>
+				<# } else { #>
+										<a class="button button-compact disabled"
+						aria-label="Cannot Activate {{ data.name }}"
+					>Cannot Activate</a>
+
+										<a class="button button-compact button-primary hide-if-no-customize disabled"
+						aria-label="Live Preview {{ data.name }}"
+					>Live Preview</a>
+				<# } #>
+			<# } #>
+		</div>
+	</div>
+</script>
+
+<script id="tmpl-theme-single" type="text/template">
+	<div class="theme-backdrop"></div>
+	<div class="theme-wrap wp-clearfix" role="document">
+		<div class="theme-header">
+			<button class="left dashicons dashicons-no"><span class="screen-reader-text">
+				Previous			</span></button>
+			<button class="right dashicons dashicons-no"><span class="screen-reader-text">
+				Next			</span></button>
+			<button class="close dashicons dashicons-no"><span class="screen-reader-text">
+				Close			</span></button>
+		</div>
+		<div class="theme-about wp-clearfix">
+			<div class="theme-screenshots">
+			<# if ( data.screenshot[0] ) { #>
+				<div class="screenshot"><img src="{{ data.screenshot[0] }}?ver={{ data.version }}" alt="" /></div>
+			<# } else { #>
+				<div class="screenshot blank"></div>
+			<# } #>
+			</div>
+
+			<div class="theme-info">
+				<# if ( data.active ) { #>
+					<span class="current-label">Active Theme</span>
+				<# } #>
+				<h2 class="theme-name">{{{ data.name }}}<span class="theme-version">
+					Version: {{ data.version }}				</span></h2>
+				<p class="theme-author">
+					By {{{ data.authorAndUri }}}				</p>
+
+				<# if ( ! data.compatibleWP || ! data.compatiblePHP ) { #>
+					<div class="notice notice-error notice-alt notice-large"><p>
+						<# if ( ! data.compatibleWP && ! data.compatiblePHP ) { #>
+							This theme does not work with your versions of WordPress and PHP. <a href="[[site]]/wp-admin/update-core.php">Please update WordPress</a>, and then <a href="https://wordpress.org/support/update-php/">learn more about updating PHP</a>.						<# } else if ( ! data.compatibleWP ) { #>
+							This theme does not work with your version of WordPress. <a href="[[site]]/wp-admin/update-core.php">Please update WordPress</a>.						<# } else if ( ! data.compatiblePHP ) { #>
+							This theme does not work with your version of PHP. <a href="https://wordpress.org/support/update-php/">Learn more about updating PHP</a>.						<# } #>
+					</p></div>
+				<# } #>
+
+				<# if ( data.hasUpdate ) { #>
+					<# if ( data.updateResponse.compatibleWP && data.updateResponse.compatiblePHP ) { #>
+						<div class="notice notice-warning notice-alt notice-large">
+							<h3 class="notice-title">Update Available</h3>
+							{{{ data.update }}}
+						</div>
+					<# } else { #>
+						<div class="notice notice-error notice-alt notice-large">
+							<h3 class="notice-title">Update Incompatible</h3>
+							<p>
+								<# if ( ! data.updateResponse.compatibleWP && ! data.updateResponse.compatiblePHP ) { #>
+									There is a new version of {{{ data.name }}} available, but it does not work with your versions of WordPress and PHP. <a href="[[site]]/wp-admin/update-core.php">Please update WordPress</a>, and then <a href="https://wordpress.org/support/update-php/">learn more about updating PHP</a>.								<# } else if ( ! data.updateResponse.compatibleWP ) { #>
+									There is a new version of {{{ data.name }}} available, but it does not work with your version of WordPress. <a href="[[site]]/wp-admin/update-core.php">Please update WordPress</a>.								<# } else if ( ! data.updateResponse.compatiblePHP ) { #>
+									There is a new version of {{{ data.name }}} available, but it does not work with your version of PHP. <a href="https://wordpress.org/support/update-php/">Learn more about updating PHP</a>.								<# } #>
+							</p>
+						</div>
+					<# } #>
+				<# } #>
+
+				<# if ( data.actions.autoupdate ) { #>
+					
+		<div class="theme-autoupdate">
+			<# if ( data.autoupdate.supported ) { #>
+				<# if ( data.autoupdate.forced === false ) { #>
+					Auto-updates disabled
+				<# } else if ( data.autoupdate.forced ) { #>
+					Auto-updates enabled
+				<# } else if ( data.autoupdate.enabled ) { #>
+					<button type="button" class="toggle-auto-update button-link" data-slug="{{ data.id }}" data-wp-action="disable">
+						<span class="dashicons dashicons-update spin hidden" aria-hidden="true"></span><span class="label">Disable auto-updates</span>
+					</button>
+				<# } else { #>
+					<button type="button" class="toggle-auto-update button-link" data-slug="{{ data.id }}" data-wp-action="enable">
+						<span class="dashicons dashicons-update spin hidden" aria-hidden="true"></span><span class="label">Enable auto-updates</span>
+					</button>
+				<# } #>
+			<# } #>
+			<# if ( data.hasUpdate ) { #>
+				<# if ( data.autoupdate.supported && data.autoupdate.enabled ) { #>
+					<span class="auto-update-time">
+				<# } else { #>
+					<span class="auto-update-time hidden">
+				<# } #>
+				<br />Automatic update scheduled in 9 hours.</span>
+			<# } #>
+			<div class="notice notice-error notice-alt inline hidden"><p></p></div>
+		</div>
+					<# } #>
+
+				<p class="theme-description">{{{ data.description }}}</p>
+
+				<# if ( data.parent ) { #>
+					<p class="parent-theme">
+						This is a child theme of <strong>{{{ data.parent }}}</strong>.					</p>
+				<# } #>
+
+				<# if ( data.tags ) { #>
+					<p class="theme-tags"><span>Tags:</span> {{{ data.tags }}}</p>
+				<# } #>
+			</div>
+		</div>
+
+		<div class="theme-actions">
+			<div class="active-theme">
+				<a class="button button-compact button-primary customize load-customize hide-if-no-customize"
+					href="{{{ data.actions.customize }}}"
+				>Customize</a>
+				<a class='button button-compact' href='theme-install.php'>Add Theme</a> <a class='button button-compact' href='font-library.php'>Fonts</a>			</div>
+
+			<div class="inactive-theme">
+				<# if ( data.compatibleWP && data.compatiblePHP ) { #>
+										<a class="button button-compact button-primary load-customize hide-if-no-customize"
+						href="{{{ data.actions.customize }}}"
+						aria-label="Live Preview {{ data.name }}"
+					>Live Preview</a>
+
+					<# if ( data.actions.activate ) { #>
+												<a class="button button-compact activate"
+							href="{{{ data.actions.activate }}}"
+							aria-label="Activate {{ data.name }}"
+						>Activate</a>
+					<# } #>
+				<# } else { #>
+										<a class="button button-compact button-primary hide-if-no-customize disabled"
+						aria-label="Live Preview {{ data.name }}"
+					>Live Preview</a>
+
+					<# if ( data.actions.activate ) { #>
+												<a class="button button-compact disabled"
+							aria-label="Cannot Activate {{ data.name }}"
+						>Cannot Activate</a>
+					<# } #>
+				<# } #>
+			</div>
+
+			<# if ( ! data.active && data.actions['delete'] ) { #>
+								<a class="button button-compact delete-theme"
+					href="{{{ data.actions['delete'] }}}"
+					aria-label="Delete {{ data.name }}"
+				>Delete</a>
+			<# } #>
+		</div>
+	</div>
+</script>
+
+	<script id="tmpl-wp-updates-admin-notice" type="text/html">
+		<div <# if ( data.id ) { #>id="{{ data.id }}"<# } #> class="notice {{ data.className }}"><p>{{{ data.message }}}</p></div>
+	</script>
+	<script id="tmpl-wp-bulk-updates-admin-notice" type="text/html">
+		<div id="{{ data.id }}" class="{{ data.className }} notice <# if ( data.errorMessage ) { #>notice-error<# } else { #>notice-success<# } #>">
+			<p>
+				<# if ( data.successMessage ) { #>
+					{{{ data.successMessage }}}
+				<# } #>
+				<# if ( data.errorMessage ) { #>
+					<button class="button-link bulk-action-errors-collapsed" aria-expanded="false">
+						{{{ data.errorMessage }}}
+						<span class="screen-reader-text">
+							Show more details						</span>
+						<span class="toggle-indicator" aria-hidden="true"></span>
+					</button>
+				<# } #>
+			</p>
+			<# if ( data.errorMessages ) { #>
+				<ul class="bulk-action-errors hidden">
+					<# _.each( data.errorMessages, function( errorMessage ) { #>
+						<li>{{ errorMessage }}</li>
+					<# } ); #>
+				</ul>
+			<# } #>
+		</div>
+	</script>
+		<script id="tmpl-item-update-row" type="text/template">
+		<tr class="plugin-update-tr update" id="{{ data.slug }}-update" data-slug="{{ data.slug }}" <# if ( data.plugin ) { #>data-plugin="{{ data.plugin }}"<# } #>>
+			<td colspan="{{ data.colspan }}" class="plugin-update colspanchange">
+				{{{ data.content }}}
+			</td>
+		</tr>
+	</script>
+	<script id="tmpl-item-deleted-row" type="text/template">
+		<tr class="plugin-deleted-tr inactive deleted" id="{{ data.slug }}-deleted" data-slug="{{ data.slug }}" <# if ( data.plugin ) { #>data-plugin="{{ data.plugin }}"<# } #>>
+			<td colspan="{{ data.colspan }}" class="plugin-update colspanchange">
+				<# if ( data.plugin ) { #>
+					<strong>{{{ data.name }}}</strong> was successfully deleted.				<# } else { #>
+					<strong>{{{ data.name }}}</strong> was successfully deleted.				<# } #>
+			</td>
+		</tr>
+	</script>
+	"#
+

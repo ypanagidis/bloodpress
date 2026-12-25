@@ -1,0 +1,369 @@
+namespace bp.admin
+
+// Taxonomies, categories, and tags (`edit-tags.php` and `term.php`).
+
+// ---------------------------------------------------------------------------
+// Terms: edit-tags.php and term.php
+// ---------------------------------------------------------------------------
+
+priv fn screen_taxonomy(env: AdminEnv, c: AdminCtx) -> bp.core.TaxonomyDef fails { bp.core.BpError } {
+    let slug = clean_key(any_arg(c, "taxonomy"))
+    if slug.is_empty() { slug = "post_tag" }
+    let x = env.rest.registry.get_taxonomy(slug) ?? fail .BadRequest("Invalid taxonomy.")
+    if !x.show_ui { fail .Forbidden("Sorry, you are not allowed to edit terms in this taxonomy.") }
+    need_cap(c, taxonomy_cap(x.slug))?
+    x
+}
+
+priv fn term_columns(x: bp.core.TaxonomyDef) -> Vec<Col> {
+    let _ = x.slug
+    [
+        Col { id: "name", label: "Name", sort: "name" },
+        Col { id: "description", label: "Description", sort: "description" },
+        Col { id: "slug", label: "Slug", sort: "slug" },
+        Col { id: "posts", label: "Count", sort: "count", class: "num" },
+    ]
+}
+
+/// The post type whose screens a taxonomy belongs to here.
+priv fn term_post_type(c: AdminCtx, x: bp.core.TaxonomyDef) -> str {
+    let asked = clean_key(any_arg(c, "post_type"))
+    if x.object_types.contains(asked) { return asked }
+    if x.object_types.is_empty() || x.object_types.contains("post") { "post" } else { x.object_types[0].clone() }
+}
+
+fn term_row(env: AdminEnv, c: AdminCtx, x: bp.core.TaxonomyDef, t: bp.core.Term, level: u64) -> str needs { bp.core.Secrets } {
+    let kind = term_post_type(c, x)
+    let list = "${site_path(env)}wp-admin/edit-tags.php?taxonomy=${x.slug}"
+    let link = esc_url("${admin_url(env, "term.php")}?taxonomy=${x.slug}&tag_ID=${t.term_id}&post_type=$kind&wp_http_referer=${bp.core.url_encode(list)}")
+    let name = esc(t.name)
+    let is_default = x.slug == "category" && option_int(c, "default_category", 0) == t.term_id
+    let actions: Vec<(str, str)> = [("edit", "<a href=\"$link\" aria-label=\"Edit &#8220;$name&#8221;\">Edit</a>"), ("inline hide-if-no-js", "<button type=\"button\" class=\"button-link editinline\" aria-label=\"Quick edit &#8220;$name&#8221; inline\" aria-expanded=\"false\">Quick&nbsp;Edit</button>")]
+    if !is_default { actions.push(("delete", "<a href=\"${nonce_url(env, c, "edit-tags.php?action=delete&taxonomy=${x.slug}&tag_ID=${t.term_id}", "delete-tag_${t.term_id}")}\" class=\"delete-tag aria-button-if-js\" aria-label=\"Delete &#8220;$name&#8221;\">Delete</a>")) }
+    if x.public { actions.push(("view", "<a href=\"${esc_url(bp.blocks.term_link(t, bp.blocks.RenderContext { site: live_config(env, c) }))}\" aria-label=\"View &#8220;$name&#8221; archive\">View</a>")) }
+    let pad = ""
+    for _ in 0..level { pad.push("&#8212; ") }
+    let box_ = if is_default { "&nbsp;" } else { "<input type=\"checkbox\" name=\"delete_tags[]\" value=\"${t.term_id}\" id=\"cb-select-${t.term_id}\" /><label for=\"cb-select-${t.term_id}\"><span class=\"screen-reader-text\">Select $name</span></label>" }
+    let arg = match x.slug {
+        "category" => "category_name"
+        "post_tag" => "tag"
+        s => s.clone()
+    }
+    let type_arg = if kind == "post" { "" } else { "&amp;post_type=$kind" }
+    "<tr id=\"tag-${t.term_id}\" class=\"level-$level\"><td class=\"check-column\">$box_</td><th class='name column-name has-row-actions column-primary' data-colname=\"Name\" scope=\"row\" aria-label=\"$name\"><strong><a class=\"row-title\" href=\"$link\">$pad$name</a></strong><br /><div class=\"hidden\" id=\"inline_${t.term_id}\"><div class=\"name\">$name</div><div class=\"slug\">${esc(bp.core.url_decode(t.slug))}</div><div class=\"parent\">${t.parent}</div></div>${row_actions(actions)}${toggle_row()}</th><td class='description column-description' data-colname=\"Description\">${if t.description.is_empty() { dash("No description") } else { esc(t.description) }}</td><td class='slug column-slug' data-colname=\"Slug\">${esc(bp.core.url_decode(t.slug))}</td><td class='posts column-posts' data-colname=\"Count\"><a href='edit.php?$arg=${bp.core.url_encode(t.slug)}$type_arg'>${num(t.count)}</a></td></tr>"
+}
+
+fn parent_field(env: AdminEnv, x: bp.core.TaxonomyDef, selected: i64, except: i64, in_table: bool) -> str needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    if !x.hierarchical { return "" }
+    let label = "Parent ${esc(x.singular_name)}"
+    let select = "<select  name='parent' id='parent' class='postform' aria-describedby=\"parent-description\">\n\t<option value='-1'>None</option>\n${term_options(env, x.slug, selected, except)?}</select>"
+    let about = if x.slug == "category" { "Categories, unlike tags, can have a hierarchy. You might have a Jazz category, and under that have children categories for Bebop and Big Band. Totally optional." } else { "Assign a parent term to create a hierarchy. The term Jazz, for example, would be the parent of Bebop and Big Band." }
+    if in_table {
+        "\t\t<tr class=\"form-field term-parent-wrap\">\n\t\t\t<th scope=\"row\"><label for=\"parent\">$label</label></th>\n\t\t\t<td>\n\t\t\t\t$select\n\t\t\t\t\t\t\t\t\t<p class=\"description\" id=\"parent-description\">$about</p>\n\t\t\t\t\t\t\t</td>\n\t\t</tr>\n"
+    } else {
+        "\t<div class=\"form-field term-parent-wrap\">\n\t<label for=\"parent\">$label</label>\n\t\t$select\n\t\t\t\t<p id=\"parent-description\">$about</p>\n\t</div>\n"
+    }
+}
+
+/// The fields of the term forms, checked. The slug defaults to one made from the name.
+fn term_from_form(env: AdminEnv, c: AdminCtx, x: bp.core.TaxonomyDef, name: str, old: Option<bp.core.Term>) -> bp.core.Term needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    let t = if old is .Some(o) { o.clone() } else { bp.core.Term { taxonomy: x.slug.clone() } }
+    t.name = clean_text(name)
+    if t.name.is_empty() { fail .BadRequest("A name is required for this term.") }
+    let slug = bp.core.sanitize_title(post_arg(c, "slug"))
+    if slug.is_empty() { slug = if old.is_some() && post_arg(c, "slug").is_empty() && !has_field(c.req.post, "slug") { t.slug.clone() } else { bp.core.sanitize_title(t.name) } }
+    if has_field(c.req.post, "description") { t.description = allowed_html(c, post_arg(c, "description")) }
+    if x.hierarchical && has_field(c.req.post, "parent") { t.parent = to_id(post_arg(c, "parent")) }
+    // As in WordPress, a slug that is taken gets a number.
+    let n: i64 = 1
+    let base = slug.clone()
+    while n < 100 {
+        let .Some(other) = bp.db.get_term_by_slug(slug, x.slug)? else { break }
+        if other.term_id == t.term_id { break }
+        if old.is_none() && other.name == t.name && other.parent == t.parent { fail .Conflict("A term with the name provided already exists${if x.hierarchical { " with this parent" } else { " in this taxonomy" }}.") }
+        n += 1
+        slug = "$base-$n"
+    }
+    t.slug = slug
+    t
+}
+
+fn handle_edit_tags(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    let x = screen_taxonomy(env, c)?
+    let kind = term_post_type(c, x)
+    let here = admin_url(env, "edit-tags.php?taxonomy=${x.slug}${if kind == "post" { "" } else { "&post_type=$kind" }}")
+    let action = bulk_action(c)
+    match action {
+        "add-tag" => {
+            if !nonce_ok(env, c, post_arg(c, "_wpnonce_add-tag"), "add-tag") { fail .Forbidden("The link you followed has expired.") }
+            let _ = bp.db.create_term(term_from_form(env, c, x, post_arg(c, "tag-name"), .None)?)?
+            return redirect("$here&message=1")
+        }
+        "editedtag" => {
+            let id = to_id(post_arg(c, "tag_ID"))
+            need_nonce(env, c, "update-tag_$id")?
+            let old = bp.db.get_term(id, x.slug)? ?? fail .NotFound("You attempted to edit an item that does not exist. Perhaps it was deleted?")
+            let _ = bp.db.update_term(term_from_form(env, c, x, post_arg(c, "name"), .Some(old))?)?
+            return redirect("$here&message=3")
+        }
+        "delete" | "bulk-delete" => {
+            let id = to_id(any_arg(c, "tag_ID"))
+            if id > 0 { need_nonce(env, c, "delete-tag_$id")? } else { need_nonce(env, c, "bulk-tags")? }
+            let ids = to_ids(any_list(c, "delete_tags"))
+            if id > 0 { ids = [id] }
+            for one in ids { bp.db.delete_term(one, x.slug)? }
+            return redirect("$here&message=${if id > 0 { "2" } else { "6" }}")
+        }
+        _ => {}
+    }
+    if !get_arg(c, "tag_ID").is_empty() { return redirect(admin_url(env, "term.php?taxonomy=${x.slug}&tag_ID=${to_id(get_arg(c, "tag_ID"))}")) }
+    term_list(env, c, x, kind)?
+}
+
+priv fn term_message(x: bp.core.TaxonomyDef, code: str) -> str {
+    let one = esc(x.singular_name)
+    let many = esc(x.name)
+    let text = match code {
+        "1" => "$one added."
+        "2" => "$one deleted."
+        "3" => "$one updated."
+        "4" => "$one not added."
+        "5" => "$one not updated."
+        "6" => "$many deleted."
+        _ => ""
+    }
+    if text.is_empty() { "" } else { notice("success", text) }
+}
+
+priv fn term_list(env: AdminEnv, c: AdminCtx, x: bp.core.TaxonomyDef, kind: str) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    let screen = "edit-${x.slug}"
+    let count = per_page(env, c, "edit_${x.slug}_per_page", 20)
+    let search = get_arg(c, "s").trim()
+    let page = std.num.clamp(to_id(get_arg(c, "paged")), 1, 1_000_000)
+    let by = get_arg(c, "orderby")
+    if !in_list(["name", "description", "slug", "count"], by) { by = "" }
+    let order = if std.text.ascii_lower_str(get_arg(c, "order")) == "desc" { "desc" } else { "asc" }
+    let wanted: Option<str> = if search.is_empty() { .None } else { .Some(search.clone()) }
+    let found = bp.core.PageResult<bp.core.Term> {}
+    let rows = ""
+    if x.hierarchical && search.is_empty() && by.is_empty() {
+        let all = bp.db.list_terms(x.slug, .None, .None, false, "name", "asc", 1, 1000)?
+        let tree = term_tree(all.items)
+        for i in (page - 1) * count..page * count {
+            if i < tree.len().to_i64() { rows.push(term_row(env, c, x, tree[i.to_u64()].0, tree[i.to_u64()].1)) }
+        }
+        found.total = all.total
+        found.total_pages = (all.total + count - 1) / count
+    } else {
+        found = bp.db.list_terms(x.slug, wanted, .None, false, if by.is_empty() { "name" } else { by.clone() }, order, page, count)?
+        for t in found.items { rows.push(term_row(env, c, x, t, 0)) }
+    }
+    let hidden = hidden_columns(env, c, screen)
+    let cols = term_columns(x)
+    let lower = esc(std.text.ascii_lower_str(x.name))
+    let table = ListTable {
+        class: "fixed striped table-view-list tags"
+        heading: "${esc(x.name)} list"
+        caption: if x.hierarchical && by.is_empty() { "Table ordered hierarchically. Ascending." } else { "Table ordered by ${if by.is_empty() || by == "name" { "Name" } else if by == "count" { "Posts Count" } else if by == "slug" { "Slug" } else { "Description" }}. ${if order == "asc" { "Ascending" } else { "Descending" }}." }
+        cols: cols.clone()
+        primary: "name"
+        orderby: if by.is_empty() { "name" } else { by.clone() }
+        order
+        hidden: hidden.clone()
+        tbody: "id=\"the-list\"\n\t\t data-wp-lists='list:tag'\t\t"
+        rows
+        empty: "No $lower found."
+        bulk: [("delete", "Delete", "")]
+        total: found.total
+        page
+        pages: found.total_pages
+        url: "${site_scheme_host(env)}${request_uri(c)}"
+    }
+    let v: Map<str, str> = Map.new()
+    v.insert("taxonomy", x.slug.clone())
+    v.insert("post_type", kind.clone())
+    v.insert("add_label", "Add ${esc(x.singular_name)}")
+    v.insert("update_label", "Update ${esc(x.singular_name)}")
+    v.insert("parent_row", parent_field(env, x, 0, 0, false)?)
+    let types = "<input type=\"hidden\" name=\"taxonomy\" value=\"${x.slug}\" />\n<input type=\"hidden\" name=\"post_type\" value=\"$kind\" />\n"
+    let h = bp.core.HtmlBuf.new()
+    h.raw("\n<div class=\"wrap nosubsub\">\n<h1 class=\"wp-heading-inline\">${esc(x.name)}</h1>\n\n\n<hr class=\"wp-header-end\">\n${term_message(x, get_arg(c, "message"))}\n<div id=\"ajax-response\"></div>\n\n<form class=\"search-form wp-clearfix\" method=\"get\">\n$types\n${search_box("tag", "Search ${esc(x.name)}", search, found.total)}\n</form>\n\n<div id=\"col-container\" class=\"wp-clearfix\">\n\n<div id=\"col-left\">\n<div class=\"col-wrap\">\n\n\t\n<div class=\"form-wrap\">\n<h2>Add ${esc(x.singular_name)}</h2>\n")
+    h.raw(fill(env, c, TAG_ADD_FORM, v))
+    h.raw("</div>\n</div>\n</div><!-- /col-left -->\n\n<div id=\"col-right\">\n<div class=\"col-wrap\">\n\n\n<form id=\"posts-filter\" method=\"post\">\n$types\n${nonce_field(env, c, "bulk-tags", "_wpnonce")}")
+    h.raw(list_table(table))
+    h.raw("\n</form>\n\n${term_notes(env, c, x)?}</div>\n</div><!-- /col-right -->\n\n</div><!-- /col-container -->\n\n</div><!-- /wrap -->\n\n<script>\ntry{document.forms.addtag['tag-name'].focus();}catch(e){}\n</script>\n\t\n\t\t<form method=\"get\">\n\t\t")
+    h.raw(fill(env, c, TAX_INLINE, v))
+    h.raw("\n\t\t</form>\n\t\t")
+    let list = "edit-tags.php?taxonomy=${x.slug}${if kind == "post" { "" } else { "&amp;post_type=$kind" }}"
+    render_admin_page(env, c, AdminPage {
+        title: x.name.clone()
+        screen_id: screen
+        hook: "edit-tags.php"
+        parent_file: list_file(kind)
+        submenu_file: list
+        post_type: kind.clone()
+        taxonomy: x.slug.clone()
+        scripts: ["admin-tags", "inline-edit-tax"]
+        screen_options: list_options(cols, hidden, "name", "edit_${x.slug}_per_page", count, "")
+        content: h.into_str()
+    })
+}
+
+priv fn term_notes(env: AdminEnv, c: AdminCtx, x: bp.core.TaxonomyDef) -> str needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    let import = admin_url(env, "import.php")
+    match x.slug {
+        "category" => {
+            let name = "Uncategorized"
+            if bp.db.get_term(option_int(c, "default_category", 0), "category")? is .Some(t) { name = t.name.clone() }
+            "<div class=\"form-wrap edit-term-notes\">\n<p>\n\tDeleting a category does not delete the posts in that category. Instead, posts that were only assigned to the deleted category are set to the default category <strong>${esc(name)}</strong>. The default category cannot be deleted.</p>\n\t\t<p>\n\t\tCategories can be selectively converted to tags using the <a href=\"$import\">category to tag converter</a>.\t</p>\n\t</div>\n"
+        }
+        "post_tag" => "<div class=\"form-wrap edit-term-notes\">\n<p>\n\tTags can be selectively converted to categories using the <a href=\"$import\">tag to category converter</a>.\t</p>\n</div>\n\t"
+        _ => ""
+    }
+}
+
+fn handle_term(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    let x = screen_taxonomy(env, c)?
+    let id = to_id(get_arg(c, "tag_ID"))
+    let .Some(t) = bp.db.get_term(id, x.slug)? else { fail .NotFound("You attempted to edit an item that does not exist. Perhaps it was deleted?") }
+    let kind = term_post_type(c, x)
+    let v: Map<str, str> = Map.new()
+    v.insert("tag_id", "$id")
+    v.insert("taxonomy", x.slug.clone())
+    v.insert("nonce", nonce(env, c, "update-tag_$id"))
+    v.insert("name", t.name.clone())
+    v.insert("slug", bp.core.url_decode(t.slug))
+    v.insert("description", t.description.clone())
+    v.insert("edit_label", "Edit ${esc(x.singular_name)}")
+    v.insert("parent_row", parent_field(env, x, t.parent, id, true)?)
+    let is_default = x.slug == "category" && option_int(c, "default_category", 0) == id
+    v.insert("delete_link", if is_default { "" } else { "<span id=\"delete-link\">\n\t\t\t<a class=\"delete\" href=\"${nonce_url(env, c, admin_url(env, "edit-tags.php?action=delete&taxonomy=${x.slug}&tag_ID=$id"), "delete-tag_$id")}\">Delete</a>\n\t\t</span>" })
+    render_admin_page(env, c, AdminPage {
+        title: "Edit ${x.singular_name}"
+        screen_id: "edit-${x.slug}"
+        hook: "term.php"
+        parent_file: list_file(kind)
+        submenu_file: "edit-tags.php?taxonomy=${x.slug}"
+        post_type: kind
+        taxonomy: x.slug.clone()
+        help_id: "-"
+        view_link: if x.public { .Some(("View ${x.singular_name}", bp.blocks.term_link(t, bp.blocks.RenderContext { site: live_config(env, c) }))) } else { .None }
+        scripts: ["admin-tags"]
+        content: fill(env, c, TERM_EDIT, v)
+    })
+}
+
+
+// ---- Term templates ----
+
+priv const TAG_ADD_FORM: str = r#"<form id="addtag" method="post" action="edit-tags.php" class="validate"
+	>
+<input type="hidden" name="action" value="add-tag" />
+<input type="hidden" name="screen" value="edit-[[attr:taxonomy]]" />
+<input type="hidden" name="taxonomy" value="[[attr:taxonomy]]" />
+<input type="hidden" name="post_type" value="[[attr:post_type]]" />
+	<input type="hidden" id="_wpnonce_add-tag" name="_wpnonce_add-tag" value="[[nonce:add-tag]]" /><input type="hidden" name="_wp_http_referer" value="[[attr:_referer]]" />
+<div class="form-field form-required term-name-wrap">
+	<label for="tag-name">Name</label>
+	<input name="tag-name" id="tag-name" type="text" value="" size="40" aria-required="true" aria-describedby="name-description" />
+	<p id="name-description">The name is how it appears on your site.</p>
+</div>
+<div class="form-field term-slug-wrap">
+	<label for="tag-slug">Slug</label>
+	<input name="slug" id="tag-slug" type="text" value="" size="40" aria-describedby="slug-description" />
+	<p id="slug-description">The &#8220;slug&#8221; is the URL-friendly version of the name. It is usually all lowercase and contains only letters, numbers, and hyphens.</p>
+</div>
+[[raw:parent_row]]	<div class="form-field term-description-wrap">
+	<label for="tag-description">Description</label>
+	<textarea name="description" id="tag-description" rows="5" cols="40" aria-describedby="description-description"></textarea>
+	<p id="description-description">The description is not prominent by default; however, some themes may show it.</p>
+</div>
+
+		<p class="submit">
+		<input type="submit" name="submit" id="submit" class="button button-primary" value="[[raw:add_label]]"  />		<span class="spinner"></span>
+	</p>
+	</form>"#
+
+
+priv const TAX_INLINE: str = r#"<table style="display: none"><tbody id="inlineedit">
+
+			<tr id="inline-edit" class="inline-edit-row" style="display: none">
+			<td colspan="5" class="colspanchange">
+			<div class="inline-edit-wrapper">
+
+			<fieldset>
+				<legend class="inline-edit-legend">Quick Edit</legend>
+				<div class="inline-edit-col">
+				<label>
+					<span class="title">Name</span>
+					<span class="input-text-wrap"><input type="text" name="name" class="ptitle" value="" /></span>
+				</label>
+
+				<label>
+					<span class="title">Slug</span>
+					<span class="input-text-wrap"><input type="text" name="slug" class="ptitle" value="" /></span>
+				</label>
+				</div>
+			</fieldset>
+
+			
+			<div class="inline-edit-save submit">
+				<button type="button" class="save button button-primary">[[raw:update_label]]</button>
+				<button type="button" class="cancel button">Cancel</button>
+				<span class="spinner"></span>
+
+				<input type="hidden" id="_inline_edit" name="_inline_edit" value="[[nonce:taxinlineeditnonce]]" />				<input type="hidden" name="taxonomy" value="[[attr:taxonomy]]" />
+				<input type="hidden" name="post_type" value="[[attr:post_type]]" />
+
+				<div class="notice notice-error notice-alt inline hidden"><p class="error"></p></div>			</div>
+			</div>
+
+			</td></tr>
+
+		</tbody></table>"#
+
+
+priv const TERM_EDIT: str = r#"<div class="wrap">
+<h1>[[raw:edit_label]]</h1>
+
+
+<div id="ajax-response"></div>
+
+<form name="edittag" id="edittag" method="post" action="edit-tags.php" class="validate"
+>
+<input type="hidden" name="action" value="editedtag" />
+<input type="hidden" name="tag_ID" value="[[raw:tag_id]]" />
+<input type="hidden" name="taxonomy" value="[[attr:taxonomy]]" />
+<input type="hidden" name="_wp_original_http_referer" value="" /><input type="hidden" id="_wpnonce" name="_wpnonce" value="[[raw:nonce]]" /><input type="hidden" name="_wp_http_referer" value="[[attr:_referer]]" />	<table class="form-table" role="presentation">
+		<tr class="form-field form-required term-name-wrap">
+			<th scope="row"><label for="name">Name</label></th>
+			<td><input name="name" id="name" type="text" value="[[attr:name]]" size="40" aria-required="true" aria-describedby="name-description" />
+			<p class="description" id="name-description">The name is how it appears on your site.</p></td>
+		</tr>
+		<tr class="form-field term-slug-wrap">
+			<th scope="row"><label for="slug">Slug</label></th>
+						<td><input name="slug" id="slug" type="text" value="[[attr:slug]]" size="40" aria-describedby="slug-description" />
+			<p class="description" id="slug-description">The &#8220;slug&#8221; is the URL-friendly version of the name. It is usually all lowercase and contains only letters, numbers, and hyphens.</p></td>
+		</tr>
+[[raw:parent_row]]		<tr class="form-field term-description-wrap">
+			<th scope="row"><label for="description">Description</label></th>
+			<td><textarea name="description" id="description" rows="5" cols="50" class="large-text" aria-describedby="description-description">[[attr:description]]</textarea>
+			<p class="description" id="description-description">The description is not prominent by default; however, some themes may show it.</p></td>
+		</tr>
+			</table>
+
+<div class="edit-tag-actions">
+
+	<input type="submit" class="button button-primary" value="Update"  />
+	[[raw:delete_link]]
+</div>
+
+</form>
+</div>
+
+<script>
+try{document.forms.edittag.name.focus();}catch(e){}
+</script>
+"#
+
+

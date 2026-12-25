@@ -1,0 +1,336 @@
+namespace bp.admin
+
+// Media Library (`upload.php`) and Upload New Media (`media-new.php`).
+
+// ---------------------------------------------------------------------------
+// Media library: upload.php and media-new.php
+// ---------------------------------------------------------------------------
+
+fn handle_upload(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    need_cap(c, "upload_files")?
+    let action = bulk_action(c)
+    if !action.is_empty() && !any_arg(c, "_wpnonce").is_empty() { return bulk_media(env, c, action)? }
+    if !any_arg(c, "found_post_id").is_empty() || !any_arg(c, "parent_post_id").is_empty() { return attach_media(env, c)? }
+    let mode = get_arg(c, "mode")
+    if mode == "grid" || mode == "list" {
+        bp.db.set_usermeta(c.user.id, "${env.rest.config.table_prefix}media_library_mode", mode)?
+    } else {
+        let saved = bp.db.get_usermeta(c.user.id, "${env.rest.config.table_prefix}media_library_mode")?
+        mode = if !saved.is_empty() && saved[0] == "list" { "list" } else { "grid" }
+    }
+    if mode == "grid" { media_grid(env, c)? } else { media_list(env, c)? }
+}
+
+priv fn media_grid(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    let v: Map<str, str> = Map.new()
+    v.insert("s", get_arg(c, "s"))
+    let vars = bp.blocks.J.obj()
+    for g in c.req.get {
+        if g.0 != "mode" { vars.set(g.0, bp.blocks.J.str(g.1)) }
+    }
+    let query = if vars.is_empty() { "{}" } else { script_json(vars.encode()) }
+    render_admin_page(env, c, AdminPage {
+        title: "Media Library"
+        screen_id: "upload"
+        hook: "upload.php"
+        parent_file: "upload.php"
+        submenu_file: "upload.php"
+        post_type: "attachment"
+        help_id: "upload-grid"
+        styles: ["media-views", "imgareaselect"]
+        scripts: ["media-editor", "media-audiovideo", "mce-view", "image-edit", "media-grid", "media"]
+        extras: [
+            ("media-grid", "var _wpMediaGridSettings = {\"adminUrl\":${js_str("${site_path(env)}wp-admin/")},\"queryVars\":$query};"),
+            ("media-views", media_views_extra(env, c, "{\"id\":0}", bp.db.get_month_counts("attachment")?)),
+        ]
+        content: fill(env, c, UPLOAD_GRID, v)
+        footer: media_footer(env, c)
+    })
+}
+
+priv fn media_columns() -> Vec<Col> {
+    [
+        Col { id: "title", label: "File", sort: "title" },
+        Col { id: "author", label: "Author" },
+        Col { id: "parent", label: "Uploaded to" },
+        Col { id: "date", label: "Date", sort: "date", desc_first: true },
+    ]
+}
+
+priv fn media_row(env: AdminEnv, c: AdminCtx, p: bp.core.Post, d: RowData) -> str needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    let title = esc(shown_title(p))
+    let edit = bp.core.user_can_edit_post(c.user, p)
+    let m = load_media(env, p)?
+    let link = esc(admin_url(env, "post.php?post=${p.id}&action=edit"))
+    let h = bp.core.HtmlBuf.new()
+    h.raw("\t\t<tr id=\"post-${p.id}\" class=\"author-${if p.post_author == c.user.id { "self" } else { "other" }} status-inherit\">\n\t\t\t<th scope=\"row\" class=\"check-column\">\t\t\t<label class=\"label-covers-full-cell\" for=\"cb-select-${p.id}\">\n\t\t\t\t<span class=\"screen-reader-text\">\n\t\t\t\tSelect $title\t\t\t\t</span>\n\t\t\t</label>\n\t\t\t<input type=\"checkbox\" name=\"media[]\" id=\"cb-select-${p.id}\" value=\"${p.id}\" />\n\t\t\t</th><td class='title column-title has-row-actions column-primary' data-colname=\"File\">\t\t<strong class=\"has-media-icon\">\n\t\t\t")
+    h.raw(if edit { "<a href=\"$link\">" } else { "" })
+    h.raw("\t\t\t\t<span class=\"media-icon ${clean_key(m.kind)}-icon\">${thumbnail_html(env, m)}</span>\n\t\t\t\t$title${if edit { "</a>" } else { "" }}\t\t</strong>\n\t\t<p class=\"filename\">\n\t\t\t<span class=\"screen-reader-text\">\n\t\t\t\tFile name:\t\t\t</span>\n\t\t\t${esc(m.filename)}\t\t</p>\n\t\t")
+    let actions: Vec<(str, str)> = []
+    if edit { actions.push(("edit", "<a href=\"$link\" aria-label=\"Edit &#8220;$title&#8221;\">Edit</a>")) }
+    if bp.core.user_can_delete_post(c.user, p) { actions.push(("delete", "<a href=\"${nonce_url(env, c, "post.php?action=delete&post=${p.id}", "delete-post_${p.id}")}\" class=\"submitdelete aria-button-if-js\" onclick='return showNotice.warn();' aria-label=\"Delete &#8220;$title&#8221; permanently\">Delete Permanently</a>")) }
+    actions.push(("view", "<a href=\"${esc_url(m.url)}\" aria-label=\"View &#8220;$title&#8221;\" rel=\"bookmark\">View</a>"))
+    actions.push(("copy", "<span class=\"copy-to-clipboard-container\"><button type=\"button\" class=\"button-link copy-attachment-url media-library\" data-clipboard-text=\"${esc_url(m.url)}\" aria-label=\"Copy &#8220;$title&#8221; URL to clipboard\">Copy URL</button><span class=\"success hidden\" aria-hidden=\"true\">Copied!</span></span>"))
+    actions.push(("download", "<a href=\"${esc_url(m.url)}\" aria-label=\"Download &#8220;$title&#8221;\" download>Download file</a>"))
+    h.raw(row_actions(actions))
+    h.raw("${toggle_row()}</td><td class='author column-author' data-colname=\"Author\"><a href=\"${esc_url("upload.php?author=${p.post_author}")}\">${esc(d.authors.lookup(p.post_author) ?? "")}</a></td><td class='parent column-parent' data-colname=\"Uploaded to\">")
+    if d.parents.lookup(p.post_parent) is .Some(parent) {
+        let name = esc(shown_title(parent))
+        h.raw("<strong><a href=\"${esc(admin_url(env, "post.php?post=${parent.id}&action=edit"))}\">$name</a></strong>")
+        if edit { h.raw("<br /><a href=\"${esc_url("upload.php?parent_post_id=${parent.id}&media[]=${p.id}&_wpnonce=${nonce(env, c, "bulk-media")}")}\" class=\"hide-if-no-js detach-from-parent\" aria-label=\"Detach from &#8220;$name&#8221;\">Detach</a>") }
+    } else {
+        h.raw("(Unattached)")
+        if edit { h.raw("<br /><a href=\"#the-list\" onclick=\"findPosts.open( 'media[]', '${p.id}' ); return false;\" class=\"hide-if-no-js aria-button-if-js\" aria-label=\"Attach &#8220;$title&#8221; to existing content\">Attach</a>") }
+    }
+    h.raw("</td><td class='date column-date' data-colname=\"Date\">${php_date("Y/m/d", p.post_date)}</td>\t\t</tr>\n")
+    h.into_str()
+}
+
+/// The kinds of files the library can be narrowed down to.
+priv fn media_filter_options(chosen: str) -> str {
+    let out = ""
+    for (value, label) in [("", "All media items"), ("post_mime_type:image", "Images"), ("post_mime_type:audio", "Audio"), ("post_mime_type:video", "Video"), ("detached", "Unattached"), ("mine", "Mine")] {
+        out.push("\t<option value=\"$value\"${if chosen == value { " selected='selected'" } else { "" }}>$label</option>\n")
+    }
+    out
+}
+
+priv fn media_list(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    let count = per_page(env, c, "upload_per_page", 20)
+    let kind = get_arg(c, "attachment-filter")
+    let search = get_arg(c, "s").trim()
+    let by = if get_arg(c, "orderby") == "title" { "title" } else { "date" }
+    let order = if std.text.ascii_lower_str(get_arg(c, "order")) == "asc" { "asc" } else { "desc" }
+    let page = std.num.clamp(to_id(get_arg(c, "paged")), 1, 1_000_000)
+    let month = to_id(get_arg(c, "m"))
+    let q = bp.core.PostQuery { post_type: "attachment", statuses: ["inherit", "private"], orderby: by.clone(), order: order.clone(), page, per_page: count }
+    if !search.is_empty() { q.search = .Some(search.clone()) }
+    if kind == "detached" { q.parent = .Some(0) }
+    if kind == "mine" { q.author = .Some(c.user.id) }
+    if to_id(get_arg(c, "author")) > 0 { q.author = .Some(to_id(get_arg(c, "author"))) }
+    if kind.starts_with("post_mime_type:") { q.mime_type = .Some(clean_key(std.text.strip_prefix(kind, "post_mime_type:") ?? "")) }
+    if month > 100000 && month < 1000000 {
+        q.year = .Some(month / 100)
+        q.month = .Some(month % 100)
+    }
+    let found = bp.db.query_posts(q)?
+    let t = env.rest.registry.get_post_type("attachment") ?? fail .Internal("no attachment type")
+    let d = row_data(env, c, t, found.items)?
+    let rows = ""
+    for p in found.items { rows.push(media_row(env, c, p, d)?) }
+    let hidden = hidden_columns(env, c, "upload")
+    let cols = media_columns()
+    let months = ""
+    for m in bp.db.get_month_counts("attachment")? {
+        let v = m.year * 100 + m.month
+        months.push("\t\t<option ${if v == month { "selected='selected'" } else { "" }} value='${m.year}${two(m.month)}'>${month_name(m.month)} ${m.year}</option>\n")
+    }
+    let month_box = if months.is_empty() { "" } else { "\t\t\t\t<label for=\"filter-by-date\" class=\"screen-reader-text\">Filter by date</label>\n\t\t<select name=\"m\" id=\"filter-by-date\">\n\t\t\t<option${if month == 0 { " selected='selected'" } else { "" }} value=\"0\">All dates</option>\n$months\t\t</select>\n" }
+    let table = ListTable {
+        class: "fixed striped table-view-list media"
+        heading: "Media items list"
+        caption: "Table ordered by ${if by == "title" { "File" } else { "Date" }}. ${if order == "asc" { "Ascending" } else { "Descending" }}."
+        cols: cols.clone()
+        primary: "title"
+        orderby: by
+        order
+        hidden: hidden.clone()
+        rows
+        empty: "No media files found."
+        bulk: [("delete", "Delete permanently", "")]
+        total: found.total
+        page
+        pages: found.total_pages
+        url: "${site_scheme_host(env)}${request_uri(c)}"
+    }
+    let h = bp.core.HtmlBuf.new()
+    let path = "${site_path(env)}wp-admin/upload.php"
+    let deleted = to_id(get_arg(c, "deleted"))
+    let done = if deleted > 0 { notice("success", if deleted == 1 { "Media file permanently deleted." } else { "${num(deleted)} media files permanently deleted." }) } else { "" }
+    h.raw("\n<div class=\"wrap\">\n<h1 class=\"wp-heading-inline\">Media Library</h1>\n\n\t<a href=\"${admin_url(env, "media-new.php")}\" class=\"page-title-action\">Add Media File</a>\n\t\t\t\t\t\t\n<hr class=\"wp-header-end\">\n$done\n\n<form id=\"posts-filter\" method=\"get\">\n\n<h2 class='screen-reader-text'>Filter media items list</h2>\t\t<div class=\"wp-filter\">\n\t\t\t<div class=\"filter-items\">\n\t\t\t\t\t\t<input type=\"hidden\" name=\"mode\" value=\"list\" />\n\t\t<div class=\"view-switch\">\n\t\t<a href='$path?mode=list' class='view-list current' id='view-switch-list' aria-current=\"page\"><span class='screen-reader-text'>List view</span></a>\n<a href='$path?mode=grid' class='view-grid' id='view-switch-grid'><span class='screen-reader-text'>Grid view</span></a>\n\t\t</div>\n\t\t\n\t\t\t\t<label for=\"attachment-filter\" class=\"screen-reader-text\">\n\t\t\t\t\tFilter by type\t\t\t\t</label>\n\t\t\t\t<select class=\"attachment-filters\" name=\"attachment-filter\" id=\"attachment-filter\">\n\t\t\t\t\t${media_filter_options(kind)}\t\t\t\t</select>\n\n\t\t\t\t\t\t<div class=\"actions\">\n$month_box\t\t\t<input type=\"submit\" name=\"filter_action\" id=\"post-query-submit\" class=\"button button-compact\" value=\"Filter\"  />\t\t</div>\n\t\t\t\t\t</div>\n\n\t\t\t<div class=\"search-form\">\n\t\t\t\t<p class=\"search-box\">\n\t\t\t\t\t<label class=\"screen-reader-text\" for=\"media-search-input\">\n\t\t\t\t\tSearch Media\t\t\t\t\t</label>\n\t\t\t\t\t<input type=\"search\" id=\"media-search-input\" class=\"search\" name=\"s\" value=\"${esc(search)}\">\n\t\t\t\t\t<input id=\"search-submit\" type=\"submit\" class=\"button button-compact\" value=\"Search Media\">\n\t\t\t\t</p>\n\t\t\t</div>\n\t\t</div>\n\t\t\n")
+    h.raw(nonce_field(env, c, "bulk-media", "_wpnonce"))
+    h.raw(list_table(table))
+    h.raw("\n<div id=\"ajax-response\"></div>\n${fill(env, c, FIND_POSTS, Map.new())}</form>\n</div>\n")
+    render_admin_page(env, c, AdminPage {
+        title: "Media Library"
+        screen_id: "upload"
+        hook: "upload.php"
+        parent_file: "upload.php"
+        submenu_file: "upload.php"
+        post_type: "attachment"
+        scripts: ["media"]
+        screen_options: list_options(cols, hidden, "title", "upload_per_page", count, "")
+        content: h.into_str()
+    })
+}
+
+priv fn bulk_media(env: AdminEnv, c: AdminCtx, action: str) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    need_nonce(env, c, "bulk-media")?
+    if action != "delete" { fail .BadRequest("Unknown action.") }
+    let n: i64 = 0
+    for p in bp.db.get_posts_by_ids(to_ids(any_list(c, "media")))? {
+        if p.post_type != "attachment" { continue }
+        delete_one(env, c, p)?
+        n += 1
+    }
+    redirect(admin_url(env, "upload.php?deleted=$n"))
+}
+
+/// Attaches files to the post chosen in the "Attach to existing content" window, or detaches them.
+priv fn attach_media(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    need_nonce(env, c, "bulk-media")?
+    let target = to_id(any_arg(c, "found_post_id"))
+    if target > 0 && !bp.core.user_can_edit_post(c.user, find_post(env, target)?) { fail .Forbidden("Sorry, you are not allowed to edit this post.") }
+    let ids = to_ids(any_list(c, "media"))
+    let n: i64 = 0
+    for p in bp.db.get_posts_by_ids(ids)? {
+        if p.post_type != "attachment" || !bp.core.user_can_edit_post(c.user, p) { continue }
+        let _ = bp.db.update_post(p, bp.core.Post { post_parent: target, ..p.clone() }, false, c.user.id)?
+        n += 1
+    }
+    redirect(admin_url(env, "upload.php?${if target > 0 { "attached" } else { "detach" }}=$n"))
+}
+
+fn handle_media_new(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    need_cap(c, "upload_files")?
+    if is_post(c) {
+        // The plain form, for browsers without scripts.
+        need_nonce(env, c, "media-form")?
+        let _ = store_upload(env, c, 0)?
+        return redirect(admin_url(env, "upload.php"))
+    }
+    let v = max_upload_vals()
+    v.insert("max_upload_label", size_text(MAX_UPLOAD_BYTES))
+    v.insert("large_w", "${option_int(c, "large_size_w", 1024)}")
+    v.insert("large_h", "${option_int(c, "large_size_h", 1024)}")
+    render_admin_page(env, c, AdminPage {
+        title: "Upload Media"
+        screen_id: "media"
+        hook: "media-new.php"
+        parent_file: "upload.php"
+        submenu_file: "media-new.php"
+        scripts: ["plupload-handlers"]
+        content: fill(env, c, MEDIA_NEW, v)
+    })
+}
+
+/// The form for one file, which has no block editor.
+fn attachment_form(env: AdminEnv, c: AdminCtx, p: bp.core.Post) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    let m = load_media(env, p)?
+    let h = bp.core.HtmlBuf.new()
+    let saved = if get_arg(c, "message") == "4" { notice("success", "Media file updated.") } else { "" }
+    h.raw("\n<div class=\"wrap\">\n<h1 class=\"wp-heading-inline\">\nEdit Media</h1>\n\n <a href=\"${admin_url(env, "media-new.php")}\" class=\"page-title-action\">Add Media File</a>\n<hr class=\"wp-header-end\">\n$saved\n<form name=\"post\" action=\"post.php\" method=\"post\" id=\"post\">\n")
+    h.raw(nonce_field(env, c, "update-post_${p.id}", "_wpnonce"))
+    h.raw("${hidden("user-id", "user_ID", "${c.user.id}")}${hidden("hiddenaction", "action", "editpost")}${hidden("originalaction", "originalaction", "editpost")}${hidden("post_type", "post_type", "attachment")}<input type='hidden' id='post_ID' name='post_ID' value='${p.id}' />\n<div id=\"poststuff\">\n<div id=\"post-body\" class=\"metabox-holder columns-2\">\n<div id=\"post-body-content\">\n<div id=\"titlediv\">\n<div id=\"titlewrap\">\n\t<label class=\"screen-reader-text\" id=\"title-prompt-text\" for=\"title\">Add title</label>\n\t<input type=\"text\" name=\"post_title\" size=\"30\" value=\"${esc(p.post_title)}\" id=\"title\" spellcheck=\"true\" autocomplete=\"off\" />\n</div>\n</div>\n<div class=\"wp_attachment_holder wp-clearfix\">\n")
+    if m.kind == "image" { h.raw("\t<div class=\"imgedit-response\" id=\"imgedit-response-${p.id}\"></div>\n\t<div class=\"wp_attachment_image wp-clearfix\" id=\"media-head-${p.id}\">\n\t\t<p id=\"thumbnail-head-${p.id}\"><img class=\"thumbnail\" src=\"${esc_url(m.url)}\" style=\"max-width:100%\" alt=\"\" /></p>\n\t</div>\n") }
+    h.raw("</div>\n<div class=\"wp_attachment_details edit-form-section\">\n")
+    if m.kind == "image" { h.raw("\t<p class=\"attachment-alt-text\">\n\t\t<label for=\"attachment_alt\"><strong>Alternative Text</strong></label><br />\n\t\t<textarea class=\"widefat\" name=\"_wp_attachment_image_alt\" id=\"attachment_alt\" aria-describedby=\"alt-text-description\">${esc(m.alt)}</textarea>\n\t</p>\n") }
+    h.raw("\t<p>\n\t\t<label for=\"attachment_caption\"><strong>Caption</strong></label><br />\n\t\t<textarea class=\"widefat\" name=\"excerpt\" id=\"attachment_caption\">${esc(p.post_excerpt)}</textarea>\n\t</p>\n\t<label for=\"attachment_content\" class=\"attachment-content-description\"><strong>Description</strong></label>\n\t<textarea class=\"widefat\" rows=\"5\" name=\"content\" id=\"attachment_content\">${esc(p.post_content)}</textarea>\n</div>\n</div>\n<div id=\"postbox-container-1\" class=\"postbox-container\">\n<div id=\"side-sortables\" class=\"meta-box-sortables\"><div id=\"submitdiv\" class=\"postbox \">\n<div class=\"postbox-header\"><h2 class=\"hndle\">Save</h2></div><div class=\"inside\">\n<div class=\"submitbox\" id=\"submitpost\">\n<div id=\"minor-publishing\">\n<div id=\"misc-publishing-actions\">\n\t<div class=\"misc-pub-section curtime misc-pub-curtime\"><span id=\"timestamp\">Uploaded on: <b>${php_date("M j, Y", p.post_date)} at ${php_date("H:i", p.post_date)}</b></span></div>\n\t<div class=\"misc-pub-section misc-pub-attachment\"><label for=\"attachment_url\">File URL:</label>\n\t<input type=\"text\" class=\"widefat urlfield\" readonly=\"readonly\" name=\"attachment_url\" id=\"attachment_url\" value=\"${esc_url(m.url)}\" /></div>\n\t<div class=\"misc-pub-section misc-pub-filename\">File name: <strong>${esc(m.filename)}</strong></div>\n\t<div class=\"misc-pub-section misc-pub-filetype\">File type: <strong>${esc(std.text.ascii_upper_str(m.subtype))}</strong></div>\n\t<div class=\"misc-pub-section misc-pub-filesize\">File size: <strong>${size_text(m.bytes)}</strong></div>\n")
+    if m.width > 0 { h.raw("\t<div class=\"misc-pub-section misc-pub-dimensions\">Dimensions: <strong><span id=\"media-dims-${p.id}\">${m.width}&nbsp;by&nbsp;${m.height} pixels</span></strong></div>\n") }
+    h.raw("</div>\n</div>\n<div id=\"major-publishing-actions\">\n\t<div id=\"delete-action\"><a class=\"submitdelete deletion\" onclick='return showNotice.warn();' href=\"${nonce_url(env, c, "post.php?action=delete&post=${p.id}", "delete-post_${p.id}")}\">Delete permanently</a></div>\n\t<div id=\"publishing-action\"><span class=\"spinner\"></span><input name=\"original_publish\" type=\"hidden\" id=\"original_publish\" value=\"Update\" /><input name=\"save\" type=\"submit\" class=\"button button-primary button-large\" id=\"publish\" value=\"Update\" /></div>\n\t<div class=\"clear\"></div>\n</div>\n</div>\n</div>\n</div></div>\n</div>\n</div>\n<br class=\"clear\" />\n</div>\n</form>\n</div>\n")
+    render_admin_page(env, c, AdminPage { title: "Edit Media “${bp.core.strip_all_tags(p.post_title)}”", screen_id: "attachment", hook: "post.php", parent_file: "upload.php", submenu_file: "upload.php", post_type: "attachment", scripts: ["postbox"], content: h.into_str() })
+}
+
+fn save_attachment_form(env: AdminEnv, c: AdminCtx, p: bp.core.Post) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    need_nonce(env, c, "update-post_${p.id}")?
+    if !is_post(c) || p.post_type != "attachment" { return redirect(admin_url(env, "post.php?post=${p.id}&action=edit")) }
+    if !bp.core.user_can_edit_post(c.user, p) { fail .Forbidden("Sorry, you are not allowed to edit this item.") }
+    let n = bp.core.Post { post_title: allowed_html(c, post_arg(c, "post_title")), post_excerpt: allowed_html(c, post_arg(c, "excerpt")), post_content: allowed_html(c, post_arg(c, "content")), ..p.clone() }
+    let _ = bp.db.update_post(p, n, false, c.user.id)?
+    if has_field(c.req.post, "_wp_attachment_image_alt") { bp.db.set_postmeta(p.id, "_wp_attachment_image_alt", clean_text(post_arg(c, "_wp_attachment_image_alt")))? }
+    redirect(admin_url(env, "post.php?post=${p.id}&action=edit&message=4"))
+}
+
+/// Text with markup as this user may write it: everything, or what `wp_kses_post()` lets through.
+fn allowed_html(c: AdminCtx, html: str) -> str {
+    if can(c, "unfiltered_html") { html.clone() } else { bp.core.kses_post(html) }
+}
+
+
+// ---- Media screen templates ----
+
+priv const MEDIA_NEW: str = r##"<div class="wrap">
+	<h1>Upload Media</h1>
+
+	<form enctype="multipart/form-data" method="post" action="[[site]]/wp-admin/media-new.php" class="wp-upload-form media-upload-form type-form validate" id="file-form">
+
+		<div id="media-upload-notice">
+		</div>
+	<div id="media-upload-error">
+		</div>
+	<script>
+Object.assign( window, {"resize_height":[[raw:large_h]],"resize_width":[[raw:large_w]],"wpUploaderInit":{"browse_button":"plupload-browse-button","container":"plupload-upload-ui","drop_element":"drag-drop-area","file_data_name":"async-upload","url":"[[site]]/wp-admin/async-upload.php","filters":{"max_file_size":"[[raw:max_upload]]b"},"multipart_params":{"post_id":0,"_wpnonce":"[[nonce:media-form]]","type":"","tab":"","short":"1"}}} );
+</script>
+
+	<div id="plupload-upload-ui" class="hide-if-no-js">
+		<div id="drag-drop-area">
+		<div class="drag-drop-inside">
+		<p class="drag-drop-info">Drop files to upload</p>
+		<p>or</p>
+		<p class="drag-drop-buttons"><input id="plupload-browse-button" type="button" value="Select Files" class="button" /></p>
+		</div>
+	</div>
+		<p class="upload-flash-bypass">
+	You are using the multi-file uploader. Problems? Try the <button type="button" class="button-link">browser uploader</button> instead.	</p>
+		</div>
+
+	<div id="html-upload-ui" class="hide-if-js">
+		<p id="async-upload-wrap">
+		<label class="screen-reader-text" for="async-upload">
+			Upload		</label>
+		<input type="file" name="async-upload" id="async-upload" />
+		<input type="submit" name="html-upload" id="html-upload" class="button button-primary" value="Upload"  />		<a href="#" onclick="try{top.tb_remove();}catch(e){}; return false;">Cancel</a>
+	</p>
+	<div class="clear"></div>
+		<p class="upload-html-bypass hide-if-no-js">
+	You are using the browser&#8217;s built-in file uploader. The WordPress uploader includes multiple file selection and drag and drop capability. <button type="button" class="button-link">Switch to the multi-file uploader</button>.	</p>
+		</div>
+
+<p class="max-upload-size">
+	Maximum upload file size: [[raw:max_upload_label]].</p>
+	
+	<script>
+	var post_id = 0, shortform = 3;
+	</script>
+	<input type="hidden" name="post_id" id="post_id" value="0" />
+	<input type="hidden" id="_wpnonce" name="_wpnonce" value="[[nonce:media-form]]" /><input type="hidden" name="_wp_http_referer" value="[[attr:_referer]]" />	<div id="media-items" class="hide-if-no-js"></div>
+	</form>
+</div>
+"##
+
+
+priv const UPLOAD_GRID: str = r#"<div class="wrap" id="wp-media-grid" data-search="[[attr:s]]">
+		<h1 class="wp-heading-inline">Media Library</h1>
+
+					<a href="[[site]]/wp-admin/media-new.php" class="page-title-action aria-button-if-js">Add Media File</a>
+			
+		<hr class="wp-header-end">
+
+		<div class="notice error hide-if-js"><p>The grid view for the Media Library requires JavaScript. <a href="upload.php?mode=list">Switch to the list view</a>.</p></div>	</div>
+"#
+
+
+priv const FIND_POSTS: str = r#"	<div id="find-posts" class="find-box" style="display: none;">
+		<div id="find-posts-head" class="find-box-head">
+			Attach to existing content			<button type="button" id="find-posts-close"><span class="screen-reader-text">
+				Close media attachment panel			</span></button>
+		</div>
+		<div class="find-box-inside">
+			<div class="find-box-search">
+								<input type="hidden" name="affected" id="affected" value="" />
+				<input type="hidden" id="_ajax_nonce" name="_ajax_nonce" value="[[nonce:find-posts]]" />				<label class="screen-reader-text" for="find-posts-input">
+					Search				</label>
+				<input type="text" id="find-posts-input" name="ps" value="" />
+				<span class="spinner"></span>
+				<input type="button" id="find-posts-search" value="Search" class="button" />
+				<div class="clear"></div>
+			</div>
+			<div id="find-posts-response"></div>
+		</div>
+		<div class="find-box-buttons">
+			<input type="submit" name="find-posts-submit" id="find-posts-submit" class="button button-primary alignright" value="Select"  />			<div class="clear"></div>
+		</div>
+	</div>
+	"#
+
+

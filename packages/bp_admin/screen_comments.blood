@@ -1,0 +1,530 @@
+namespace bp.admin
+
+// Comments list (`edit-comments.php`) and comment editor (`comment.php`).
+
+// ---------------------------------------------------------------------------
+// Comments: edit-comments.php and comment.php
+// ---------------------------------------------------------------------------
+
+priv const COMMENT_VIEWS: [(str, str, str, str); 6] = [
+    ("all", "all", "All", "all"),
+    ("mine", "mine", "Mine", "mine"),
+    ("moderated", "moderated", "Pending", "pending"),
+    ("approved", "approved", "Approved", "approved"),
+    ("spam", "spam", "Spam", "spam"),
+    ("trash", "trash", "Trash", "trash"),
+]
+
+priv fn comment_total(n: bp.db.CommentCounts, view_name: str, mine: i64) -> i64 {
+    match view_name {
+        "all" => n.all
+        "mine" => mine
+        "moderated" => n.awaiting_moderation
+        "approved" => n.approved
+        "spam" => n.spam
+        _ => n.trash
+    }
+}
+
+fn comment_views(env: AdminEnv, n: bp.db.CommentCounts, mine: i64, user_id: i64, current: str, post_id: i64) -> str {
+    let out: Vec<(str, str, bool, str)> = []
+    for (class, status, label, span) in COMMENT_VIEWS {
+        let url = "${admin_url(env, "edit-comments.php")}?comment_status=$status${if status == "mine" { "&user_id=$user_id" } else { "" }}${if post_id > 0 { "&p=$post_id" } else { "" }}"
+        out.push((class.clone(), url, status == current, "$label <span class=\"count\">(<span class=\"$span-count\">${num(comment_total(n, status, mine))}</span>)</span>"))
+    }
+    view_links("Filter comments list", out)
+}
+
+/// `wp_get_comment_status()`.
+fn comment_status(cm: bp.core.Comment) -> str {
+    match cm.comment_approved {
+        "1" => "approved"
+        "0" => "unapproved"
+        s => s.clone()
+    }
+}
+
+/// `edit_comment`: whoever may edit the post.
+fn may_edit_comment(c: AdminCtx, post: Option<bp.core.Post>) -> bool {
+    if post is .Some(p) { bp.core.user_can_edit_post(c.user, p) } else { can(c, "moderate_comments") }
+}
+
+fn comment_link(cm: bp.core.Comment, action: str, key: str, in_dashboard: bool) -> str {
+    esc_url("comment.php?action=$action${if in_dashboard { "&p=${cm.comment_post_id}" } else { "" }}&c=${cm.comment_id}&_wpnonce=$key")
+}
+
+/// The links under a comment. The dashboard leaves out Quick Edit and adds View (`link`).
+fn comment_actions(env: AdminEnv, c: AdminCtx, cm: bp.core.Comment, link: str, dash_: bool) -> str needs { bp.core.Secrets } {
+    let id = cm.comment_id
+    let status = comment_status(cm)
+    let approve = nonce(env, c, "approve-comment_$id")
+    let remove = nonce(env, c, "delete-comment_$id")
+    let out: Vec<(str, str)> = []
+    let undo = "delete:the-comment-list:comment-$id"
+    if status == "approved" || status == "unapproved" {
+        out.push(("approve", "<a href=\"${comment_link(cm, "approvecomment", approve, dash_)}\" data-wp-lists=\"dim:the-comment-list:comment-$id:unapproved:e7e7d3:e7e7d3:new=approved\" class=\"vim-a aria-button-if-js\" aria-label=\"Approve this comment\">Approve</a>"))
+        out.push(("unapprove", "<a href=\"${comment_link(cm, "unapprovecomment", approve, dash_)}\" data-wp-lists=\"dim:the-comment-list:comment-$id:unapproved:e7e7d3:e7e7d3:new=unapproved\" class=\"vim-u aria-button-if-js\" aria-label=\"Unapprove this comment\">Unapprove</a>"))
+        if dash_ {
+            out.push(("reply hide-if-no-js", "<button type=\"button\" onclick=\"window.commentReply && commentReply.open('$id','${cm.comment_post_id}');\" class=\"vim-r button-link hide-if-no-js\" aria-label=\"Reply to this comment\">Reply</button>"))
+        } else {
+            for (class, action, key, label, text) in [("reply", "replyto", "vim-r", "Reply to this comment", "Reply"), ("quickedit", "edit", "vim-q", "Quick edit this comment inline", "Quick&nbsp;Edit")] {
+                out.push(("$class hide-if-no-js", "<button type=\"button\" data-comment-id=\"$id\" data-post-id=\"${cm.comment_post_id}\" data-action=\"$action\" class=\"$key comment-inline button-link\" aria-expanded=\"false\" aria-label=\"$label\">$text</button>"))
+            }
+        }
+    }
+    if status == "spam" { out.push(("unspam", "<a href=\"${comment_link(cm, "unspamcomment", remove, dash_)}\" data-wp-lists=\"$undo:66cc66:unspam=1\" class=\"vim-z vim-destructive aria-button-if-js\" aria-label=\"Restore this comment from the spam\">Not Spam</a>")) }
+    if status == "trash" { out.push(("untrash", "<a href=\"${comment_link(cm, "untrashcomment", remove, dash_)}\" data-wp-lists=\"$undo:66cc66:untrash=1\" class=\"vim-z vim-destructive aria-button-if-js\" aria-label=\"Restore this comment from the Trash\">Restore</a>")) }
+    if status == "approved" || status == "unapproved" { out.push(("edit", "<a href=\"comment.php?action=editcomment&amp;c=$id\" aria-label=\"Edit this comment\">Edit</a>")) }
+    if status != "spam" { out.push(("spam", "<a href=\"${comment_link(cm, "spamcomment", remove, dash_)}\" data-wp-lists=\"$undo::spam=1\" class=\"vim-s vim-destructive aria-button-if-js\" aria-label=\"Mark this comment as spam\">Spam</a>")) }
+    if status == "spam" || status == "trash" {
+        out.push(("delete", "<a href=\"${comment_link(cm, "deletecomment", remove, dash_)}\" data-wp-lists=\"$undo::delete=1\" class=\"delete vim-d vim-destructive aria-button-if-js\" aria-label=\"Delete this comment permanently\">Delete Permanently</a>"))
+    } else {
+        out.push(("trash", "<a href=\"${comment_link(cm, "trashcomment", remove, dash_)}\" data-wp-lists=\"$undo::trash=1\" class=\"delete vim-d vim-destructive aria-button-if-js\" aria-label=\"Move this comment to the Trash\">Trash</a>"))
+    }
+    if dash_ { out.push(("view", "<a class=\"comment-link\" href=\"${esc_url(link)}\" aria-label=\"View this comment\">View</a>")) }
+    // Approve and Unapprove take turns, so nothing separates them.
+    let html = ""
+    for i in 0..out.len() {
+        let bar = if i > 0 && !(out[i].0 == "approve" || out[i].0 == "unapprove") { " | " } else { "" }
+        html.push("<span class='${out[i].0}'>$bar${out[i].1}</span>")
+    }
+    html
+}
+
+priv fn comment_author_html(cm: bp.core.Comment, show_avatar: bool, size: i64) -> str {
+    let out = "<strong>${if show_avatar { "${avatar(cm.comment_author_email, size)} " } else { "" }}${esc(if cm.comment_author.is_empty() { "Anonymous" } else { cm.comment_author.clone() })}</strong><br />"
+    let url = esc_foreign_url(cm.comment_author_url)
+    if !url.is_empty() {
+        let shown = cm.comment_author_url.replace("https://", "").replace("http://", "").replace("www.", "")
+        out.push("<a href=\"$url\" rel=\"noopener noreferrer\">${esc(cut(no_slash(shown), 50))}</a><br />")
+    }
+    out
+}
+
+priv fn comment_text(cm: bp.core.Comment) -> str { bp.core.wpautop(bp.core.kses_post(cm.comment_content)).trim() }
+
+/// The hidden values Quick Edit and Reply start from.
+priv fn comment_inline(cm: bp.core.Comment) -> str {
+    let id = cm.comment_id
+    "\n\t\t<div id=\"inline-$id\" class=\"hidden\">\n\t\t\t<textarea class=\"comment\" rows=\"1\" cols=\"1\">${esc(cm.comment_content)}</textarea>\n\t\t\t<div class=\"author-email\">${esc(cm.comment_author_email)}</div>\n\t\t\t<div class=\"author\">${esc(cm.comment_author)}</div>\n\t\t\t<div class=\"author-url\">${esc_foreign_url(cm.comment_author_url)}</div>\n\t\t\t<div class=\"comment_status\">${esc(cm.comment_approved)}</div>\n\t\t</div>\n\t\t\t"
+}
+
+/// One comment as a table row, for the list and for the Ajax actions.
+fn comment_row(env: AdminEnv, c: AdminCtx, cm: bp.core.Comment, post: Option<bp.core.Post>, waiting: i64, hidden: [str], odd: bool) -> str needs { bp.core.Secrets } {
+    let id = cm.comment_id
+    let may = may_edit_comment(c, post)
+    let link = if post is .Some(p) { "${permalink(env, c, p)}#comment-$id" } else { "" }
+    let h = bp.core.HtmlBuf.new()
+    let stripe = if odd { "odd alt thread-odd thread-alt" } else { "even thread-even" }
+    let author = comment_author_html(cm, option(c, "show_avatars") == "1", 32)
+    if may && !cm.comment_author_email.is_empty() { author.push("<a href=\"mailto:${esc(cm.comment_author_email)}\">${esc(cm.comment_author_email)}</a><br />") }
+    if may && !cm.comment_author_ip.is_empty() { author.push("<a href=\"${esc_url("edit-comments.php?s=${bp.core.url_encode(cm.comment_author_ip)}&mode=detail")}\">${esc(cm.comment_author_ip)}</a>") }
+    h.raw("\t\t<tr id='comment-$id' class='${if cm.comment_type.is_empty() { "comment" } else { esc(cm.comment_type) }}${if cm.user_id > 0 { " byuser" } else { "" }} $stripe depth-1 ${comment_status(cm)}'><td class=\"check-column\">")
+    if may { h.raw("\t\t<input id=\"cb-select-$id\" type=\"checkbox\" name=\"delete_comments[]\" value=\"$id\" />\n\t\t<label for=\"cb-select-$id\">\n\t\t\t<span class=\"screen-reader-text\">\n\t\t\tSelect comment\t\t\t</span>\n\t\t</label>\n\t\t\t") }
+    h.raw("</td><td class='author column-author${if in_list(hidden, "author") { " hidden" } else { "" }}' data-colname=\"Author\">$author</td><th class='comment column-comment has-row-actions column-primary' data-colname=\"Comment\" scope=\"row\"><div class=\"comment-author\">$author</div>${comment_text(cm)}")
+    if may { h.raw("${comment_inline(cm)}<div class=\"row-actions\">${comment_actions(env, c, cm, link, false)}</div>") }
+    h.raw("${toggle_row()}</th><td class='response column-response${if in_list(hidden, "response") { " hidden" } else { "" }}' data-colname=\"In response to\">")
+    if post is .Some(p) {
+        let name = esc(shown_title(p))
+        let list = "${admin_url(env, "edit-comments.php")}?p=${p.id}&comment_status="
+        let head = if bp.core.user_can_edit_post(c.user, p) { "<a href='${esc(admin_url(env, "post.php?post=${p.id}&action=edit"))}' class='comments-edit-item-link'>$name</a>" } else { name }
+        h.raw("<div class=\"response-links\">$head<a href='${esc_url(permalink(env, c, p))}' class='comments-view-item-link'>View Post</a><span class=\"post-com-count-wrapper post-com-count-${p.id}\">${comment_counts_html(list, p.comment_count, waiting)}</span> </div>")
+    }
+    let when = "${php_date("Y/m/d", cm.comment_date)} at ${php_date("g:i a", cm.comment_date)}"
+    h.raw("</td><td class='date column-date${if in_list(hidden, "date") { " hidden" } else { "" }}' data-colname=\"Submitted on\"><div class=\"submitted-on\">${if cm.comment_approved == "1" && !link.is_empty() { "<a href=\"${esc_url(link)}\">$when</a>" } else { when }}</div></td></tr>\n")
+    h.into_str()
+}
+
+priv fn comment_columns() -> Vec<Col> {
+    [
+        Col { id: "author", label: "Author" },
+        Col { id: "comment", label: "Comment" },
+        Col { id: "response", label: "In response to", sort: "comment_post_ID" },
+        Col { id: "date", label: "Submitted on", sort: "comment_date" },
+    ]
+}
+
+fn pending_by_post(env: AdminEnv, ids: [i64]) -> Map<i64, i64> needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    let out: Map<i64, i64> = Map.new()
+    let res = bp.db.Database.query("SELECT comment_post_id, count(*) FROM bp_comments WHERE comment_post_id = ANY($1::bigint[]) AND comment_approved = '0' AND comment_type NOT IN ('note', 'reaction') GROUP BY comment_post_id", [bp.db.p_ids(ids)], 0)?
+    for r in res.rows { out.insert(bp.db.col_i64(r, 0), bp.db.col_i64(r, 1)) }
+    out
+}
+
+fn comments_of(env: AdminEnv, user_id: i64) -> i64 needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    bp.db.first_i64(bp.db.Database.query("SELECT count(*) FROM bp_comments WHERE user_id = $1 AND comment_approved IN ('0', '1') AND comment_type NOT IN ('note', 'reaction')", [bp.db.p_i64(user_id)], 0)?)
+}
+
+priv fn comment_bulk_actions(status: str) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    if status == "all" || status == "approved" || status == "mine" { out.push(("unapprove", "Unapprove", "")) }
+    if status == "all" || status == "moderated" || status == "mine" { out.push(("approve", "Approve", "")) }
+    if status != "spam" && status != "trash" { out.push(("spam", "Mark as spam", "")) }
+    if status == "trash" { out.push(("untrash", "Restore", "")) }
+    if status == "spam" { out.push(("unspam", "Not spam", "")) }
+    out.push(if status == "spam" || status == "trash" { ("delete", "Delete permanently", "") } else { ("trash", "Move to Trash", "") })
+    out
+}
+
+fn handle_edit_comments(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    need_cap(c, "edit_posts")?
+    let action = bulk_action(c)
+    let emptying = !any_arg(c, "delete_all").is_empty() || !any_arg(c, "delete_all2").is_empty()
+    if (emptying || !action.is_empty()) && !any_arg(c, "_wpnonce").is_empty() { return bulk_comments(env, c, action, emptying)? }
+    let status = clean_key(get_arg(c, "comment_status"))
+    if !in_list(["mine", "moderated", "approved", "spam", "trash"], status) { status = "all" }
+    let count = per_page(env, c, "edit_comments_per_page", 20)
+    let page = std.num.clamp(to_id(get_arg(c, "paged")), 1, 1_000_000)
+    let search = get_arg(c, "s").trim()
+    let post_id = to_id(get_arg(c, "p"))
+    let kind = clean_key(get_arg(c, "comment_type"))
+    // Editorial notes and reactions have their own places.
+    if kind == "note" || kind == "reaction" || kind == "all" { kind = "" }
+    let by = get_arg(c, "orderby")
+    let order = if std.text.ascii_lower_str(get_arg(c, "order")) == "asc" { "asc" } else { "desc" }
+    let q = bp.db.CommentQuery {
+        status: match status {
+            "moderated" => "hold"
+            "approved" => "approve"
+            "spam" => "spam"
+            "trash" => "trash"
+            _ => "all"
+        }
+        comment_type: kind.clone()
+        orderby: if by == "comment_post_ID" { "post" } else { "date" }
+        order: order.clone()
+        page
+        per_page: count
+    }
+    if status == "mine" { q.user_id = .Some(c.user.id) }
+    if post_id > 0 { q.post_id = .Some(post_id) }
+    if !search.is_empty() { q.search = .Some(search.clone()) }
+    let found = bp.db.list_comments(q)?
+    let ids: Vec<i64> = []
+    for x in found.items {
+        if !ids.contains(x.comment_post_id) { ids.push(x.comment_post_id) }
+    }
+    let posts: Map<i64, bp.core.Post> = Map.new()
+    for p in bp.db.get_posts_by_ids(ids)? { posts.insert(p.id, p.clone()) }
+    let waiting = pending_by_post(env, ids)?
+    let hidden = hidden_columns(env, c, "edit-comments")
+    let rows = ""
+    let odd = false
+    for x in found.items {
+        rows.push(comment_row(env, c, x, posts.lookup(x.comment_post_id), waiting.lookup(x.comment_post_id) ?? 0, hidden, odd))
+        odd = !odd
+    }
+    let counts = bp.db.get_comment_counts(post_id)?
+    let types = ""
+    for (value, label) in [("", "All comment types"), ("comment", "Comments"), ("pings", "Pings")] { types.push("\t<option value='$value'${if kind == value { " selected='selected'" } else { "" }}>$label</option>") }
+    let clear = if (status == "spam" || status == "trash") && found.total > 0 && can(c, "moderate_comments") { "<input type=\"submit\" name=\"delete_all\" id=\"delete_all\" class=\"button apply\" value=\"${if status == "spam" { "Empty Spam" } else { "Empty Trash" }}\"  />" } else { "" }
+    let cols = comment_columns()
+    let table = ListTable {
+        class: "fixed striped table-view-list comments"
+        heading: "Comments list"
+        caption: "Ordered by Comment Date, ${if order == "asc" { "ascending" } else { "descending" }}."
+        cols: cols.clone()
+        primary: "comment"
+        orderby: if by == "comment_post_ID" || by == "comment_date" { by.clone() } else { "" }
+        order: order.clone()
+        hidden: hidden.clone()
+        tbody: "id=\"the-comment-list\" data-wp-lists=\"list:comment\""
+        rows
+        empty: if status == "moderated" { "No comments awaiting moderation." } else if status == "trash" { "No comments found in Trash." } else { "No comments found." }
+        after_body: "\t<tbody id=\"the-extra-comment-list\" data-wp-lists=\"list:comment\" style=\"display: none;\">\n\t\t<tr class=\"no-items\"><td class=\"colspanchange\" colspan=\"5\">No comments found.</td></tr>\t</tbody>\n\n"
+        bulk: comment_bulk_actions(status)
+        filters: "\t\t<div class=\"alignleft actions\"><label class=\"screen-reader-text\" for=\"filter-by-comment-type\">Filter by comment type</label><select id=\"filter-by-comment-type\" name=\"comment_type\">$types\n</select><input type=\"submit\" name=\"filter_action\" id=\"post-query-submit\" class=\"button button-compact\" value=\"Filter\"  />$clear</div>"
+        filters_bottom: "\t\t<div class=\"alignleft actions\">$clear</div>"
+        total: found.total
+        page
+        pages: found.total_pages
+        url: "${site_scheme_host(env)}${request_uri(c)}"
+    }
+    let h = bp.core.HtmlBuf.new()
+    h.raw("\n<div class=\"wrap\">\n<h1 class=\"wp-heading-inline\">\nComments</h1>\n\n\n<hr class=\"wp-header-end\">\n\n${comment_notice(c)}\n")
+    h.raw(comment_views(env, counts, comments_of(env, c.user.id)?, c.user.id, status, post_id))
+    h.raw("<form id=\"comments-form\" method=\"get\">\n\n${search_box("comment", "Search Comments", search, found.total)}\n")
+    if post_id > 0 { h.raw("<input type=\"hidden\" name=\"p\" value=\"$post_id\" />\n") }
+    h.raw("<input type=\"hidden\" name=\"comment_status\" value=\"$status\" />\n<input type=\"hidden\" name=\"pagegen_timestamp\" value=\"${local_now(c).replace("T", " ")}\" />\n\n<input type=\"hidden\" name=\"_total\" value=\"${found.total}\" />\n<input type=\"hidden\" name=\"_per_page\" value=\"$count\" />\n<input type=\"hidden\" name=\"_page\" value=\"$page\" />\n\n\n")
+    h.raw(nonce_field(env, c, "fetch-list-WP_Comments_List_Table", "_ajax_fetch_list_nonce"))
+    h.raw(nonce_field(env, c, "bulk-comments", "_wpnonce"))
+    h.raw(list_table(table))
+    h.raw("</form>\n</div>\n\n<div id=\"ajax-response\"></div>\n\n${fill(env, c, COMMENT_REPLY, Map.new())}")
+    render_admin_page(env, c, AdminPage {
+        title: "Comments"
+        screen_id: "edit-comments"
+        hook: "edit-comments.php"
+        parent_file: "edit-comments.php"
+        scripts: ["admin-comments"]
+        late_scripts: ["wplink", "jquery-ui-autocomplete"]
+        screen_options: list_options(cols, hidden, "comment", "edit_comments_per_page", count, list_mode(env, c))
+        content: h.into_str()
+        footer: "<script>\nvar list_args = {\"class\":\"WP_Comments_List_Table\",\"screen\":{\"id\":\"edit-comments\",\"base\":\"edit-comments\"}};\n</script>\n"
+        after_scripts: "${fill(env, c, QUICKTAGS_INIT, Map.new())}${fill(env, c, LINK_DIALOG, Map.new())}"
+    })
+}
+
+priv fn comment_notice(c: AdminCtx) -> str {
+    let out: Vec<str> = []
+    for (arg, tail) in [("approved", "approved."), ("unapproved", "unapproved."), ("spammed", "marked as spam."), ("unspammed", "restored from the spam."), ("trashed", "moved to the Trash."), ("untrashed", "restored from the Trash."), ("deleted", "permanently deleted.")] {
+        let n = to_id(get_arg(c, arg))
+        if n > 0 { out.push("${num(n)} ${plural(n, "comment", "comments")} $tail") }
+    }
+    if out.is_empty() { "" } else { "<div id=\"moderated\" class=\"notice is-dismissible updated\"><p>${std.text.join(out, "<br />\n")}</p></div>" }
+}
+
+/// Moves a comment to a status. Trash and spam remember the old one, so that Undo can go back.
+fn set_comment_status(env: AdminEnv, cm: bp.core.Comment, action: str) -> bp.core.Comment needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    let n = cm.clone()
+    let meta = bp.blocks.J.parse(cm.meta_json) ?? bp.blocks.J.obj()
+    match action {
+        "approve" => { n.comment_approved = "1" }
+        "unapprove" => { n.comment_approved = "0" }
+        "spam" | "trash" => {
+            if cm.comment_approved == "0" || cm.comment_approved == "1" { meta.set("_wp_trash_meta_status", bp.blocks.J.str(cm.comment_approved)) }
+            n.comment_approved = action.clone()
+        }
+        "unspam" | "untrash" => {
+            let old = meta.str_at(["_wp_trash_meta_status"])
+            n.comment_approved = if old == "1" { "1" } else { "0" }
+            meta.remove("_wp_trash_meta_status")
+        }
+        _ => fail .BadRequest("Unknown action.")
+    }
+    n.meta_json = if meta.is_empty() { "{}" } else { meta.encode() }
+    bp.db.update_comment(n)?
+}
+
+/// Applies an action to one comment: true when this user may.
+fn moderate(env: AdminEnv, c: AdminCtx, id: i64, action: str) -> bool needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    let .Some(cm) = bp.db.get_comment(id)? else { return false }
+    if !may_edit_comment(c, bp.db.get_post(cm.comment_post_id)?) { return false }
+    if action == "delete" { bp.db.delete_comment(id)? } else { let _ = set_comment_status(env, cm, action)? }
+    true
+}
+
+priv fn done_word(action: str) -> str {
+    match action {
+        "approve" => "approved"
+        "unapprove" => "unapproved"
+        "spam" => "spammed"
+        "unspam" => "unspammed"
+        "trash" => "trashed"
+        "untrash" => "untrashed"
+        _ => "deleted"
+    }
+}
+
+priv fn bulk_comments(env: AdminEnv, c: AdminCtx, action: str, emptying: bool) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    need_nonce(env, c, "bulk-comments")?
+    let ids = to_ids(any_list(c, "delete_comments"))
+    let verb = action.clone()
+    if emptying {
+        let status = any_arg(c, "comment_status")
+        if status != "spam" && status != "trash" { fail .BadRequest("Unknown action.") }
+        need_cap(c, "moderate_comments")?
+        ids = [x.comment_id for x in bp.db.list_comments(bp.db.CommentQuery { status, per_page: 100, no_found_rows: true })?.items]
+        verb = "delete"
+    }
+    let n: i64 = 0
+    for id in ids {
+        if moderate(env, c, id, verb)? { n += 1 }
+    }
+    let back = without_args(back_to(env, c, admin_url(env, "edit-comments.php")), ["_wpnonce", "action", "action2", "delete_comments[]", "delete_comments%5B%5D"])
+    redirect(with_arg(back, done_word(verb), "$n"))
+}
+
+/// `comment.php`: the row links without scripts, and the edit form.
+fn handle_comment(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    let id = to_id(any_arg(c, "c"))
+    if id == 0 { id = to_id(any_arg(c, "comment_ID")) }
+    let action = any_arg(c, "action")
+    let cm = bp.db.get_comment(id)? ?? fail .NotFound("Invalid comment ID.")
+    let post = bp.db.get_post(cm.comment_post_id)?
+    if !may_edit_comment(c, post) { fail .Forbidden("Sorry, you are not allowed to edit comments on this post.") }
+    if action == "editcomment" || action.is_empty() { return comment_form(env, c, cm, post) }
+    if action == "editedcomment" {
+        need_nonce(env, c, "update-comment_$id")?
+        let _ = bp.db.update_comment(comment_from_form(c, cm))?
+        return redirect(admin_url(env, "edit-comments.php"))
+    }
+    let verb = std.text.strip_suffix(action, "comment") ?? fail .BadRequest("Unknown action.")
+    need_nonce(env, c, if verb == "approve" || verb == "unapprove" { "approve-comment_$id" } else { "delete-comment_$id" })?
+    let _ = moderate(env, c, id, verb)?
+    redirect(with_arg(back_to(env, c, admin_url(env, "edit-comments.php")), done_word(verb), "1"))
+}
+
+/// The posted fields of a comment over the old ones.
+fn comment_from_form(c: AdminCtx, cm: bp.core.Comment) -> bp.core.Comment {
+    let n = cm.clone()
+    if has_field(c.req.post, "newcomment_author") { n.comment_author = clean_text(post_arg(c, "newcomment_author")) }
+    if has_field(c.req.post, "newcomment_author_email") { n.comment_author_email = clean_text(post_arg(c, "newcomment_author_email")) }
+    if has_field(c.req.post, "newcomment_author_url") { n.comment_author_url = if esc_foreign_url(post_arg(c, "newcomment_author_url")).is_empty() { "" } else { post_arg(c, "newcomment_author_url").trim() } }
+    if has_field(c.req.post, "content") { n.comment_content = allowed_html(c, post_arg(c, "content")) }
+    let status = post_arg(c, "comment_status")
+    if status.is_empty() { status = post_arg(c, "status") }
+    if in_list(["0", "1", "spam", "trash"], status) { n.comment_approved = status }
+    n
+}
+
+priv fn comment_form(env: AdminEnv, c: AdminCtx, cm: bp.core.Comment, post: Option<bp.core.Post>) -> http.Response needs { bp.rest.RestServices } {
+    let id = cm.comment_id
+    let link = if post is .Some(p) { "${permalink(env, c, p)}#comment-$id" } else { "" }
+    let radios = ""
+    for (value, label) in [("1", "Approved"), ("0", "Pending"), ("spam", "Spam")] {
+        radios.push("<label><input type=\"radio\"${if cm.comment_approved == value { " checked='checked'" } else { "" }} name=\"comment_status\" value=\"$value\" />$label</label><br />\n")
+    }
+    let fields = ""
+    for (label, name, id_, kind, value) in [("Name", "newcomment_author", "name", "text", cm.comment_author.clone()), ("Email", "newcomment_author_email", "email", "text", cm.comment_author_email.clone()), ("URL", "newcomment_author_url", "newcomment_author_url", "text", cm.comment_author_url.clone())] {
+        fields.push("<tr>\n\t<td class=\"first\"><label for=\"$id_\">$label</label></td>\n\t<td><input type=\"$kind\" name=\"$name\" size=\"30\" value=\"${esc(value)}\" id=\"$id_\" /></td>\n</tr>\n")
+    }
+    let html = "\n<form name=\"post\" action=\"comment.php\" method=\"post\" id=\"post\">\n${nonce_field(env, c, "update-comment_$id", "_wpnonce")}\n<div class=\"wrap\">\n<h1>Edit Comment</h1>\n\n<div id=\"poststuff\">\n<input type=\"hidden\" name=\"action\" value=\"editedcomment\" />\n<input type=\"hidden\" name=\"comment_ID\" value=\"$id\" />\n<input type=\"hidden\" name=\"comment_post_ID\" value=\"${cm.comment_post_id}\" />\n\n<div id=\"post-body\" class=\"metabox-holder columns-2\">\n<div id=\"post-body-content\" class=\"edit-form-section edit-comment-section\">\n<div class=\"inside\">\n<div id=\"comment-link-box\"><strong>Permalink:</strong> <span id=\"sample-permalink\"><a href=\"${esc_url(link)}\">${esc_url(link)}</a></span></div>\n</div>\n<div id=\"namediv\" class=\"stuffbox\">\n<div class=\"inside\">\n<h2 class=\"edit-comment-author\">Author</h2>\n<fieldset>\n<legend class=\"screen-reader-text\">Comment Author</legend>\n<table class=\"form-table editcomment\" role=\"presentation\">\n<tbody>\n$fields</tbody>\n</table>\n</fieldset>\n</div>\n</div>\n\n<div id=\"postdiv\" class=\"postarea\">\n<label for=\"content\" class=\"screen-reader-text\">Comment</label>\n<textarea class=\"wp-editor-area\" rows=\"20\" cols=\"40\" name=\"content\" id=\"content\">${esc(cm.comment_content)}</textarea>\n</div>\n</div><!-- /post-body-content -->\n\n<div id=\"postbox-container-1\" class=\"postbox-container\">\n<div id=\"submitdiv\" class=\"stuffbox\" >\n<h2>Save</h2>\n<div class=\"inside\">\n<div class=\"submitbox\" id=\"submitcomment\">\n<div id=\"minor-publishing\">\n<div id=\"misc-publishing-actions\">\n<div class=\"misc-pub-section misc-pub-comment-status\" id=\"comment-status\">\nStatus: <span id=\"comment-status-display\">${comment_status(cm)}</span>\n<fieldset id=\"comment-status-radio\">\n<legend class=\"screen-reader-text\">Comment status</legend>\n$radios</fieldset>\n</div><!-- .misc-pub-section -->\n<div class=\"misc-pub-section curtime misc-pub-curtime\">\n<span id=\"timestamp\">Submitted on: <b>${php_date("M j, Y", cm.comment_date)} at ${php_date("H:i", cm.comment_date)}</b></span>\n</div>\n</div> <!-- misc actions -->\n<div class=\"clear\"></div>\n</div>\n\n<div id=\"major-publishing-actions\">\n<div id=\"delete-action\">\n<a class='submitdelete deletion' href='${nonce_url(env, c, "comment.php?action=trashcomment&c=$id&_wp_original_http_referer=", "delete-comment_$id")}'>Move to Trash</a>\n</div>\n<div id=\"publishing-action\">\n<input type=\"submit\" name=\"save\" id=\"save\" class=\"button button-primary button-large\" value=\"Update\"  /></div>\n<div class=\"clear\"></div>\n</div>\n</div>\n</div>\n</div><!-- /submitdiv -->\n</div>\n</div><!-- /post-body -->\n</div>\n</div>\n</form>\n"
+    render_admin_page(env, c, AdminPage { title: "Edit Comment", screen_id: "comment", hook: "comment.php", parent_file: "edit-comments.php", scripts: ["comment"], content: html })
+}
+
+
+// ---- Comment reply templates ----
+
+const COMMENT_REPLY: str = r##"<form method="get">
+	<table style="display:none;"><tbody id="com-reply"><tr id="replyrow" class="inline-edit-row" style="display:none;"><td colspan="5" class="colspanchange">
+	<fieldset class="comment-reply">
+	<legend>
+		<span class="hidden" id="editlegend">Edit Comment</span>
+		<span class="hidden" id="replyhead">Reply to Comment</span>
+		<span class="hidden" id="addhead">Add Comment</span>
+	</legend>
+
+	<div id="replycontainer">
+	<label for="replycontent" class="screen-reader-text">
+		Comment	</label>
+	<div id="wp-replycontent-wrap" class="wp-core-ui wp-editor-wrap html-active"><link rel='stylesheet' id='editor-buttons-css' href='[[site]]/wp-includes/css/editor.min.css?ver=[[ver]]' media='all' />
+<div id="wp-replycontent-editor-container" class="wp-editor-container"><div id="qt_replycontent_toolbar" class="quicktags-toolbar hide-if-no-js"></div><textarea class="wp-editor-area" rows="20" cols="40" name="replycontent" id="replycontent"></textarea></div>
+</div>
+
+	</div>
+
+	<div id="edithead" style="display:none;">
+		<div class="inside">
+		<label for="author-name">Name</label>
+		<input type="text" name="newcomment_author" size="50" value="" id="author-name" />
+		</div>
+
+		<div class="inside">
+		<label for="author-email">Email</label>
+		<input type="text" name="newcomment_author_email" size="50" class="code" value="" id="author-email" />
+		</div>
+
+		<div class="inside">
+		<label for="author-url">URL</label>
+		<input type="text" id="author-url" name="newcomment_author_url" class="code" size="103" value="" />
+		</div>
+	</div>
+
+	<div id="replysubmit" class="submit">
+		<p class="reply-submit-buttons">
+			<button type="button" class="save button button-primary">
+				<span id="addbtn" style="display: none;">Add Comment</span>
+				<span id="savebtn" style="display: none;">Update Comment</span>
+				<span id="replybtn" style="display: none;">Submit Reply</span>
+			</button>
+			<button type="button" class="cancel button">Cancel</button>
+			<span class="waiting spinner"></span>
+		</p>
+		<div class="notice notice-error notice-alt inline hidden"><p class="error"></p></div>	</div>
+
+	<input type="hidden" name="action" id="action" value="" />
+	<input type="hidden" name="comment_ID" id="comment_ID" value="" />
+	<input type="hidden" name="comment_post_ID" id="comment_post_ID" value="" />
+	<input type="hidden" name="status" id="status" value="" />
+	<input type="hidden" name="position" id="position" value="-1" />
+	<input type="hidden" name="checkbox" id="checkbox" value="1" />
+	<input type="hidden" name="mode" id="mode" value="detail" />
+	<input type="hidden" id="_ajax_nonce-replyto-comment" name="_ajax_nonce-replyto-comment" value="[[nonce:replyto-comment]]" /><input type="hidden" id="_wp_unfiltered_html_comment" name="_wp_unfiltered_html_comment" value="[[nonce:unfiltered-html-comment]]" />	</fieldset>
+	</td></tr></tbody></table>
+	</form>
+	<div class="hidden" id="trash-undo-holder">
+	<div class="trash-undo-inside">
+		Comment by <strong></strong> moved to the Trash.		<span class="undo untrash"><a href="#">Undo</a></span>
+	</div>
+</div>
+<div class="hidden" id="spam-undo-holder">
+	<div class="spam-undo-inside">
+		Comment by <strong></strong> marked as spam.		<span class="undo unspam"><a href="#">Undo</a></span>
+	</div>
+</div>
+"##
+
+
+const QUICKTAGS_INIT: str = r#"
+		<script>
+		tinyMCEPreInit = {
+			baseURL: "[[site]]/wp-includes/js/tinymce",
+			suffix: ".min",
+						mceInit: {},
+			qtInit: {'replycontent':{id:"replycontent",buttons:"strong,em,link,block,del,ins,img,ul,ol,li,code,close"}},
+			ref: {plugins:"",theme:"modern",language:""},
+			load_ext: function(url,lang){var sl=tinymce.ScriptLoader;sl.markDone(url+'/langs/'+lang+'.js');sl.markDone(url+'/langs/'+lang+'_dlg.js');}
+		};
+		</script>
+				<script>
+		
+		( function() {
+			var initialized = [];
+			var initialize  = function() {
+				var init, id, inPostbox, $wrap;
+				var readyState = document.readyState;
+
+				if ( readyState !== 'complete' && readyState !== 'interactive' ) {
+					return;
+				}
+
+				for ( id in tinyMCEPreInit.mceInit ) {
+					if ( initialized.indexOf( id ) > -1 ) {
+						continue;
+					}
+
+					init      = tinyMCEPreInit.mceInit[id];
+					$wrap     = tinymce.$( '#wp-' + id + '-wrap' );
+					inPostbox = $wrap.parents( '.postbox' ).length > 0;
+
+					if (
+						! init.wp_skip_init &&
+						( $wrap.hasClass( 'tmce-active' ) || ! tinyMCEPreInit.qtInit.hasOwnProperty( id ) ) &&
+						( readyState === 'complete' || ( ! inPostbox && readyState === 'interactive' ) )
+					) {
+						tinymce.init( init );
+						initialized.push( id );
+
+						if ( ! window.wpActiveEditor ) {
+							window.wpActiveEditor = id;
+						}
+					}
+				}
+			}
+
+			if ( typeof tinymce !== 'undefined' ) {
+				if ( tinymce.Env.ie && tinymce.Env.ie < 11 ) {
+					tinymce.$( '.wp-editor-wrap ' ).removeClass( 'tmce-active' ).addClass( 'html-active' );
+				} else {
+					if ( document.readyState === 'complete' ) {
+						initialize();
+					} else {
+						document.addEventListener( 'readystatechange', initialize );
+					}
+				}
+			}
+
+			if ( typeof quicktags !== 'undefined' ) {
+				for ( id in tinyMCEPreInit.qtInit ) {
+					quicktags( tinyMCEPreInit.qtInit[id] );
+
+					if ( ! window.wpActiveEditor ) {
+						window.wpActiveEditor = id;
+					}
+				}
+			}
+		}());
+		</script>
+"#
+
+

@@ -1,0 +1,1042 @@
+namespace bp.admin
+
+// Posts, pages, custom post types (`edit.php`), Quick Edit, and Bulk Edit.
+
+// ---------------------------------------------------------------------------
+// Posts, pages and custom types: edit.php
+// ---------------------------------------------------------------------------
+
+priv const LIST_STATUSES: [(str, str, str); 6] = [
+    ("publish", "Published", "Published"),
+    ("future", "Scheduled", "Scheduled"),
+    ("draft", "Draft", "Drafts"),
+    ("pending", "Pending", "Pending"),
+    ("private", "Private", "Private"),
+    ("trash", "Trash", "Trash"),
+]
+
+fn shown_statuses() -> Vec<str> { ["publish", "future", "draft", "pending", "private"] }
+
+/// Everything about a list of posts that its rows need, fetched for all rows at once.
+struct RowData {
+    authors: Map<i64, str> = Map.new()
+    /// By taxonomy, then by post.
+    terms: Map<str, Map<i64, Vec<bp.core.Term>>> = Map.new()
+    pending: Map<i64, i64> = Map.new()
+    locks: Vec<(i64, str)> = []
+    parents: Map<i64, bp.core.Post> = Map.new()
+}
+
+/// Taxonomies that have a column on the list and a field in Quick Edit.
+fn type_taxonomies(env: AdminEnv, t: bp.core.PostTypeDef) -> Vec<bp.core.TaxonomyDef> {
+    let out: Vec<bp.core.TaxonomyDef> = []
+    for x in env.rest.registry.taxonomies {
+        if has_screens(x) && x.object_types.contains(t.slug) { out.push(x.clone()) }
+    }
+    out
+}
+
+priv fn author_names(env: AdminEnv, ids: [i64]) -> Map<i64, str> needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    let out: Map<i64, str> = Map.new()
+    if ids.len() == 0 { return out }
+    let res = bp.db.Database.query("SELECT id, display_name FROM bp_users WHERE id = ANY($1::bigint[])", [bp.db.p_ids(ids)], 0)?
+    for r in res.rows { out.insert(bp.db.col_i64(r, 0), bp.db.col_str(r, 1)) }
+    out
+}
+
+fn row_data(env: AdminEnv, c: AdminCtx, t: bp.core.PostTypeDef, posts: [bp.core.Post]) -> RowData needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    let ids: Vec<i64> = []
+    let people: Vec<i64> = []
+    let parents: Vec<i64> = []
+    for p in posts {
+        ids.push(p.id)
+        if !people.contains(p.post_author) { people.push(p.post_author) }
+        if p.post_parent > 0 && !parents.contains(p.post_parent) { parents.push(p.post_parent) }
+    }
+    let d = RowData {}
+    if ids.is_empty() { return d }
+    d.authors = author_names(env, people)?
+    for x in type_taxonomies(env, t) { d.terms.insert(x.slug.clone(), bp.db.get_terms_for_posts(ids, x.slug)?) }
+    let waiting = bp.db.Database.query("SELECT comment_post_id, count(*) FROM bp_comments WHERE comment_post_id = ANY($1::bigint[]) AND comment_approved = '0' AND comment_type NOT IN ('note', 'reaction') GROUP BY comment_post_id", [bp.db.p_ids(ids)], 0)?
+    for r in waiting.rows { d.pending.insert(bp.db.col_i64(r, 0), bp.db.col_i64(r, 1)) }
+    for l in bp.db.get_locks_batch(ids)? {
+        if l.user_id == c.user.id || l.locked_at + bp.db.LOCK_WINDOW_SEC <= c.now { continue }
+        if bp.db.get_user(l.user_id)? is .Some(u) {
+            d.locks.push((l.post_id, "<span class=\"locked-avatar\">${avatar(u.user_email, 18)}</span> <span class=\"locked-text\">${esc(u.display_name)} is currently editing</span>"))
+        }
+    }
+    for p in bp.db.get_posts_by_ids(parents)? { d.parents.insert(p.id, p.clone()) }
+    d
+}
+
+priv fn post_columns(env: AdminEnv, t: bp.core.PostTypeDef) -> Vec<Col> {
+    let cols: Vec<Col> = [Col { id: "title", label: "Title", sort: "title" }]
+    if t.supports.contains("author") { cols.push(Col { id: "author", label: "Author" }) }
+    for x in type_taxonomies(env, t) {
+        let id = match x.slug {
+            "category" => "categories"
+            "post_tag" => "tags"
+            s => "taxonomy-$s"
+        }
+        cols.push(Col { id, label: esc(x.name) })
+    }
+    if t.supports.contains("comments") {
+        cols.push(Col { id: "comments", label: "<span class=\"vers comment-grey-bubble\" title=\"Comments\" aria-hidden=\"true\"></span><span class=\"screen-reader-text\">Comments</span>", abbr: "Comments", class: "num" })
+    }
+    cols.push(Col { id: "date", label: "Date", sort: "date", desc_first: true })
+    cols
+}
+
+fn shown_title(p: bp.core.Post) -> str { if p.post_title.trim().is_empty() { "(no title)" } else { p.post_title.clone() } }
+
+priv fn post_states(c: AdminCtx, p: bp.core.Post, only: str) -> str {
+    let out: Vec<str> = []
+    if !p.post_password.is_empty() { out.push("Password protected") }
+    if p.post_status == "private" && only != "private" { out.push("Private") }
+    if p.post_status == "draft" && only != "draft" { out.push("Draft") }
+    if p.post_status == "pending" && only != "pending" { out.push("Pending") }
+    if p.is_sticky { out.push("Sticky") }
+    if p.post_status == "future" { out.push("Scheduled") }
+    if option(c, "show_on_front") == "page" {
+        if option_int(c, "page_on_front", 0) == p.id { out.push("Front Page") }
+        if option_int(c, "page_for_posts", 0) == p.id { out.push("Posts Page") }
+    }
+    if option_int(c, "wp_page_for_privacy_policy", 0) == p.id { out.push("Privacy Policy Page") }
+    if out.is_empty() { return "" }
+    " &mdash; <span class='post-state'>${std.text.join(out, ", </span><span class='post-state'>")}</span>"
+}
+
+/// `get_inline_data()`: the hidden values Quick Edit starts from.
+priv fn inline_data(env: AdminEnv, t: bp.core.PostTypeDef, p: bp.core.Post, d: RowData) -> str {
+    let h = bp.core.HtmlBuf.new()
+    h.raw("\n<div class=\"hidden\" id=\"inline_${p.id}\">\n")
+    let status = if p.post_status == "inherit" || p.post_status == "auto-draft" { "draft" } else { p.post_status.clone() }
+    for (class, value) in [("post_title", p.post_title.trim()), ("post_name", bp.core.url_decode(p.post_name)), ("post_author", "${p.post_author}"), ("comment_status", p.comment_status.clone()), ("ping_status", p.ping_status.clone()), ("_status", status)] {
+        h.raw("\t<div class=\"$class\">${esc_text(value)}</div>\n")
+    }
+    for (class, from, len) in [("jj", 8u64, 2u64), ("mm", 5u64, 2u64), ("aa", 0u64, 4u64), ("hh", 11u64, 2u64), ("mn", 14u64, 2u64), ("ss", 17u64, 2u64)] {
+        h.raw("\t<div class=\"$class\">${if len == 2 { two(iso_part(p.post_date, from, len)) } else { "${iso_part(p.post_date, from, len)}" }}</div>\n")
+    }
+    h.raw("\t<div class=\"post_password\">${esc_text(p.post_password)}</div>")
+    if t.hierarchical { h.raw("<div class=\"post_parent\">${p.post_parent}</div>") }
+    h.raw("<div class=\"page_template\">${esc_text(if p.page_template.is_empty() { "default" } else { p.page_template.clone() })}</div>")
+    if t.supports.contains("page-attributes") { h.raw("<div class=\"menu_order\">${p.menu_order}</div>") }
+    for x in type_taxonomies(env, t) {
+        let ids: Vec<str> = []
+        let names: Vec<str> = []
+        for term in terms_of(d, x.slug, p.id) {
+            ids.push("${term.term_id}")
+            names.push(term.name.clone())
+        }
+        if x.hierarchical {
+            h.raw("<div class=\"post_category\" id=\"${x.slug}_${p.id}\">${std.text.join(ids, ",")}</div>")
+        } else {
+            h.raw("<div class=\"tags_input\" id=\"${x.slug}_${p.id}\">${esc(std.text.join(names, ", "))}</div>")
+        }
+    }
+    if !t.hierarchical { h.raw("<div class=\"sticky\">${if p.is_sticky { "sticky" } else { "" }}</div>") }
+    if t.supports.contains("post-formats") || t.slug == "post" { h.raw("<div class=\"post_format\">${if p.post_format == "standard" { "" } else { esc(p.post_format) }}</div>") }
+    h.raw("</div>")
+    h.into_str()
+}
+
+priv fn terms_of(d: RowData, taxonomy: str, post_id: i64) -> Vec<bp.core.Term> {
+    if d.terms.get_view_str(taxonomy) is .Some(m) { m.lookup(post_id) ?? [] } else { [] }
+}
+
+/// Edit, Quick Edit, Trash and View, or Restore and Delete, as far as this user may.
+priv fn post_actions(env: AdminEnv, c: AdminCtx, p: bp.core.Post) -> Vec<(str, str)> needs { bp.core.Secrets } {
+    let out: Vec<(str, str)> = []
+    let title = esc(shown_title(p))
+    let base = admin_url(env, "post.php?post=${p.id}")
+    let edit = bp.core.user_can_edit_post(c.user, p)
+    let remove = may_delete(c, p)
+    if p.post_status == "trash" {
+        if remove {
+            out.push(("untrash", "<a href=\"${nonce_url(env, c, "$base&action=untrash", "untrash-post_${p.id}")}\" aria-label=\"Restore &#8220;$title&#8221; from the Trash\">Restore</a>"))
+            out.push(("delete", "<a href=\"${nonce_url(env, c, "$base&action=delete", "delete-post_${p.id}")}\" class=\"submitdelete\" aria-label=\"Delete &#8220;$title&#8221; permanently\">Delete Permanently</a>"))
+        }
+        return out
+    }
+    if edit {
+        out.push(("edit", "<a href=\"${esc("$base&action=edit")}\" aria-label=\"Edit &#8220;$title&#8221;\">Edit</a>"))
+        out.push(("inline hide-if-no-js", "<button type=\"button\" class=\"button-link editinline\" aria-label=\"Quick edit &#8220;$title&#8221; inline\" aria-expanded=\"false\">Quick&nbsp;Edit</button>"))
+    }
+    if remove { out.push(("trash", "<a href=\"${nonce_url(env, c, "$base&action=trash", "trash-post_${p.id}")}\" class=\"submitdelete\" aria-label=\"Move &#8220;$title&#8221; to the Trash\">Trash</a>")) }
+    let unseen = p.post_status == "draft" || p.post_status == "pending" || p.post_status == "future"
+    if unseen && edit {
+        out.push(("view", "<a href=\"${esc_url(with_arg(permalink(env, c, p), "preview", "true"))}\" rel=\"bookmark\" aria-label=\"Preview &#8220;$title&#8221;\">Preview</a>"))
+    } else if !unseen {
+        out.push(("view", "<a href=\"${esc_url(permalink(env, c, p))}\" rel=\"bookmark\" aria-label=\"View &#8220;$title&#8221;\">View</a>"))
+    }
+    out
+}
+
+priv fn comment_bubble(env: AdminEnv, id: i64, approved: i64, waiting: i64) -> str {
+    let list = "${admin_url(env, "edit-comments.php")}?p=$id&comment_status="
+    let out = "\t\t<div class=\"post-com-count-wrapper\">\n\t\t"
+    out.push(comment_counts_html(list, approved, waiting))
+    out.push("\t\t</div>\n\t\t")
+    out
+}
+
+fn comment_counts_html(list: str, approved: i64, waiting: i64) -> str {
+    let out = ""
+    if approved == 0 && waiting == 0 { out.push(dash("No comments")) }
+    if approved > 0 { out.push("<a href=\"${esc_url("${list}approved")}\" class=\"post-com-count post-com-count-approved\"><span class=\"comment-count-approved\" aria-hidden=\"true\">${num(approved)}</span><span class=\"screen-reader-text\">${num(approved)} ${plural(approved, "comment", "comments")}</span></a>") }
+    else if waiting > 0 { out.push("<span class=\"post-com-count post-com-count-no-comments\"><span class=\"comment-count comment-count-no-comments\" aria-hidden=\"true\">0</span><span class=\"screen-reader-text\">No approved comments</span></span>") }
+    if waiting > 0 {
+        out.push("<a href=\"${esc_url("${list}moderated")}\" class=\"post-com-count post-com-count-pending\"><span class=\"comment-count-pending\" aria-hidden=\"true\">${num(waiting)}</span><span class=\"screen-reader-text\">${num(waiting)} pending ${plural(waiting, "comment", "comments")}</span></a>")
+    } else {
+        out.push("<span class=\"post-com-count post-com-count-pending post-com-count-no-pending\"><span class=\"comment-count comment-count-no-pending\" aria-hidden=\"true\">0</span><span class=\"screen-reader-text\">${if approved > 0 { "No pending comments" } else { "No comments" }}</span></span>")
+    }
+    out
+}
+
+priv fn date_cell(p: bp.core.Post) -> str {
+    let (what, when) = match p.post_status {
+        "publish" => ("Published", p.post_date.clone())
+        "future" => ("Scheduled", p.post_date.clone())
+        _ => ("Last Modified", p.post_modified.clone())
+    }
+    "$what<br />${php_date("Y/m/d", when)} at ${php_date("g:i a", when)}"
+}
+
+/// One post as a table row; Quick Edit gets the same row back after saving.
+fn post_row(env: AdminEnv, c: AdminCtx, t: bp.core.PostTypeDef, p: bp.core.Post, d: RowData, level: u64, only: str, mode: str, hidden: [str]) -> str needs { bp.core.Secrets } {
+    let h = bp.core.HtmlBuf.new()
+    let title = esc(shown_title(p))
+    let edit = bp.core.user_can_edit_post(c.user, p)
+    let class = "iedit author-${if p.post_author == c.user.id { "self" } else { "other" }} level-$level post-${p.id} type-${p.post_type} status-${p.post_status}"
+    if !p.post_password.is_empty() { class.push(" post-password-required") }
+    if t.slug == "post" { class.push(" format-${esc(p.post_format)}") }
+    if p.featured_media > 0 { class.push(" has-post-thumbnail") }
+    class.push(" hentry")
+    for x in type_taxonomies(env, t) {
+        for term in terms_of(d, x.slug, p.id) { class.push(" ${if x.slug == "post_tag" { "tag" } else { x.slug.clone() }}-${clean_key(term.slug)}") }
+    }
+    let locked = ""
+    for l in d.locks {
+        if l.0 == p.id { locked = l.1.clone() }
+    }
+    if !locked.is_empty() { class.push(" wp-locked") }
+    let head = "\t\t\t\t<tr id=\"post-${p.id}\" class=\"$class\">\n\t\t\t<td class=\"check-column\">"
+    h.raw(head)
+    if edit {
+        h.raw("\t\t\t<input id=\"cb-select-${p.id}\" type=\"checkbox\" name=\"post[]\" value=\"${p.id}\" />\n\t\t\t<label for=\"cb-select-${p.id}\">\n\t\t\t\t<span class=\"screen-reader-text\">\n\t\t\t\tSelect $title\t\t\t\t</span>\n\t\t\t</label>\n\t\t\t<div class=\"locked-indicator\">\n\t\t\t\t<span class=\"locked-indicator-icon\" aria-hidden=\"true\"></span>\n\t\t\t\t<span class=\"screen-reader-text\">\n\t\t\t\t&#8220;$title&#8221; is locked\t\t\t\t</span>\n\t\t\t</div>\n\t\t\t")
+    }
+    if locked.is_empty() { locked = "<span class=\"locked-avatar\"></span> <span class=\"locked-text\"></span>" }
+    h.raw("</td><th scope=\"row\" class=\"title column-title has-row-actions column-primary page-title\" data-colname=\"Title\" aria-label=\"$title\"><div class=\"locked-info\">$locked</div>\n<strong>")
+    for _ in 0..level { h.raw("&#8212; ") }
+    if edit && p.post_status != "trash" { h.raw("<a class=\"row-title\" href=\"${esc(admin_url(env, "post.php?post=${p.id}&action=edit"))}\">$title</a>") } else { h.raw("<span>$title</span>") }
+    h.raw(post_states(c, p, only))
+    h.raw("</strong>\n")
+    if mode == "excerpt" { h.raw("<p>${esc(bp.core.wp_trim_words(if p.post_excerpt.is_empty() { bp.core.strip_all_tags(p.post_content) } else { p.post_excerpt.clone() }, 55, "…"))}</p>") }
+    h.raw(inline_data(env, t, p, d))
+    h.raw(row_actions(post_actions(env, c, p)))
+    h.raw(toggle_row())
+    h.raw("</th>")
+    for col in post_columns(env, t) {
+        if col.id == "title" { continue }
+        let hide = if in_list(hidden, col.id) { " hidden" } else { "" }
+        h.raw("<td class='${col.id} column-${col.id}$hide' data-colname=\"${if col.abbr.is_empty() { col.label.clone() } else { col.abbr.clone() }}\">")
+        h.raw(match col.id {
+            "author" => "<a href=\"${esc_url("edit.php?post_type=${t.slug}&author=${p.post_author}")}\">${esc(d.authors.lookup(p.post_author) ?? "")}</a>"
+            "comments" => comment_bubble(env, p.id, p.comment_count, d.pending.lookup(p.id) ?? 0)
+            "date" => date_cell(p)
+            id => term_cell(env, t, p, d, id)
+        })
+        h.raw("</td>")
+    }
+    h.raw("\t\t</tr>\n")
+    h.into_str()
+}
+
+priv fn term_cell(env: AdminEnv, t: bp.core.PostTypeDef, p: bp.core.Post, d: RowData, column: str) -> str {
+    let slug = match column {
+        "categories" => "category"
+        "tags" => "post_tag"
+        s => std.text.strip_prefix(s, "taxonomy-") ?? ""
+    }
+    let links: Vec<str> = []
+    let type_arg = if t.slug == "post" { "" } else { "post_type=${t.slug}&" }
+    for term in terms_of(d, slug, p.id) {
+        let arg = match slug {
+            "category" => "category_name"
+            "post_tag" => "tag"
+            s => s.clone()
+        }
+        links.push("<a href=\"${esc_url("edit.php?$type_arg$arg=${bp.core.url_encode(term.slug)}")}\">${esc(term.name)}</a>")
+    }
+    if !links.is_empty() { return std.text.join(links, ", ") }
+    let name = if env.rest.registry.get_taxonomy(slug) is .Some(x) { std.text.ascii_lower_str(x.name) } else { "terms" }
+    dash("No $name")
+}
+
+/// What the address of the list asks for.
+priv struct PostFilter {
+    status: str = ""
+    author: i64 = 0
+    sticky: bool = false
+    month: i64 = 0
+    category: i64 = 0
+    search: str = ""
+    orderby: str = ""
+    order: str = ""
+    page: i64 = 1
+}
+
+priv fn post_filter(env: AdminEnv, c: AdminCtx, t: bp.core.PostTypeDef) -> PostFilter needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    let f = PostFilter { status: clean_key(get_arg(c, "post_status")), author: to_id(get_arg(c, "author")), sticky: get_arg(c, "show_sticky") == "1", search: get_arg(c, "s").trim() }
+    if f.status == "all" { f.status = "" }
+    let by = get_arg(c, "orderby")
+    if by == "title" || by == "date" { f.orderby = by }
+    f.order = if std.text.ascii_lower_str(get_arg(c, "order")) == "asc" { "asc" } else { "desc" }
+    f.month = to_id(get_arg(c, "m"))
+    f.page = std.num.clamp(to_id(get_arg(c, "paged")), 1, 1_000_000)
+    f.category = to_id(get_arg(c, "cat"))
+    for (arg, tax) in [("category_name", "category"), ("tag", "post_tag")] {
+        let slug = get_arg(c, arg)
+        if slug.is_empty() { continue }
+        if bp.db.get_term_by_slug(slug, tax)? is .Some(x) { f.category = x.term_id }
+    }
+    // Contributors start on their own posts, and the links of others' posts lead nowhere for them.
+    let own_only = !can(c, bp.core.post_type_caps(t.slug).edit_others)
+    if own_only && f.author == 0 && f.status.is_empty() && get_arg(c, "all_posts").is_empty() { f.author = c.user.id }
+    f
+}
+
+priv fn filter_query(env: AdminEnv, c: AdminCtx, t: bp.core.PostTypeDef, f: PostFilter, n: i64) -> bp.core.PostQuery needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    let q = bp.core.PostQuery { post_type: t.slug.clone(), statuses: if f.status.is_empty() { shown_statuses() } else { [f.status.clone()] }, page: f.page, per_page: n }
+    if !f.orderby.is_empty() {
+        q.orderby = f.orderby.clone()
+        q.order = f.order.clone()
+    }
+    if f.author > 0 { q.author = .Some(f.author) }
+    if f.sticky { q.sticky = .Some(true) }
+    if f.month > 100000 && f.month < 1000000 {
+        q.year = .Some(f.month / 100)
+        q.month = .Some(f.month % 100)
+    }
+    if !f.search.is_empty() { q.search = .Some(f.search.clone()) }
+    if f.category > 0 { q.categories = [f.category] }
+    for x in type_taxonomies(env, t) {
+        // A list by tag, or by a custom taxonomy, goes through the term's own feed.
+        let arg = if x.slug == "post_tag" { get_arg(c, "tag") } else if x.slug == "category" { "" } else { get_arg(c, x.slug) }
+        if arg.is_empty() { continue }
+        q.categories = []
+        let found = bp.db.get_term_by_slug(arg, x.slug)?
+        q.term_taxonomy_ids = if found is .Some(term) { [term.term_taxonomy_id] } else { [-1] }
+    }
+    q
+}
+
+/// Parents before their children, with the depth of each.
+priv fn page_tree(posts: [bp.core.Post]) -> Vec<(bp.core.Post, u64)> {
+    let out: Vec<(bp.core.Post, u64)> = []
+    let ids: Set<i64> = Set.new()
+    for p in posts { let _ = ids.insert(p.id) }
+    let children: Map<i64, Vec<u64>> = Map.new()
+    let stack: Vec<(u64, u64)> = []
+    for k in 0..posts.len() {
+        let i = posts.len() - 1 - k
+        let p = posts[i]
+        if p.post_parent > 0 && ids.contains(p.post_parent) && p.post_parent != p.id {
+            let list = children.lookup(p.post_parent) ?? []
+            list.push(i)
+            children.insert(p.post_parent, list)
+        } else {
+            stack.push((i, 0))
+        }
+    }
+    let seen: Vec<bool> = Vec.filled(posts.len(), false)
+    while (try stack.pop()).ok() is .Some(top) {
+        if seen[top.0] { continue }
+        seen[top.0] = true
+        out.push((posts[top.0].clone(), top.1))
+        for i in children.lookup(posts[top.0].id) ?? [] { stack.push((i, top.1 + 1)) }
+    }
+    // Pages that are each other's parents.
+    for i in 0..posts.len() {
+        if !seen[i] { out.push((posts[i].clone(), 0)) }
+    }
+    out
+}
+
+/// More pages than this are listed by date instead of as a tree.
+priv const TREE_LIMIT: i64 = 1000
+
+fn handle_edit(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    let slug = clean_key(any_arg(c, "post_type"))
+    if slug.is_empty() { slug = "post" }
+    if slug == "attachment" { return redirect(admin_url(env, "upload.php")) }
+    let t = env.rest.registry.get_post_type(slug) ?? fail .BadRequest("Invalid post type.")
+    if !t.show_ui { fail .Forbidden("Sorry, you are not allowed to edit posts in this post type.") }
+    need_cap(c, bp.core.post_type_caps(slug).edit)?
+    if !any_arg(c, "delete_all").is_empty() { return empty_trash(env, c, t)? }
+    if !bulk_action(c).is_empty() && !any_arg(c, "_wpnonce").is_empty() { return bulk_posts(env, c, t)? }
+    // The search form sends its nonce along; the address looks better without it.
+    if !get_arg(c, "_wp_http_referer").is_empty() { return redirect("${site_scheme_host(env)}${without_args(request_uri(c), ["_wpnonce", "action", "action2"])}") }
+
+    let screen = "edit-$slug"
+    let count = per_page(env, c, "edit_${slug}_per_page", 20)
+    let mode = list_mode(env, c)
+    let hidden = hidden_columns(env, c, screen)
+    let f = post_filter(env, c, t)?
+    let as_tree = t.hierarchical && f.search.is_empty() && f.orderby.is_empty()
+    let q = filter_query(env, c, t, f, count)?
+    let found = bp.core.PageResult<bp.core.Post> {}
+    let rows: Vec<(bp.core.Post, u64)> = []
+    if as_tree {
+        let all = bp.db.query_posts(bp.core.PostQuery { orderby: "title", order: "asc", page: 1, per_page: TREE_LIMIT, ..q.clone() })?
+        if all.total <= TREE_LIMIT {
+            // `menu_order` first; the query already put the titles in order.
+            all.items.sort_by { a, b => a.menu_order.cmp(b.menu_order) }
+            let tree = page_tree(all.items)
+            let from = (f.page - 1) * count
+            for i in from..from + count {
+                if i < tree.len().to_i64() { rows.push(tree[i.to_u64()].clone()) }
+            }
+            found.total = all.total
+            found.total_pages = (all.total + count - 1) / count
+        } else {
+            found = bp.db.query_posts(q)?
+        }
+    } else {
+        found = bp.db.query_posts(q)?
+    }
+    for p in found.items { rows.push((p.clone(), 0)) }
+    let posts: Vec<bp.core.Post> = [r.0.clone() for r in rows]
+    let d = row_data(env, c, t, posts)?
+    let html = ""
+    for r in rows { html.push(post_row(env, c, t, r.0, d, r.1, f.status, mode, hidden)) }
+
+    let lower = std.text.ascii_lower_str(t.name)
+    let cols = post_columns(env, t)
+    let table = ListTable {
+        class: "fixed striped table-view-list ${if t.hierarchical { "pages" } else { "posts" }}"
+        heading: "${esc(t.name)} list"
+        caption: if as_tree { "Table ordered by Hierarchical Menu Order and Title. Ascending." } else if f.orderby == "title" { "Table ordered by Title. ${if f.order == "asc" { "Ascending" } else { "Descending" }}." } else { "Table ordered by Date. ${if f.order == "asc" && !f.orderby.is_empty() { "Ascending" } else { "Descending" }}." }
+        cols: cols.clone()
+        primary: "title"
+        orderby: if as_tree { "title" } else if f.orderby.is_empty() { "date" } else { f.orderby.clone() }
+        order: if as_tree { "asc" } else if f.orderby.is_empty() { "desc" } else { f.order.clone() }
+        hidden: hidden.clone()
+        rows: html
+        empty: if f.status == "trash" { "No $lower found in Trash." } else { "No $lower found." }
+        bulk: post_bulk_actions(c, t, f.status)
+        filters: post_filters(env, c, t, f)?
+        filters_bottom: "\t\t\t\t<div class=\"alignleft actions\">\n\t\t\t\t${empty_trash_button(c, t, f.status, found.total)}</div>\n"
+        total: found.total
+        page: f.page
+        pages: found.total_pages
+        url: "${site_scheme_host(env)}${request_uri(c)}"
+    }
+    let new_file = if slug == "post" { "post-new.php" } else { "post-new.php?post_type=$slug" }
+    let add = if can(c, bp.core.post_type_caps(slug).create) { "\n <a href=\"${admin_url(env, new_file)}\" class=\"page-title-action\">Add ${esc(t.singular_name)}</a>" } else { "" }
+    let searched = if f.search.is_empty() { "" } else { "<span class=\"subtitle\">Search results for: <strong>${esc(f.search)}</strong></span>" }
+    let h = bp.core.HtmlBuf.new()
+    h.raw("<div class=\"wrap\">\n<h1 class=\"wp-heading-inline\">\n${esc(t.name)}</h1>\n$add$searched\n<hr class=\"wp-header-end\">\n\n${bulk_notice(env, c, t)}\n")
+    h.raw(post_views(env, c, t, f)?)
+    h.raw("<form id=\"posts-filter\" method=\"get\">\n\n${search_box("post", "Search ${esc(t.name)}", f.search, found.total)}\n<input type=\"hidden\" name=\"post_status\" class=\"post_status_page\" value=\"${if f.status.is_empty() { "all" } else { f.status.clone() }}\" />\n<input type=\"hidden\" name=\"post_type\" class=\"post_type_page\" value=\"$slug\" />\n\n")
+    if f.author > 0 { h.raw("<input type=\"hidden\" name=\"author\" value=\"${f.author}\" />\n") }
+    if f.sticky { h.raw("<input type=\"hidden\" name=\"show_sticky\" value=\"1\" />\n") }
+    h.raw("\n${nonce_field(env, c, "bulk-posts", "_wpnonce")}")
+    h.raw(list_table(table))
+    h.raw("\n</form>\n\n")
+    if !rows.is_empty() { h.raw(quick_edit_rows(env, c, t, cols.len() + 1)?) }
+    h.raw("\n<div id=\"ajax-response\"></div>\n<div class=\"clear\"></div>\n</div>\n")
+    render_admin_page(env, c, AdminPage {
+        title: t.name.clone()
+        screen_id: screen
+        hook: "edit.php"
+        parent_file: list_file(slug)
+        submenu_file: list_file(slug)
+        post_type: slug.clone()
+        scripts: ["tags-suggest", "inline-edit-post"]
+        screen_options: list_options(cols, hidden, "title", "edit_${slug}_per_page", count, mode)
+        content: h.into_str()
+    })
+}
+
+priv fn post_bulk_actions(c: AdminCtx, t: bp.core.PostTypeDef, status: str) -> Vec<(str, str, str)> {
+    let caps = bp.core.post_type_caps(t.slug)
+    let out: Vec<(str, str, str)> = []
+    if can(c, caps.edit) { out.push(if status == "trash" { ("untrash", "Restore", "") } else { ("edit", "Bulk edit", "hide-if-no-js") }) }
+    if can(c, caps.delete) { out.push(if status == "trash" { ("delete", "Delete permanently", "") } else { ("trash", "Move to Trash", "") }) }
+    out
+}
+
+priv fn empty_trash_button(c: AdminCtx, t: bp.core.PostTypeDef, status: str, total: i64) -> str {
+    if status != "trash" || total == 0 || !can(c, bp.core.post_type_caps(t.slug).edit_others) { return "" }
+    "<input type=\"submit\" name=\"delete_all\" id=\"delete_all\" class=\"button apply\" value=\"Empty Trash\"  />"
+}
+
+/// The month and category filters above the list.
+priv fn post_filters(env: AdminEnv, c: AdminCtx, t: bp.core.PostTypeDef, f: PostFilter) -> str needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    let h = bp.core.HtmlBuf.new()
+    h.raw("\t\t\t\t<div class=\"alignleft actions\">\n")
+    let months = bp.db.get_month_counts(t.slug)?
+    if !months.is_empty() {
+        h.raw("\t\t\t\t<label for=\"filter-by-date\" class=\"screen-reader-text\">Filter by date</label>\n\t\t<select name=\"m\" id=\"filter-by-date\">\n\t\t\t<option${if f.month == 0 { " selected='selected'" } else { "" }} value=\"0\">All dates</option>\n")
+        for m in months {
+            let v = m.year * 100 + m.month
+            h.raw("\t\t<option ${if v == f.month { "selected='selected'" } else { "" }} value='${m.year}${two(m.month)}'>${month_name(m.month)} ${m.year}</option>\n")
+        }
+        h.raw("\t\t</select>\n")
+    }
+    if t.taxonomies.contains("category") || t.slug == "post" {
+        h.raw("\t\t<label class=\"screen-reader-text\" for=\"cat\">Filter by category</label><select  name='cat' id='cat' class='postform'>\n\t<option value='0'>All Categories</option>\n${term_options(env, "category", f.category, 0)?}</select>\n")
+    }
+    h.raw("<input type=\"submit\" name=\"filter_action\" id=\"post-query-submit\" class=\"button button-compact\" value=\"Filter\"  />\t\t")
+    h.raw(empty_trash_button(c, t, f.status, 1))
+    h.raw("</div>\n")
+    h.into_str()
+}
+
+/// All, Mine, the statuses with something in them, and Sticky. The numbers come from the counters
+/// the database keeps, so they cost the same for ten posts and for ten million.
+priv fn post_views(env: AdminEnv, c: AdminCtx, t: bp.core.PostTypeDef, f: PostFilter) -> str needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    let counts = bp.db.get_status_counts(t.slug)?
+    let total: i64 = 0
+    for x in counts {
+        if in_list(shown_statuses(), x.status) { total += x.total }
+    }
+    let base = "edit.php?post_type=${t.slug}"
+    let plain = f.status.is_empty() && f.author == 0 && !f.sticky && f.month == 0 && f.category == 0 && f.search.is_empty()
+    let out: Vec<(str, str, bool, str)> = []
+    let mine = bp.db.first_i64(bp.db.Database.query("SELECT COALESCE(sum(total), 0)::bigint FROM bp_post_author_counts WHERE post_type = $1 AND post_author = $2 AND post_status = ANY($3::text[])", [bp.db.p_str(t.slug), bp.db.p_i64(c.user.id), bp.db.p_strs(shown_statuses())], 0)?)
+    out.push(("all", if mine > 0 && mine != total { "$base&all_posts=1" } else { base.clone() }, plain, "All ${count_span(total)}"))
+    if mine > 0 && mine != total { out.push(("mine", "$base&author=${c.user.id}", f.author == c.user.id, "Mine ${count_span(mine)}")) }
+    let stuck = if t.slug == "post" { bp.db.first_i64(bp.db.Database.query("SELECT count(*) FROM bp_posts WHERE is_sticky = true AND post_type = 'post' AND post_status = 'publish'", [], 0)?) } else { 0 }
+    for (status, one, many) in LIST_STATUSES {
+        let n: i64 = 0
+        for x in counts {
+            if x.status == status { n = x.total }
+        }
+        if n > 0 { out.push((status.clone(), "edit.php?post_status=$status&post_type=${t.slug}", f.status == status, "${plural(n, one, many)} ${count_span(n)}")) }
+        if status == "publish" && stuck > 0 { out.push(("sticky", "$base&show_sticky=1", f.sticky, "Sticky ${count_span(stuck)}")) }
+    }
+    view_links("Filter ${esc(std.text.ascii_lower_str(t.name))} list", out)
+}
+
+priv fn bulk_notice(env: AdminEnv, c: AdminCtx, t: bp.core.PostTypeDef) -> str needs { bp.core.Secrets } {
+    let one = esc(std.text.ascii_lower_str(t.singular_name))
+    let many = esc(std.text.ascii_lower_str(t.name))
+    let out: Vec<str> = []
+    for (arg, tail) in [("updated", "updated."), ("deleted", "permanently deleted."), ("trashed", "moved to the Trash."), ("untrashed", "restored from the Trash.")] {
+        let n = to_id(get_arg(c, arg))
+        if n == 0 { continue }
+        let line = "${num(n)} ${plural(n, one, many)} $tail"
+        let ids = std.text.join([("$x") for x in to_ids(get_arg(c, "ids").split(","))], ",")
+        if arg == "trashed" && !ids.is_empty() {
+            let back = "edit.php?post_type=${t.slug}&doaction=undo&action=untrash&ids=$ids"
+            line.push(" <a href=\"${nonce_url(env, c, back, "bulk-posts")}\">Undo</a>")
+        }
+        out.push(line)
+    }
+    let locked = to_id(get_arg(c, "locked"))
+    if locked > 0 { out.push("${num(locked)} ${plural(locked, one, many)} not updated, somebody is editing ${plural(locked, "it", "them")}.") }
+    if out.is_empty() { "" } else { "<div id=\"message\" class=\"notice is-dismissible updated\"><p>${std.text.join(out, " ")}</p></div>" }
+}
+
+priv fn picked_posts(c: AdminCtx) -> Vec<i64> {
+    let ids = to_ids(any_list(c, "post"))
+    if ids.is_empty() { to_ids(any_arg(c, "ids").split(",")) } else { ids }
+}
+
+priv fn bulk_posts(env: AdminEnv, c: AdminCtx, t: bp.core.PostTypeDef) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    need_nonce(env, c, "bulk-posts")?
+    let back = without_args(back_to(env, c, admin_url(env, list_file(t.slug))), ["_wpnonce", "action", "action2", "post[]", "post%5B%5D", "ids", "doaction"])
+    if back.contains("post.php") { back = admin_url(env, list_file(t.slug)) }
+    let action = bulk_action(c)
+    let posts = bp.db.get_posts_by_ids(picked_posts(c))?
+    let done: Vec<str> = []
+    let locked: i64 = 0
+    for p in posts {
+        if p.post_type != t.slug { continue }
+        let may = if action == "edit" { bp.core.user_can_edit_post(c.user, p) } else { may_delete(c, p) }
+        if !may { fail .Forbidden("Sorry, you are not allowed to do that to one of these items.") }
+        if (action == "trash" || action == "edit") && check_lock(env, c, p.id)? is .Some(_) {
+            locked += 1
+            continue
+        }
+        match action {
+            "trash" => trash_one(env, c, p)?
+            "untrash" => if p.post_status == "trash" { let _ = bp.db.untrash_post(p.id)? }
+            "delete" => delete_one(env, c, p)?
+            "edit" => if !any_arg(c, "bulk_edit").is_empty() { bulk_edit_one(env, c, t, p)? }
+            _ => fail .BadRequest("Unknown action.")
+        }
+        done.push("${p.id}")
+    }
+    let word = match action {
+        "trash" => "trashed"
+        "untrash" => "untrashed"
+        "delete" => "deleted"
+        _ => "updated"
+    }
+    let url = with_arg(back, word, "${done.len()}")
+    if action == "trash" || action == "untrash" { url = with_arg(url, "ids", std.text.join(done, ",")) }
+    if locked > 0 { url = with_arg(url, "locked", "$locked") }
+    redirect(url)
+}
+
+/// `bulk_edit_posts()` for one post: `-1` and empty mean "No Change".
+priv fn bulk_edit_one(env: AdminEnv, c: AdminCtx, t: bp.core.PostTypeDef, p: bp.core.Post) needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    let n = p.clone()
+    let author = to_id(any_arg(c, "post_author"))
+    if author > 0 && can(c, bp.core.post_type_caps(t.slug).edit_others) { n.post_author = author }
+    for (name, open) in [("comment_status", true), ("ping_status", false)] {
+        let v = any_arg(c, name)
+        if v != "open" && v != "closed" { continue }
+        if open { n.comment_status = v } else { n.ping_status = v }
+    }
+    let status = any_arg(c, "_status")
+    if in_list(shown_statuses(), status) { n.post_status = allowed_status(c, n, status) }
+    match any_arg(c, "sticky") {
+        "sticky" => if can(c, "edit_others_posts") { n.is_sticky = true }
+        "unsticky" => if can(c, "edit_others_posts") { n.is_sticky = false }
+        _ => {}
+    }
+    let template = any_arg(c, "page_template")
+    if !template.is_empty() && template != "-1" { n.page_template = if template == "default" { "" } else { clean_text(template) } }
+    let parent = any_arg(c, "post_parent")
+    if t.hierarchical && !parent.is_empty() && parent != "-1" && to_id(parent) != p.id { n.post_parent = to_id(parent) }
+    let saved = bp.db.update_post(p, n, false, c.user.id)?
+    for x in type_taxonomies(env, t) {
+        let add = if x.slug == "category" { to_ids(any_list(c, "post_category")) } else { to_ids(any_list(c, "tax_input[${x.slug}]")) }
+        if add.is_empty() || !x.hierarchical { continue }
+        for old in bp.db.get_post_terms(p.id, x.slug)? {
+            if !add.contains(old.term_id) { add.push(old.term_id) }
+        }
+        bp.db.set_post_terms(saved, x.slug, add)?
+    }
+}
+
+/// Someone who may not publish can only ask for review.
+fn allowed_status(c: AdminCtx, p: bp.core.Post, wanted: str) -> str {
+    let public = wanted == "publish" || wanted == "future" || wanted == "private"
+    if public && !bp.core.user_can_publish_post(c.user, p) { return if p.post_status == "publish" || p.post_status == "future" { p.post_status.clone() } else { "pending" } }
+    if wanted == "publish" && (bp.core.iso_to_unix(p.post_date) ?? 0) > c.now + c.tz_offset { return "future" }
+    if wanted == "future" && (bp.core.iso_to_unix(p.post_date) ?? 0) <= c.now + c.tz_offset { return "publish" }
+    wanted.clone()
+}
+
+/// Deletes the trash in portions, so that one click cannot hold the database for minutes.
+priv fn empty_trash(env: AdminEnv, c: AdminCtx, t: bp.core.PostTypeDef) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    need_nonce(env, c, "bulk-posts")?
+    let found = bp.db.query_posts(bp.core.PostQuery { post_type: t.slug.clone(), statuses: ["trash"], orderby: "id", order: "asc", per_page: 100, no_found_rows: true })?
+    let n: i64 = 0
+    for p in found.items {
+        if !may_delete(c, p) { continue }
+        delete_one(env, c, p)?
+        n += 1
+    }
+    redirect(with_arg(admin_url(env, "edit.php?post_status=trash&post_type=${t.slug}"), "deleted", "$n"))
+}
+
+// ---------------------------------------------------------------------------
+// Quick Edit
+// ---------------------------------------------------------------------------
+
+/// Terms of a taxonomy as `<option>`s, children under their parents.
+fn term_options(env: AdminEnv, taxonomy: str, selected: i64, except: i64) -> str needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    let out = ""
+    for (t, level) in term_tree(bp.db.list_terms(taxonomy, .None, .None, false, "name", "asc", 1, 1000)?.items) {
+        if t.term_id == except { continue }
+        let pad = ""
+        for _ in 0..level { pad.push("&nbsp;&nbsp;&nbsp;") }
+        out.push("\t<option class=\"level-$level\" value=\"${t.term_id}\"${if t.term_id == selected { " selected=\"selected\"" } else { "" }}>$pad${esc(t.name)}</option>\n")
+    }
+    out
+}
+
+/// Parents before their children, with the depth of each.
+fn term_tree(terms: [bp.core.Term]) -> Vec<(bp.core.Term, u64)> {
+    let posts: Vec<bp.core.Post> = [bp.core.Post { id: t.term_id, post_parent: t.parent } for t in terms]
+    let by_id: Map<i64, u64> = Map.new()
+    for i in 0..terms.len() { by_id.insert(terms[i].term_id, i) }
+    let out: Vec<(bp.core.Term, u64)> = []
+    for (p, level) in page_tree(posts) {
+        if by_id.lookup(p.id) is .Some(i) { out.push((terms[i].clone(), level)) }
+    }
+    out
+}
+
+/// People who can be authors, as `<option>`s.
+fn author_options(env: AdminEnv, selected: i64) -> str needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    let found = bp.db.list_users(bp.db.UserQuery { roles: ["administrator", "editor", "author", "contributor"], per_page: 500 })?
+    let out = ""
+    for u in found.items { out.push("\t<option value='${u.id}'${if u.id == selected { " selected='selected'" } else { "" }}>${esc(u.display_name)} (${esc(u.user_login)})</option>\n") }
+    out
+}
+
+/// Published pages as `<option>`s, as `wp_dropdown_pages()` prints them.
+fn page_options(env: AdminEnv, post_type: str, selected: i64, statuses: [str]) -> str needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    let q = bp.core.PostQuery { post_type: post_type.clone(), statuses: std.slice.to_vec(statuses), orderby: "title", order: "asc", per_page: 500, no_found_rows: true }
+    let out = ""
+    for (p, level) in page_tree(bp.db.query_posts(q)?.items) {
+        let pad = ""
+        for _ in 0..level { pad.push("&nbsp;&nbsp;&nbsp;") }
+        out.push("\t<option class=\"level-$level\" value=\"${p.id}\"${if p.id == selected { " selected=\"selected\"" } else { "" }}>$pad${esc(shown_title(p))}</option>\n")
+    }
+    out
+}
+
+/// `touch_time()`.
+priv fn timestamp_fields(iso: str) -> str {
+    let h = bp.core.HtmlBuf.new()
+    h.raw("<div class=\"timestamp-wrap\"><label><span class=\"screen-reader-text\">Month</span><select class=\"form-required\" name=\"mm\">\n")
+    let month = iso_part(iso, 5, 2)
+    for i in 1..13u64 {
+        let m = i.to_i64()
+        let short = cut(month_name(m), 3)
+        h.raw("\t\t\t<option value=\"${two(m)}\" data-text=\"$short\" ${if m == month { " selected='selected'" } else { "" }}>${two(m)}-$short</option>\n")
+    }
+    h.raw("</select></label>")
+    for (label, name, from, len, before) in [("Day", "jj", 8u64, 2u64, " "), ("Year", "aa", 0u64, 4u64, ", "), ("Hour", "hh", 11u64, 2u64, " at "), ("Minute", "mn", 14u64, 2u64, ":")] {
+        let v = iso_part(iso, from, len)
+        h.raw("$before<label><span class=\"screen-reader-text\">$label</span><input type=\"text\" name=\"$name\" value=\"${if len == 2 { two(v) } else { "$v" }}\" size=\"$len\" maxlength=\"$len\" autocomplete=\"off\" class=\"form-required\" inputmode=\"numeric\" /></label>")
+    }
+    h.raw("</div><input type=\"hidden\" id=\"ss\" name=\"ss\" value=\"${two(iso_part(iso, 17, 2))}\" />")
+    h.into_str()
+}
+
+priv fn term_checklist(env: AdminEnv, x: bp.core.TaxonomyDef) -> str needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    let name = if x.slug == "category" { "post_category[]" } else { "tax_input[${x.slug}][]" }
+    let h = bp.core.HtmlBuf.new()
+    h.raw("\n\t\t\t\t\t\t<span class=\"title inline-edit-categories-label\">${esc(x.name)}</span>\n\t\t\t\t\t\t<input type=\"hidden\" name=\"$name\" value=\"0\" />\n\t\t\t\t\t\t<ul class=\"cat-checklist ${x.slug}-checklist\">\n\t\t\t\t\t\t\t")
+    let open: u64 = 0
+    let first = true
+    for (t, level) in term_tree(bp.db.list_terms(x.slug, .None, .None, false, "name", "asc", 1, 1000)?.items) {
+        while open < level {
+            h.raw("\n<ul class='children'>\n")
+            open += 1
+            first = true
+        }
+        while open > level {
+            h.raw("</li>\n</ul>\n")
+            open -= 1
+        }
+        if !first { h.raw("</li>") }
+        first = false
+        h.raw("\n<li id='in-${x.slug}-${t.term_id}-1' class=\"popular-category\"><label class=\"selectit\"><input value=\"${t.term_id}\" type=\"checkbox\" name=\"$name\" id=\"in-${x.slug}-${t.term_id}-2\" /> ${esc(t.name)}</label>")
+    }
+    while open > 0 {
+        h.raw("</li>\n</ul>\n")
+        open -= 1
+    }
+    h.raw("${if first { "" } else { "</li>" }}\n\t\t\t\t\t\t</ul>\n\n\t\t\t\t\t")
+    h.into_str()
+}
+
+/// The hidden rows that become the Quick Edit and Bulk Edit forms.
+priv fn quick_edit_rows(env: AdminEnv, c: AdminCtx, t: bp.core.PostTypeDef, colspan: u64) -> str needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    let v: Map<str, str> = Map.new()
+    v.insert("colspan", "$colspan")
+    v.insert("post_type", t.slug.clone())
+    v.insert("post_type_row", if t.hierarchical { "page" } else { "post" })
+    v.insert("timestamp", timestamp_fields(local_now(c)))
+    let authors = if can(c, bp.core.post_type_caps(t.slug).edit_others) { author_options(env, 0)? } else { "\t<option value='${c.user.id}'>${esc(c.user.display_name)} (${esc(c.user.user_login)})</option>\n" }
+    v.insert("authors", "\n$authors")
+    let templates = ""
+    for (slug, title) in page_templates(env, t.slug) { templates.push("\n\t<option value='${esc(slug)}' >${esc(title)}</option>") }
+    v.insert("templates", templates)
+    let hier = ""
+    let flat = ""
+    for x in type_taxonomies(env, t) {
+        if x.hierarchical {
+            hier.push(term_checklist(env, x)?)
+        } else {
+            flat.push("<div class=\"inline-edit-tags-wrap\">\n\t\t\t\t\t\t\t<label class=\"inline-edit-tags\">\n\t\t\t\t\t\t\t\t<span class=\"title\">${esc(x.name)}</span>\n\t\t\t\t\t\t\t\t<textarea data-wp-taxonomy=\"${x.slug}\" cols=\"22\" rows=\"1\" name=\"tax_input[${x.slug}]\" class=\"tax_input_${x.slug}\" aria-describedby=\"inline-edit-${x.slug}-desc\"></textarea>\n\t\t\t\t\t\t\t</label>\n\t\t\t\t\t\t\t<p class=\"howto\" id=\"inline-edit-${x.slug}-desc\">Separate ${esc(std.text.ascii_lower_str(x.name))} with commas</p>\n\t\t\t\t\t\t\t</div>")
+        }
+    }
+    v.insert("hier_tax", if hier.is_empty() { "" } else { "<fieldset class=\"inline-edit-col-center inline-edit-categories\">\n\t\t\t\t\t<div class=\"inline-edit-col\">\n\n\t\t\t\t\t$hier\n\t\t\t\t\t</div>\n\t\t\t\t</fieldset>" })
+    v.insert("flat_tax", flat)
+    let parents = if t.hierarchical { page_options(env, t.slug, 0, shown_statuses())? } else { "" }
+    let order = "<label>\n\t\t\t\t\t\t\t<span class=\"title\">Order</span>\n\t\t\t\t\t\t\t<span class=\"input-text-wrap\"><input type=\"text\" name=\"menu_order\" class=\"inline-edit-menu-order-input\" value=\"0\" /></span>\n\t\t\t\t\t\t</label>\n\n\t\t\t\t\t"
+    let parent_field = "<label>\n\t\t\t\t\t\t\t<span class=\"title\">Parent</span>\n\t\t\t\t\t\t\t<select name='post_parent' id='post_parent'>\n\t<option value=\"0\">Main Page (no parent)</option>\n$parents</select>\n\t\t\t\t\t\t</label>\n\n\t\t\t\t\t"
+    v.insert("page_attributes", if t.hierarchical { "$parent_field$order" } else { "" })
+    let may_stick = t.slug == "post" && can(c, "edit_others_posts")
+    v.insert("sticky", if may_stick { "$QE_STICKY" } else { "" })
+    let out = "\t\t<form method=\"get\">\n\t\t"
+    out.push(fill(env, c, QUICK_EDIT, v))
+    v.insert("authors", "\n\t<option value='-1'>&mdash; No Change &mdash;</option>\n$authors")
+    v.insert("page_attributes", if t.hierarchical { parent_field.replace("id='post_parent'>\n", "id='bulk_edit_post_parent'>\n\t<option value=\"-1\">&mdash; No Change &mdash;</option>\n") } else { "" })
+    v.insert("sticky", if may_stick { "$BE_STICKY" } else { "" })
+    out.push(fill(env, c, BULK_EDIT, v))
+    out.push("\n\t\t</form>\n\t\t")
+    out
+}
+
+
+// ---- Quick/Bulk Edit templates ----
+
+priv const QE_STICKY: str = r#"<label class="alignleft">
+									<input type="checkbox" name="sticky" value="sticky" />
+									<span class="checkbox-title">Make this post sticky</span>
+								</label>"#
+
+
+priv const BE_STICKY: str = r#"<label class="alignright">
+									<span class="title">Sticky</span>
+									<select name="sticky">
+										<option value="-1">&mdash; No Change &mdash;</option>
+										<option value="sticky">Sticky</option>
+										<option value="unsticky">Not Sticky</option>
+									</select>
+								</label>"#
+
+
+priv const QUICK_EDIT: str = r#"<table style="display: none"><tbody id="inlineedit">
+					<tr id="inline-edit" class="inline-edit-row inline-edit-row-[[attr:post_type_row]] quick-edit-row quick-edit-row-[[attr:post_type_row]] inline-edit-[[attr:post_type]]" style="display: none">
+			<td colspan="[[raw:colspan]]" class="colspanchange">
+			<div class="inline-edit-wrapper" role="region" aria-labelledby="quick-edit-legend">
+			<fieldset class="inline-edit-col-left">
+				<legend class="inline-edit-legend" id="quick-edit-legend">Quick Edit</legend>
+				<div class="inline-edit-col">
+
+				
+					
+						<label>
+							<span class="title">Title</span>
+							<span class="input-text-wrap"><input type="text" name="post_title" class="ptitle" value="" /></span>
+						</label>
+
+						
+							<label>
+								<span class="title">Slug</span>
+								<span class="input-text-wrap"><input type="text" name="post_name" value="" autocomplete="off" spellcheck="false" /></span>
+							</label>
+
+						
+					
+				
+									<fieldset class="inline-edit-date">
+						<legend><span class="title">Date</span></legend>
+						[[raw:timestamp]]					</fieldset>
+					<br class="clear" />
+				
+				<label class="inline-edit-author"><span class="title">Author</span><select name='post_author' class='authors'>[[raw:authors]]</select></label>
+				
+					<div class="inline-edit-group wp-clearfix">
+						<label class="alignleft">
+							<span class="title">Password</span>
+							<span class="input-text-wrap"><input type="text" name="post_password" class="inline-edit-password-input ltr" value="" /></span>
+						</label>
+
+						<span class="alignleft inline-edit-or">
+							&ndash;OR&ndash;						</span>
+						<label class="alignleft inline-edit-private">
+							<input type="checkbox" name="keep_private" value="private" />
+							<span class="checkbox-title">Private</span>
+						</label>
+					</div>
+
+				
+				</div>
+			</fieldset>
+
+			
+				[[raw:hier_tax]]
+
+			
+			<fieldset class="inline-edit-col-right">
+				<div class="inline-edit-col">
+
+				
+				
+				
+					[[raw:page_attributes]]<label>
+						<span class="title">Template</span>
+						<select name="page_template">
+																					<option value="default">Default template</option>
+							
+	[[raw:templates]]</select>
+					</label>
+
+				
+				
+					
+																				[[raw:flat_tax]]
+						
+					
+				
+				
+					
+						<div class="inline-edit-group wp-clearfix">
+
+						
+							<label class="alignleft">
+								<input type="checkbox" name="comment_status" value="open" />
+								<span class="checkbox-title">Allow Comments</span>
+							</label>
+
+						
+						
+							<label class="alignleft">
+								<input type="checkbox" name="ping_status" value="open" />
+								<span class="checkbox-title">Allow Pings</span>
+							</label>
+
+						
+						</div>
+
+					
+				
+					<div class="inline-edit-group wp-clearfix">
+
+						<label class="inline-edit-status alignleft">
+							<span class="title">Status</span>
+							<select name="_status">
+																	<option value="publish">Published</option>
+																		<option value="future">Scheduled</option>
+																		<option value="pending">Pending Review</option>
+																		<option value="draft">Draft</option>
+																</select>
+						</label>
+
+						
+							
+								[[raw:sticky]]
+
+							
+						
+					</div>
+
+				
+				</div>
+			</fieldset>
+
+			
+			<div class="submit inline-edit-save">
+									<input type="hidden" id="_inline_edit" name="_inline_edit" value="[[nonce:inlineeditnonce]]" />					<button type="button" class="button button-primary save">Update</button>
+				
+				<button type="button" class="button cancel">Cancel</button>
+
+									<span class="spinner"></span>
+				
+				<input type="hidden" name="post_view" value="list" />
+				<input type="hidden" name="screen" value="edit-[[attr:post_type]]" />
+				
+				<div class="notice notice-error notice-alt inline hidden"><p class="error"></p></div>			</div>
+		</div> <!-- end of .inline-edit-wrapper -->
+
+			</td></tr>
+
+						"#
+
+
+priv const BULK_EDIT: str = r#"<tr id="bulk-edit" class="inline-edit-row inline-edit-row-[[attr:post_type_row]] bulk-edit-row bulk-edit-row-[[attr:post_type_row]] bulk-edit-[[attr:post_type]]" style="display: none">
+			<td colspan="[[raw:colspan]]" class="colspanchange">
+			<div class="inline-edit-wrapper" role="region" aria-labelledby="bulk-edit-legend">
+			<fieldset class="inline-edit-col-left">
+				<legend class="inline-edit-legend" id="bulk-edit-legend">Bulk Edit</legend>
+				<div class="inline-edit-col">
+
+				
+					
+						<div id="bulk-title-div">
+							<div id="bulk-titles"></div>
+						</div>
+
+					
+				
+				
+				
+				
+				</div>
+			</fieldset>
+
+			
+			<fieldset class="inline-edit-col-right">
+				<div class="inline-edit-col">
+
+				<label class="inline-edit-author"><span class="title">Author</span><select name='post_author' class='authors'>[[raw:authors]]</select></label>
+				
+				
+					[[raw:page_attributes]]<label>
+						<span class="title">Template</span>
+						<select name="page_template">
+														<option value="-1">&mdash; No Change &mdash;</option>
+																					<option value="default">Default template</option>
+							
+	[[raw:templates]]</select>
+					</label>
+
+				
+				
+				
+					
+						<div class="inline-edit-group wp-clearfix">
+
+						
+							<label class="alignleft">
+								<span class="title">Comments</span>
+								<select name="comment_status">
+									<option value="">&mdash; No Change &mdash;</option>
+									<option value="open">Allow</option>
+									<option value="closed">Do not allow</option>
+								</select>
+							</label>
+
+						
+						
+							<label class="alignright">
+								<span class="title">Pings</span>
+								<select name="ping_status">
+									<option value="">&mdash; No Change &mdash;</option>
+									<option value="open">Allow</option>
+									<option value="closed">Do not allow</option>
+								</select>
+							</label>
+
+						
+						</div>
+
+					
+				
+					<div class="inline-edit-group wp-clearfix">
+
+						<label class="inline-edit-status alignleft">
+							<span class="title">Status</span>
+							<select name="_status">
+																	<option value="-1">&mdash; No Change &mdash;</option>
+																		<option value="publish">Published</option>
+																		<option value="future">Scheduled</option>
+																		<option value="private">Private</option>
+																		<option value="pending">Pending Review</option>
+																		<option value="draft">Draft</option>
+																</select>
+						</label>
+
+						
+							
+								[[raw:sticky]]
+
+							
+						
+					</div>
+
+				
+				</div>
+			</fieldset>
+
+			
+			<div class="submit inline-edit-save">
+									<input type="submit" name="bulk_edit" id="bulk_edit" class="button button-primary" value="Update"  />				
+				<button type="button" class="button cancel">Cancel</button>
+
+				
+				<input type="hidden" name="post_view" value="list" />
+				<input type="hidden" name="screen" value="edit-[[attr:post_type]]" />
+				
+				<div class="notice notice-error notice-alt inline hidden"><p class="error"></p></div>			</div>
+		</div> <!-- end of .inline-edit-wrapper -->
+
+			</td></tr>
+
+					</tbody></table>"#
+
+

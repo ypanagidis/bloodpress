@@ -1,0 +1,575 @@
+namespace bp.admin
+
+// Dashboard (`index.php`), widgets, Quick Draft, and Activity.
+
+// ---------------------------------------------------------------------------
+// Dashboard: index.php
+// ---------------------------------------------------------------------------
+
+fn user_flag(env: AdminEnv, c: AdminCtx, key: str) -> str needs { bp.rest.RestServices } {
+    let v = (try bp.db.get_usermeta(c.user.id, key)).ok() ?? []
+    if v.is_empty() { "" } else { v[0].clone() }
+}
+
+/// Names saved as a JSON list or as `a,b,c`.
+fn saved_names(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if bp.blocks.J.parse(text) is .Some(j) {
+        for x in j.items { out.push(clean_key(x.text)) }
+        return out
+    }
+    for x in text.split(",") {
+        if !x.trim().is_empty() { out.push(clean_key(x)) }
+    }
+    out
+}
+
+/// A dashboard box with its buttons. `title` and `inside` are markup.
+pub fn postbox(id: str, title: str, inside: str, closed: bool, hide: bool) -> str {
+    let class = "${if closed { "closed" } else { "" }}${if hide { " hide-if-js" } else { "" }}"
+    let label = bp.core.strip_all_tags(title)
+    "<div id=\"$id\" class=\"postbox $class\"  role=\"region\" aria-label=\"${esc(label)}\">\n<div class=\"postbox-header\"><h2 class=\"hndle\" id=\"$id-title\">$title</h2>\n${POSTBOX_HANDLES.replace("[[raw:id]]", id)}<div class=\"inside\">\n$inside</div>\n</div>\n"
+}
+
+/// `post_type`, count and name of what At a Glance counts, each from the kept counters.
+priv fn at_a_glance(env: AdminEnv, c: AdminCtx) -> str needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    let h = bp.core.HtmlBuf.new()
+    h.raw("\t<div class=\"main\">\n\t<ul>\n\t")
+    for (slug, one, many) in [("post", "Published post", "Published posts"), ("page", "Published page", "Published pages")] {
+        let n: i64 = 0
+        for x in bp.db.get_status_counts(slug)? {
+            if x.status == "publish" { n = x.total }
+        }
+        if n == 0 { continue }
+        let text = "${if has_icons(env) { icon("menu-${slug}s", 20) } else { "" }}${num(n)} ${plural(n, one, many)}"
+        h.raw(if can(c, bp.core.post_type_caps(slug).edit) { "<li class=\"$slug-count\"><a href=\"${esc_url(admin_url(env, "edit.php?post_status=publish&post_type=$slug"))}\">$text</a></li>" } else { "<li class=\"$slug-count\"><span>$text</span></li>" })
+    }
+    let n = bp.db.get_comment_counts(0)?
+    if n.approved > 0 || n.awaiting_moderation > 0 {
+        let icon_ = if has_icons(env) { icon("menu-comments", 20) } else { "" }
+        h.raw("\t\t<li class=\"comment-count\">\n\t\t\t<a href=\"edit-comments.php\">$icon_<span class=\"comments-count-text\">${num(n.approved)} ${plural(n.approved, "Comment", "Comments")}</span></a>\n\t\t</li>\n")
+        let mod_icon = if has_icons(env) { icon("comments-moderate", 20) } else { "" }
+        h.raw("\t\t\t\t<li class=\"comment-mod-count${if n.awaiting_moderation == 0 { " hidden" } else { "" }}\">\n\t\t\t<a href=\"edit-comments.php?comment_status=moderated\">$mod_icon<span class=\"comments-in-moderation-text\">${awaiting(n.awaiting_moderation)}</span></a>\n\t\t</li>\n")
+    }
+    let theme = theme_info(env, theme_slug(env, c))
+    let name = esc(if theme.name.is_empty() { theme_slug(env, c) } else { theme.name })
+    h.raw("\t\t\t</ul>\n\t<p id='wp-version-message'><span id=\"wp-version\">WordPress ${esc(env.assets.version.version)} running ${if can(c, "switch_themes") { "<a href=\"themes.php\">$name</a>" } else { name }} theme.</span></p>\t</div>\n\t")
+    if option(c, "blog_public") == "0" { h.raw("<p class='search-engines-info'><a href='options-reading.php'>Search engines discouraged</a></p>") }
+    h.into_str()
+}
+
+/// "Today, 6:55 pm".
+priv fn near_date(c: AdminCtx, iso: str) -> str {
+    let day = cut(iso, 10)
+    let time = php_date("g:i a", iso)
+    if day == cut(local_now(c), 10) { return "Today, $time" }
+    if day == cut(bp.core.unix_to_iso(c.now + c.tz_offset + DAY_SEC), 10) { return "Tomorrow, $time" }
+    let form = if cut(iso, 4) == cut(local_now(c), 4) { "M jS" } else { "M jS Y" }
+    "${php_date(form, iso)}, $time"
+}
+
+priv fn activity_posts(env: AdminEnv, c: AdminCtx, id: str, title: str, q: bp.core.PostQuery) -> str needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    let items = ""
+    for p in bp.db.query_posts(q)?.items {
+        let name = esc(shown_title(p))
+        let link = if bp.core.user_can_edit_post(c.user, p) { "<a href=\"${esc(admin_url(env, "post.php?post=${p.id}&action=edit"))}\" aria-label=\"Edit &#8220;$name&#8221;\">$name</a>" } else { "<a href=\"${esc_url(permalink(env, c, p))}\">$name</a>" }
+        items.push("<li><span>${near_date(c, p.post_date)}</span> $link</li>")
+    }
+    if items.is_empty() { "" } else { "<div id=\"$id\" class=\"activity-block\"><h3>$title</h3><ul>$items</ul></div>" }
+}
+
+/// One comment in the Activity box.
+fn activity_comment(env: AdminEnv, c: AdminCtx, cm: bp.core.Comment, post: Option<bp.core.Post>, odd: bool) -> str needs { bp.core.Secrets } {
+    let id = cm.comment_id
+    let link = if post is .Some(p) { permalink(env, c, p) } else { "" }
+    let title = if post is .Some(p) { esc(shown_title(p)) } else { "" }
+    let show = option(c, "show_avatars") == "1"
+    let url = esc_foreign_url(cm.comment_author_url)
+    let name = esc(if cm.comment_author.is_empty() { "Anonymous" } else { cm.comment_author.clone() })
+    let who = if url.is_empty() { name } else { "<a href=\"$url\" class=\"url\" rel=\"ugc external nofollow\">$name</a>" }
+    let actions = if may_edit_comment(c, post) { "<p class=\"row-actions\">${comment_actions(env, c, cm, "$link#comment-$id", true)}</p>" } else { "" }
+    "\t\t<li id=\"comment-$id\" class=\"comment ${if odd { "odd alt thread-odd thread-alt" } else { "even thread-even" }} depth-1 comment-item ${comment_status(cm)}\">\n\n\t\t\t${if show { avatar(cm.comment_author_email, 50) } else { "" }}\n\t\t\t\n\t\t\t<div class=\"dashboard-comment-wrap has-row-actions ${if show { " has-avatar" } else { "" }}\">\n\t\t\t<p class=\"comment-meta\">\n\t\t\t\tFrom <cite class=\"comment-author\">$who</cite> on <a href=\"${esc_url(link)}\">$title</a> <span class=\"approve\">[Pending]</span>\t\t\t</p>\n\n\t\t\t\t\t\t\t<blockquote><p>${esc(bp.core.wp_trim_words(bp.core.strip_all_tags(cm.comment_content), 20, "…"))}</p></blockquote>\n\t\t\t\t\t\t$actions\n\t\t\t\t\t\t</div>\n\t\t</li>\n"
+}
+
+priv fn activity_box(env: AdminEnv, c: AdminCtx) -> str needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    let h = bp.core.HtmlBuf.new()
+    h.raw("<div id=\"activity-widget\">")
+    let soon = activity_posts(env, c, "future-posts", "Publishing Soon", bp.core.PostQuery { statuses: ["future"], order: "asc", per_page: 5, no_found_rows: true })?
+    let recent = activity_posts(env, c, "published-posts", "Recently Published", bp.core.PostQuery { per_page: 5, no_found_rows: true })?
+    h.raw(soon)
+    h.raw(recent)
+    let found = bp.db.list_comments(bp.db.CommentQuery { per_page: 5, no_found_rows: true })?.items
+    if !found.is_empty() {
+        h.raw("<div id=\"latest-comments\" class=\"activity-block table-view-list\"><h3>Recent Comments</h3><ul id=\"the-comment-list\" data-wp-lists=\"list:comment\">\n")
+        let odd = false
+        for cm in found {
+            h.raw(activity_comment(env, c, cm, bp.db.get_post(cm.comment_post_id)?, odd))
+            odd = !odd
+        }
+        h.raw("\t</ul>")
+        if can(c, "edit_posts") {
+            h.raw("<h3 class=\"screen-reader-text\">View more comments</h3>")
+            h.raw(comment_views(env, bp.db.get_comment_counts(0)?, comments_of(env, c.user.id)?, c.user.id, "", 0).replace("<h2 class='screen-reader-text'>Filter comments list</h2>", ""))
+        }
+        // The list's reply form, as a block instead of a table.
+        let reply = fill(env, c, COMMENT_REPLY, Map.new()).replace("<table style=\"display:none;\"><tbody id=\"com-reply\"><tr id=\"replyrow\" class=\"inline-edit-row\" style=\"display:none;\"><td colspan=\"5\" class=\"colspanchange\">", "<div id=\"com-reply\" style=\"display:none;\"><div id=\"replyrow\" style=\"display:none;\">").replace("</td></tr></tbody></table>", "</div></div>")
+        h.raw(reply.replace("id=\"checkbox\" value=\"1\"", "id=\"checkbox\" value=\"0\"").replace("id=\"mode\" value=\"detail\"", "id=\"mode\" value=\"dashboard\""))
+        h.raw("</div>")
+    }
+    if soon.is_empty() && recent.is_empty() && found.is_empty() { h.raw("<div class=\"no-activity\"><p>No activity yet!</p></div>") }
+    h.raw("</div>")
+    h.into_str()
+}
+
+/// The post Quick Draft writes to: an auto-draft that is used until it is saved.
+priv fn quick_draft_post(env: AdminEnv, c: AdminCtx) -> i64 needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    let key = "${env.rest.config.table_prefix}dashboard_quick_press_last_post_id"
+    let id = to_id(user_flag(env, c, key))
+    if id > 0 && bp.db.get_post(id)? is .Some(p) && p.post_status == "auto-draft" && p.post_author == c.user.id { return id }
+    let made = bp.db.create_post(bp.core.Post { post_author: c.user.id, post_status: "auto-draft", post_title: "Auto Draft", comment_status: if option(c, "default_comment_status") == "open" { "open" } else { "closed" } })?
+    bp.db.set_usermeta(c.user.id, key, "${made.id}")?
+    made.id
+}
+
+/// The inside of the Quick Draft box, which saving a draft answers with as well.
+priv fn quick_draft_box(env: AdminEnv, c: AdminCtx) -> str needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    let v: Map<str, str> = Map.new()
+    v.insert("draft_id", "${quick_draft_post(env, c)?}")
+    let out = "\n${fill(env, c, QUICK_DRAFT, v)}\t"
+    let drafts = bp.db.query_posts(bp.core.PostQuery { statuses: ["draft"], author: .Some(c.user.id), orderby: "modified", per_page: 4 })?
+    if drafts.items.is_empty() {
+        out.push("<div class=\"no-drafts\"><p>There are no recent drafts.</p></div>")
+        return out
+    }
+    out.push("<div class=\"drafts\">")
+    if drafts.total > 3 { out.push("<p class=\"view-all\"><a href=\"${esc_url(admin_url(env, "edit.php?post_status=draft"))}\">View all drafts</a></p>\n") }
+    out.push("<h2 class=\"hide-if-no-js\">Your Recent Drafts</h2>\n<ul>")
+    let n: u64 = 0
+    for p in drafts.items {
+        n += 1
+        if n > 3 { break }
+        let name = esc(shown_title(p))
+        let words = bp.core.wp_trim_words(bp.core.strip_all_tags(p.post_content), 10, "…")
+        out.push("<li>\n<div class=\"draft-title\"><a href=\"${esc(admin_url(env, "post.php?post=${p.id}&action=edit"))}\" aria-label=\"Edit &#8220;$name&#8221;\">$name</a><time datetime=\"${esc(p.post_modified_gmt)}+00:00\">${php_date("F j, Y", p.post_modified)}</time></div>${if words.is_empty() { "" } else { "<p>${esc(words)}</p>" }}</li>\n")
+    }
+    out.push("</ul>\n</div>")
+    out
+}
+
+/// `post.php` with `action=post-quickdraft-save`.
+fn save_quick_draft(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    need_nonce(env, c, "add-post")?
+    need_cap(c, "edit_posts")?
+    let old = find_post(env, to_id(post_arg(c, "post_ID")))?
+    if old.post_type != "post" || !bp.core.user_can_edit_post(c.user, old) { fail .Forbidden("Sorry, you are not allowed to edit this item.") }
+    let title = allowed_html(c, post_arg(c, "post_title")).trim()
+    let content = allowed_html(c, post_arg(c, "content")).trim()
+    if !title.is_empty() || !content.is_empty() {
+        let saved = bp.db.update_post(old, bp.core.Post { post_title: title, post_content: content, post_status: "draft", ..old.clone() }, false, c.user.id)?
+        let first = option_int(c, "default_category", 0)
+        if first > 0 { bp.db.set_post_terms(saved, "category", [first])? }
+    }
+    html_page(200, quick_draft_box(env, c)?)
+}
+
+priv const DASHBOARD_BOXES: [(str, str); 5] = [
+    ("dashboard_site_health", "Site Health Status"),
+    ("dashboard_right_now", "At a Glance"),
+    ("dashboard_activity", "Activity"),
+    ("dashboard_quick_press", "<span class=\"hide-if-no-js\">Quick Draft</span> <span class=\"hide-if-js\">Your Recent Drafts</span>"),
+    ("dashboard_primary", "WordPress Events and News"),
+]
+
+priv fn dashboard_box(env: AdminEnv, c: AdminCtx, id: str) -> str needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    match id {
+        "dashboard_site_health" => {
+            let open: i64 = 0
+            for t in health_tests(env, c)? {
+                if t.status != "good" { open += 1 }
+            }
+            let v: Map<str, str> = Map.new()
+            v.insert("issues", items_text(open))
+            fill(env, c, HEALTH_WIDGET, v)
+        }
+        "dashboard_right_now" => at_a_glance(env, c)?
+        "dashboard_activity" => activity_box(env, c)?
+        "dashboard_quick_press" => quick_draft_box(env, c)?
+        _ => fill(env, c, EVENTS_WIDGET, Map.new())
+    }
+}
+
+priv fn may_see_box(c: AdminCtx, id: str) -> bool {
+    match id {
+        "dashboard_site_health" => can(c, "view_site_health_checks")
+        "dashboard_right_now" | "dashboard_quick_press" => can(c, "edit_posts")
+        _ => true
+    }
+}
+
+fn handle_index(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    let choice = get_arg(c, "welcome")
+    if choice == "0" || choice == "1" { bp.db.set_usermeta(c.user.id, "show_welcome_panel", choice)? }
+    let closed = saved_names(user_flag(env, c, "closedpostboxes_dashboard"))
+    let hidden = saved_names(user_flag(env, c, "metaboxhidden_dashboard"))
+    let order = bp.blocks.J.parse(user_flag(env, c, "meta-box-order_dashboard")) ?? bp.blocks.J.obj()
+    let columns: Vec<Vec<str>> = [["dashboard_site_health", "dashboard_right_now", "dashboard_activity"], ["dashboard_quick_press", "dashboard_primary"], [], []]
+    let names: [str; 4] = ["normal", "side", "column3", "column4"]
+    if !order.is_empty() {
+        let placed: Vec<Vec<str>> = [saved_names(order.str_at(["normal"])), saved_names(order.str_at(["side"])), saved_names(order.str_at(["column3"])), saved_names(order.str_at(["column4"]))]
+        // A box the user has never moved stays where it belongs.
+        for i in 0..2u64 {
+            for id in columns[i] {
+                let known = false
+                for p in placed { known = known || p.contains(id) }
+                if !known { placed[i].push(id.clone()) }
+            }
+        }
+        columns = placed
+    }
+    let h = bp.core.HtmlBuf.new()
+    h.raw("\n<div class=\"wrap\">\n\t<h1>Dashboard</h1>\n\n\t\n\n")
+    let welcome = user_flag(env, c, "show_welcome_panel") != "0"
+    let movable = user_flag(env, c, "${env.rest.config.table_prefix}meta_box_reordering") != "disabled"
+    if can(c, "edit_theme_options") {
+        let v: Map<str, str> = Map.new()
+        v.insert("hidden", if welcome { "" } else { " hidden" })
+        h.raw(fill(env, c, WELCOME, v))
+    }
+    h.raw("\t<div id=\"dashboard-widgets-wrap\">\n\t<div id=\"dashboard-widgets\" class=\"metabox-holder\">\n")
+    for i in 0..4u64 {
+        h.raw("\t<div id=\"postbox-container-${i + 1}\" class=\"postbox-container\">\n\t<div id=\"${names[i]}-sortables\" class=\"meta-box-sortables\">")
+        for (id, title) in boxes_in_order(columns[i]) {
+            if !may_see_box(c, id) { continue }
+            h.raw(postbox(id, title, dashboard_box(env, c, id)?, closed.contains(id), hidden.contains(id)))
+        }
+        h.raw("</div>\t</div>\n")
+    }
+    h.raw("</div>\n\n\t${hidden_nonce(env, c, "closedpostboxes", "closedpostboxesnonce")}${hidden_nonce(env, c, "meta-box-order", "meta-box-order-nonce")}\t</div><!-- dashboard-widgets-wrap -->\n\n</div><!-- wrap -->\n\n\n$EVENTS_TEMPLATES")
+    let events = "var communityEventsData = {\"nonce\":\"${nonce(env, c, "community_events")}\",\"cache\":false,\"time_format\":${js_str(option(c, "time_format"))}};"
+    render_admin_page(env, c, AdminPage {
+        title: "Dashboard"
+        screen_id: "dashboard"
+        hook: "index.php"
+        parent_file: "index.php"
+        submenu_file: "index.php"
+        styles: ["site-health", "thickbox"]
+        scripts: ["site-health", "admin-comments", "dashboard", "thickbox", "plugin-install", "updates", "media-upload"]
+        late_scripts: ["wplink", "jquery-ui-autocomplete"]
+        extras: [("site-health", health_extra(env, c, "dashboard", health_tests(env, c)?)), ("dashboard", events)]
+        body_class: if movable { "" } else { "meta-box-reordering-disabled" }
+        screen_options: dashboard_options(c, hidden, welcome, movable)
+        content: h.into_str()
+        footer: "<script>\nvar list_args = {\"class\":\"WP_Comments_List_Table\",\"screen\":{\"id\":\"dashboard\",\"base\":\"dashboard\"}};\n</script>\n"
+        after_scripts: "${fill(env, c, QUICKTAGS_INIT, Map.new())}${fill(env, c, LINK_DIALOG, Map.new())}"
+    })
+}
+
+priv fn boxes_in_order(ids: [str]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for id in ids {
+        for (box_, title) in DASHBOARD_BOXES {
+            if box_ == id { out.push((box_.clone(), title.clone())) }
+        }
+    }
+    out
+}
+
+priv fn hidden_nonce(env: AdminEnv, c: AdminCtx, action: str, name: str) -> str needs { bp.core.Secrets } { hidden(name, name, nonce(env, c, action)) }
+
+priv fn dashboard_options(c: AdminCtx, hidden: [str], welcome: bool, movable: bool) -> str {
+    let boxes = ""
+    for (id, title) in DASHBOARD_BOXES {
+        if !may_see_box(c, id) { continue }
+        boxes.push("<label for=\"$id-hide\"><input class=\"hide-postbox-tog\" name=\"$id-hide\" type=\"checkbox\" id=\"$id-hide\" value=\"$id\" ${if in_list(hidden, id) { "" } else { " checked='checked'" }} />$title</label>")
+    }
+    if can(c, "edit_theme_options") { boxes.push("<label for=\"wp_welcome_panel-hide\"><input type=\"checkbox\" id=\"wp_welcome_panel-hide\"${if welcome { " checked='checked'" } else { "" }} />Welcome</label>") }
+    "\t\t<fieldset class=\"metabox-prefs\">\n\t\t<legend>Screen elements</legend>\n\t\t<p>\n\t\t\tSome screen elements can be shown or hidden by using the checkboxes.\t\t\tExpand or collapse the elements by clicking on their headings, and arrange them by dragging their headings or by clicking on the up and down arrows.\t\t\t\t\t\t\tUse the setting below to control whether screen elements can be rearranged.\t\t\t\t\t</p>\n\t\t<div class=\"metabox-prefs-container\">\n\t\t$boxes\n\t\t</div>\n\t\t</fieldset>\n\t\t<fieldset class=\"metabox-prefs additional-settings-prefs\"><legend>Additional settings</legend><input class=\"meta-box-reordering-toggle\" name=\"meta-box-reordering\" type=\"checkbox\" id=\"meta-box-reordering\" value=\"enabled\"${if movable { " checked='checked'" } else { "" }} /><label for=\"meta-box-reordering\">Allow screen elements to be rearranged</label></fieldset>"
+}
+
+
+// ---- Dashboard templates ----
+
+priv const WELCOME: str = r##"	<div id="welcome-panel" class="welcome-panel[[raw:hidden]]">
+		<input type="hidden" id="welcomepanelnonce" name="welcomepanelnonce" value="[[nonce:welcome-panel-nonce]]" />		<a class="welcome-panel-close" href="[[site]]/wp-admin/?welcome=0" aria-label="Dismiss the welcome panel">Dismiss</a>
+			<div class="welcome-panel-content">
+	<div class="welcome-panel-header-wrap">
+		<div class="welcome-panel-header">
+			<div class="welcome-panel-header-image">
+				<svg preserveAspectRatio="xMidYMin slice" fill="none" viewBox="0 0 1232 240" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false">
+  <g clip-path="url(#a)">
+    <path fill="#151515" d="M0 0h1232v240H0z"/>
+    <ellipse cx="616" cy="232" fill="url(#b)" opacity=".05" rx="1497" ry="249"/>
+    <mask id="d" width="1000" height="400" x="232" y="20" maskUnits="userSpaceOnUse" style="mask-type:alpha">
+      <path fill="url(#c)" d="M0 0h1000v400H0z" transform="translate(232 20)"/>
+    </mask>
+    <g stroke-width="2" mask="url(#d)">
+      <path stroke="url(#e)" d="M387 20v1635"/>
+      <path stroke="url(#f)" d="M559.5 20v1635"/>
+      <path stroke="url(#g)" d="M732 20v1635"/>
+      <path stroke="url(#h)" d="M904.5 20v1635"/>
+      <path stroke="url(#i)" d="M1077 20v1635"/>
+    </g>
+  </g>
+  <defs>
+    <linearGradient id="e" x1="387.5" x2="387.5" y1="20" y2="1655" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#3858E9" stop-opacity="0"/>
+      <stop offset=".297" stop-color="#3858E9"/>
+      <stop offset=".734" stop-color="#3858E9"/>
+      <stop offset="1" stop-color="#3858E9" stop-opacity="0"/>
+      <stop offset="1" stop-color="#3858E9" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="f" x1="560" x2="560" y1="20" y2="1655" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFFCB5" stop-opacity="0"/>
+      <stop offset="0" stop-color="#FFFCB5" stop-opacity="0"/>
+      <stop offset=".297" stop-color="#FFFCB5"/>
+      <stop offset=".734" stop-color="#FFFCB5"/>
+      <stop offset="1" stop-color="#FFFCB5" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="g" x1="732.5" x2="732.5" y1="20" y2="1655" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#C7FFDB" stop-opacity="0"/>
+      <stop offset=".297" stop-color="#C7FFDB"/>
+      <stop offset=".693" stop-color="#C7FFDB"/>
+      <stop offset="1" stop-color="#C7FFDB" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="h" x1="905" x2="905" y1="20" y2="1655" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFB7A7" stop-opacity="0"/>
+      <stop offset=".297" stop-color="#FFB7A7"/>
+      <stop offset=".734" stop-color="#FFB7A7"/>
+      <stop offset="1" stop-color="#3858E9" stop-opacity="0"/>
+      <stop offset="1" stop-color="#FFB7A7" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="i" x1="1077.5" x2="1077.5" y1="20" y2="1655" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#7B90FF" stop-opacity="0"/>
+      <stop offset=".297" stop-color="#7B90FF"/>
+      <stop offset=".734" stop-color="#7B90FF"/>
+      <stop offset="1" stop-color="#3858E9" stop-opacity="0"/>
+      <stop offset="1" stop-color="#7B90FF" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="b" cx="0" cy="0" r="1" gradientTransform="matrix(0 249 -1497 0 616 232)" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#3858E9"/>
+      <stop offset="1" stop-color="#151515" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="c" cx="0" cy="0" r="1" gradientTransform="matrix(0 765 -1912.5 0 500 -110)" gradientUnits="userSpaceOnUse">
+      <stop offset=".161" stop-color="#151515" stop-opacity="0"/>
+      <stop offset=".682"/>
+    </radialGradient>
+    <clipPath id="a">
+      <path fill="#fff" d="M0 0h1232v240H0z"/>
+    </clipPath>
+  </defs>
+</svg>
+			</div>
+			<h2>Welcome to WordPress!</h2>
+			<p>
+				<a href="[[site]]/wp-admin/about.php">
+				Learn more about the [[ver]] version.				</a>
+			</p>
+		</div>
+	</div>
+	<div class="welcome-panel-column-container">
+		<div class="welcome-panel-column">
+			<svg width="48" height="48" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false">
+				<rect width="48" height="48" rx="4" fill="#1E1E1E"/>
+				<path fill-rule="evenodd" clip-rule="evenodd" d="M32.0668 17.0854L28.8221 13.9454L18.2008 24.671L16.8983 29.0827L21.4257 27.8309L32.0668 17.0854ZM16 32.75H24V31.25H16V32.75Z" fill="white"/>
+			</svg>
+			<div class="welcome-panel-column-content">
+				<h3>Author rich content with blocks and patterns</h3>
+				<p>Block patterns are pre-configured block layouts. Use them to get inspired or create new pages in a flash.</p>
+				<a href="[[site]]/wp-admin/post-new.php?post_type=page">Add a new page</a>
+			</div>
+		</div>
+		<div class="welcome-panel-column">
+			<svg width="48" height="48" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false">
+				<rect width="48" height="48" rx="4" fill="#1E1E1E"/>
+				<path fill-rule="evenodd" clip-rule="evenodd" d="M18 16h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H18a2 2 0 0 1-2-2V18a2 2 0 0 1 2-2zm12 1.5H18a.5.5 0 0 0-.5.5v3h13v-3a.5.5 0 0 0-.5-.5zm.5 5H22v8h8a.5.5 0 0 0 .5-.5v-7.5zm-10 0h-3V30a.5.5 0 0 0 .5.5h2.5v-8z" fill="#fff"/>
+			</svg>
+			<div class="welcome-panel-column-content">
+							<h3>Customize your entire site with block themes</h3>
+				<p>Design everything on your site &#8212; from the header down to the footer, all using blocks and patterns.</p>
+				<a href="[[site]]/wp-admin/site-editor.php">Open site editor</a>
+						</div>
+		</div>
+		<div class="welcome-panel-column">
+			<svg width="48" height="48" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false">
+				<rect width="48" height="48" rx="4" fill="#1E1E1E"/>
+				<path fill-rule="evenodd" clip-rule="evenodd" d="M31 24a7 7 0 0 1-7 7V17a7 7 0 0 1 7 7zm-7-8a8 8 0 1 1 0 16 8 8 0 0 1 0-16z" fill="#fff"/>
+			</svg>
+			<div class="welcome-panel-column-content">
+							<h3>Switch up your site&#8217;s look & feel with Styles</h3>
+				<p>Tweak your site, or give it a whole new look! Get creative &#8212; how about a new color palette or font?</p>
+				<a href="[[site]]/wp-admin/site-editor.php?p=%2Fstyles">Edit styles</a>
+						</div>
+		</div>
+	</div>
+	</div>
+		</div>
+
+"##
+
+
+priv const POSTBOX_HANDLES: str = r#"<div class="handle-actions hide-if-no-js"><span class="wp-tooltip wp-is-tooltip">
+				<button aria-label="Move up" type="button" class="handle-order-higher wp-tooltip__toggle" aria-describedby="[[raw:id]]-title">
+							<span class="screen-reader-text">Move up</span>
+							<span class="order-higher-indicator" aria-hidden="true"></span>
+						</button>
+				<span popover="hint" id="[[raw:id]]-handle-order-higher-description" class="wp-tooltip__bubble" role="tooltip"><span id="[[raw:id]]-handle-order-higher-description-text" class="wp-tooltip__text">Move up</span></span></span><span class="wp-tooltip wp-is-tooltip">
+				<button aria-label="Move down" type="button" class="handle-order-lower wp-tooltip__toggle" aria-describedby="[[raw:id]]-title">
+							<span class="screen-reader-text">Move down</span>
+							<span class="order-lower-indicator" aria-hidden="true"></span>
+						</button>
+				<span popover="hint" id="[[raw:id]]-handle-order-lower-description" class="wp-tooltip__bubble" role="tooltip"><span id="[[raw:id]]-handle-order-lower-description-text" class="wp-tooltip__text">Move down</span></span></span><span class="wp-tooltip wp-is-tooltip">
+				<button aria-label="Show or hide panel" type="button" class="handlediv wp-tooltip__toggle" aria-expanded="true" aria-describedby="[[raw:id]]-title">
+							<span class="screen-reader-text">Show or hide panel</span>
+							<span class="toggle-indicator" aria-hidden="true"></span>
+						</button>
+				<span popover="hint" id="[[raw:id]]-handlediv" class="wp-tooltip__bubble" role="tooltip"><span id="[[raw:id]]-handlediv-text" class="wp-tooltip__text">Show or hide panel</span></span></span></div></div>"#
+
+
+priv const HEALTH_WIDGET: str = r#"	<div class="health-check-widget">
+		<div class="health-check-widget-title-section site-health-progress-wrapper loading">
+			<div class="site-health-progress">
+				<svg aria-hidden="true" focusable="false" width="100%" height="100%" viewBox="0 0 200 200" version="1.1" xmlns="http://www.w3.org/2000/svg">
+					<circle r="90" cx="100" cy="100" fill="transparent" stroke-dasharray="565.48" stroke-dashoffset="0"></circle>
+					<circle id="bar" r="90" cx="100" cy="100" fill="transparent" stroke-dasharray="565.48" stroke-dashoffset="0"></circle>
+				</svg>
+			</div>
+			<div class="site-health-progress-label">
+									Results are still loading&hellip;							</div>
+		</div>
+
+		<div class="site-health-details">
+							<p>
+											Your site&#8217;s health is looking good, but there are still some things you can do to improve its performance and security.									</p>
+			
+							<p>
+					Take a look at the <strong>[[raw:issues]]</strong> on the <a href="[[site]]/wp-admin/site-health.php">Site Health screen</a>.				</p>
+					</div>
+	</div>
+
+	"#
+
+
+priv const QUICK_DRAFT: str = r#"	<form name="post" action="[[site]]/wp-admin/post.php" method="post" id="quick-press" class="hide-if-no-js">
+
+		
+		<div class="input-text-wrap" id="title-wrap">
+			<label for="title">
+				Title			</label>
+			<input type="text" name="post_title" id="title" autocomplete="off" />
+		</div>
+
+		<div class="textarea-wrap" id="description-wrap">
+			<label for="content">Content</label>
+			<textarea name="content" id="content" placeholder="What&#8217;s on your mind?" class="mceEditor" rows="3" cols="15" autocomplete="off"></textarea>
+		</div>
+
+		<p class="submit">
+			<input type="hidden" name="action" id="quickpost-action" value="post-quickdraft-save" />
+			<input type="hidden" name="post_ID" value="[[raw:draft_id]]" />
+			<input type="hidden" name="post_type" value="post" />
+			<input type="hidden" id="_wpnonce" name="_wpnonce" value="[[nonce:add-post]]" /><input type="hidden" name="_wp_http_referer" value="[[attr:_referer]]" />			<input type="submit" name="save" id="save-post" class="button button-primary" value="Save Draft"  />			<br class="clear" />
+		</p>
+
+	</form>
+"#
+
+
+priv const EVENTS_WIDGET: str = r#"<div class="notice notice-error community-events-errors inline hide-if-js"><p class="hide-if-js">The WordPress Events and News feeds require JavaScript.</p><p aria-hidden="true" class="community-events-error-occurred">An error occurred. Please try again.</p><p aria-hidden="true" class="community-events-could-not-locate"></p></div>	<div id="community-events" class="community-events" aria-hidden="true">
+		<div class="activity-block">
+			<p>
+				<span id="community-events-location-message"></span>
+
+				<button class="button-link community-events-toggle-location" aria-expanded="false">
+					<span class="dashicons dashicons-location" aria-hidden="true"></span>
+					<span class="community-events-location-edit">Select location</span>
+				</button>
+			</p>
+
+			<form class="community-events-form" aria-hidden="true" action="[[site]]/wp-admin/admin-ajax.php" method="post">
+				<label for="community-events-location">
+					City:				</label>
+								<input id="community-events-location" class="regular-text" type="text" name="community-events-location" placeholder="Cincinnati" />
+
+				<input type="submit" name="community-events-submit" id="community-events-submit" class="button" value="Submit"  />
+				<button class="community-events-cancel button-link" type="button" aria-expanded="false">
+					Cancel				</button>
+
+				<span class="spinner"></span>
+			</form>
+		</div>
+
+		<ul class="community-events-results activity-block last"></ul>
+	</div>
+
+	
+	<div class="wordpress-news hide-if-no-js">
+	</div>
+
+	<p class="community-events-footer">
+		<a href="https://make.wordpress.org/community/meetups-landing-page" target="_blank">Meetups <span class="screen-reader-text"> (opens in a new tab)</span><span aria-hidden="true" class="dashicons dashicons-external"></span></a>
+		|
+
+		<a href="https://central.wordcamp.org/schedule/" target="_blank">WordCamps <span class="screen-reader-text"> (opens in a new tab)</span><span aria-hidden="true" class="dashicons dashicons-external"></span></a>
+		|
+
+		<a href="https://wordpress.org/news/" target="_blank">News <span class="screen-reader-text"> (opens in a new tab)</span><span aria-hidden="true" class="dashicons dashicons-external"></span></a>	</p>
+
+	"#
+
+
+priv const EVENTS_TEMPLATES: str = r#"	<script id="tmpl-community-events-attend-event-near" type="text/template">
+		Attend an upcoming event near <strong>{{ data.location.description }}</strong>.	</script>
+
+	<script id="tmpl-community-events-could-not-locate" type="text/template">
+		<em>{{data.unknownCity}}</em> could not be located. Please try another nearby city. For example: Kansas City; Springfield; Portland.	</script>
+
+	<script id="tmpl-community-events-event-list" type="text/template">
+		<# _.each( data.events, function( event ) { #>
+			<li class="event event-{{ event.type }} wp-clearfix">
+				<div class="event-info">
+					<div class="dashicons event-icon" aria-hidden="true"></div>
+					<div class="event-info-inner">
+						<a class="event-title" href="{{ event.url }}">{{ event.title }}</a>
+						<# if ( event.type ) {
+							const titleCaseEventType = event.type.replace(
+								/\w\S*/g,
+								function ( type ) { return type.charAt(0).toUpperCase() + type.substr(1).toLowerCase(); }
+							);
+						#>
+							{{ 'wordcamp' === event.type ? 'WordCamp' : titleCaseEventType }}
+							<span class="ce-separator" aria-hidden="true"></span>
+						<# } #>
+						<span class="event-city">{{ event.location.location }}</span>
+					</div>
+				</div>
+
+				<div class="event-date-time">
+					<span class="event-date">{{ event.user_formatted_date }}</span>
+					<# if ( 'meetup' === event.type ) { #>
+						<span class="event-time">
+							{{ event.user_formatted_time }} {{ event.timeZoneAbbreviation }}
+						</span>
+					<# } #>
+				</div>
+			</li>
+		<# } ) #>
+
+		<# if ( data.events.length <= 2 ) { #>
+			<li class="event-none">
+				Want more events? <a href="https://make.wordpress.org/community/organize-event-landing-page/">Help organize the next one</a>!			</li>
+		<# } #>
+
+	</script>
+
+	<script id="tmpl-community-events-no-upcoming-events" type="text/template">
+		<li class="event-none">
+			<# if ( data.location.description ) { #>
+				There are no events scheduled near {{ data.location.description }} at the moment. Would you like to <a href="https://make.wordpress.org/community/handbook/meetup-organizer/welcome/">organize a WordPress event</a>?
+			<# } else { #>
+				There are no events scheduled near you at the moment. Would you like to <a href="https://make.wordpress.org/community/handbook/meetup-organizer/welcome/">organize a WordPress event</a>?			<# } #>
+		</li>
+	</script>
+	
+"#
+
+

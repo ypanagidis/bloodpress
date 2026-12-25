@@ -1,0 +1,235 @@
+namespace bp.admin
+
+// Shared WP_List_Table rendering, pagination, bulk actions, and Screen Options.
+
+// ---------------------------------------------------------------------------
+// List tables
+// ---------------------------------------------------------------------------
+
+struct Col {
+    id: str
+    /// Whether the first click sorts downwards, as for dates.
+    desc_first: bool = false
+    /// Markup of the heading.
+    label: str
+    /// Plain text of the heading, for `abbr` and `data-colname`.
+    abbr: str = ""
+    /// The `orderby` value; empty when the column cannot be sorted.
+    sort: str = ""
+    class: str = ""
+}
+
+/// `WP_List_Table`: the table with its toolbars, without the form around it.
+struct ListTable {
+    /// Classes after `wp-list-table widefat`.
+    class: str
+    heading: str
+    caption: str = ""
+    cols: Vec<Col> = []
+    primary: str = ""
+    orderby: str = ""
+    order: str = "asc"
+    hidden: Vec<str> = []
+    tbody: str = "id=\"the-list\"\n\t\t\t\t"
+    rows: str = ""
+    /// Shown in a row of its own when there are no rows.
+    empty: str = ""
+    after_body: str = ""
+    /// Bulk actions: value, label, class.
+    bulk: Vec<(str, str, str)> = []
+    filters: str = ""
+    filters_bottom: str = ""
+    total: i64 = 0
+    page: i64 = 1
+    pages: i64 = 1
+    /// The address of this list, for sorting and paging.
+    url: str = ""
+}
+
+fn items_text(n: i64) -> str { "${num(n)} ${plural(n, "item", "items")}" }
+
+priv fn page_link(l: ListTable, class: str, page: i64, text: str, sign: str) -> str {
+    let url = esc_url(if page <= 1 { without_args(l.url, ["paged"]) } else { with_arg(l.url, "paged", "$page") })
+    "<a class='$class button' href='$url'><span class='screen-reader-text'>$text</span><span aria-hidden='true'>$sign</span></a>"
+}
+
+priv fn page_stop(sign: str) -> str { "<span class=\"tablenav-pages-navspan button disabled\" aria-hidden=\"true\">$sign</span>" }
+
+priv fn pagination(l: ListTable, top: bool) -> str {
+    if l.total == 0 { return "<div class=\"tablenav-pages no-pages\"><span class=\"displaying-num\">0 items</span></div>" }
+    let last = std.num.max(l.pages, 1)
+    let links: Vec<str> = []
+    links.push(if l.page <= 1 { page_stop("&laquo;") } else { page_link(l, "first-page", 1, "First page", "&laquo;") })
+    links.push(if l.page <= 1 { page_stop("&lsaquo;") } else { page_link(l, "prev-page", l.page - 1, "Previous page", "&lsaquo;") })
+    let total = "<span class='total-pages'>${num(last)}</span>"
+    if top {
+        let width = "$last".len()
+        links.push("<span class=\"paging-input\"><label for=\"current-page-selector\" class=\"screen-reader-text\">Current Page</label><input class='current-page' id='current-page-selector' type='text'\n\t\t\t\t\tname='paged' value='${l.page}' size='$width' aria-describedby='table-paging' /><span class='tablenav-paging-text'> of $total</span></span>")
+    } else {
+        links.push("<span class=\"screen-reader-text\">Current Page</span><span id=\"table-paging\" class=\"paging-input\"><span class=\"tablenav-paging-text\">${l.page} of $total</span></span>")
+    }
+    links.push(if l.page >= last { page_stop("&rsaquo;") } else { page_link(l, "next-page", l.page + 1, "Next page", "&rsaquo;") })
+    links.push(if l.page >= last { page_stop("&raquo;") } else { page_link(l, "last-page", last, "Last page", "&raquo;") })
+    let one = if last < 2 { " one-page" } else { "" }
+    "<div class='tablenav-pages$one'><span class=\"displaying-num\">${items_text(l.total)}</span>\n<span class='pagination-links'>${std.text.join(links, "\n")}</span></div>"
+}
+
+priv fn bulk_actions(l: ListTable, which: str) -> str {
+    if l.bulk.is_empty() { return "" }
+    let two_ = if which == "top" { "" } else { "2" }
+    let hide = if l.total == 0 { " hidden" } else { "" }
+    let h = bp.core.HtmlBuf.new()
+    h.raw("\t\t\t\t<div class=\"alignleft actions bulkactions$hide\">\n\t\t\t<label for=\"bulk-action-selector-$which\" class=\"screen-reader-text\">Select bulk action</label><select name=\"action$two_\" id=\"bulk-action-selector-$which\">\n<option value=\"-1\">Bulk actions</option>\n")
+    for (value, label, class) in l.bulk { h.raw("\t<option value=\"$value\"${if class.is_empty() { "" } else { " class=\"$class\"" }}>$label</option>\n") }
+    h.raw("</select>\n<input type=\"submit\" name=\"bulk_action\" id=\"doaction$two_\" class=\"button action button-compact\" value=\"Apply\"  />\n\t\t</div>\n")
+    h.into_str()
+}
+
+priv fn table_heading(l: ListTable, col: Col, with_id: bool) -> str {
+    let class = "manage-column column-${col.id}"
+    if col.id == l.primary { class.push(" column-primary") }
+    if !col.class.is_empty() { class.push(" ${col.class}") }
+    if l.hidden.contains(col.id) { class.push(" hidden") }
+    let id = if with_id { "id='${col.id}'" } else { "" }
+    let plain = if col.abbr.is_empty() { col.label.clone() } else { col.abbr.clone() }
+    if col.sort.is_empty() { return "<th scope=\"col\" $id class='$class'  >${col.label}</th>" }
+    let sorted = l.orderby == col.sort
+    let next = if sorted { if l.order == "asc" { "desc" } else { "asc" } } else if col.desc_first { "desc" } else { "asc" }
+    class.push(if sorted { " sorted ${l.order}" } else if col.desc_first { " sortable asc" } else { " sortable desc" })
+    let aria = if sorted { " aria-sort=\"${if l.order == "asc" { "ascending" } else { "descending" }}\"" } else { "" }
+    let url = esc_url(with_arg(with_arg(without_args(l.url, ["paged", "orderby", "order"]), "orderby", col.sort), "order", next))
+    let tail = if sorted { "" } else { " <span class=\"screen-reader-text\">Sort ${next}ending.</span>" }
+    "<th scope=\"col\" $id class='$class' $aria  abbr=\"$plain\"><a href=\"$url\"><span>${col.label}</span><span class=\"sorting-indicators\"><span class=\"sorting-indicator asc\" aria-hidden=\"true\"></span><span class=\"sorting-indicator desc\" aria-hidden=\"true\"></span></span>$tail</a></th>"
+}
+
+priv fn table_headings(l: ListTable, with_id: bool) -> str {
+    let n = if with_id { "1" } else { "2" }
+    let out = "\t<tr>\n\t\t"
+    if !l.bulk.is_empty() {
+        out.push("<td ${if with_id { " id='cb'" } else { " " }} class='manage-column column-cb check-column'  ><input id=\"cb-select-all-$n\" type=\"checkbox\" />\n\t\t\t<label for=\"cb-select-all-$n\"><span class=\"screen-reader-text\">Select All</span></label></td>")
+    }
+    for col in l.cols { out.push(table_heading(l, col, with_id)) }
+    out.push("\t</tr>\n")
+    out
+}
+
+fn list_table(l: ListTable) -> str {
+    let h = bp.core.HtmlBuf.with_capacity(l.rows.len() + 8192)
+    h.raw("\t<div class=\"tablenav top\">\n\n${bulk_actions(l, "top")}${l.filters}\t\t${pagination(l, true)}\n\t\t<br class=\"clear\" />\n\t</div>\n\t\t")
+    h.raw("<h2 class='screen-reader-text'>${l.heading}</h2><table class=\"wp-list-table widefat ${l.class}\">\n\t\t")
+    if !l.caption.is_empty() { h.raw("<caption class=\"screen-reader-text\">${l.caption}</caption>") }
+    h.raw("\t<thead>\n${table_headings(l, true)}\t</thead>\n\n\t<tbody ${l.tbody}>\n")
+    if l.rows.is_empty() {
+        let width = l.cols.len() + (if l.bulk.is_empty() { 0 } else { 1 }) - l.hidden.len()
+        h.raw("\t\t<tr class=\"no-items\"><td class=\"colspanchange\" colspan=\"$width\">${l.empty}</td></tr>")
+    } else {
+        h.raw(l.rows)
+    }
+    h.raw("\t</tbody>\n\n${l.after_body}\t<tfoot>\n${table_headings(l, false)}\t</tfoot>\n\n</table>\n\t\t")
+    if l.total > 0 {
+        h.raw("\t<div class=\"tablenav bottom\">\n\n${bulk_actions(l, "bottom")}${l.filters_bottom}\t\t${pagination(l, false)}\n\t\t<br class=\"clear\" />\n\t</div>\n\t\t")
+    }
+    h.into_str()
+}
+
+/// The links above a list: class, address, whether it is shown now, markup of the label.
+fn view_links(heading: str, views: [(str, str, bool, str)]) -> str {
+    if views.len() == 0 { return "" }
+    let items: Vec<str> = []
+    for (class, url, current, label) in views {
+        let mark = if current { " class=\"current\" aria-current=\"page\"" } else { "" }
+        items.push("\t<li class='$class'><a href=\"${esc_url(url)}\"$mark>$label</a>")
+    }
+    "<h2 class='screen-reader-text'>$heading</h2><ul class='subsubsub'>\n${std.text.join(items, " |</li>\n")}</li>\n</ul>\n"
+}
+
+fn count_span(n: i64) -> str { "<span class=\"count\">(${num(n)})</span>" }
+
+/// Without rows there is nothing to search, unless a search is why there are none.
+fn search_box(id: str, label: str, value: str, total: i64) -> str {
+    if total == 0 && value.is_empty() { return "" }
+    "<p class=\"search-box\">\n\t<label class=\"screen-reader-text\" for=\"$id-search-input\">$label:</label>\n\t<input type=\"search\" id=\"$id-search-input\" name=\"s\" value=\"${esc(value)}\" />\n\t\t<input type=\"submit\" id=\"search-submit\" class=\"button button-compact\" value=\"$label\"  /></p>\n\t\t"
+}
+
+/// The bulk action chosen above or below a list, empty for none.
+fn bulk_action(c: AdminCtx) -> str {
+    for name in ["action", "action2"] {
+        let a = any_arg(c, name)
+        if !a.is_empty() && a != "-1" { return a }
+    }
+    ""
+}
+
+fn toggle_row() -> str { "<button type=\"button\" class=\"toggle-row\"><span class=\"screen-reader-text\">Show more details</span></button>" }
+
+/// `row_actions()`: class and markup of each.
+fn row_actions(items: [(str, str)]) -> str {
+    let out: Vec<str> = []
+    for (class, html) in items { out.push("<span class='$class'>$html") }
+    "<div class=\"row-actions\">${std.text.join(out, " | </span>")}</span></div>"
+}
+
+fn dash(what: str) -> str { "<span aria-hidden=\"true\">&#8212;</span><span class=\"screen-reader-text\">$what</span>" }
+
+// ---------------------------------------------------------------------------
+// Screen options
+// ---------------------------------------------------------------------------
+
+/// Columns the user has switched off on a screen.
+fn hidden_columns(env: AdminEnv, c: AdminCtx, screen: str) -> Vec<str> needs { bp.rest.RestServices } {
+    let saved = (try bp.db.get_usermeta(c.user.id, "manage${screen}columnshidden")).ok() ?? []
+    if saved.is_empty() { return [] }
+    let .Some(j) = bp.blocks.J.parse(saved[0]) else { return [] }
+    let out: Vec<str> = []
+    for x in j.items {
+        if !x.text.is_empty() { out.push(clean_key(x.text)) }
+    }
+    out
+}
+
+fn per_page(env: AdminEnv, c: AdminCtx, name: str, fallback: i64) -> i64 needs { bp.rest.RestServices } {
+    let saved = (try bp.db.get_usermeta(c.user.id, name)).ok() ?? []
+    let n = if saved.is_empty() { 0 } else { to_id(saved[0]) }
+    if n < 1 || n > 999 { fallback } else { n }
+}
+
+fn list_mode(env: AdminEnv, c: AdminCtx) -> str needs { bp.rest.RestServices } {
+    let asked = get_arg(c, "mode")
+    if asked == "excerpt" || asked == "list" {
+        let _ = try bp.db.set_usermeta(c.user.id, "posts_list_mode", asked)
+        return asked
+    }
+    let saved = (try bp.db.get_usermeta(c.user.id, "posts_list_mode")).ok() ?? []
+    if !saved.is_empty() && saved[0] == "excerpt" { "excerpt" } else { "list" }
+}
+
+/// The "Screen Options" of a list: its columns, how many rows, and the view.
+fn list_options(cols: [Col], hidden: [str], primary: str, option_name: str, n: i64, mode: str) -> str {
+    let boxes: Vec<str> = []
+    for col in cols {
+        if col.id == primary || col.id == "name" && primary == "username" { continue }
+        let label = if col.abbr.is_empty() { col.label.clone() } else { col.abbr.clone() }
+        let on = if in_list(hidden, col.id) { "" } else { " checked='checked'" }
+        boxes.push("<label><input class=\"hide-column-tog\" name=\"${col.id}-hide\" type=\"checkbox\" id=\"${col.id}-hide\" value=\"${col.id}\"$on />$label</label>")
+    }
+    let out = "\t\t<fieldset class=\"metabox-prefs\">\n\t\t<legend>Columns</legend>\n\t\t${std.text.join(boxes, "\n")}\n\t\t</fieldset>\n\t\t\t\t<fieldset class=\"screen-options\">\n\t\t<legend>Pagination</legend>\n\t\t\t\t\t\t\t<label for=\"$option_name\">Number of items per page:</label>\n\t\t\t\t<input type=\"number\" step=\"1\" min=\"1\" max=\"999\" class=\"screen-per-page small-text\" name=\"wp_screen_options[value]\"\n\t\t\t\t\tid=\"$option_name\"\n\t\t\t\t\tvalue=\"$n\" />\n\t\t\t\t\t\t\t<input type=\"hidden\" name=\"wp_screen_options[option]\" value=\"$option_name\" />\n\t\t</fieldset>\n"
+    if !mode.is_empty() {
+        let list_on = if mode == "list" { " checked='checked'" } else { "" }
+        let excerpt_on = if mode == "excerpt" { " checked='checked'" } else { "" }
+        out.push("\t\t\t\t<fieldset class=\"metabox-prefs view-mode\">\n\t\t\t<legend>View mode</legend>\n\t\t\t<label for=\"list-view-mode\">\n\t\t\t\t<input id=\"list-view-mode\" type=\"radio\" name=\"mode\" value=\"list\" $list_on />\n\t\t\t\tCompact view\t\t\t</label>\n\t\t\t<label for=\"excerpt-view-mode\">\n\t\t\t\t<input id=\"excerpt-view-mode\" type=\"radio\" name=\"mode\" value=\"excerpt\" $excerpt_on />\n\t\t\t\tExtended view\t\t\t</label>\n\t\t</fieldset>\n")
+    }
+    out.push("\t\t<p class=\"submit\"><input type=\"submit\" name=\"screen-options-apply\" id=\"screen-options-apply\" class=\"button button-primary\" value=\"Apply\"  /></p>")
+    out
+}
+
+/// `set_screen_options()`: saves the form above and shows the list again.
+fn save_screen_options(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    if !nonce_ok(env, c, post_arg(c, "screenoptionnonce"), "screen-options-nonce") { fail .Forbidden("The link you followed has expired.") }
+    let name = clean_key(post_arg(c, "wp_screen_options[option]"))
+    let value = to_id(post_arg(c, "wp_screen_options[value]"))
+    if name.ends_with("per_page") && value >= 1 && value <= 999 { bp.db.set_usermeta(c.user.id, name, "$value")? }
+    let mode = post_arg(c, "mode")
+    if mode == "list" || mode == "excerpt" { bp.db.set_usermeta(c.user.id, "posts_list_mode", mode)? }
+    redirect("${site_scheme_host(env)}${without_args(request_uri(c), ["paged", "mode"])}")
+}
+
