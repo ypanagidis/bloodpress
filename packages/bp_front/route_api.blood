@@ -206,14 +206,14 @@ priv fn route_seo(env: FrontEnv, info: PageInfo, extra: str) -> RouteSeo needs {
 }
 
 /// `route_seo()` of a page without an article, kept for a while: a plugin may read a dozen settings for it.
-priv fn kept_seo(env: FrontEnv, info: PageInfo) -> str needs { bp.db.Io, FrontPlugins } fails { bp.core.BpError } {
+priv fn kept_seo(env: FrontEnv, info: PageInfo) -> str needs { bp.db.Io, bp.db.ObjectCache, FrontPlugins } fails { bp.core.BpError } {
     let now = std.sys.Clock.now()
     let key = "${env.page_cache.lists_mark()} route seo ${info.kind} ${info.post_type} ${info.url} ${info.listing.page} ${info.listing.pages}"
-    if env.cache.get(LISTS, key, now) is .Some(had) { return had }
+    if bp.db.ObjectCache.get(LISTS, key, now) is .Some(had) { return had }
     let w = std.json.Writer.new()
     put_seo(mut w, route_seo(env, info, "")?)
     let text = w.finish()
-    env.cache.set(LISTS, key, text, LISTS_LIFE, now)
+    bp.db.ObjectCache.set(LISTS, key, text, LISTS_LIFE, now)
     text
 }
 
@@ -235,10 +235,10 @@ priv fn put_seo(mut w: std.json.Writer, s: RouteSeo) {
 priv struct RouteLink { id: i64 = 0, parent: i64 = 0, title: str, url: str }
 
 /// The masthead, menu and footer, the same on all pages and kept for a while.
-priv fn route_chrome(env: FrontEnv) -> str needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn route_chrome(env: FrontEnv) -> str needs { bp.db.Io, bp.db.ObjectCache } fails { bp.core.BpError } {
     let now = std.sys.Clock.now()
     let key = "${env.page_cache.lists_mark()} route chrome"
-    if env.cache.get(LISTS, key, now) is .Some(had) { return had }
+    if bp.db.ObjectCache.get(LISTS, key, now) is .Some(had) { return had }
     let cats = load_cats(env)?
     let w = std.json.Writer.new()
     w.begin_object()
@@ -257,7 +257,7 @@ priv fn route_chrome(env: FrontEnv) -> str needs { bp.db.Io } fails { bp.core.Bp
     w.end_array()
     w.end_object()
     let text = w.finish()
-    env.cache.set(LISTS, key, text, LISTS_LIFE, now)
+    bp.db.ObjectCache.set(LISTS, key, text, LISTS_LIFE, now)
     text
 }
 
@@ -489,12 +489,12 @@ priv fn route_answer(env: FrontEnv, a: RouteAsk, epoch: u64) -> RouteAnswer need
     }
 }
 
-priv fn route_missing(env: FrontEnv, status: u16, epoch: u64) -> RouteAnswer needs { bp.db.Io, FrontPlugins } fails { bp.core.BpError } {
+priv fn route_missing(env: FrontEnv, status: u16, epoch: u64) -> RouteAnswer needs { bp.db.Io, bp.db.ObjectCache, FrontPlugins } fails { bp.core.BpError } {
     let w = begin_route("not_found", status.to_i64(), epoch, kept_seo(env, PageInfo { now: now_unix() })?, route_chrome(env)?)?
     end_route(move w, [])
 }
 
-priv fn route_redirect(env: FrontEnv, location: str, status: u16, epoch: u64) -> RouteAnswer needs { bp.db.Io, FrontPlugins } fails { bp.core.BpError } {
+priv fn route_redirect(env: FrontEnv, location: str, status: u16, epoch: u64) -> RouteAnswer needs { bp.db.Io, bp.db.ObjectCache, FrontPlugins } fails { bp.core.BpError } {
     if location.len() == 0 {
         let gone = route_missing(env, status, epoch)?
         gone.keep = false
@@ -513,7 +513,7 @@ priv fn route_redirect(env: FrontEnv, location: str, status: u16, epoch: u64) ->
 
 /// The document for an address that a plugin sends elsewhere, for `FrontPlugins.handle_route_api()`. Without a
 /// location the page is gone, and `status` says how, as 410 does.
-pub fn redirect_document(env: FrontEnv, location: str, status: u16) -> str needs { bp.db.Io } fails { bp.core.BpError } {
+pub fn redirect_document(env: FrontEnv, location: str, status: u16) -> str needs { bp.db.Io, bp.db.ObjectCache } fails { bp.core.BpError } {
     let info = PageInfo { now: now_unix(), options: load_options(env.db)? }
     let seo = std.json.Writer.new()
     put_seo(mut seo, RouteSeo { robots: "noindex, follow", ..read_seo(head_start(info, env.config)) })
@@ -534,7 +534,7 @@ pub fn redirect_document(env: FrontEnv, location: str, status: u16) -> str needs
 // The home page
 // ---------------------------------------------------------------------------
 
-priv fn route_home(env: FrontEnv, mut info: PageInfo, epoch: u64) -> RouteAnswer needs { bp.db.Io, FrontPlugins } fails { bp.core.BpError } {
+priv fn route_home(env: FrontEnv, mut info: PageInfo, epoch: u64) -> RouteAnswer needs { bp.db.Io, bp.db.ObjectCache, FrontPlugins } fails { bp.core.BpError } {
     if info.url.len() == 0 { info.url = "${home_of(env.config)}/" }
     info.options = load_options(env.db)?
     let sections = home_sections(env, info.options, 9)?
@@ -564,13 +564,13 @@ priv fn route_home(env: FrontEnv, mut info: PageInfo, epoch: u64) -> RouteAnswer
 // ---------------------------------------------------------------------------
 
 /// The newest articles for the column beside a list, as `put_posts()` needs them.
-priv fn route_latest(env: FrontEnv) -> Vec<bp.core.Post> needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn route_latest(env: FrontEnv) -> Vec<bp.core.Post> needs { bp.db.Io, bp.db.ObjectCache } fails { bp.core.BpError } {
     let ids = others(feed_ids(env, FeedAsk { types: ["post"], count: 10 })?, [], ROUTE_LATEST)
     filled(stubs(ids), cards_of(env, ids)?)
 }
 
 /// The archive of a term, an author or a post type.
-priv fn route_archive(env: FrontEnv, mut info: PageInfo, taxonomy: str, slug: str, page: i64, epoch: u64) -> RouteAnswer needs { bp.db.Io, FrontPlugins } fails { bp.core.BpError } {
+priv fn route_archive(env: FrontEnv, mut info: PageInfo, taxonomy: str, slug: str, page: i64, epoch: u64) -> RouteAnswer needs { bp.db.Io, bp.db.ObjectCache, FrontPlugins } fails { bp.core.BpError } {
     let q = bp.core.PostQuery {}
     if info.term is .Some(t) { term_query(env, t, mut q)? }
     if info.kind == "type" { q.post_type = info.post_type.clone() }
@@ -580,16 +580,16 @@ priv fn route_archive(env: FrontEnv, mut info: PageInfo, taxonomy: str, slug: st
 
 /// How many articles an archive has. Counting those of a large section with all below it takes far
 /// longer than finding a page of them, so a total may be a few minutes old.
-priv fn route_total(env: FrontEnv, q: bp.core.PostQuery, key: str) -> i64 needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn route_total(env: FrontEnv, q: bp.core.PostQuery, key: str) -> i64 needs { bp.db.Io, bp.db.ObjectCache } fails { bp.core.BpError } {
     let now = std.sys.Clock.now()
     let k = "${env.page_cache.seed} route $key"
-    if env.cache.get(COUNTS, k, now) is .Some(text) { return to_i64(text) }
+    if bp.db.ObjectCache.get(COUNTS, k, now) is .Some(text) { return to_i64(text) }
     let total = bp.db.count_posts(env.db, q)?
-    env.cache.set(COUNTS, k, "$total", TREES_LIFE, now)
+    bp.db.ObjectCache.set(COUNTS, k, "$total", TREES_LIFE, now)
     total
 }
 
-priv fn route_list(env: FrontEnv, mut info: PageInfo, taxonomy: str, slug: str, move q: bp.core.PostQuery, page: i64, epoch: u64) -> RouteAnswer needs { bp.db.Io, FrontPlugins } fails { bp.core.BpError } {
+priv fn route_list(env: FrontEnv, mut info: PageInfo, taxonomy: str, slug: str, move q: bp.core.PostQuery, page: i64, epoch: u64) -> RouteAnswer needs { bp.db.Io, bp.db.ObjectCache, FrontPlugins } fails { bp.core.BpError } {
     let ask = bp.core.PostQuery { page, per_page: ROUTE_PER_PAGE, no_found_rows: true, ..q.clone() }
     let posts = bp.db.query_post_cards(env.db, ask)?.items
     if posts.len() == 0 && (page > 1 || info.kind == "date") { return route_missing(env, 404, epoch)? }
@@ -641,7 +641,7 @@ priv fn put_pages(mut w: std.json.Writer, page: i64, total: i64, pages: i64) {
     w.field_i64("total_pages", pages)
 }
 
-priv fn route_search(env: FrontEnv, mut info: PageInfo, words: str, page: i64, epoch: u64) -> RouteAnswer needs { bp.db.Io, FrontPlugins } fails { bp.core.BpError } {
+priv fn route_search(env: FrontEnv, mut info: PageInfo, words: str, page: i64, epoch: u64) -> RouteAnswer needs { bp.db.Io, bp.db.ObjectCache, FrontPlugins } fails { bp.core.BpError } {
     let r = bp.search.search_articles_with_es(env.db, env.es, bp.search.SearchQuery { text: words.clone(), post_types: public_types(env.registry), page, per_page: ROUTE_PER_PAGE, facets: false })?
     let posts = [h.post.clone() for h in r.hits]
     if posts.len() == 0 && page > 1 { return route_missing(env, 404, epoch)? }

@@ -277,6 +277,81 @@ pub fn Db.simple_query(db: Db, sql: str) -> Vec<pg.QueryResult> needs { Io } fai
 }
 
 // ---------------------------------------------------------------------------
+// Database service
+// ---------------------------------------------------------------------------
+
+/// Shared PostgreSQL database pool + query-row cache service.
+pub shareable service Database {
+    fn query(sql: str, params: [pg.Param], stmt_id: u64) -> pg.QueryResult fails { bp.core.BpError }
+    fn exec(sql: str, params: [pg.Param], stmt_id: u64) -> i64 fails { bp.core.BpError }
+    fn query_unprepared(sql: str, params: [pg.Param]) -> pg.QueryResult fails { bp.core.BpError }
+    fn simple_query(sql: str) -> Vec<pg.QueryResult> fails { bp.core.BpError }
+    fn acquire() -> sql.pg.Lease fails { bp.core.BpError }
+    fn release(move l: sql.pg.Lease)
+    fn flush_groups(groups: [str])
+    fn flush_cache_group(group: str)
+    fn query_cache_on() -> bool
+    fn slot_of(group: str, key: str) -> CacheSlot
+    fn slot_fetch(slot: CacheSlot) -> Option<str>
+    fn slot_fill(slot: CacheSlot, val: str, ttl_ns: u64)
+    fn pool_stats() -> pool.Stats
+    fn cache_stats() -> cache.Stats
+    fn redis_enabled() -> bool
+    fn redis_ping() -> bool
+    fn redis_hits() -> u64
+}
+
+/// Live PostgreSQL layer backed by an open `Db`; closes its pool and cache when the scope exits.
+pub layer Database.Postgres(move db: Db): Database needs { Io } {
+    defer Db.close(move db)
+    fn query(sql: str, params: [pg.Param], stmt_id: u64) -> pg.QueryResult fails { bp.core.BpError } { db.query(sql, params, stmt_id)? }
+    fn exec(sql: str, params: [pg.Param], stmt_id: u64) -> i64 fails { bp.core.BpError } { db.exec(sql, params, stmt_id)? }
+    fn query_unprepared(sql: str, params: [pg.Param]) -> pg.QueryResult fails { bp.core.BpError } { db.query_unprepared(sql, params)? }
+    fn simple_query(sql: str) -> Vec<pg.QueryResult> fails { bp.core.BpError } { db.simple_query(sql)? }
+    fn acquire() -> sql.pg.Lease fails { bp.core.BpError } { lease(db)? }
+    fn release(move l: sql.pg.Lease) { db.pool.release(move l) }
+    fn flush_groups(groups: [str]) { db.cache.flush_groups(groups) }
+    fn flush_cache_group(group: str) { db.cache.flush_group(group) }
+    fn query_cache_on() -> bool { db.query_cache }
+    fn slot_of(group: str, key: str) -> CacheSlot { slot_of(db.cache, group, key) }
+    fn slot_fetch(slot: CacheSlot) -> Option<str> { slot_fetch(db.cache, slot) }
+    fn slot_fill(slot: CacheSlot, val: str, ttl_ns: u64) { slot_fill(db.cache, slot, val, ttl_ns) }
+    fn pool_stats() -> pool.Stats { db.stats() }
+    fn cache_stats() -> cache.Stats { db.cache_stats() }
+    fn redis_enabled() -> bool { db.redis_enabled() }
+    fn redis_ping() -> bool { db.redis_ping() }
+    fn redis_hits() -> u64 { db.cache.redis_hits() }
+}
+
+/// Runs `f` with one leased connection from the active `Database` service.
+pub fn with_conn<T>(f: (mut pg.Conn) -> T from { f } fails E) -> T needs { Database, Io } fails { bp.core.BpError, E } {
+    defer Database.flush_groups(all_groups())
+    let l = Database.acquire()?
+    defer Database.release(move l)
+    f(mut l.conn)?
+}
+
+/// Runs `f` inside `BEGIN` ... `COMMIT` on one connection from the active `Database` service.
+pub fn tx<T>(f: (mut pg.Conn) -> T from { f } fails E) -> T needs { Database, Io } fails { bp.core.BpError, E } {
+    tx_groups(all_groups(), f)?
+}
+
+priv fn tx_groups<T>(groups: [str], f: (mut pg.Conn) -> T from { f } fails E) -> T needs { Database, Io } fails { bp.core.BpError, E } {
+    defer Database.flush_groups(groups)
+    let l = Database.acquire()?
+    defer Database.release(move l)
+    let _ = conn_simple(mut l.conn, "BEGIN")?
+    let done = false
+    defer {
+        if !done { let _ = try l.conn.simple_query("ROLLBACK") }
+    }
+    let out = f(mut l.conn)?
+    conn_commit(mut l.conn)?
+    done = true
+    out
+}
+
+// ---------------------------------------------------------------------------
 // Connection-level helpers, for use inside `with_conn` and `tx`
 // ---------------------------------------------------------------------------
 

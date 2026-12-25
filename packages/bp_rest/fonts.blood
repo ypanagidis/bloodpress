@@ -57,18 +57,18 @@ priv const FACE_KEYS: str = " fontFamily fontStyle fontWeight src preview fontDi
 priv fn google_families(x: Cx) -> bp.blocks.J needs { RestServices } fails { RestErr } {
     let now = std.sys.Clock.now()
     let url = collection_url(x)
-    if x.env.cache.get("rest_font_collection", url, now) is .Some(text) { if bp.blocks.J.parse(text) is .Some(j) { if j.kind == .List { return j } } }
+    if bp.db.ObjectCache.get("rest_font_collection", url, now) is .Some(text) { if bp.blocks.J.parse(text) is .Some(j) { if j.kind == .List { return j } } }
     let failed = err("font_collection_request_error", "Error fetching the font collection data from \"$url\".", 500)
-    if x.env.cache.get("rest_font_collection", "failed", now) is .Some(_) { fail failed }
+    if bp.db.ObjectCache.get("rest_font_collection", "failed", now) is .Some(_) { fail failed }
     let got = remote_get(x, url, 30_000_000)
     let raw = if got is .Some(g) { if g.status == 200 { bp.blocks.J.parse(std.text.from_utf8_lossy(g.body)) ?? bp.blocks.J.null() } else { bp.blocks.J.null() } } else { bp.blocks.J.null() }
     let list = bp.blocks.J.list()
     for f in raw.copy_at(["font_families"]).items { list.items.push(clean_font(f)) }
     if list.items.len() == 0 {
-        x.env.cache.set("rest_font_collection", "failed", "1", 60_000_000_000, now)
+        bp.db.ObjectCache.set("rest_font_collection", "failed", "1", 60_000_000_000, now)
         fail failed
     }
-    x.env.cache.set("rest_font_collection", url, list.encode(), 86_400_000_000_000, now)
+    bp.db.ObjectCache.set("rest_font_collection", url, list.encode(), 86_400_000_000_000, now)
     list
 }
 

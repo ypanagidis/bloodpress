@@ -295,10 +295,10 @@ priv fn feed_notice(text: str) -> str { "<div class=\"components-placeholder\"><
 /// The feed, kept for twelve hours; one that cannot be read is tried again after five minutes.
 priv fn read_feed(x: Cx, url: str) -> Option<str> needs { RestServices } {
     let now = std.sys.Clock.now()
-    if x.env.cache.get("rest_feed", url, now) is .Some(text) { return if text.len() > 0 { .Some(text) } else { .None } }
+    if bp.db.ObjectCache.get("rest_feed", url, now) is .Some(text) { return if text.len() > 0 { .Some(text) } else { .None } }
     let text = ""
     if remote_get(x, url, 5_000_000) is .Some(got) { if got.status == 200 { text = std.text.from_utf8_lossy(got.body) } }
-    x.env.cache.set("rest_feed", url, text, if text.len() > 0 { 43_200_000_000_000 } else { 300_000_000_000 }, now)
+    bp.db.ObjectCache.set("rest_feed", url, text, if text.len() > 0 { 43_200_000_000_000 } else { 300_000_000_000 }, now)
     if text.len() > 0 { .Some(text) } else { .None }
 }
 

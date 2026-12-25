@@ -256,7 +256,7 @@ priv fn permit_icons(x: Cx, r: Req) fails { RestErr } {
 priv fn icons_json(x: Cx) -> bp.blocks.J needs { RestServices } {
     let now = std.sys.Clock.now()
     let key = x.env.config.wp_assets_dir
-    if x.env.cache.get("rest_icons", key, now) is .Some(text) { if bp.blocks.J.parse(text) is .Some(j) { return j } }
+    if bp.db.ObjectCache.get("rest_icons", key, now) is .Some(text) { if bp.blocks.J.parse(text) is .Some(j) { return j } }
     let out = bp.blocks.J.list()
     let inc = "$key/wp-includes"
     let site = PhpSite { theme_uri: "", home: home_url(x) }
@@ -273,7 +273,7 @@ priv fn icons_json(x: Cx) -> bp.blocks.J needs { RestServices } {
         j.set("keywords", list_or_empty(e.copy_at(["keywords"])))
         out.items.push(j)
     }
-    if out.items.len() > 0 { x.env.cache.set("rest_icons", key, out.encode(), 3_600_000_000_000, now) }
+    if out.items.len() > 0 { bp.db.ObjectCache.set("rest_icons", key, out.encode(), 3_600_000_000_000, now) }
     out
 }
 
@@ -410,14 +410,14 @@ priv fn directory_error(code: str) -> RestErr { err(code, "An unexpected error o
 /// remembered for a minute, so that the editor does not wait for it again and again.
 priv fn directory_patterns(x: Cx, query: str) -> Option<bp.blocks.J> needs { RestServices } {
     let now = std.sys.Clock.now()
-    if x.env.cache.get("rest_pattern_directory", query, now) is .Some(text) {
+    if bp.db.ObjectCache.get("rest_pattern_directory", query, now) is .Some(text) {
         let kept = bp.blocks.J.parse(text) ?? bp.blocks.J.null()
         return if kept.kind == .List { .Some(kept) } else { .None }
     }
     let raw = bp.blocks.J.null()
     if remote_get(x, "https://api.wordpress.org/patterns/1.0/?$query&locale=en_US&wp-version=${bp.core.url_encode(x.env.config.wp_version)}", 10_000_000) is .Some(got) { raw = bp.blocks.J.parse(std.text.from_utf8_lossy(got.body)) ?? bp.blocks.J.null() }
     if raw.kind != .List {
-        x.env.cache.set("rest_pattern_directory", query, "null", 60_000_000_000, now)
+        bp.db.ObjectCache.set("rest_pattern_directory", query, "null", 60_000_000_000, now)
         return .None
     }
     let list = bp.blocks.J.list()
@@ -433,7 +433,7 @@ priv fn directory_patterns(x: Cx, query: str) -> Option<bp.blocks.J> needs { Res
         j.set("block_types", str_list([text_field(k) for k in as_strs(p.copy_at(["meta", "wpop_block_types"]))]))
         list.items.push(j)
     }
-    x.env.cache.set("rest_pattern_directory", query, list.encode(), 3_600_000_000_000, now)
+    bp.db.ObjectCache.set("rest_pattern_directory", query, list.encode(), 3_600_000_000_000, now)
     .Some(list)
 }
 

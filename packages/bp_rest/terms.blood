@@ -185,7 +185,7 @@ priv fn list_terms(x: Cx, r: Req) -> Out needs { RestServices } fails { bp.core.
 
 // Writing.
 
-priv fn terms_changed(x: Cx) needs { RestServices } { for g in ["terms", "pages"] { x.env.cache.flush_group(g) } }
+priv fn terms_changed(x: Cx) needs { RestServices } { for g in ["terms", "pages"] { bp.db.ObjectCache.flush_group(g) } }
 
 /// The parent a request names, which must exist in a taxonomy that has parents.
 priv fn term_parent(x: Cx, r: Req, t: bp.core.TaxonomyDef, old: i64) -> i64 needs { RestServices } fails { RestErr, bp.core.BpError } {

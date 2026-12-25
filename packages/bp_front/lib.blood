@@ -8,16 +8,15 @@ pub const DEFAULT_THEME: str = "bloodpress-news"
 
 /// Reads the theme's files once for all requests. Call it when the server starts, and again after a
 /// change of theme.
-pub fn FrontEnv.load(move db: bp.db.Db, move cache: bp.db.BpCache, config: bp.core.SiteConfig, registry: bp.core.SiteRegistry, move render_env: bp.blocks.RenderEnv, move page_cache: PageCache) -> FrontEnv needs { std.sys.Fs } {
+pub fn FrontEnv.load(move db: bp.db.Db, config: bp.core.SiteConfig, registry: bp.core.SiteRegistry, move render_env: bp.blocks.RenderEnv, move page_cache: PageCache) -> FrontEnv needs { std.sys.Fs } {
     let own = render_env
     let theme = BlockTheme.load(config, mut own)
-    FrontEnv { db: move db, cache: move cache, config: config.clone(), registry: registry.clone(), render_env: own, page_cache: move page_cache, theme }
+    FrontEnv { db: move db, config: config.clone(), registry: registry.clone(), render_env: own, page_cache: move page_cache, theme }
 }
 
 pub fn FrontEnv.close(move env: FrontEnv) needs { std.sys.Net, std.sys.Poll } {
-    let FrontEnv { db, cache, page_cache, .. } = move env
+    let FrontEnv { db, page_cache, .. } = move env
     page_cache.close()
-    cache.close()
     db.close()
 }
 
@@ -100,7 +99,7 @@ priv fn redirect_answer(location: str, status: u16) -> FrontAnswer {
 priv fn is_news_theme(env: FrontEnv) -> bool { env.config.active_theme == DEFAULT_THEME || !env.theme.is_block_theme() }
 
 /// Loads what a page shows.
-priv fn page_info(env: FrontEnv, auth: bp.core.AuthContext, found: RouteMatch, query: str, options: SiteOptions) -> PageInfo needs { bp.db.Io, std.sys.Clock } fails { bp.core.BpError } {
+priv fn page_info(env: FrontEnv, auth: bp.core.AuthContext, found: RouteMatch, query: str, options: SiteOptions) -> PageInfo needs { bp.db.Io, bp.db.ObjectCache, std.sys.Clock } fails { bp.core.BpError } {
     let info = PageInfo { user: auth.user.clone(), token: auth.token.clone(), now: now_unix(), params: bp.core.parse_query(query), options: options.clone() }
     let home = home_of(env.config)
     let per = std.num.clamp(env.config.posts_per_page, 1, 100)
@@ -204,7 +203,7 @@ priv fn date_query(year: i64, month: Option<i64>, day: Option<i64>, mut info: Pa
 }
 
 /// The posts of a term's archive.
-priv fn term_query(env: FrontEnv, term: bp.core.Term, mut ask: bp.core.PostQuery) needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn term_query(env: FrontEnv, term: bp.core.Term, mut ask: bp.core.PostQuery) needs { bp.db.Io, bp.db.ObjectCache } fails { bp.core.BpError } {
     ask.term_taxonomy_ids = term_tree(env, term)?
     if term.taxonomy == "category" || term.taxonomy == "post_tag" { return }
     let types: Vec<str> = []

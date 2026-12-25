@@ -62,7 +62,7 @@ const HERO_POSTS: i64 = 5
 /// The opening section and the section grids, `most` in all, no article twice. Editors choose the
 /// opening one by making posts sticky. The sections are the categories named in the option
 /// `bp_front_home_sections`, a JSON list of slugs, or else the largest top-level ones.
-priv fn home_sections(env: FrontEnv, options: SiteOptions, most: u64) -> Vec<Section> needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn home_sections(env: FrontEnv, options: SiteOptions, most: u64) -> Vec<Section> needs { bp.db.Io, bp.db.ObjectCache } fails { bp.core.BpError } {
     let hero = Section {}
     let shown: Vec<i64> = []
     let sticky = list_posts(env.db, bp.core.PostQuery { sticky: .Some(true), per_page: HERO_POSTS, no_found_rows: true })?.posts
@@ -243,7 +243,7 @@ priv fn section_header(s: Section) -> str { "<header class=\"bp-section-head\"><
 
 // Pages.
 
-priv fn render_news_page(env: FrontEnv, info: PageInfo) -> Page needs { bp.db.Io, std.sys.Fs, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
+priv fn render_news_page(env: FrontEnv, info: PageInfo) -> Page needs { FrontServices, BlockPlugins } fails { bp.core.BpError } {
     match info.kind {
         "single" | "page" => news_article(env, info)?
         "home" if info.listing.page <= 1 => news_home(env, info)?
@@ -257,7 +257,7 @@ priv fn news_page(env: FrontEnv, info: PageInfo, n: News, main: str, head: str, 
     Page { html, status: if info.kind == "404" { 404 } else { 200 }, tags: page_tags(info, posts, n.facts) }
 }
 
-priv fn news_home(env: FrontEnv, info: PageInfo) -> Page needs { bp.db.Io, bp.core.Secrets } fails { bp.core.BpError } {
+priv fn news_home(env: FrontEnv, info: PageInfo) -> Page needs { bp.db.Io, bp.core.Secrets, bp.db.ObjectCache } fails { bp.core.BpError } {
     let sections = home_sections(env, info.options, 9)?
     let all: Vec<bp.core.Post> = []
     for s in sections { for p in s.posts { all.push(p.clone()) } }
@@ -313,7 +313,7 @@ priv fn archive_head(env: FrontEnv, info: PageInfo, n: News) -> str {
 // Articles.
 
 /// Articles like this one: of the same tags first, then of the same section, newest first.
-pub fn related_posts(env: FrontEnv, p: bp.core.Post, f: PostFacts, most: i64) -> Vec<bp.core.Post> needs { bp.db.Io } fails { bp.core.BpError } {
+pub fn related_posts(env: FrontEnv, p: bp.core.Post, f: PostFacts, most: i64) -> Vec<bp.core.Post> needs { bp.db.Io, bp.db.ObjectCache } fails { bp.core.BpError } {
     let tags: Vec<i64> = []
     if f.terms.get_view(p.id) is .Some(list) { for i in 0..list.len() { if list[i].taxonomy == "post_tag" { tags.push(list[i].term_id) } } }
     let out: Vec<bp.core.Post> = []
@@ -328,7 +328,7 @@ pub fn related_posts(env: FrontEnv, p: bp.core.Post, f: PostFacts, most: i64) ->
     out
 }
 
-priv fn news_article(env: FrontEnv, info: PageInfo) -> Page needs { bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
+priv fn news_article(env: FrontEnv, info: PageInfo) -> Page needs { bp.db.Io, bp.core.Secrets, bp.db.ObjectCache, BlockPlugins } fails { bp.core.BpError } {
     let .Some(p) = info.post else { return news_missing(env, info)? }
     let own = load_facts(env.db, env.registry, [p.clone()], false)?
     let article = p.post_type != "page"

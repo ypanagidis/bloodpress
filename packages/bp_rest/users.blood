@@ -309,7 +309,7 @@ priv fn update_user(x: Cx, mut r: Req, old: bp.core.User) -> Out needs { RestSer
     // Whoever knew the old password is logged out; the session that changed it stays.
     if given(r, "password") { let _ = bp.db.delete_user_sessions_except(x.env.db, saved.id, if saved.id == uid(x) && x.auth.token.len() > 0 { bp.core.sha256_hex(std.bytes.of_str(x.auth.token)) } else { "" })? }
     save_prefs(x, r, saved.id)?
-    for g in ["users", "pages"] { x.env.cache.flush_group(g) }
+    for g in ["users", "pages"] { bp.db.ObjectCache.flush_group(g) }
     set_context(x, mut r, "edit")
     user_out(x, r, saved)?
 }
@@ -325,7 +325,7 @@ priv fn delete_user(x: Cx, mut r: Req, u: bp.core.User) -> Out needs { RestServi
     let previous = user_out(x, r, u)?.body
     bp.db.delete_user(x.env.db, u.id, .Some(if reassign > 0 { reassign } else { trash_posts_of(x, u)? }))?
     posts_changed(x)
-    x.env.cache.flush_group("users")
+    bp.db.ObjectCache.flush_group("users")
     deleted(previous)
 }
 

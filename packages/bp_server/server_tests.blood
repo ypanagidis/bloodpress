@@ -126,7 +126,7 @@ test "es-reindex reads its flags in any order and refuses the rest" {
 }
 
 test "es-reindex needs an Elasticsearch, and says so before it opens the database" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), NoPlugins } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), NoPlugins } {
         let nowhere = ServerConfig { db: bp.db.DbConfig { port: 1 } }
         match try es_reindex(nowhere, ["es-reindex"]) {
             .Ok(_) => { assert false }
@@ -305,7 +305,7 @@ priv fn close_fixture(move f: Fixture) needs { SiteIo, std.sys.Stdio, SitePlugin
     let _ = try std.sys.Fs.remove_tree(config.uploads_dir)
 }
 
-priv fn get(live: Live, target: str) -> http.Response needs { SiteIo, bp.core.Secrets, std.sys.Stdio, Plugins } { live.handle(ask("GET", target, "", "")) }
+priv fn get(live: Live, target: str) -> http.Response needs { SiteServices, std.sys.Stdio, Plugins } { live.handle(ask("GET", target, "", "")) }
 
 priv fn run_sql(live: Live, sql: str) needs { SiteIo } {
     let s = live.state()
@@ -321,7 +321,7 @@ priv fn cookies(r: http.Response) -> str {
 }
 
 /// Logs in and returns the cookies as the browser would send them.
-priv fn log_in(live: Live) -> str needs { SiteIo, bp.core.Secrets, std.sys.Stdio, Plugins } {
+priv fn log_in(live: Live) -> str needs { SiteServices, std.sys.Stdio, Plugins } {
     let form = "log=admin&pwd=$PASSWORD&testcookie=1&wp-submit=1"
     let r = live.handle(ask("POST", "/wp-login.php", "Cookie: wordpress_test_cookie=WP%20Cookie%20check\r\nContent-Type: application/x-www-form-urlencoded\r\n", form))
     assert r.status == 302
@@ -336,7 +336,7 @@ priv fn between(s: str, from: str, to: str) -> str {
 }
 
 test "every kind of address reaches its handler" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), NoPlugins } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), NoPlugins } {
         let f = open_fixture()?
         defer close_fixture(move f)
         let live: view Live = f.live
@@ -371,7 +371,7 @@ test "every kind of address reaches its handler" {
 }
 
 test "a cached page needs no worker, and a write makes it stale" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), NoPlugins } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), NoPlugins } {
         let f = open_fixture()?
         defer close_fixture(move f)
         let live: view Live = f.live
@@ -405,7 +405,7 @@ test "a cached page needs no worker, and a write makes it stale" {
 }
 
 test "logging in, saving settings and seeing them at once" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), NoPlugins } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), NoPlugins } {
         let f = open_fixture()?
         defer close_fixture(move f)
         let live: view Live = f.live
@@ -440,7 +440,7 @@ priv fn sql_text(live: Live, sql: str) -> str needs { SiteIo } {
 }
 
 test "secrets are made once and kept, and a missing schema is no site" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), NoPlugins } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), NoPlugins } {
         let f = open_fixture()?
         defer close_fixture(move f)
         let db = bp.db.Db.open(f.config.db)?
@@ -515,7 +515,7 @@ priv fn all_clients(clients: [u64], port: u16, asks: [(str, str)], server: http.
 }
 
 test "many keep-alive clients are served at once by few workers" {
-    provide { std.sys.Host, std.tasks.PoolTasks } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), NoPlugins } {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), NoPlugins } {
         let f = open_fixture()?
         defer close_fixture(move f)
         let signals = std.sys.Signals.open([.Usr1])?
@@ -584,7 +584,7 @@ test "Bedrock: its addresses are WordPress's own by another name" {
 }
 
 test "Bedrock: files of the site, and the admin side below /wp" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), NoPlugins } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), NoPlugins } {
         let schema = "bpsrvt_${bp.core.random_hex(6)?}"
         let root = "/tmp/$schema"
         make_bedrock(root)?
@@ -617,7 +617,7 @@ test "Bedrock: files of the site, and the admin side below /wp" {
 }
 
 test "the folders of Bedrock are not there for a plain WordPress" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), NoPlugins } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), NoPlugins } {
         let f = open_fixture()?
         defer close_fixture(move f)
         for p in ["/app/themes/ipsum/style.css", "/wp/wp-login.php", "/wp-content/plugins/clock/clock.js", "/wp-content/uploads/nothing.jpg"] { assert "$p ${get(f.live, p).status}" == "$p 404" }
@@ -641,7 +641,7 @@ priv fn route_goal(r: http.Response) -> str fails { std.json.Bad } { std.json.Cu
 priv fn epoch_of(r: http.Response) -> u64 { std.num.parse_u64(r.header("X-BP-Cache-Epoch") ?? "") ?? 0 }
 
 test "route API: any page as JSON, kept without a worker" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), NoPlugins } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), NoPlugins } {
         let f = open_fixture()?
         defer close_fixture(move f)
         let live: view Live = f.live
@@ -675,7 +675,7 @@ test "route API: any page as JSON, kept without a worker" {
 }
 
 test "route API: the epoch only goes up, also when the site is loaded again" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), NoPlugins } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), NoPlugins } {
         let f = open_fixture()?
         defer close_fixture(move f)
         let live: view Live = f.live
@@ -766,7 +766,7 @@ priv fn json_at(json: str, path: [str]) -> str fails { std.json.Bad } {
 }
 
 test "status: how the server is, for anyone and without secrets" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), NoPlugins } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), NoPlugins } {
         let f = open_fixture()?
         defer close_fixture(move f)
         let live: view Live = f.live
@@ -789,7 +789,7 @@ test "status: how the server is, for anyone and without secrets" {
 }
 
 test "status: an Elasticsearch and a Redis out of reach are told, their secrets are not" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), NoPlugins } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), NoPlugins } {
         let f = open_fixture_with(bp.search.EsConfig { url: "http://127.0.0.1:1", index: "bp_test", username: "es-USER", password: "es-SECRET", api_key: "es-KEY" })?
         defer close_fixture(move f)
         let config = f.config.clone()
@@ -809,7 +809,7 @@ test "status: an Elasticsearch and a Redis out of reach are told, their secrets 
 }
 
 /// The headers of a logged-in client of the REST API.
-priv fn json_lines(live: Live) -> str needs { SiteIo, bp.core.Secrets, std.sys.Stdio, Plugins } {
+priv fn json_lines(live: Live) -> str needs { SiteServices, std.sys.Stdio, Plugins } {
     let cookie = log_in(live)
     let nonce = body_of(live.handle(ask("GET", "/wp-admin/admin-ajax.php?action=rest-nonce", "Cookie: $cookie\r\n", "")))
     "Cookie: $cookie\r\nX-WP-Nonce: $nonce\r\nContent-Type: application/json\r\n"
@@ -835,7 +835,7 @@ priv fn link_with(html: str, part: str) -> str {
 }
 
 test "Elasticsearch follows every write of an article" {
-    provide { std.sys.Host, std.tasks.PoolTasks } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), NoPlugins } {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), NoPlugins } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 32 })?
         defer std.sys.Net.close_quiet(move listener)
         let es: Mutex<FakeEs> = Mutex.new(FakeEs {})
@@ -869,7 +869,7 @@ test "Elasticsearch follows every write of an article" {
     } }
 }
 
-priv fn sync_by_rest(live: Live, es: Mutex<FakeEs>) needs { SiteIo, bp.core.Secrets, std.sys.Stdio, Plugins } {
+priv fn sync_by_rest(live: Live, es: Mutex<FakeEs>) needs { SiteServices, std.sys.Stdio, Plugins } {
     let lines = json_lines(live)
     let _ = synced(es)
     let made = live.handle(ask("POST", "/wp-json/wp/v2/posts", lines, "{\"title\":\"Νέο\",\"status\":\"publish\"}"))
@@ -884,7 +884,7 @@ priv fn sync_by_rest(live: Live, es: Mutex<FakeEs>) needs { SiteIo, bp.core.Secr
     assert live.handle(ask("PUT", "/wp-json/wp/v2/posts/1", "Content-Type: application/json\r\n", "{\"title\":\"x\"}")).status == 401 && get(live, "/wp-json/wp/v2/posts/1").status == 200 && synced(es).len() == 0
 }
 
-priv fn sync_by_batch(live: Live, es: Mutex<FakeEs>) needs { SiteIo, bp.core.Secrets, std.sys.Stdio, Plugins } {
+priv fn sync_by_batch(live: Live, es: Mutex<FakeEs>) needs { SiteServices, std.sys.Stdio, Plugins } {
     let lines = json_lines(live)
     let _ = synced(es)
     let r = live.handle(ask("POST", "/wp-json/batch/v1", lines, "{\"requests\":[{\"path\":\"/wp/v2/posts\",\"body\":{\"title\":\"B\",\"status\":\"publish\"}},{\"path\":\"/wp/v2/posts/1?x=1\",\"method\":\"PUT\",\"body\":{\"title\":\"C\"}},{\"path\":\"/wp/v2/nope\"}]}"))
@@ -892,7 +892,7 @@ priv fn sync_by_batch(live: Live, es: Mutex<FakeEs>) needs { SiteIo, bp.core.Sec
     assert r.status == 207 && !made.is_empty() && synced(es) == ["PUT $made", "PUT 1"]
 }
 
-priv fn sync_by_screens(live: Live, es: Mutex<FakeEs>) needs { SiteIo, bp.core.Secrets, std.sys.Stdio, Plugins } {
+priv fn sync_by_screens(live: Live, es: Mutex<FakeEs>) needs { SiteServices, std.sys.Stdio, Plugins } {
     let lines = "Cookie: ${log_in(live)}\r\nContent-Type: application/x-www-form-urlencoded\r\n"
     let screen = body_of(live.handle(ask("GET", "/wp-admin/edit.php", lines, "")))
     let _ = synced(es)

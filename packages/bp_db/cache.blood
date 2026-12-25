@@ -205,11 +205,11 @@ pub fn BpCache.flush_groups(c: BpCache, groups: [str]) needs { Io } {
 // ---------------------------------------------------------------------------
 
 /// Where a value about to be read from the database belongs.
-priv struct CacheSlot {
-    key: str
+pub struct CacheSlot {
+    pub key: str
     /// Whether to keep the value at all.
-    on: bool
-    now_ns: u64
+    pub on: bool
+    pub now_ns: u64
 }
 
 /// Takes the slot of `key`. Call this before the database is read. While Redis is configured but does
@@ -436,4 +436,54 @@ priv fn with_redis<T>(c: BpCache, f: (mut redis.Client) -> Result<T, redis.Error
     // by the time Redis is back. So every group starts over then.
     for i in 0..GEN_SLOTS { slot_bump(c.wanted, i) }
     .None
+}
+
+// ---------------------------------------------------------------------------
+// ObjectCache service
+// ---------------------------------------------------------------------------
+
+/// Shared object cache service (in-process TinyLFU, optionally backed by Redis).
+pub shareable service ObjectCache {
+    fn get(group: str, key: str, now_ns: u64) -> Option<str>
+    fn set(group: str, key: str, val: str, ttl_ns: u64, now_ns: u64)
+    fn delete(group: str, key: str)
+    fn flush_group(group: str)
+    fn flush_groups(groups: [str])
+    fn redis_enabled() -> bool
+    fn redis_ping() -> bool
+    fn stats() -> cache.Stats
+    fn redis_hits() -> u64
+}
+
+/// Live object cache layer backed by an open `BpCache`; closes it automatically when the scope ends.
+pub layer ObjectCache.Live(move cache: BpCache): ObjectCache needs { Io } {
+    defer BpCache.close(move cache)
+    fn get(group: str, key: str, now_ns: u64) -> Option<str> { cache.get(group, key, now_ns) }
+    fn set(group: str, key: str, val: str, ttl_ns: u64, now_ns: u64) { cache.set(group, key, val, ttl_ns, now_ns) }
+    fn delete(group: str, key: str) { cache.delete(group, key) }
+    fn flush_group(group: str) { cache.flush_group(group) }
+    fn flush_groups(groups: [str]) { cache.flush_groups(groups) }
+    fn redis_enabled() -> bool { cache.redis_enabled() }
+    fn redis_ping() -> bool { cache.redis_ping() }
+    fn stats() -> cache.Stats { cache.stats() }
+    fn redis_hits() -> u64 { cache.redis_hits() }
+}
+
+/// No-op cache layer (useful for tests or running without object caching).
+pub layer ObjectCache.None: ObjectCache {
+    fn get(_group: str, _key: str, _now_ns: u64) -> Option<str> { .None }
+    fn set(_group: str, _key: str, _val: str, _ttl_ns: u64, _now_ns: u64) {}
+    fn delete(_group: str, _key: str) {}
+    fn flush_group(_group: str) {}
+    fn flush_groups(_groups: [str]) {}
+    fn redis_enabled() -> bool { false }
+    fn redis_ping() -> bool { false }
+    fn stats() -> cache.Stats {
+        cache.Stats {
+            entries: 0, weight: 0, hits: 0, misses: 0, inserts: 0, updates: 0,
+            evicted_capacity: 0, evicted_expired: 0, rejected_oversized: 0,
+            rejected_admission: 0, removed: 0,
+        }
+    }
+    fn redis_hits() -> u64 { 0 }
 }

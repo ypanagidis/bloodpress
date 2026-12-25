@@ -71,7 +71,7 @@ priv fn feed(env: FrontEnv, options: SiteOptions, kind: str, scope: str, slug: s
 
 priv fn last_modified(gmt: str) -> str { if gmt.len() >= 19 { "Last-Modified: ${rfc2822(gmt).replace("+0000", "GMT")}\r\n" } else { "" } }
 
-priv fn feed_plan(env: FrontEnv, options: SiteOptions, kind: str, scope: str, slug: str) -> Option<FeedPlan> needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn feed_plan(env: FrontEnv, options: SiteOptions, kind: str, scope: str, slug: str) -> Option<FeedPlan> needs { bp.db.Io, bp.db.ObjectCache } fails { bp.core.BpError } {
     let cfg = env.config
     let home = home_of(cfg)
     let site = plain(cfg.blog_name)

@@ -81,7 +81,7 @@ priv fn save_places(x: Cx, b: Bars) needs { RestServices } fails { bp.core.BpErr
     for i in 0..b.names.len() { j.set(b.names[i], str_list(b.lists[i])) }
     j.set("array_version", bp.blocks.J.int(3))
     bp.db.set_option(x.env.db, "sidebars_widgets", j.encode(), true)?
-    for g in ["options", "pages"] { x.env.cache.flush_group(g) }
+    for g in ["options", "pages"] { bp.db.ObjectCache.flush_group(g) }
 }
 
 /// Where a widget is, by index into `names`.

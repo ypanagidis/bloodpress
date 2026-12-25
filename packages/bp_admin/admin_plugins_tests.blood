@@ -27,7 +27,7 @@ priv fn settings_in(html: str) -> bp.blocks.J {
 }
 
 test "editor layout: classic themes get WordPress's column and their own styles, block themes get neither" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), AdminPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
         let cookie = log_in(f, "admin", "s3cret-Pass")
@@ -51,7 +51,7 @@ test "editor layout: classic themes get WordPress's column and their own styles,
 }
 
 test "Classic blocks: TinyMCE is on the page, unless the user writes plain text" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), AdminPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
         let cookie = log_in(f, "admin", "s3cret-Pass")
@@ -137,7 +137,7 @@ priv layer AdminPlugins.Checklist: AdminPlugins needs { bp.rest.RestServices } {
 priv fn switch_url(env: AdminEnv, c: AdminCtx, verb: str) -> str needs { bp.core.Secrets } { "/wp-admin/plugins.php?action=$verb&plugin=checklist%2Fchecklist.php&_wpnonce=${nonce(env, c, "$verb-plugin_checklist/checklist.php")}" }
 
 test "plugins: they are listed, found under older names and switched" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?) } { provide { AdminPlugins.Checklist } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?) } { provide { AdminPlugins.Checklist } {
         let f = open_site()?
         defer close_site(move f)
         let cookie = log_in(f, "admin", "s3cret-Pass")
@@ -158,7 +158,7 @@ test "plugins: they are listed, found under older names and switched" {
 }
 
 test "plugins: screens in the menu, for those who may see them" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?) } { provide { AdminPlugins.Checklist } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?) } { provide { AdminPlugins.Checklist } {
         let f = open_site()?
         defer close_site(move f)
         let cookie = log_in(f, "admin", "s3cret-Pass")
@@ -184,7 +184,7 @@ test "plugins: screens in the menu, for those who may see them" {
 }
 
 test "plugins: Ajax actions, for visitors as well" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?) } { provide { AdminPlugins.Checklist } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?) } { provide { AdminPlugins.Checklist } {
         let f = open_site()?
         defer close_site(move f)
         let cookie = log_in(f, "admin", "s3cret-Pass")
@@ -197,7 +197,7 @@ test "plugins: Ajax actions, for visitors as well" {
 }
 
 test "plugins: scripts, styles, blocks, settings and boxes of the editor" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?) } { provide { AdminPlugins.Checklist } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?) } { provide { AdminPlugins.Checklist } {
         let f = open_site()?
         defer close_site(move f)
         let cookie = log_in(f, "admin", "s3cret-Pass")

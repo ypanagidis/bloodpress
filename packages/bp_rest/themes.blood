@@ -68,7 +68,7 @@ priv const PATTERN_LIFE: u64 = 60_000_000_000
 priv fn patterns_json(x: Cx) -> bp.blocks.J needs { RestServices } {
     let now = std.sys.Clock.now()
     let key = "${x.env.config.active_theme}:${x.root}"
-    if x.env.cache.get("rest_patterns", key, now) is .Some(text) { if bp.blocks.J.parse(text) is .Some(j) { return j } }
+    if bp.db.ObjectCache.get("rest_patterns", key, now) is .Some(text) { if bp.blocks.J.parse(text) is .Some(j) { return j } }
     let out = bp.blocks.J.list()
     let theme = x.env.config.active_theme
     let site = PhpSite { theme_uri: theme_uri(x, theme), home: home_url(x) }
@@ -82,7 +82,7 @@ priv fn patterns_json(x: Cx) -> bp.blocks.J needs { RestServices } {
         if theme_pattern(read_file("$dir/$file"), site) is .Some(j) { out.items.push(j) }
     }
     for p in mut out.items { p.set("content", bp.blocks.J.str(hooked(p.str_at(["content"]), theme))) }
-    x.env.cache.set("rest_patterns", key, out.encode(), PATTERN_LIFE, now)
+    bp.db.ObjectCache.set("rest_patterns", key, out.encode(), PATTERN_LIFE, now)
     out
 }
 

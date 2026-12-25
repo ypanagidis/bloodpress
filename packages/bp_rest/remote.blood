@@ -76,7 +76,7 @@ priv fn url_details(x: Cx, r: Req) -> Out needs { RestServices } fails { RestErr
     if url.len() == 0 || !is_web_url(url) { fail err("rest_invalid_url", "Invalid URL", 404) }
     let now = std.sys.Clock.now()
     let key = bp.core.sha256_hex(std.bytes.of_str(url))
-    if x.env.cache.get("rest_url_details", key, now) is .Some(text) { return answer(x, r, bp.blocks.J.parse(text) ?? bp.blocks.J.obj()) }
+    if bp.db.ObjectCache.get("rest_url_details", key, now) is .Some(text) { return answer(x, r, bp.blocks.J.parse(text) ?? bp.blocks.J.obj()) }
     let no_response = err("no_response", "URL not found. Response returned a non-200 status code for this URL.", 404)
     let .Some(got) = remote_get(x, url, 2_000_000) else { fail no_response }
     if got.status != 200 { fail no_response }
@@ -84,7 +84,7 @@ priv fn url_details(x: Cx, r: Req) -> Out needs { RestServices } fails { RestErr
     let html = std.text.from_utf8_lossy(got.body.view_of()[0..std.num.min(got.body.len(), 153_600)])
     let head = cut(html, 0, std.text.find_fold_from(html, "</head", 0) catch { NotFound { .. } => html.len() })
     let j = page_details(head, url)
-    x.env.cache.set("rest_url_details", key, j.encode(), 3_600_000_000_000, now)
+    bp.db.ObjectCache.set("rest_url_details", key, j.encode(), 3_600_000_000_000, now)
     answer(x, r, j)
 }
 

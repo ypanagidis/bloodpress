@@ -259,7 +259,7 @@ priv fn save_settings(x: Cx, r: Req) -> Out needs { RestServices } fails { RestE
             .None => { let _ = bp.db.delete_option(x.env.db, s.1)? }
         }
     }
-    for g in ["options", "pages", "posts"] { x.env.cache.flush_group(g) }
+    for g in ["options", "pages", "posts"] { bp.db.ObjectCache.flush_group(g) }
     settings_out(x, r)?
 }
 

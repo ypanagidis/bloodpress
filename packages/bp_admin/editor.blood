@@ -375,13 +375,13 @@ priv struct EditorParts {
 priv fn editor_parts(env: AdminEnv, c: AdminCtx) -> EditorParts needs { bp.rest.RestServices } {
     let key = key_of(["parts", release_key(env, c), types_key(env)])
     let now = std.sys.Clock.now()
-    if env.rest.cache.get("editor_static", key, now) is .Some(text) {
+    if bp.db.ObjectCache.get("editor_static", key, now) is .Some(text) {
         let x = text.split("\0")
         if x.len() == 6 { return EditorParts { head: x[0].clone(), block_css: x[1].clone(), block_js: x[2].clone(), classic: x[3].clone(), media: x[4].clone(), blocks: x[5].clone() } }
     }
     let styles = block_styles(env)
     let made = EditorParts { head: preset_styles(env), block_css: block_styles_css(styles), block_js: block_styles_js(styles), classic: fill(env, c, CLASSIC_L10N, Map.new()), media: media_footer(env, c), blocks: blocks_js(env) }
-    env.rest.cache.set("editor_static", key, std.text.join([made.head.clone(), made.block_css.clone(), made.block_js.clone(), made.classic.clone(), made.media.clone(), made.blocks.clone()], "\0"), STATIC_LIFE, now)
+    bp.db.ObjectCache.set("editor_static", key, std.text.join([made.head.clone(), made.block_css.clone(), made.block_js.clone(), made.classic.clone(), made.media.clone(), made.blocks.clone()], "\0"), STATIC_LIFE, now)
     made
 }
 
@@ -468,12 +468,12 @@ priv fn preload_key(env: AdminEnv, c: AdminCtx, state: ContentState, paths: [(st
 priv fn shared_answers(env: AdminEnv, c: AdminCtx, state: ContentState, paths: [(str, str)]) -> Answers needs { bp.rest.RestServices } {
     let key = preload_key(env, c, state, paths)
     let now = std.sys.Clock.now()
-    if env.rest.cache.get("editor_preload", key, now) is .Some(text) {
+    if bp.db.ObjectCache.get("editor_preload", key, now) is .Some(text) {
         let parts = text.split("\0")
         if parts.len() == 2 { return Answers { gets: parts[0].clone(), options: parts[1].clone() } }
     }
     let a = answer_paths(env, c, paths)
-    if a.settled { env.rest.cache.set("editor_preload", key, "${a.gets}\0${a.options}", PRELOAD_LIFE, now) }
+    if a.settled { bp.db.ObjectCache.set("editor_preload", key, "${a.gets}\0${a.options}", PRELOAD_LIFE, now) }
     a
 }
 
@@ -697,11 +697,11 @@ priv fn static_settings(env: AdminEnv, c: AdminCtx, t: Option<bp.core.PostTypeDe
     let kind = if t is .Some(d) { "type:${d.slug}:${std.text.join(d.supports, ",")}" } else { "site" }
     let key = key_of(["settings", kind, release_key(env, c), types_key(env), options_key(c), "${can(c, "edit_posts")}.${can(c, "edit_css")}.${c.classic_layout}", key_of([key_of([f.handle.clone(), f.src.clone(), f.ver.clone(), key_of(f.deps)]) for f in frame])])
     let now = std.sys.Clock.now()
-    if env.rest.cache.get("editor_static", key, now) is .Some(text) { return text }
+    if bp.db.ObjectCache.get("editor_static", key, now) is .Some(text) { return text }
     let s = common_settings(env, c, frame)
     if t is .Some(d) { add_type_settings(mut s, env, d) } else { add_site_settings(mut s, env, c) }
     let text = members_of(s)
-    env.rest.cache.set("editor_static", key, text, STATIC_LIFE, now)
+    bp.db.ObjectCache.set("editor_static", key, text, STATIC_LIFE, now)
     text
 }
 

@@ -192,7 +192,7 @@ priv const MAX_WAITING: u64 = 2048
 
 priv const TICK_NS: u64 = 10_000_000_000
 
-priv layer SiteExchange(live: Live): http.Exchange needs { SiteIo, bp.core.Secrets, std.sys.Stdio, Plugins } {
+priv layer SiteExchange(live: Live): http.Exchange needs { SiteServices, std.sys.Stdio, Plugins } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { add_routes(mut b)? }
 
     /// Only for what has no route, such as an unknown method; everything else goes to a worker.
@@ -269,7 +269,7 @@ priv fn take_done(q: Mutex<QuickQueue>, mut out: Vec<http.OffloadResult<http.Out
     n
 }
 
-priv layer SiteWorker(live: Live): http.WorkerHandler needs { SiteIo, bp.core.Secrets, std.sys.Stdio, Plugins } {
+priv layer SiteWorker(live: Live): http.WorkerHandler needs { SiteServices, std.sys.Stdio, Plugins } {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let start = std.sys.Clock.now()
         let r = live.handle(req)
@@ -335,21 +335,22 @@ priv fn serve(c: ServerConfig) needs { SiteIo, std.sys.Stdio, std.sys.Signals, s
     let s = live.state()
     let keys = Shared.with(s, { state => state.config.secrets.clone() })
     drop_state(move s)
-    let limits = http.Config { max_body: MAX_FORM_BYTES, max_requests: 0, idle_ms: 75_000, read_progress_ms: 20_000 }
-    let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr, port: c.port, config: limits, drain_ms: 10_000 }) catch {
-        e => fail Stop { message: "cannot listen on ${c.host}:${c.port}: $e" }
+    let cache = bp.db.BpCache.open(bp.db.CacheConfig.from_db(c.db)) catch { e => fail stop("cannot start the object cache", e) }
+    provide { bp.core.Secrets.FromKeys(keys, c.plugin_secrets), bp.db.ObjectCache.Live(move cache) } {
+        let limits = http.Config { max_body: MAX_FORM_BYTES, max_requests: 0, idle_ms: 75_000, read_progress_ms: 20_000 }
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr, port: c.port, config: limits, drain_ms: 10_000 }) catch {
+            e => fail Stop { message: "cannot listen on ${c.host}:${c.port}: $e" }
+        }
+        defer handle.release()
+        say(banner(c, live, handle.port()))
+        let fault = serve_live(live, move server, c.workers, signals)
+        if !fault.is_empty() { fail Stop { message: fault } }
+        say("bloodpress: stopped\n")
     }
-    defer handle.release()
-    say(banner(c, live, handle.port()))
-    let fault = provide { bp.core.Secrets.FromKeys(keys, c.plugin_secrets) } {
-        serve_live(live, move server, c.workers, signals)
-    }
-    if !fault.is_empty() { fail Stop { message: fault } }
-    say("bloodpress: stopped\n")
 }
 
 /// Serves until a signal or `server`'s handle stops it, and returns what went wrong, or "".
-priv fn serve_live(live: Live, move server: http.BoundServer, workers: u64, signals: std.sys.SignalWatcher) -> str needs { SiteIo, bp.core.Secrets, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, Plugins } {
+priv fn serve_live(live: Live, move server: http.BoundServer, workers: u64, signals: std.sys.SignalWatcher) -> str needs { SiteServices, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, Plugins } {
     let limits = http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: workers + MAX_WAITING }, workers, max_response_bytes: MAX_FORM_BYTES }
     let pool = http.WorkerPool.new(limits) catch {
         http.WorkerLimitExceeded { limit, .. } => {

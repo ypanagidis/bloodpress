@@ -514,7 +514,7 @@ priv fn moderate(x: Cx, c: bp.core.Comment, post: bp.core.Post) -> str needs { R
     if known.rows.len() > 0 { "1" } else { "0" }
 }
 
-priv fn comments_changed(x: Cx) needs { RestServices } { for g in ["comments", "posts", "pages"] { x.env.cache.flush_group(g) } }
+priv fn comments_changed(x: Cx) needs { RestServices } { for g in ["comments", "posts", "pages"] { bp.db.ObjectCache.flush_group(g) } }
 
 priv fn create_comment(x: Cx, mut r: Req) -> Out needs { RestServices } fails { RestErr, bp.core.BpError } {
     if p_int(r, "id") != 0 { fail err("rest_comment_exists", "Cannot create existing comment.", 400) }

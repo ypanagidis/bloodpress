@@ -23,8 +23,7 @@ priv fn open_site() -> Fixture needs { bp.rest.RestServices } fails { bp.core.Bp
     let db = bp.db.Db.open(db_config(schema))?
     errdefer db.close()
     fill_site(db, uploads)?
-    let cache = bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 64_000_000, shards: 1 })?
-    let rest = bp.rest.RestEnv { db: move db, cache: move cache, config, registry: bp.core.SiteRegistry.wp_default("7.2"), render_env }
+    let rest = bp.rest.RestEnv { db: move db, config, registry: bp.core.SiteRegistry.wp_default("7.2"), render_env }
     Fixture { env: AdminEnv { rest: move rest, assets }, schema, uploads }
 }
 
@@ -46,9 +45,8 @@ priv fn close_site(move f: Fixture) needs { bp.rest.RestServices } {
     let _ = try std.sys.Fs.remove_tree(f.uploads)
     let Fixture { env, .. } = move f
     let AdminEnv { rest, .. } = move env
-    let bp.rest.RestEnv { db, cache, .. } = move rest
+    let bp.rest.RestEnv { db, .. } = move rest
     db.close()
-    cache.close()
 }
 
 priv fn send(f: Fixture, method: str, url: str, cookie: str, form: str) -> http.Response needs { bp.rest.RestServices, AdminPlugins } {
@@ -108,7 +106,7 @@ priv fn misplaced(html: str, wanted: [str]) -> str {
 }
 
 test "login: form, wrong password, session, cookies, logout" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), AdminPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
         // Strangers are sent to the login form and back afterwards.
@@ -164,7 +162,7 @@ test "login: form, wrong password, session, cookies, logout" {
 }
 
 test "login: a lost password is reset once with the mailed key" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), AdminPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
         assert body_of(send(f, "GET", "/wp-login.php?action=lostpassword", "", "")).contains("id=\"lostpasswordform\"")
@@ -192,7 +190,7 @@ test "login: a lost password is reset once with the mailed key" {
 }
 
 test "frame: menu, toolbar, styles, scripts and footer in WordPress's order" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), AdminPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
         f.env.rest.registry.register_post_type(bp.core.PostTypeDef { slug: "story", name: "Stories", singular_name: "Story", menu_icon: "dashicons-megaphone", supports: ["title", "editor"] })
@@ -225,7 +223,7 @@ test "frame: menu, toolbar, styles, scripts and footer in WordPress's order" {
 }
 
 test "every screen renders, with nothing left to fill in" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), AdminPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
         let cookie = log_in(f, "admin", "s3cret-Pass")
@@ -254,7 +252,7 @@ test "every screen renders, with nothing left to fill in" {
 }
 
 test "post-new.php: auto-draft, lock, boot scripts, preload and editor DOM" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), AdminPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
         let cookie = log_in(f, "admin", "s3cret-Pass")
@@ -314,7 +312,7 @@ priv fn preloaded(html: str) -> bp.blocks.J {
 priv fn answer_of(html: str, path: str) -> bp.blocks.J { preloaded(html).copy_at([path.clone(), "body"]) }
 
 test "preload cache: a contributor never gets what was prepared for an administrator" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), AdminPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
         let _ = bp.db.create_user(f.env.rest.db, bp.core.User { user_login: "second", user_pass: hash_password("second-Pass")?, user_email: "second@example.com", roles: ["administrator"] })?
@@ -341,10 +339,10 @@ test "preload cache: a contributor never gets what was prepared for an administr
         // The pages, with the administrator's answers in the cache before the contributor comes.
         let url = "/wp-admin/post-new.php"
         let first = body_of(send(f, "GET", url, admin, ""))
-        assert f.env.rest.cache.get("editor_preload", preload_key(f.env, a, state, [("GET", "/none")]), std.sys.Clock.now()).is_none()
-        let before = f.env.rest.cache.stats().hits
+        assert bp.db.ObjectCache.get("editor_preload", preload_key(f.env, a, state, [("GET", "/none")]), std.sys.Clock.now()).is_none()
+        let before = bp.db.ObjectCache.stats().hits
         let again = body_of(send(f, "GET", url, admin, ""))
-        assert f.env.rest.cache.stats().hits >= before + 4
+        assert bp.db.ObjectCache.stats().hits >= before + 4
         let low = body_of(send(f, "GET", url, writer, ""))
         let low_again = body_of(send(f, "GET", url, writer, ""))
         assert answer_of(first, "/wp/v2/settings").str_at(["email"]) == "admin@example.com"
@@ -381,7 +379,7 @@ test "preload cache: a contributor never gets what was prepared for an administr
 }
 
 test "editor caches: options, styles and templates show at once, and a hit prints the same page" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), AdminPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
         let cookie = log_in(f, "admin", "s3cret-Pass")
@@ -410,7 +408,7 @@ test "editor caches: options, styles and templates show at once, and a hit print
 }
 
 test "post-new.php: the quick draft is the post bp.db would have made" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), AdminPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
         let c = ctx_of(f, log_in(f, "writer", "writer-Pass"))?
@@ -437,7 +435,7 @@ test "post-new.php: the quick draft is the post bp.db would have made" {
 }
 
 test "editors: modules the REST API names, and the styles of functions.php" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), AdminPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
         let cookie = log_in(f, "admin", "s3cret-Pass")
@@ -453,7 +451,7 @@ test "editors: modules the REST API names, and the styles of functions.php" {
 }
 
 test "post.php: someone else's lock, taking over, trash and the site editor" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), AdminPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
         let cookie = log_in(f, "admin", "s3cret-Pass")
@@ -478,7 +476,7 @@ test "post.php: someone else's lock, taking over, trash and the site editor" {
 }
 
 test "revision.php: compare and restore" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), AdminPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
         let cookie = log_in(f, "admin", "s3cret-Pass")
@@ -498,7 +496,7 @@ test "revision.php: compare and restore" {
 }
 
 test "edit.php: tabs from the counters and the Quick Edit DOM" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), AdminPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
         let cookie = log_in(f, "admin", "s3cret-Pass")
@@ -525,7 +523,7 @@ test "edit.php: tabs from the counters and the Quick Edit DOM" {
 }
 
 test "pages: children under their parents, page fields in Quick Edit" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), AdminPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
         let cookie = log_in(f, "admin", "s3cret-Pass")
@@ -537,7 +535,7 @@ test "pages: children under their parents, page fields in Quick Edit" {
 }
 
 test "admin-ajax.php: refusals, rest-nonce, heartbeat, locks" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), AdminPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
         let cookie = log_in(f, "admin", "s3cret-Pass")
@@ -591,7 +589,7 @@ test "admin-ajax.php: refusals, rest-nonce, heartbeat, locks" {
 }
 
 test "admin-ajax.php: inline-save returns the new row" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), AdminPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
         let cookie = log_in(f, "admin", "s3cret-Pass")
@@ -614,7 +612,7 @@ test "admin-ajax.php: inline-save returns the new row" {
 }
 
 test "admin-ajax.php: terms, comments and preferences" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), AdminPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
         let cookie = log_in(f, "admin", "s3cret-Pass")
@@ -659,7 +657,7 @@ test "admin-ajax.php: terms, comments and preferences" {
 }
 
 test "options.php: saves what the page allows, and nothing else" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), AdminPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
         let cookie = log_in(f, "admin", "s3cret-Pass")
@@ -720,7 +718,7 @@ priv fn upload(f: Fixture, cookie: str, name: str, data: [u8]) -> http.Response 
 }
 
 test "async-upload.php: stores the image with its sizes and describes it" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), AdminPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
         let cookie = log_in(f, "admin", "s3cret-Pass")
@@ -758,7 +756,7 @@ test "async-upload.php: stores the image with its sizes and describes it" {
 }
 
 test "async-upload.php: refuses what it should" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), AdminPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
         let cookie = log_in(f, "admin", "s3cret-Pass")
@@ -801,7 +799,7 @@ test "images: turned upright, cropped and fitted as WordPress does" {
 }
 
 test "users: create, edit, change the password and delete" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), AdminPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
         let cookie = log_in(f, "admin", "s3cret-Pass")
@@ -838,7 +836,7 @@ test "users: create, edit, change the password and delete" {
 }
 
 test "dashboard: Quick Draft saves, export downloads" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), AdminPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
         let cookie = log_in(f, "admin", "s3cret-Pass")

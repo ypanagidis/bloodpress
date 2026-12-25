@@ -36,14 +36,8 @@ priv fn open_site() -> TestSite needs { std.sys.Host } fails { bp.core.BpError, 
     let core = std.sys.Fs.read_text("schema/001_core.sql")?
     let config = bp.core.SiteConfig { site_url: SITE.clone(), home_url: SITE.clone(), blog_name: "Test Site", theme_dir: "$dir/theme", uploads_dir: "$dir/uploads", active_theme: "test" }
     let render_env = bp.blocks.RenderEnv.load("", "$dir/theme")
-    let cache = bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 10_000_000, shards: 4 })?
-    match move try open_database(schema, core) {
-        .Ok(db) => TestSite { env: RestEnv { db, cache, config, registry: bp.core.SiteRegistry.wp_default("7.2"), render_env }, schema, dir }
-        .Err(e) => {
-            cache.close()
-            fail e
-        }
-    }
+    let db = open_database(schema, core)?
+    TestSite { env: RestEnv { db, config, registry: bp.core.SiteRegistry.wp_default("7.2"), render_env }, schema, dir }
 }
 
 priv fn open_database(schema: str, core: str) -> bp.db.Db needs { std.sys.Host } fails { bp.core.BpError } {
@@ -74,9 +68,8 @@ priv const WRITER: i64 = 3
 
 priv fn close_site(move s: TestSite) needs { std.sys.Host } {
     let TestSite { env, schema, dir } = move s
-    let RestEnv { db, cache, .. } = move env
+    let RestEnv { db, .. } = move env
     let _ = try db.simple_query("SET client_min_messages = warning; DROP SCHEMA $schema CASCADE")
-    cache.close()
     db.close()
     if dir.starts_with("/tmp/bp-rest-tests/") { std.sys.Fs.remove_tree(dir) catch { std.sys.IoError { .. } => {} } }
 }
@@ -95,23 +88,23 @@ priv struct Reply { status: i64, j: bp.blocks.J, headers: Vec<(str, str)>, body:
 
 priv fn bearer(who: i64) -> Vec<(str, str)> needs { std.sys.Clock, bp.core.Secrets } { if who > 0 { [("Authorization", "Bearer ${bp.core.sign_jwt(who, SITE, unix_now(), 600)}")] } else { [] } }
 
-priv fn send(env: RestEnv, method: str, url: str, headers: Vec<(str, str)>, body: [u8]) -> Reply needs { std.sys.Host, bp.core.Secrets } {
+priv fn send(env: RestEnv, method: str, url: str, headers: Vec<(str, str)>, body: [u8]) -> Reply needs { std.sys.Host, bp.core.Secrets, bp.db.ObjectCache } {
     let kind = header_of(headers, "Content-Type") ?? (if body.len() > 0 { "application/json" } else { "" })
     let r = handle_rest(env, RestRequest { method: method.clone(), path: before(url, "?"), query: after(url, "?"), headers: headers.clone(), body: body.to_vec(), content_type: kind })
     Reply { status: r.status.to_i64(), j: bp.blocks.J.parse(r.body) ?? bp.blocks.J.null(), headers: r.headers.clone(), body: r.body.clone() }
 }
 
 /// Sends a request as a user, 0 for a visitor, and insists on the status.
-priv fn ask(env: RestEnv, who: i64, method: str, url: str, body: str, status: i64) -> Reply needs { std.sys.Host, bp.core.Secrets } fails { Wrong } {
+priv fn ask(env: RestEnv, who: i64, method: str, url: str, body: str, status: i64) -> Reply needs { std.sys.Host, bp.core.Secrets, bp.db.ObjectCache } fails { Wrong } {
     let r = send(env, method, url, bearer(who), std.bytes.of_str(body))
     if r.status != status { fail Wrong { what: "$method $url as $who: status ${r.status}, not $status: ${cut(r.body, 0, 400)}" } }
     r
 }
 
-priv fn get(env: RestEnv, who: i64, url: str) -> bp.blocks.J needs { std.sys.Host, bp.core.Secrets } fails { Wrong } { ask(env, who, "GET", url, "", 200)?.j }
+priv fn get(env: RestEnv, who: i64, url: str) -> bp.blocks.J needs { std.sys.Host, bp.core.Secrets, bp.db.ObjectCache } fails { Wrong } { ask(env, who, "GET", url, "", 200)?.j }
 
 /// Asks for something that has to be refused with this error.
-priv fn refused(env: RestEnv, who: i64, method: str, url: str, body: str, status: i64, code: str) needs { std.sys.Host, bp.core.Secrets } fails { Wrong } {
+priv fn refused(env: RestEnv, who: i64, method: str, url: str, body: str, status: i64, code: str) needs { std.sys.Host, bp.core.Secrets, bp.db.ObjectCache } fails { Wrong } {
     same("$method $url as $who", ask(env, who, method, url, body, status)?.j.str_at(["code"]), code)?
 }
 
@@ -125,7 +118,7 @@ priv fn header_is(r: Reply, name: str, want: str) fails { Wrong } { same("header
 
 // Signing in.
 
-priv fn cookie_for(env: RestEnv) -> (str, str) needs { std.sys.Host, bp.core.Secrets } fails { bp.core.BpError } {
+priv fn cookie_for(env: RestEnv) -> (str, str) needs { std.sys.Host, bp.core.Secrets, bp.db.ObjectCache } fails { bp.core.BpError } {
     let user = bp.db.get_user(env.db, ADMIN)? ?? bp.core.User {}
     let now = unix_now()
     bp.db.create_session(env.db, bp.core.UserSession { token_hash: bp.core.sha256_hex(std.bytes.of_str("test-token")), user_id: ADMIN, ip: "127.0.0.1", user_agent: "test", login_at: now, expires_at: now + 3600 })?
@@ -133,7 +126,7 @@ priv fn cookie_for(env: RestEnv) -> (str, str) needs { std.sys.Host, bp.core.Sec
     ("${bp.core.logged_in_cookie_name(SITE)}=${bp.core.url_encode(raw)}", bp.core.wp_create_nonce("wp_rest", ADMIN, "test-token", now))
 }
 
-priv fn try_signing_in(env: RestEnv) needs { std.sys.Host, bp.core.Secrets } fails { Wrong } {
+priv fn try_signing_in(env: RestEnv) needs { std.sys.Host, bp.core.Secrets, bp.db.ObjectCache } fails { Wrong } {
     let c = cookie_for(env) catch { e => fail Wrong { what: "cookie: ${e.message()}" } }
     let me = "/wp/v2/users/me"
     let good = send(env, "GET", me, [("Cookie", c.0.clone()), ("X-WP-Nonce", c.1.clone())], [])
@@ -167,7 +160,7 @@ priv fn try_signing_in(env: RestEnv) needs { std.sys.Host, bp.core.Secrets } fai
 }
 
 test "signing in: cookie with nonce, token, application password" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?) } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?) } {
         let s = open_site()?
         let done = try try_signing_in(s.env)
         close_site(move s)
@@ -177,7 +170,7 @@ test "signing in: cookie with nonce, token, application password" {
 
 // The life of a post in the block editor.
 
-priv fn try_editing(env: RestEnv) needs { std.sys.Host, bp.core.Secrets } fails { Wrong } {
+priv fn try_editing(env: RestEnv) needs { std.sys.Host, bp.core.Secrets, bp.db.ObjectCache } fails { Wrong } {
     let posts = "/wp/v2/posts"
     refused(env, 0, "POST", posts, r#"{"title":"x"}"#, 401, "rest_cannot_create")?
     refused(env, READER, "POST", posts, r#"{"title":"x"}"#, 403, "rest_cannot_create")?
@@ -238,7 +231,7 @@ priv fn try_editing(env: RestEnv) needs { std.sys.Host, bp.core.Secrets } fails 
 }
 
 test "a post from draft to deletion" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?) } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?) } {
         let s = open_site()?
         let done = try try_editing(s.env)
         close_site(move s)
@@ -248,7 +241,7 @@ test "a post from draft to deletion" {
 
 // Terms, comments, users, settings and definitions.
 
-priv fn try_data(env: RestEnv) needs { std.sys.Host, bp.core.Secrets } fails { Wrong } {
+priv fn try_data(env: RestEnv) needs { std.sys.Host, bp.core.Secrets, bp.db.ObjectCache } fails { Wrong } {
     refused(env, 0, "POST", "/wp/v2/categories", r#"{"name":"x"}"#, 401, "rest_cannot_create")?
     let news = ask(env, ADMIN, "POST", "/wp/v2/categories", r#"{"name":"News"}"#, 201)?.j.copy_at(["id"]).scalar()
     let child = ask(env, ADMIN, "POST", "/wp/v2/categories", "{\"name\":\"Local\",\"parent\":$news}", 201)?.j.copy_at(["id"]).scalar()
@@ -303,7 +296,7 @@ priv fn try_data(env: RestEnv) needs { std.sys.Host, bp.core.Secrets } fails { W
 }
 
 test "terms, comments, users, settings and definitions" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?) } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?) } {
         let s = open_site()?
         let done = try try_data(s.env)
         close_site(move s)
@@ -313,7 +306,7 @@ test "terms, comments, users, settings and definitions" {
 
 // The site editor.
 
-priv fn try_design(env: RestEnv) needs { std.sys.Host, bp.core.Secrets } fails { Wrong } {
+priv fn try_design(env: RestEnv) needs { std.sys.Host, bp.core.Secrets, bp.db.ObjectCache } fails { Wrong } {
     refused(env, 0, "GET", "/wp/v2/block-types", "", 401, "rest_block_type_cannot_view")?
     let quote = get(env, ADMIN, "/wp/v2/block-types/core/quote")?
     yes("a block with the theme's style", names_of(quote.copy_at(["styles"]), "name").contains("soft"))?
@@ -373,7 +366,7 @@ priv fn try_design(env: RestEnv) needs { std.sys.Host, bp.core.Secrets } fails {
 }
 
 test "the site editor: blocks, templates, styles, widgets and fonts" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?) } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?) } {
         let s = open_site()?
         let done = try try_design(s.env)
         close_site(move s)
@@ -393,14 +386,14 @@ priv fn test_picture(w: u64, h: u64) -> image.Image {
     im
 }
 
-priv fn upload(env: RestEnv, who: i64, name: str, mime: str, bytes: [u8]) -> Reply needs { std.sys.Host, bp.core.Secrets } {
+priv fn upload(env: RestEnv, who: i64, name: str, mime: str, bytes: [u8]) -> Reply needs { std.sys.Host, bp.core.Secrets, bp.db.ObjectCache } {
     let h = bearer(who)
     h.push(("Content-Type", mime.clone()))
     h.push(("Content-Disposition", "attachment; filename=\"$name\""))
     send(env, "POST", "/wp/v2/media", h, bytes)
 }
 
-priv fn try_files(env: RestEnv) needs { std.sys.Host, bp.core.Secrets } fails { Wrong } {
+priv fn try_files(env: RestEnv) needs { std.sys.Host, bp.core.Secrets, bp.db.ObjectCache } fails { Wrong } {
     let png = encoded(test_picture(900, 600), "image/png") ?? fail Wrong { what: "no picture" }
     let up = upload(env, ADMIN, "Sea view.png", "image/png", png)
     same("upload", "${up.status}", "201")?
@@ -446,7 +439,7 @@ priv fn try_files(env: RestEnv) needs { std.sys.Host, bp.core.Secrets } fails { 
 }
 
 test "media: uploads, sizes, editing and refusals" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?) } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?) } {
         let s = open_site()?
         let done = try try_files(s.env)
         close_site(move s)
@@ -456,7 +449,7 @@ test "media: uploads, sizes, editing and refusals" {
 
 // The protocol, preloading and hostile requests.
 
-priv fn try_protocol(env: RestEnv) needs { std.sys.Host, bp.core.Secrets } fails { Wrong } {
+priv fn try_protocol(env: RestEnv) needs { std.sys.Host, bp.core.Secrets, bp.db.ObjectCache } fails { Wrong } {
     let index = ask(env, 0, "GET", "/", "", 200)?
     yes("routes and namespaces", index.j.copy_at(["routes"]).has("/wp/v2/posts/(?P<id>[\\d]+)") && as_strs(index.j.copy_at(["namespaces"])).contains("wp/v2"))?
     header_is(index, "X-Content-Type-Options", "nosniff")?
@@ -499,7 +492,7 @@ priv fn try_protocol(env: RestEnv) needs { std.sys.Host, bp.core.Secrets } fails
 }
 
 test "the protocol, preloading and embeds" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?) } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?) } {
         let s = open_site()?
         let done = try try_protocol(s.env)
         close_site(move s)
@@ -530,7 +523,7 @@ priv fn goes_out(pattern: str) -> bool {
     false
 }
 
-priv fn try_hostile(env: RestEnv) needs { std.sys.Host, bp.core.Secrets } fails { Wrong } {
+priv fn try_hostile(env: RestEnv) needs { std.sys.Host, bp.core.Secrets, bp.db.ObjectCache } fails { Wrong } {
     let deep = "{\"title\":${"[".repeat(3000)}${"]".repeat(3000)}}"
     let bodies = ["", "null", "[]", "{\"id\":{},\"title\":[1],\"content\":{\"raw\":{}},\"meta\":7,\"status\":[],\"slug\":{},\"categories\":\"x\",\"date\":[],\"instance\":[],\"widgets\":{},\"modifiers\":3,\"src\":[],\"sub_sizes\":\"x\",\"requests\":{}}", deep]
     let queries = ["", "?context=edit&page=-1&per_page=99999999999999999999", "?_fields[]=..&_embed[]=x&search=%25%27%22%00&include=1e999&orderby[]=x", "?slug='; DROP TABLE bp_posts; --&parent=-9223372036854775808&offset=9223372036854775807&page=9223372036854775807"]
@@ -559,7 +552,7 @@ priv fn still_well(r: Reply, what: str) fails { Wrong } {
 }
 
 test "every route survives hostile requests" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?) } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?) } {
         let s = open_site()?
         let done = try try_hostile(s.env)
         close_site(move s)

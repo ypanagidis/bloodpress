@@ -1331,9 +1331,9 @@ priv fn assets_key(env: AdminEnv, c: AdminCtx, page: AdminPage, handles: [str], 
 priv fn page_assets(env: AdminEnv, c: AdminCtx, page: AdminPage, handles: [str], sheets: [str], own: [str]) -> PageAssets needs { bp.rest.RestServices } {
     let key = "${page.hook}.${assets_key(env, c, page, handles, sheets, own)}"
     let now = std.sys.Clock.now()
-    if env.rest.cache.get("admin_assets", key, now) is .Some(text) { if PageAssets.unpack(text) is .Some(a) { return a } }
+    if bp.db.ObjectCache.get("admin_assets", key, now) is .Some(text) { if PageAssets.unpack(text) is .Some(a) { return a } }
     let made = if page_registry(env, c, page) is .Some(reg) { make_assets(env, reg, c, page, handles, sheets, own) } else { make_assets(env, env.assets, c, page, handles, sheets, own) }
-    env.rest.cache.set("admin_assets", key, made.pack(), ASSETS_LIFE, now)
+    bp.db.ObjectCache.set("admin_assets", key, made.pack(), ASSETS_LIFE, now)
     made
 }
 
@@ -1509,10 +1509,10 @@ priv fn push_screen_meta(mut h: bp.core.HtmlBuf, env: AdminEnv, c: AdminCtx, pag
 priv fn emoji_html(env: AdminEnv, c: AdminCtx) -> str needs { bp.rest.RestServices } {
     let key = "emoji.${digest(release_key(env, c))}"
     let now = std.sys.Clock.now()
-    if env.rest.cache.get("admin_assets", key, now) is .Some(html) { return html }
+    if bp.db.ObjectCache.get("admin_assets", key, now) is .Some(html) { return html }
     let html = make_emoji_html(env)
     // An empty one is a file that could not be read, which may be there next time.
-    if !html.is_empty() { env.rest.cache.set("admin_assets", key, html, ASSETS_LIFE, now) }
+    if !html.is_empty() { bp.db.ObjectCache.set("admin_assets", key, html, ASSETS_LIFE, now) }
     html
 }
 

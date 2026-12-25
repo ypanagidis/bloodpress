@@ -131,9 +131,9 @@ priv fn find_app_password(env: RestEnv, login: str, password: str) -> Option<(bp
         // for a while that this one fits. Revoking it takes effect at once, as the list is fresh.
         let key = bp.core.sha256_hex(std.bytes.of_str("${a.uuid}:${a.password_hash}:$password"))
         let now = std.sys.Clock.now()
-        if env.cache.get("rest_app_password", key, now) is .Some(_) { return .Some((user, a.uuid.clone())) }
+        if bp.db.ObjectCache.get("rest_app_password", key, now) is .Some(_) { return .Some((user, a.uuid.clone())) }
         if bp.core.verify_wp_password(password, a.password_hash) {
-            env.cache.set("rest_app_password", key, "1", 300_000_000_000, now)
+            bp.db.ObjectCache.set("rest_app_password", key, "1", 300_000_000_000, now)
             return .Some((user, a.uuid.clone()))
         }
     }

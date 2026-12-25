@@ -286,7 +286,7 @@ priv fn is_blank(pt: bp.core.PostTypeDef, p: bp.core.Post) -> bool {
 // Saving.
 
 /// Drops cached answers and pages that show posts.
-priv fn posts_changed(x: Cx) needs { RestServices } { for g in ["posts", "terms", "pages"] { x.env.cache.flush_group(g) } }
+priv fn posts_changed(x: Cx) needs { RestServices } { for g in ["posts", "terms", "pages"] { bp.db.ObjectCache.flush_group(g) } }
 
 /// `handle_terms()`: the terms of each taxonomy the request names.
 priv fn save_terms(x: Cx, r: Req, pt: bp.core.PostTypeDef, p: bp.core.Post) needs { RestServices } fails { bp.core.BpError } {

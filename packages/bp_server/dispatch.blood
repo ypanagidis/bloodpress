@@ -16,6 +16,13 @@ pub bundle SiteIo = {
     std.sys.Fs,
 }
 
+/// Host services plus BloodPress runtime services used when handling requests.
+pub bundle SiteServices = {
+    SiteIo,
+    bp.core.Secrets,
+    bp.db.ObjectCache,
+}
+
 /// One loaded site. It never changes; after a change of settings or theme a new one takes its place.
 pub struct AppState {
     pub config: ServerConfig
@@ -43,12 +50,10 @@ pub fn AppState.load(c: ServerConfig) -> AppState needs { SiteIo, SitePlugins } 
     let registry = bp.core.SiteRegistry.wp_default(version)
     SitePlugins.register_types(mut registry)
     let render = bp.blocks.RenderEnv.load(c.wp_assets_dir, site.theme_dir)
-    let cache = bp.db.BpCache.open(bp.db.CacheConfig.from_db(c.db))?
-    errdefer cache.close()
     let front = open_front(c, site, registry, render.clone())?
     front.es = c.es.clone()
     bp.front.start_route_epoch(front)
-    let rest = bp.rest.RestEnv { db: move db, cache: move cache, config: site, registry, render_env: render }
+    let rest = bp.rest.RestEnv { db: move db, config: site, registry, render_env: render }
     AppState { config: own, admin: bp.admin.AdminEnv { rest: move rest, assets }, front: move front }
 }
 
@@ -84,19 +89,15 @@ priv fn open_db(c: ServerConfig) -> bp.db.Db needs { bp.db.Io } fails { bp.core.
 priv fn open_front(c: ServerConfig, site: bp.core.SiteConfig, registry: bp.core.SiteRegistry, move render: bp.blocks.RenderEnv) -> bp.front.FrontEnv needs { SiteIo } fails { bp.core.BpError } {
     let pages = bp.front.PageCache.open(bp.front.PageCacheConfig {})?
     errdefer pages.close()
-    // Pages are cached whole, so little is left for this one.
-    let cache = bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 10_000, max_bytes: 16_777_216, ..bp.db.CacheConfig.from_db(c.db) })?
-    errdefer cache.close()
     let db = open_db(c)?
-    bp.front.FrontEnv.load(move db, move cache, site, registry, render, move pages)
+    bp.front.FrontEnv.load(move db, site, registry, render, move pages)
 }
 
 pub fn AppState.close(move s: AppState) needs { std.sys.Net, std.sys.Poll } {
     let AppState { admin, front, .. } = move s
     front.close()
     let bp.admin.AdminEnv { rest, .. } = move admin
-    let bp.rest.RestEnv { db, cache, .. } = move rest
-    cache.close()
+    let bp.rest.RestEnv { db, .. } = move rest
     db.close()
 }
 
@@ -172,7 +173,7 @@ pub fn quick_answer(state: AppState, req: http.Request) -> Option<http.Response>
 }
 
 /// Answers any request.
-pub fn dispatch(state: AppState, req: http.Request) -> Answer needs { SiteIo, bp.core.Secrets, std.sys.Stdio, Plugins } {
+pub fn dispatch(state: AppState, req: http.Request) -> Answer needs { SiteServices, std.sys.Stdio, Plugins } {
     let r = incoming(req)
     r.path = plain_path(state.config.content, r.path)
     if r.path == "/healthz" { return Answer { response: health() } }
@@ -213,7 +214,7 @@ priv fn meant_method(r: Incoming) -> str {
     if name == "PUT" || name == "PATCH" || name == "DELETE" || name == "GET" || name == "HEAD" { name } else { "POST" }
 }
 
-priv fn answer_rest(state: AppState, r: Incoming, route: str, body: [u8]) -> Answer needs { SiteIo, bp.core.Secrets, std.sys.Stdio, SitePlugins } {
+priv fn answer_rest(state: AppState, r: Incoming, route: str, body: [u8]) -> Answer needs { SiteServices, std.sys.Stdio, SitePlugins } {
     let method = meant_method(r)
     if SitePlugins.handle_rest(state, method, route, r.query, r.headers, body) is .Some(own) {
         let response = own
@@ -297,7 +298,7 @@ priv const ROUTE_API: str = "/bp/v1/route"
 /// The path and query of the page that is asked for.
 priv fn route_params(r: Incoming) -> (str, str) { (bp.core.query_get(r.query, "path") ?? "/", bp.core.query_get(r.query, "query") ?? "") }
 
-priv fn answer_route_api(state: AppState, r: Incoming) -> http.Response needs { SiteIo, bp.core.Secrets, bp.front.FrontPlugins, bp.front.BlockPlugins } {
+priv fn answer_route_api(state: AppState, r: Incoming) -> http.Response needs { SiteServices, bp.front.FrontPlugins, bp.front.BlockPlugins } {
     let (path, query) = route_params(r)
     bp.front.handle_route_api(state.front, path, query, r.headers)
 }
@@ -547,7 +548,7 @@ priv fn may_write_posts(r: Incoming, action: str) -> bool {
     r.method == "POST" || r.query.contains("_wpnonce=")
 }
 
-priv fn answer_admin(state: AppState, r: Incoming, body: [u8]) -> Answer needs { SiteIo, bp.core.Secrets, std.sys.Stdio, SitePlugins, bp.admin.AdminPlugins } {
+priv fn answer_admin(state: AppState, r: Incoming, body: [u8]) -> Answer needs { SiteServices, std.sys.Stdio, SitePlugins, bp.admin.AdminPlugins } {
     // Like `$_REQUEST`: the form comes before the address. The forms that carry files are not read here.
     let fields = if r.method == "POST" && r.path != "/wp-admin/async-upload.php" { form_fields(header_of(r.headers, "content-type"), body) } else { [] }
     for q in bp.core.parse_query(r.query) { fields.push(q.clone()) }
@@ -677,7 +678,7 @@ priv fn has_login_cookie(headers: [(str, str)]) -> bool {
     false
 }
 
-priv fn answer_page(state: AppState, r: Incoming, body: [u8]) -> http.Response needs { SiteIo, bp.core.Secrets, bp.front.FrontPlugins, bp.front.BlockPlugins } {
+priv fn answer_page(state: AppState, r: Incoming, body: [u8]) -> http.Response needs { SiteServices, bp.front.FrontPlugins, bp.front.BlockPlugins } {
     let auth = if has_login_cookie(r.headers) { bp.rest.authenticate(state.admin.rest, r.headers, r.query, r.secure, false) } else { bp.core.AuthContext {} }
     let form = if r.method == "POST" { form_fields(header_of(r.headers, "content-type"), body) } else { [] }
     bp.front.handle_front(state.front, bp.front.FrontReq { method: r.method.clone(), path: r.path.clone(), query: r.query.clone(), headers: r.headers.clone(), form, auth })
@@ -725,7 +726,7 @@ pub fn Live.quick(live: Live, req: http.Request) -> Option<http.Response> needs 
 
 /// Answers a request. After a change of settings the new ones are in place before the answer goes
 /// out, since the browser asks for the next page at once.
-pub fn Live.handle(live: Live, req: http.Request) -> http.Response needs { SiteIo, bp.core.Secrets, std.sys.Stdio, Plugins } {
+pub fn Live.handle(live: Live, req: http.Request) -> http.Response needs { SiteServices, std.sys.Stdio, Plugins } {
     let s = live.state()
     let answer = Shared.with(s, { state => dispatch(state, req) })
     drop_state(move s)

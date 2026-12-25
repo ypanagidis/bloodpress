@@ -38,30 +38,22 @@ priv fn open_site(theme: str) -> TestSite needs { FrontIo } fails { bp.core.BpEr
     defer admin.close()
     let _ = admin.simple_query("CREATE SCHEMA $schema")?
     let pages = PageCache.open(PageCacheConfig { max_entries: 1000, max_bytes: 100_000_000, shards: 4 })?
-    let cache = bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 1_000_000, shards: 4 }) catch {
-        e => {
-            pages.close()
-            fail e
-        }
-    }
     let db = bp.db.Db.open(db_config(schema)) catch {
         e => {
             pages.close()
-            cache.close()
             fail e
         }
     }
     let filled: Option<()> = try fill_site(db)
     if filled is .None {
         pages.close()
-        cache.close()
         db.close()
         drop_schema(schema)
         fail .Internal("cannot fill the test site")
     }
     let config = bp.core.SiteConfig { site_url: SITE.clone(), home_url: SITE.clone(), blog_name: "Reference", blog_description: "", wp_version: "7.2", wp_assets_dir: ASSETS.clone(), active_theme: theme.clone() }
     let render = bp.blocks.RenderEnv.load(ASSETS, "$ASSETS/wp-content/themes/$theme")
-    TestSite { env: FrontEnv.load(move db, move cache, config, bp.core.SiteRegistry.wp_default("7.2"), render, move pages), schema }
+    TestSite { env: FrontEnv.load(move db, config, bp.core.SiteRegistry.wp_default("7.2"), render, move pages), schema }
 }
 
 priv fn drop_schema(name: str) needs { bp.db.Io } {
@@ -160,7 +152,7 @@ priv fn route_of(env: FrontEnv, address: str) -> str needs { bp.db.Io } fails { 
 }
 
 test "router: posts, pages, archives, search, feeds and files" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         let s = open_site("ipsum")?
         defer close_site(move s)
         let post = "/2026/12/24/hello-world/"
@@ -182,7 +174,7 @@ test "router: posts, pages, archives, search, feeds and files" {
 }
 
 test "router: canonical addresses and old slugs" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         let s = open_site("ipsum")?
         defer close_site(move s)
         let db = s.env.db
@@ -203,7 +195,7 @@ test "router: canonical addresses and old slugs" {
 }
 
 test "router: other permalink structures" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         let s = open_site("ipsum")?
         defer close_site(move s)
         s.env.config.permalink_structure = "/%postname%/"
@@ -238,7 +230,7 @@ priv fn signed_in(env: FrontEnv) -> bp.core.AuthContext needs { bp.db.Io } fails
 }
 
 test "drafts and passwords stay private" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         let s = open_site("ipsum")?
         defer close_site(move s)
         let draft = bp.db.create_post(s.env.db, bp.core.Post { post_title: "Secret plan", post_name: "secret-plan", post_status: "draft", post_content: "hidden words" })?
@@ -285,7 +277,7 @@ priv fn assert_same_as_wordpress(env: FrontEnv, path: str, file: str) needs { Fr
 }
 
 test "block theme: articles are byte for byte what WordPress prints" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         let s = open_site("ipsum")?
         defer close_site(move s)
         assert_same_as_wordpress(s.env, "/2026/12/24/hello-world/", "wordpress-hello.html")?
@@ -306,7 +298,7 @@ priv fn sheet_ids(html: str) -> Vec<str> {
 }
 
 test "block theme: styles load as in WordPress, for the blocks that show" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         let s = open_site("ipsum")?
         defer close_site(move s)
         let html = body(get(s.env, "/?p=32"))
@@ -338,7 +330,7 @@ test "block theme: the order of shown blocks and the inline limit" {
 }
 
 test "block theme: the document around the template" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         let s = open_site("ipsum")?
         defer close_site(move s)
         let html = body(get(s.env, "/?p=1"))
@@ -362,7 +354,7 @@ test "block theme: the document around the template" {
 }
 
 test "block theme: signed in people get the toolbar and nothing is shared" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         let s = open_site("ipsum")?
         defer close_site(move s)
         let r = handle_front(s.env, FrontReq { path: "/2026/12/24/hello-world/", auth: signed_in(s.env)? })
@@ -375,7 +367,7 @@ test "block theme: signed in people get the toolbar and nothing is shared" {
 }
 
 test "block theme: pagination, sticky posts and templates from the site editor" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         let s = open_site("ipsum")?
         defer close_site(move s)
         s.env.config.posts_per_page = 1
@@ -399,7 +391,7 @@ test "block theme: pagination, sticky posts and templates from the site editor" 
 }
 
 test "block theme: every block theme that comes with WordPress renders" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         for theme in ["twentytwentyfive", "twentytwentyfour", "twentytwentythree", "twentytwentytwo"] {
             let s = open_site(theme)?
             defer close_site(move s)
@@ -414,7 +406,7 @@ test "block theme: every block theme that comes with WordPress renders" {
 }
 
 test "hostile posts, comments and addresses do no harm" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         let s = open_site("ipsum")?
         defer close_site(move s)
         let db = s.env.db
@@ -449,7 +441,7 @@ test "hostile posts, comments and addresses do no harm" {
 priv fn ask(env: FrontEnv, path: str, headers: [(str, str)]) -> http.Response needs { FrontServices, FrontPlugins, BlockPlugins } { handle_front(env, FrontReq { path: path.clone(), headers: [h.clone() for h in headers] }) }
 
 test "page cache: hits, 304, gzip and HEAD" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         let s = open_site("ipsum")?
         defer close_site(move s)
         let first = get(s.env, "/")
@@ -476,7 +468,7 @@ test "page cache: hits, 304, gzip and HEAD" {
 }
 
 test "page cache: a saved post shows at once, and only its pages are made again" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         let s = open_site("ipsum")?
         defer close_site(move s)
         let db = s.env.db
@@ -515,7 +507,7 @@ test "page cache: who and what goes around it" {
 }
 
 test "page cache: a page that was being made during a save is not kept" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         let c = PageCache.open(PageCacheConfig { max_entries: 100, max_bytes: 1_000_000, shards: 1 })?
         defer c.close()
         let ask = PageRequest {}
@@ -557,7 +549,7 @@ priv fn assert_xml(text: str) fails { xml.Error } {
 }
 
 test "feeds: RSS and Atom" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         let s = open_site("ipsum")?
         defer close_site(move s)
         let _ = bp.db.create_post(s.env.db, bp.core.Post { post_title: "A < B & \"C\"", post_name: "odd", post_date: "2026-12-24T21:00:00", post_excerpt: "One & two ]]> \u{1} three", post_content: "Ends ]]> early &nbsp; <b>x</b>" })?
@@ -586,7 +578,7 @@ test "feeds: RSS and Atom" {
 }
 
 test "sitemaps and robots.txt are those of WordPress" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         let s = open_site("ipsum")?
         defer close_site(move s)
         let head = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
@@ -606,7 +598,7 @@ test "sitemaps and robots.txt are those of WordPress" {
 }
 
 test "newsroom: addresses of sections, series, editions and reports" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         let s = open_site(DEFAULT_THEME)?
         defer close_site(move s)
         make_news(mut s.env)?
@@ -629,7 +621,7 @@ test "newsroom: addresses of sections, series, editions and reports" {
 }
 
 test "newsroom: home page, articles, archives and search" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         let s = open_site(DEFAULT_THEME)?
         defer close_site(move s)
         make_news(mut s.env)?
@@ -656,7 +648,7 @@ test "newsroom: home page, articles, archives and search" {
 }
 
 test "search reads Greek and forgives typing errors, in every theme" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         for theme in [DEFAULT_THEME.clone(), "ipsum"] {
             let s = open_site(theme)?
             defer close_site(move s)
@@ -683,7 +675,7 @@ test "patterns: the PHP that themes write" {
 }
 
 test "a broken database gives a plain error page that is not kept" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         let s = open_site("ipsum")?
         defer close_site(move s)
         let _ = s.env.db.simple_query("ALTER TABLE bp_posts RENAME COLUMN post_title TO away")?
@@ -721,7 +713,7 @@ test "rows are kept as they were" {
 }
 
 test "lists for themes: newest of a term, pages of an archive, most commented, and gone after a save" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host } { provide { bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?) } {
         let s = open_site(DEFAULT_THEME)?
         defer close_site(move s)
         make_news(mut s.env)?
@@ -744,7 +736,7 @@ test "lists for themes: newest of a term, pages of an archive, most commented, a
         assert feed_ids(env, ask)? == ids
         env.page_cache.invalidate_post(made, [politics.term_id])
         assert feed_ids(env, ask)?[0] == made.id
-    }
+    } }
 }
 
 // ---------------------------------------------------------------------------
@@ -818,7 +810,7 @@ priv fn away(env: FrontEnv, address: str) -> str needs { FrontServices, FrontPlu
 }
 
 test "route API: the home page and an article" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         for theme in [DEFAULT_THEME.clone(), "ipsum"] {
             let s = open_site(theme)?
             defer close_site(move s)
@@ -854,7 +846,7 @@ test "route API: the home page and an article" {
 }
 
 test "route API: a page behind a password says nothing of its text" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         let s = open_site(DEFAULT_THEME)?
         defer close_site(move s)
         make_news(mut s.env)?
@@ -864,7 +856,7 @@ test "route API: a page behind a password says nothing of its text" {
 }
 
 test "route API: archives, their pages and search" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         let s = open_site(DEFAULT_THEME)?
         defer close_site(move s)
         make_news(mut s.env)?
@@ -904,7 +896,7 @@ test "route API: archives, their pages and search" {
 }
 
 test "route API: redirects and pages that are not there" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         let s = open_site(DEFAULT_THEME)?
         defer close_site(move s)
         make_news(mut s.env)?
@@ -919,7 +911,7 @@ test "route API: redirects and pages that are not there" {
 }
 
 test "route API: headers, the epoch and ways around the cache" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         let s = open_site(DEFAULT_THEME)?
         defer close_site(move s)
         make_news(mut s.env)?
@@ -1038,7 +1030,7 @@ priv fn out_of_order(html: str, wanted: [str]) -> str {
 }
 
 test "plugins: pages, redirects, files and forms of a site's own" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?) } { provide { BlockPlugins.Demo, FrontPlugins.Demo } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?) } { provide { BlockPlugins.Demo, FrontPlugins.Demo } {
         let s = open_site("ipsum")?
         defer close_site(move s)
         for _ in 0..2 {
@@ -1064,7 +1056,7 @@ test "plugins: pages, redirects, files and forms of a site's own" {
 }
 
 test "plugins: heads, places around the content and blocks, in both kinds of theme" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?) } { provide { BlockPlugins.Demo, FrontPlugins.Demo } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?) } { provide { BlockPlugins.Demo, FrontPlugins.Demo } {
         for theme in [DEFAULT_THEME.clone(), "ipsum"] {
             let s = open_site(theme)?
             defer close_site(move s)
@@ -1079,7 +1071,7 @@ test "plugins: heads, places around the content and blocks, in both kinds of the
 }
 
 test "plugins: documents of the route API" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?) } { provide { BlockPlugins.Demo, FrontPlugins.Demo } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?) } { provide { BlockPlugins.Demo, FrontPlugins.Demo } {
         let s = open_site("ipsum")?
         defer close_site(move s)
         let first = handle_route_api(s.env, "/", "s=1", [])
@@ -1157,7 +1149,7 @@ priv fn both_searches(env: FrontEnv, words: str) -> Vec<str> needs { FrontServic
 }
 
 test "search: all of it asks Elasticsearch when the site has one" {
-    provide { std.sys.Host, std.tasks.PoolTasks } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         let s = open_site(DEFAULT_THEME)?
         defer close_site(move s)
         make_news(mut s.env)?
@@ -1184,7 +1176,7 @@ test "search: all of it asks Elasticsearch when the site has one" {
 }
 
 test "search: PostgreSQL answers while Elasticsearch is out of reach" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         let s = open_site(DEFAULT_THEME)?
         defer close_site(move s)
         make_news(mut s.env)?
