@@ -248,16 +248,52 @@ fn handle_user_new(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.
         errors = create_user_from_form(env, c)?
         if errors.is_empty() { return redirect(admin_url(env, if can(c, "list_users") { "users.php?update=add" } else { "user-new.php?update=add" })) }
     }
-    let v: Map<str, str> = Map.new()
-    for name in ["user_login", "email", "first_name", "last_name", "url", "role"] { v.insert(name.clone(), post_arg(c, name)) }
-    if post_arg(c, "role").is_empty() { v.insert("role", option(c, "default_role")) }
-    v.insert("roles", role_options(""))
-    v.insert("gen_pw", random_password(24, true)?)
-    v.insert("send_user_notification", if is_post(c) { post_arg(c, "send_user_notification") } else { "1" })
-    v.insert("pw_weak", "")
-    let html = fill(env, c, USER_NEW, v)
-    if !errors.is_empty() { html = html.replace("<div id=\"ajax-response\"></div>", "${error_list(errors)}\n<div id=\"ajax-response\"></div>") }
-    render_admin_page(env, c, AdminPage { title: "Add User", screen_id: "user", hook: "user-new.php", parent_file: "users.php", submenu_file: "user-new.php", scripts: ["wp-ajax-response", "user-profile"], content: html })
+    let role = if post_arg(c, "role").is_empty() { option(c, "default_role") } else { post_arg(c, "role") }
+    let notify = if is_post(c) { post_arg(c, "send_user_notification") == "1" } else { true }
+    let gen_pw = random_password(24, true)?
+    let b = bp.core.HtmlBuf.new()
+    b.open("div", [("class", "wrap")])
+    b.el_text("h1", [("id", "add-new-user")], "Add User")
+    if !errors.is_empty() { b.raw(error_list(errors)) }
+    b.el_empty("div", [("id", "ajax-response")])
+    b.el_text("p", [], "Create a brand new user and add them to this site.")
+    b.open("form", [("method", "post"), ("name", "createuser"), ("id", "createuser"), ("class", "validate"), ("novalidate", "novalidate")])
+    b.hidden("action", "createuser")
+    push_nonce_fields(mut b, env, c, "create-user", "_wpnonce_create-user")
+    b.open("table", [("class", "form-table"), ("role", "presentation")])
+    b.open("tbody", [])
+    open_form_row_attrs(mut b, "", "form-field form-required", "user_login", "Username (required)")
+    push_input(mut b, "text", "user_login", "user_login", post_arg(c, "user_login"), "", "")
+    close_form_row(mut b)
+    open_form_row_attrs(mut b, "", "form-field form-required", "email", "Email (required)")
+    push_input(mut b, "email", "email", "email", post_arg(c, "email"), "", "")
+    close_form_row(mut b)
+    open_form_row_attrs(mut b, "", "form-field", "first_name", "First Name")
+    push_input(mut b, "text", "first_name", "first_name", post_arg(c, "first_name"), "", "")
+    close_form_row(mut b)
+    open_form_row_attrs(mut b, "", "form-field", "last_name", "Last Name")
+    push_input(mut b, "text", "last_name", "last_name", post_arg(c, "last_name"), "", "")
+    close_form_row(mut b)
+    open_form_row_attrs(mut b, "", "form-field", "url", "Website")
+    push_input(mut b, "url", "url", "url", post_arg(c, "url"), "code", "")
+    close_form_row(mut b)
+    open_form_row_attrs(mut b, "", "form-field form-required user-pass1-wrap", "pass1", "Password")
+    b.void_el("input", [("type", "text"), ("name", "pass1"), ("id", "pass1"), ("class", "regular-text"), ("value", gen_pw), ("autocomplete", "new-password")])
+    close_form_row(mut b)
+    open_form_row_attrs(mut b, "", "form-field", "send_user_notification", "Send User Notification")
+    push_checkbox(mut b, "send_user_notification", "send_user_notification", "1", notify, "Send the new user an email about their account.")
+    close_form_row(mut b)
+    open_form_row_attrs(mut b, "", "form-field", "role", "Role")
+    b.open("select", [("name", "role"), ("id", "role")])
+    b.raw(role_options(role))
+    b.close("select")
+    close_form_row(mut b)
+    b.close("tbody")
+    b.close("table")
+    push_submit(mut b, "Add User", "createuser", "createusersub")
+    b.close("form")
+    b.close("div")
+    render_admin_page(env, c, AdminPage { title: "Add User", screen_id: "user", hook: "user-new.php", parent_file: "users.php", submenu_file: "user-new.php", scripts: ["wp-ajax-response", "user-profile"], content: b.into_str() })
 }
 
 priv fn create_user_from_form(env: AdminEnv, c: AdminCtx) -> Vec<str> needs { bp.rest.RestServices } fails { bp.core.BpError } {
@@ -357,7 +393,6 @@ priv fn user_from_form(env: AdminEnv, c: AdminCtx, u: bp.core.User, mut errors: 
 
 priv fn profile_page(env: AdminEnv, c: AdminCtx, u: bp.core.User, errors: [str]) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let mine = u.id == c.user.id
-    let v: Map<str, str> = Map.new()
     let shortcuts = bp.db.get_usermeta(u.id, "comment_shortcuts")?
     let scrolling = bp.db.get_usermeta(u.id, "infinite_scrolling")?
     let full = "${u.first_name} ${u.last_name}".trim()
@@ -365,24 +400,116 @@ priv fn profile_page(env: AdminEnv, c: AdminCtx, u: bp.core.User, errors: [str])
     for x in [u.nickname.clone(), u.user_login.clone(), u.first_name.clone(), u.last_name.clone(), full, "${u.last_name} ${u.first_name}".trim(), u.display_name.clone()] {
         if !x.is_empty() && !names.contains(x) { names.push(x.clone()) }
     }
-    let options = ""
-    for x in names { options.push("\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t<option>${esc(x)}</option>") }
-    let values: Vec<(str, str)> = [
-        ("nonce", nonce(env, c, "update-user_${u.id}")), ("me", "${c.user.id}"), ("user_id", "${u.id}"),
-        ("heading", if mine { "Profile" } else { "Edit User ${esc(u.user_login)}" }), ("button", if mine { "Update Profile" } else { "Update User" }),
-        ("form_action", admin_url(env, if mine { "profile.php" } else { "user-edit.php" })),
-        ("add_new", if mine { "" } else { "\n\t\t\t\t<a href=\"${admin_url(env, "user-new.php")}\" class=\"page-title-action\">Add User</a>\n" }),
-        ("syntax_highlighting", if u.syntax_highlighting { "" } else { "false" }), ("admin_color", if admin_color_src(u.admin_color) == admin_color_src("modern") { "modern" } else { u.admin_color.clone() }),
-        ("comment_shortcuts", if shortcuts.is_empty() { "" } else { shortcuts[0].clone() }), ("admin_bar_front", if u.show_admin_bar_front { "1" } else { "" }),
-        ("infinite_scrolling", if scrolling.is_empty() { "" } else { scrolling[0].clone() }), ("locale", if u.locale.is_empty() { "site-default" } else if u.locale == "en_US" { "" } else { u.locale.clone() }),
-        ("user_login", u.user_login.clone()), ("first_name", u.first_name.clone()), ("last_name", u.last_name.clone()), ("nickname", u.nickname.clone()),
-        ("display_name", u.display_name.clone()), ("opts_display_name", options), ("email", u.user_email.clone()), ("url", u.user_url.clone()), ("description", u.description.clone()),
-        ("avatar", avatar(u.user_email, 96)), ("gen_pw", random_password(24, true)?), ("pass1", ""), ("pass2", ""), ("pw_weak", ""),
-        ("role_row", role_row(c, u)), ("sessions_row", sessions_row(env, c, u)?), ("app_passwords", app_passwords(env, c, u)?),
-    ]
-    for x in values { v.insert(x.0.clone(), x.1.clone()) }
-    let html = fill(env, c, PROFILE, v)
-    let done = if !errors.is_empty() { error_list(errors) } else if !get_arg(c, "updated").is_empty() { notice("success", if mine { "<strong>Profile updated.</strong>" } else { "<strong>User updated.</strong>" }) } else { "" }
+    let active_color = if admin_color_src(u.admin_color) == admin_color_src("modern") { "modern" } else { u.admin_color.clone() }
+    let color_schemes: Vec<(str, str)> = [("modern", "Modern"), ("fresh", "Default"), ("light", "Light"), ("blue", "Blue"), ("coffee", "Coffee"), ("ectoplasm", "Ectoplasm"), ("midnight", "Midnight"), ("ocean", "Ocean"), ("sunrise", "Sunrise")]
+    let b = bp.core.HtmlBuf.new()
+    if !errors.is_empty() { b.raw(error_list(errors)) }
+    else if !get_arg(c, "updated").is_empty() { b.raw(notice("success", if mine { "<strong>Profile updated.</strong>" } else { "<strong>User updated.</strong>" })) }
+
+    b.open("div", [("class", "wrap"), ("id", "profile-page")])
+    b.el_text("h1", [("class", "wp-heading-inline")], if mine { "Profile" } else { "Edit User ${u.user_login}" })
+    if !mine { b.link(admin_url(env, "user-new.php"), [("class", "page-title-action")], "Add User") }
+    b.void_el("hr", [("class", "wp-header-end")])
+
+    b.open("form", [("id", "your-profile"), ("action", admin_url(env, if mine { "profile.php" } else { "user-edit.php" })), ("method", "post"), ("novalidate", "novalidate")])
+    push_nonce_fields(mut b, env, c, "update-user_${u.id}", "_wpnonce")
+    b.hidden("from", "profile")
+    b.hidden("checkuser_id", "${c.user.id}")
+    b.hidden("action", "update")
+    b.hidden_id("user_id", "user_id", "${u.id}")
+
+    b.el_text("h2", [], "Personal Options")
+    b.open("table", [("class", "form-table"), ("role", "presentation")])
+    b.open("tbody", [])
+    open_form_fieldset(mut b, "", "user-syntax-highlighting-wrap", "Syntax Highlighting")
+    push_checkbox(mut b, "syntax_highlighting", "syntax_highlighting", "false", !u.syntax_highlighting, "Disable syntax highlighting when editing code")
+    close_form_fieldset(mut b)
+    open_form_fieldset(mut b, "color-picker", "user-admin-color-wrap", "Admin Color Scheme")
+    for (slug, label) in color_schemes {
+        push_radio(mut b, "admin_color_$slug", "admin_color", slug, active_color == slug, label)
+        b.raw(" ")
+    }
+    close_form_fieldset(mut b)
+    open_form_fieldset(mut b, "", "user-comment-shortcuts-wrap", "Keyboard Shortcuts")
+    push_checkbox(mut b, "comment_shortcuts", "comment_shortcuts", "true", !shortcuts.is_empty() && shortcuts[0] == "true", "Enable keyboard shortcuts for comment moderation.")
+    close_form_fieldset(mut b)
+    open_form_fieldset(mut b, "", "show-admin-bar user-admin-bar-front-wrap", "Toolbar")
+    push_checkbox(mut b, "admin_bar_front", "admin_bar_front", "1", u.show_admin_bar_front, "Show Toolbar when viewing site")
+    close_form_fieldset(mut b)
+    open_form_fieldset(mut b, "", "user-infinite-scrolling-wrap", "Media Library")
+    push_checkbox(mut b, "infinite_scrolling", "infinite_scrolling", "false", !scrolling.is_empty() && scrolling[0] == "false", "Disable infinite scrolling in the Media Library")
+    close_form_fieldset(mut b)
+    open_form_row_attrs(mut b, "", "user-language-wrap", "locale", "Language")
+    push_select(mut b, "locale", "locale", [("site-default", "Site Default"), ("", "English (United States)")], if u.locale.is_empty() { "site-default" } else if u.locale == "en_US" { "" } else { u.locale })
+    close_form_row(mut b)
+    b.close("tbody")
+    b.close("table")
+
+    b.el_text("h2", [], "Name")
+    b.open("table", [("class", "form-table"), ("role", "presentation")])
+    b.open("tbody", [])
+    open_form_row_attrs(mut b, "", "user-user-login-wrap", "user_login", "Username")
+    b.void_el("input", [("type", "text"), ("name", "user_login"), ("id", "user_login"), ("value", u.user_login.clone()), ("disabled", "disabled"), ("class", "regular-text")])
+    b.el_text("span", [("class", "description")], " Usernames cannot be changed.")
+    close_form_row(mut b)
+    b.raw(role_row(c, u))
+    open_form_row_attrs(mut b, "", "user-first-name-wrap", "first_name", "First Name")
+    push_input(mut b, "text", "first_name", "first_name", u.first_name, "regular-text", "")
+    close_form_row(mut b)
+    open_form_row_attrs(mut b, "", "user-last-name-wrap", "last_name", "Last Name")
+    push_input(mut b, "text", "last_name", "last_name", u.last_name, "regular-text", "")
+    close_form_row(mut b)
+    open_form_row_attrs(mut b, "", "user-nickname-wrap", "nickname", "Nickname (required)")
+    push_input(mut b, "text", "nickname", "nickname", u.nickname, "regular-text", "")
+    close_form_row(mut b)
+    open_form_row_attrs(mut b, "", "user-display-name-wrap", "display_name", "Display name publicly as")
+    b.open("select", [("name", "display_name"), ("id", "display_name")])
+    for x in names { b.option(x, x, x == u.display_name) }
+    b.close("select")
+    close_form_row(mut b)
+    b.close("tbody")
+    b.close("table")
+
+    b.el_text("h2", [], "Contact Info")
+    b.open("table", [("class", "form-table"), ("role", "presentation")])
+    b.open("tbody", [])
+    open_form_row_attrs(mut b, "", "user-email-wrap", "email", "Email (required)")
+    push_input(mut b, "email", "email", "email", u.user_email, "regular-text ltr", "")
+    close_form_row(mut b)
+    open_form_row_attrs(mut b, "", "user-url-wrap", "url", "Website")
+    push_input(mut b, "url", "url", "url", u.user_url, "regular-text code", "")
+    close_form_row(mut b)
+    b.close("tbody")
+    b.close("table")
+
+    b.el_text("h2", [], "About Yourself")
+    b.open("table", [("class", "form-table"), ("role", "presentation")])
+    b.open("tbody", [])
+    open_form_row_attrs(mut b, "", "user-description-wrap", "description", "Biographical Info")
+    push_textarea(mut b, "description", "description", u.description, "5", "30", "", "Share a little biographical information to fill out your profile.")
+    close_form_row(mut b)
+    open_form_row_attrs(mut b, "", "user-profile-picture", "", "Profile Picture")
+    b.raw(avatar(u.user_email, 96))
+    close_form_row(mut b)
+    b.close("tbody")
+    b.close("table")
+
+    b.el_text("h2", [], "Account Management")
+    b.open("table", [("class", "form-table"), ("role", "presentation")])
+    b.open("tbody", [])
+    open_form_row_attrs(mut b, "password", "user-pass1-wrap", "pass1", "New Password")
+    b.void_el("input", [("type", "password"), ("name", "pass1"), ("id", "pass1"), ("class", "regular-text"), ("value", ""), ("autocomplete", "new-password")])
+    b.raw(" ")
+    b.void_el("input", [("type", "password"), ("name", "pass2"), ("id", "pass2"), ("class", "regular-text"), ("value", ""), ("autocomplete", "new-password"), ("placeholder", "Confirm new password")])
+    close_form_row(mut b)
+    b.raw(sessions_row(env, c, u)?)
+    b.close("tbody")
+    b.close("table")
+    b.raw(app_passwords(env, c, u)?)
+    push_submit(mut b, if mine { "Update Profile" } else { "Update User" }, "submit", "submit")
+    b.close("form")
+    b.close("div")
+
     render_admin_page(env, c, AdminPage {
         title: if mine { "Profile" } else { "Edit User ${u.user_login}" }
         screen_id: if mine { "profile" } else { "user-edit" }
@@ -391,7 +518,7 @@ priv fn profile_page(env: AdminEnv, c: AdminCtx, u: bp.core.User, errors: [str])
         submenu_file: if mine { "profile.php" } else { "users.php" }
         scripts: ["user-profile"]
         extras: [("user-profile", "var userProfileL10n = {\"user_id\":\"${u.id}\",\"nonce\":\"${nonce(env, c, "reset-password-for-${u.id}")}\"};")]
-        content: "$done$html"
+        content: b.into_str()
     })
 }
 
@@ -421,588 +548,3 @@ priv fn app_passwords(env: AdminEnv, c: AdminCtx, u: bp.core.User) -> str needs 
     if !c.req.is_secure { return "$intro<p>The application password feature requires HTTPS, which is not enabled on this site.</p>\n\t\t\t\t\t\t\t\t<p>\n\t\t\t\t\t\t\t\t\tIf this is a local website, you can <a href=\"https://developer.wordpress.org/apis/wp-config-php/#wp-environment-type\">set the environment type</a> as <code>local</code> to enable application passwords.\t\t\t\t\t\t\t\t</p>\n$table</div>\n" }
     "$intro<div class=\"create-application-password form-wrap\"><div class=\"form-field\"><label for=\"new_application_password_name\">New Application Password Name</label><input type=\"text\" size=\"30\" id=\"new_application_password_name\" name=\"new_application_password_name\" class=\"input\" aria-required=\"true\" aria-describedby=\"new_application_password_name_desc\" spellcheck=\"false\" /><p class=\"description\" id=\"new_application_password_name_desc\">Required to create an Application Password, but not to update the user.</p></div><button type=\"button\" name=\"do_new_application_password\" id=\"do_new_application_password\" class=\"button button-secondary\">Add Application Password</button></div>\n$table</div>\n"
 }
-
-
-// ---- User templates ----
-
-priv const PROFILE: str = r#"<div class="wrap" id="profile-page">
-			<h1 class="wp-heading-inline">
-				[[raw:heading]]			</h1>
-[[raw:add_new]]
-
-			
-			
-			<hr class="wp-header-end">
-
-			<form id="your-profile" action="[[raw:form_action]]" method="post" novalidate="novalidate"
-								>
-				<input type="hidden" id="_wpnonce" name="_wpnonce" value="[[raw:nonce]]" /><input type="hidden" name="_wp_http_referer" value="[[attr:_referer]]" />								<p>
-					<input type="hidden" name="from" value="profile" />
-					<input type="hidden" name="checkuser_id" value="[[raw:me]]" />
-				</p>
-
-				<h2>Personal Options</h2>
-
-				<table class="form-table" role="presentation">
-					
-					
-										<tr class="user-syntax-highlighting-wrap">
-						<th scope="row">Syntax Highlighting</th>
-						<td>
-							<label for="syntax_highlighting"><input name="syntax_highlighting" type="checkbox" id="syntax_highlighting" value="false"[[checked:syntax_highlighting=false]] />
-								Disable syntax highlighting when editing code							</label>
-						</td>
-					</tr>
-					
-										<tr class="user-admin-color-wrap">
-						<th scope="row">Administration Color Scheme</th>
-						<td>
-								<fieldset id="color-picker" class="scheme-list">
-		<legend class="screen-reader-text"><span>Administration Color Scheme</span></legend>
-		<input type="hidden" id="color-nonce" name="color-nonce" value="[[nonce:save-color-scheme]]" />			<div class="color-option [[sel:admin_color=modern]]">
-				<input name="admin_color" id="admin_color_modern" type="radio" value="modern"[[checked:admin_color=modern]] />
-				<input type="hidden" class="css_url" value="[[site]]/wp-admin/css/colors/modern/colors.min.css" />
-				<input type="hidden" class="icon_colors" value="{&quot;icons&quot;:{&quot;base&quot;:&quot;#f3f1f1&quot;,&quot;focus&quot;:&quot;#fff&quot;,&quot;current&quot;:&quot;#fff&quot;}}" />
-				<input type="hidden" class="menu_icon_styles" value="" />
-				<label for="admin_color_modern">Default</label>
-				<div class="color-palette">
-									<div class="color-palette-shade" style="background-color: #1e1e1e">&nbsp;</div>
-										<div class="color-palette-shade" style="background-color: #3858e9">&nbsp;</div>
-										<div class="color-palette-shade" style="background-color: #7b90ff">&nbsp;</div>
-									</div>
-			</div>
-						<div class="color-option [[sel:admin_color=fresh]]">
-				<input name="admin_color" id="admin_color_fresh" type="radio" value="fresh"[[checked:admin_color=fresh]] />
-				<input type="hidden" class="css_url" value="" />
-				<input type="hidden" class="icon_colors" value="{&quot;icons&quot;:{&quot;base&quot;:&quot;#c3c4c7&quot;,&quot;focus&quot;:&quot;#72aee6&quot;,&quot;current&quot;:&quot;#fff&quot;}}" />
-				<input type="hidden" class="menu_icon_styles" value="" />
-				<label for="admin_color_fresh">Fresh</label>
-				<div class="color-palette">
-									<div class="color-palette-shade" style="background-color: #1d2327">&nbsp;</div>
-										<div class="color-palette-shade" style="background-color: #2c3338">&nbsp;</div>
-										<div class="color-palette-shade" style="background-color: #2271b1">&nbsp;</div>
-										<div class="color-palette-shade" style="background-color: #72aee6">&nbsp;</div>
-									</div>
-			</div>
-						<div class="color-option [[sel:admin_color=light]]">
-				<input name="admin_color" id="admin_color_light" type="radio" value="light"[[checked:admin_color=light]] />
-				<input type="hidden" class="css_url" value="[[site]]/wp-admin/css/colors/light/colors.min.css" />
-				<input type="hidden" class="icon_colors" value="{&quot;icons&quot;:{&quot;base&quot;:&quot;#999&quot;,&quot;focus&quot;:&quot;#ccc&quot;,&quot;current&quot;:&quot;#ccc&quot;}}" />
-				<input type="hidden" class="menu_icon_styles" value="" />
-				<label for="admin_color_light">Light</label>
-				<div class="color-palette">
-									<div class="color-palette-shade" style="background-color: #e5e5e5">&nbsp;</div>
-										<div class="color-palette-shade" style="background-color: #6a6a6a">&nbsp;</div>
-										<div class="color-palette-shade" style="background-color: #c64606">&nbsp;</div>
-										<div class="color-palette-shade" style="background-color: #007cba">&nbsp;</div>
-									</div>
-			</div>
-						<div class="color-option [[sel:admin_color=blue]]">
-				<input name="admin_color" id="admin_color_blue" type="radio" value="blue"[[checked:admin_color=blue]] />
-				<input type="hidden" class="css_url" value="[[site]]/wp-admin/css/colors/blue/colors.min.css" />
-				<input type="hidden" class="icon_colors" value="{&quot;icons&quot;:{&quot;base&quot;:&quot;#e5f8ff&quot;,&quot;focus&quot;:&quot;#fff&quot;,&quot;current&quot;:&quot;#fff&quot;}}" />
-				<input type="hidden" class="menu_icon_styles" value="" />
-				<label for="admin_color_blue">Blue</label>
-				<div class="color-palette">
-									<div class="color-palette-shade" style="background-color: #183751">&nbsp;</div>
-										<div class="color-palette-shade" style="background-color: #245278">&nbsp;</div>
-										<div class="color-palette-shade" style="background-color: #437aa8">&nbsp;</div>
-										<div class="color-palette-shade" style="background-color: #e1a948">&nbsp;</div>
-									</div>
-			</div>
-						<div class="color-option [[sel:admin_color=coffee]]">
-				<input name="admin_color" id="admin_color_coffee" type="radio" value="coffee"[[checked:admin_color=coffee]] />
-				<input type="hidden" class="css_url" value="[[site]]/wp-admin/css/colors/coffee/colors.min.css" />
-				<input type="hidden" class="icon_colors" value="{&quot;icons&quot;:{&quot;base&quot;:&quot;#f3f2f1&quot;,&quot;focus&quot;:&quot;#fff&quot;,&quot;current&quot;:&quot;#fff&quot;}}" />
-				<input type="hidden" class="menu_icon_styles" value="" />
-				<label for="admin_color_coffee">Coffee</label>
-				<div class="color-palette">
-									<div class="color-palette-shade" style="background-color: #382e27">&nbsp;</div>
-										<div class="color-palette-shade" style="background-color: #5c4c40">&nbsp;</div>
-										<div class="color-palette-shade" style="background-color: #916745">&nbsp;</div>
-										<div class="color-palette-shade" style="background-color: #9ea476">&nbsp;</div>
-									</div>
-			</div>
-						<div class="color-option [[sel:admin_color=ectoplasm]]">
-				<input name="admin_color" id="admin_color_ectoplasm" type="radio" value="ectoplasm"[[checked:admin_color=ectoplasm]] />
-				<input type="hidden" class="css_url" value="[[site]]/wp-admin/css/colors/ectoplasm/colors.min.css" />
-				<input type="hidden" class="icon_colors" value="{&quot;icons&quot;:{&quot;base&quot;:&quot;#ece6f6&quot;,&quot;focus&quot;:&quot;#fff&quot;,&quot;current&quot;:&quot;#fff&quot;}}" />
-				<input type="hidden" class="menu_icon_styles" value="" />
-				<label for="admin_color_ectoplasm">Ectoplasm</label>
-				<div class="color-palette">
-									<div class="color-palette-shade" style="background-color: #392751">&nbsp;</div>
-										<div class="color-palette-shade" style="background-color: #4a3369">&nbsp;</div>
-										<div class="color-palette-shade" style="background-color: #646c3e">&nbsp;</div>
-										<div class="color-palette-shade" style="background-color: #d46f15">&nbsp;</div>
-									</div>
-			</div>
-						<div class="color-option [[sel:admin_color=midnight]]">
-				<input name="admin_color" id="admin_color_midnight" type="radio" value="midnight"[[checked:admin_color=midnight]] />
-				<input type="hidden" class="css_url" value="[[site]]/wp-admin/css/colors/midnight/colors.min.css" />
-				<input type="hidden" class="icon_colors" value="{&quot;icons&quot;:{&quot;base&quot;:&quot;#f1f2f3&quot;,&quot;focus&quot;:&quot;#fff&quot;,&quot;current&quot;:&quot;#fff&quot;}}" />
-				<input type="hidden" class="menu_icon_styles" value="" />
-				<label for="admin_color_midnight">Midnight</label>
-				<div class="color-palette">
-									<div class="color-palette-shade" style="background-color: #232a2e">&nbsp;</div>
-										<div class="color-palette-shade" style="background-color: #333c42">&nbsp;</div>
-										<div class="color-palette-shade" style="background-color: #69a8bb">&nbsp;</div>
-										<div class="color-palette-shade" style="background-color: #cf4339">&nbsp;</div>
-									</div>
-			</div>
-						<div class="color-option [[sel:admin_color=ocean]]">
-				<input name="admin_color" id="admin_color_ocean" type="radio" value="ocean"[[checked:admin_color=ocean]] />
-				<input type="hidden" class="css_url" value="[[site]]/wp-admin/css/colors/ocean/colors.min.css" />
-				<input type="hidden" class="icon_colors" value="{&quot;icons&quot;:{&quot;base&quot;:&quot;#f2fcff&quot;,&quot;focus&quot;:&quot;#fff&quot;,&quot;current&quot;:&quot;#fff&quot;}}" />
-				<input type="hidden" class="menu_icon_styles" value="" />
-				<label for="admin_color_ocean">Ocean</label>
-				<div class="color-palette">
-									<div class="color-palette-shade" style="background-color: #2b3f44">&nbsp;</div>
-										<div class="color-palette-shade" style="background-color: #39535a">&nbsp;</div>
-										<div class="color-palette-shade" style="background-color: #567958">&nbsp;</div>
-										<div class="color-palette-shade" style="background-color: #aa9d88">&nbsp;</div>
-									</div>
-			</div>
-						<div class="color-option [[sel:admin_color=sunrise]]">
-				<input name="admin_color" id="admin_color_sunrise" type="radio" value="sunrise"[[checked:admin_color=sunrise]] />
-				<input type="hidden" class="css_url" value="[[site]]/wp-admin/css/colors/sunrise/colors.min.css" />
-				<input type="hidden" class="icon_colors" value="{&quot;icons&quot;:{&quot;base&quot;:&quot;#f3f1f1&quot;,&quot;focus&quot;:&quot;#fff&quot;,&quot;current&quot;:&quot;#fff&quot;}}" />
-				<input type="hidden" class="menu_icon_styles" value="" />
-				<label for="admin_color_sunrise">Sunrise</label>
-				<div class="color-palette">
-									<div class="color-palette-shade" style="background-color: #6f2724">&nbsp;</div>
-										<div class="color-palette-shade" style="background-color: #8a312d">&nbsp;</div>
-										<div class="color-palette-shade" style="background-color: #ad631e">&nbsp;</div>
-										<div class="color-palette-shade" style="background-color: #ccaf0b">&nbsp;</div>
-									</div>
-			</div>
-				</fieldset>
-							</td>
-					</tr>
-					
-										<tr class="user-comment-shortcuts-wrap">
-						<th scope="row">Keyboard Shortcuts</th>
-						<td>
-							<label for="comment_shortcuts">
-								<input type="checkbox" name="comment_shortcuts" id="comment_shortcuts" value="true"[[checked:comment_shortcuts=true]] />
-								Enable keyboard shortcuts for comment moderation.							</label>
-							<a href="https://wordpress.org/documentation/article/keyboard-shortcuts-classic-editor/#keyboard-shortcuts-for-comments">Documentation on Keyboard Shortcuts</a>						</td>
-					</tr>
-					
-					<tr class="show-admin-bar user-admin-bar-front-wrap">
-						<th scope="row">Toolbar</th>
-						<td>
-							<label for="admin_bar_front">
-								<input name="admin_bar_front" type="checkbox" id="admin_bar_front" value="1"[[checked:admin_bar_front=1]] />
-								Show Toolbar when viewing site							</label><br />
-						</td>
-					</tr>
-
-										<tr class="user-infinite-scrolling-wrap">
-						<th scope="row">Infinite Scrolling</th>
-						<td>
-							<label for="infinite_scrolling"><input name="infinite_scrolling" type="checkbox" id="infinite_scrolling" value="false"[[checked:infinite_scrolling=false]] />
-								Disable infinite scrolling in the Media Library grid view							</label>
-						</td>
-					</tr>
-					
-															<tr class="user-language-wrap">
-						<th scope="row">
-														<label for="locale">Language<span class="dashicons dashicons-translation" aria-hidden="true"></span></label>
-						</th>
-						<td>
-							<select name="locale" id="locale">[[options:locale]]<optgroup label="Installed">
-<option value="site-default" data-installed="1">Site Default</option>
-<option value="" lang="en" data-installed="1">English (United States)</option>
-</optgroup>
-<optgroup label="Available">
-<option value="af" lang="af">Afrikaans</option>
-<option value="am" lang="am">አማርኛ</option>
-<option value="arg" lang="an">Aragonés</option>
-<option value="ar" lang="ar">العربية</option>
-<option value="ary" lang="ar">العربية المغربية</option>
-<option value="as" lang="as">অসমীয়া</option>
-<option value="azb" lang="az">گؤنئی آذربایجان</option>
-<option value="az" lang="az">Azərbaycan dili</option>
-<option value="bcc" lang="bcc">بلوچی مکرانی</option>
-<option value="bel" lang="be">Беларуская мова</option>
-<option value="bg_BG" lang="bg">Български</option>
-<option value="bn_BD" lang="bn">বাংলা</option>
-<option value="bo" lang="bo">བོད་ཡིག</option>
-<option value="bs_BA" lang="bs">Bosanski</option>
-<option value="ca" lang="ca">Català</option>
-<option value="ca_valencia" lang="ca">Català (Valencià)</option>
-<option value="ceb" lang="ceb">Cebuano</option>
-<option value="cs_CZ" lang="cs">Čeština</option>
-<option value="cy" lang="cy">Cymraeg</option>
-<option value="da_DK" lang="da">Dansk</option>
-<option value="de_CH" lang="de">Deutsch (Schweiz)</option>
-<option value="de_CH_informal" lang="de">Deutsch (Schweiz, Du)</option>
-<option value="de_DE" lang="de">Deutsch</option>
-<option value="de_DE_formal" lang="de">Deutsch (Sie)</option>
-<option value="de_AT" lang="de">Deutsch (Österreich)</option>
-<option value="dsb" lang="dsb">Dolnoserbšćina</option>
-<option value="dzo" lang="dz">རྫོང་ཁ</option>
-<option value="el" lang="el">Ελληνικά</option>
-<option value="en_CA" lang="en">English (Canada)</option>
-<option value="en_GB" lang="en">English (UK)</option>
-<option value="en_ZA" lang="en">English (South Africa)</option>
-<option value="en_NZ" lang="en">English (New Zealand)</option>
-<option value="en_AU" lang="en">English (Australia)</option>
-<option value="eo" lang="eo">Esperanto</option>
-<option value="es_CL" lang="es">Español de Chile</option>
-<option value="es_ES" lang="es">Español</option>
-<option value="es_AR" lang="es">Español de Argentina</option>
-<option value="es_PE" lang="es">Español de Perú</option>
-<option value="es_VE" lang="es">Español de Venezuela</option>
-<option value="es_EC" lang="es">Español de Ecuador</option>
-<option value="es_DO" lang="es">Español de República Dominicana</option>
-<option value="es_UY" lang="es">Español de Uruguay</option>
-<option value="es_PR" lang="es">Español de Puerto Rico</option>
-<option value="es_GT" lang="es">Español de Guatemala</option>
-<option value="es_CO" lang="es">Español de Colombia</option>
-<option value="es_CR" lang="es">Español de Costa Rica</option>
-<option value="es_MX" lang="es">Español de México</option>
-<option value="et" lang="et">Eesti</option>
-<option value="eu" lang="eu">Euskara</option>
-<option value="fa_IR" lang="fa">فارسی</option>
-<option value="fa_AF" lang="fa">(فارسی (افغانستان</option>
-<option value="fi" lang="fi">Suomi</option>
-<option value="fo" lang="fo">Føroyskt</option>
-<option value="fr_FR" lang="fr">Français</option>
-<option value="fr_CA" lang="fr">Français du Canada</option>
-<option value="fr_BE" lang="fr">Français de Belgique</option>
-<option value="fur" lang="fur">Friulian</option>
-<option value="fy" lang="fy">Frysk</option>
-<option value="gd" lang="gd">Gàidhlig</option>
-<option value="gl_ES" lang="gl">Galego</option>
-<option value="gu" lang="gu">ગુજરાતી</option>
-<option value="haz" lang="haz">هزاره گی</option>
-<option value="he_IL" lang="he">עִבְרִית</option>
-<option value="hi_IN" lang="hi">हिन्दी</option>
-<option value="hr" lang="hr">Hrvatski</option>
-<option value="hsb" lang="hsb">Hornjoserbšćina</option>
-<option value="hu_HU" lang="hu">Magyar</option>
-<option value="hy" lang="hy">Հայերեն</option>
-<option value="id_ID" lang="id">Bahasa Indonesia</option>
-<option value="is_IS" lang="is">Íslenska</option>
-<option value="it_IT" lang="it">Italiano</option>
-<option value="ja" lang="ja">日本語</option>
-<option value="jv_ID" lang="jv">Basa Jawa</option>
-<option value="ka_GE" lang="ka">ქართული</option>
-<option value="kab" lang="kab">Taqbaylit</option>
-<option value="kk" lang="kk">Қазақ тілі</option>
-<option value="km" lang="km">ភាសាខ្មែរ</option>
-<option value="kn" lang="kn">ಕನ್ನಡ</option>
-<option value="ko_KR" lang="ko">한국어</option>
-<option value="kmr" lang="ku">Kurdî</option>
-<option value="ckb" lang="ku">كوردی‎</option>
-<option value="kir" lang="ky">Кыргызча</option>
-<option value="lug" lang="lg">Oluganda</option>
-<option value="lo" lang="lo">ພາສາລາວ</option>
-<option value="lt_LT" lang="lt">Lietuvių kalba</option>
-<option value="lv" lang="lv">Latviešu valoda</option>
-<option value="mk_MK" lang="mk">Македонски јазик</option>
-<option value="ml_IN" lang="ml">മലയാളം</option>
-<option value="mn" lang="mn">Монгол</option>
-<option value="mr" lang="mr">मराठी</option>
-<option value="ms_MY" lang="ms">Bahasa Melayu</option>
-<option value="my_MM" lang="my">ဗမာစာ</option>
-<option value="nb_NO" lang="nb">Norsk bokmål</option>
-<option value="ne_NP" lang="ne">नेपाली</option>
-<option value="nl_BE" lang="nl">Nederlands (België)</option>
-<option value="nl_NL_formal" lang="nl">Nederlands (Formeel)</option>
-<option value="nl_NL" lang="nl">Nederlands</option>
-<option value="nn_NO" lang="nn">Norsk nynorsk</option>
-<option value="oci" lang="oc">Occitan</option>
-<option value="pa_IN" lang="pa">ਪੰਜਾਬੀ</option>
-<option value="pcm" lang="pcm">Nigerian Pidgin</option>
-<option value="pl_PL" lang="pl">Polski</option>
-<option value="ps" lang="ps">پښتو</option>
-<option value="pt_PT" lang="pt">Português</option>
-<option value="pt_AO" lang="pt">Português de Angola</option>
-<option value="pt_PT_ao90" lang="pt">Português (AO90)</option>
-<option value="pt_BR" lang="pt">Português do Brasil</option>
-<option value="rhg" lang="rhg">Ruáinga</option>
-<option value="ro_RO" lang="ro">Română</option>
-<option value="ru_RU" lang="ru">Русский</option>
-<option value="sah" lang="sah">Сахалыы</option>
-<option value="snd" lang="sd">سنڌي</option>
-<option value="si_LK" lang="si">සිංහල</option>
-<option value="sk_SK" lang="sk">Slovenčina</option>
-<option value="skr" lang="skr">سرائیکی</option>
-<option value="sl_SI" lang="sl">Slovenščina</option>
-<option value="so_SO" lang="so">Afsoomaali</option>
-<option value="sq" lang="sq">Shqip</option>
-<option value="sr_RS" lang="sr">Српски језик</option>
-<option value="sv_SE" lang="sv">Svenska</option>
-<option value="sw" lang="sw">Kiswahili</option>
-<option value="szl" lang="szl">Ślōnskŏ gŏdka</option>
-<option value="ta_IN" lang="ta">தமிழ்</option>
-<option value="ta_LK" lang="ta">தமிழ்</option>
-<option value="te" lang="te">తెలుగు</option>
-<option value="th" lang="th">ไทย</option>
-<option value="tl" lang="tl">Tagalog</option>
-<option value="tr_TR" lang="tr">Türkçe</option>
-<option value="tt_RU" lang="tt">Татар теле</option>
-<option value="tah" lang="ty">Reo Tahiti</option>
-<option value="ug_CN" lang="ug">ئۇيغۇرچە</option>
-<option value="uk" lang="uk">Українська</option>
-<option value="ur" lang="ur">اردو</option>
-<option value="uz_UZ" lang="uz">O‘zbekcha</option>
-<option value="vi" lang="vi">Tiếng Việt</option>
-<option value="yor" lang="yo">Yorùbá</option>
-<option value="zh_CN" lang="zh">简体中文</option>
-<option value="zh_HK" lang="zh">香港中文</option>
-<option value="zh_TW" lang="zh">繁體中文</option>
-</optgroup>[[end]]</select>						</td>
-					</tr>
-					
-					
-				</table>
-				
-				<h2>Name</h2>
-
-				<table class="form-table" role="presentation">
-					<tr class="user-user-login-wrap">
-						<th><label for="user_login">Username</label></th>
-						<td><input type="text" name="user_login" id="user_login" aria-describedby="user-login-description" value="[[attr:user_login]]" readonly="readonly" class="regular-text ltr" /> <span class="description" id="user-login-description">Usernames cannot be changed.</span></td>
-					</tr>
-[[raw:role_row]]
-					
-					
-					<tr class="user-first-name-wrap">
-						<th><label for="first_name">First Name</label></th>
-						<td>
-													<input type="text" name="first_name" id="first_name" value="[[attr:first_name]]" autocomplete="given-name" class="regular-text" />
-												</td>
-					</tr>
-
-					<tr class="user-last-name-wrap">
-						<th><label for="last_name">Last Name</label></th>
-						<td>
-													<input type="text" name="last_name" id="last_name" value="[[attr:last_name]]" autocomplete="family-name" class="regular-text" />
-												</td>
-					</tr>
-
-					<tr class="user-nickname-wrap">
-						<th><label for="nickname">Nickname <span class="description">(required)</span></label></th>
-						<td>
-													<input type="text" name="nickname" id="nickname" value="[[attr:nickname]]" autocomplete="nickname" class="regular-text" />
-												</td>
-					</tr>
-
-					<tr class="user-display-name-wrap">
-						<th>
-							<label for="display_name">Display name publicly as</label>
-						</th>
-						<td>
-							<select name="display_name" id="display_name">[[options:display_name]][[raw:opts_display_name]][[end]]</select>
-						</td>
-					</tr>
-				</table>
-
-				<h2>Contact Info</h2>
-
-				<table class="form-table" role="presentation">
-					<tr class="user-email-wrap">
-						<th><label for="email">Email <span class="description">(required)</span></label></th>
-						<td>
-															<input type="email" name="email" id="email" aria-describedby="email-description" value="[[attr:email]]" autocomplete="email" class="regular-text ltr" />
-								<p class="description" id="email-description">
-									If you change this, an email will be sent at your new address to confirm it. <strong>The new address will not become active until confirmed.</strong>								</p>
-							
-													</td>
-					</tr>
-
-					<tr class="user-url-wrap">
-						<th><label for="url">Website</label></th>
-						<td><input type="url" name="url" id="url" value="[[attr:url]]" class="regular-text code" /></td>
-					</tr>
-
-									</table>
-
-				<h2>About Yourself</h2>
-
-				<table class="form-table" role="presentation">
-					<tr class="user-description-wrap">
-						<th><label for="description">Biographical Info</label></th>
-						<td><textarea name="description" id="description" rows="5" cols="30" aria-describedby="description-description">[[attr:description]]</textarea>
-						<p class="description" id="description-description">Share a little biographical information to fill out your profile. This may be shown publicly.</p></td>
-					</tr>
-
-											<tr class="user-profile-picture">
-							<th>Profile Picture</th>
-							<td>
-								[[raw:avatar]]								<p class="description">
-									<a href="https://gravatar.com/">You can change your profile picture on Gravatar</a>.								</p>
-							</td>
-						</tr>
-																					</table>
-
-						<h2>Account Management</h2>
-
-						<table class="form-table" role="presentation">
-							<tr id="password" class="user-pass1-wrap">
-								<th><label for="pass1">New Password</label></th>
-								<td>
-									<input type="hidden" value=" " /><!-- #24364 workaround -->
-									<button type="button" class="button wp-generate-pw hide-if-no-js" aria-expanded="false">Set New Password</button>
-									<div class="wp-pwd hide-if-js">
-										<div class="password-input-wrapper">
-											<input type="password" name="pass1" id="pass1" class="regular-text ltr" value="[[attr:pass1]]" autocomplete="new-password" spellcheck="false" data-pw="[[attr:gen_pw]]" aria-describedby="pass-strength-result" />
-											<div style="display:none" id="pass-strength-result" aria-live="polite"></div>
-										</div>
-										<button type="button" class="button wp-hide-pw user-new-password-toggle hide-if-no-js" data-toggle="0" aria-label="Hide password">
-											<span class="dashicons dashicons-hidden" aria-hidden="true"></span>
-											<span class="text">Hide</span>
-										</button>
-										<button type="button" class="button wp-cancel-pw hide-if-no-js" data-toggle="0" aria-label="Cancel password change">
-											<span class="dashicons dashicons-no" aria-hidden="true"></span>
-											<span class="text">Cancel</span>
-										</button>
-									</div>
-								</td>
-							</tr>
-							<tr class="user-pass2-wrap hide-if-js">
-								<th scope="row"><label for="pass2">Repeat New Password</label></th>
-								<td>
-								<input type="password" name="pass2" id="pass2" class="regular-text" value="[[attr:pass2]]" autocomplete="new-password" spellcheck="false" aria-describedby="pass2-desc" />
-																			<p class="description" id="pass2-desc">Type your new password again.</p>
-																	</td>
-							</tr>
-							<tr class="pw-weak">
-								<th>Confirm Password</th>
-								<td>
-									<label>
-										<input type="checkbox" name="pw_weak" class="pw-checkbox"[[checked:pw_weak=on]] />
-										<span id="pw-weak-text-label">Confirm use of weak password</span>
-									</label>
-								</td>
-							</tr>
-							
-														
-															[[raw:sessions_row]]
-													</table>
-
-											[[raw:app_passwords]]					
-					
-					
-				
-				<input type="hidden" name="action" value="update" />
-				<input type="hidden" name="user_id" id="user_id" value="[[raw:user_id]]" />
-
-				<p class="submit"><input type="submit" name="submit" id="submit" class="button button-primary" value="[[raw:button]]"  /></p>
-			</form>
-		</div>
-		<script>
-	if (window.location.hash == '#password') {
-		document.getElementById('pass1').focus();
-	}
-</script>
-
-<script>
-	jQuery( function( $ ) {
-		var languageSelect = $( '#locale' );
-		$( 'form' ).on( 'submit', function() {
-			/*
-			 * Don't show a spinner for English and installed languages,
-			 * as there is nothing to download.
-			 */
-			if ( ! languageSelect.find( 'option:selected' ).data( 'installed' ) ) {
-				$( '#submit', this ).after( '<span class="spinner language-install-spinner is-active" />' );
-			}
-		});
-	} );
-</script>
-"#
-
-
-priv const USER_NEW: str = r#"<div class="wrap">
-<h1 id="add-new-user">
-Add User</h1>
-
-
-<div id="ajax-response"></div>
-
-<p>Create a brand new user and add them to this site.</p>
-<form method="post" name="createuser" id="createuser" class="validate" novalidate="novalidate"
-	>
-<input name="action" type="hidden" value="createuser" />
-	<input type="hidden" id="_wpnonce_create-user" name="_wpnonce_create-user" value="[[nonce:create-user]]" /><input type="hidden" name="_wp_http_referer" value="[[attr:_referer]]" />	<table class="form-table" role="presentation">
-	<tr class="form-field form-required">
-		<th scope="row"><label for="user_login">Username <span class="description">(required)</span></label></th>
-		<td><input name="user_login" type="text" id="user_login" class="ltr" value="[[attr:user_login]]" aria-required="true" autocapitalize="none" autocorrect="off" autocomplete="off" maxlength="60" /></td>
-	</tr>
-	<tr class="form-field form-required">
-		<th scope="row"><label for="email">Email <span class="description">(required)</span></label></th>
-		<td><input name="email" type="email" id="email" value="[[attr:email]]" /></td>
-	</tr>
-		<tr class="form-field">
-		<th scope="row"><label for="first_name">First Name </label></th>
-		<td><input name="first_name" type="text" id="first_name" value="[[attr:first_name]]" /></td>
-	</tr>
-	<tr class="form-field">
-		<th scope="row"><label for="last_name">Last Name </label></th>
-		<td><input name="last_name" type="text" id="last_name" value="[[attr:last_name]]" /></td>
-	</tr>
-	<tr class="form-field">
-		<th scope="row"><label for="url">Website</label></th>
-		<td><input name="url" type="url" id="url" class="code" value="[[attr:url]]" /></td>
-	</tr>
-			<tr class="form-field form-required user-pass1-wrap">
-		<th scope="row">
-			<label for="pass1">
-				Password				<span class="description hide-if-js">(required)</span>
-			</label>
-		</th>
-		<td>
-			<input type="hidden" value=" " /><!-- #24364 workaround -->
-			<button type="button" class="button wp-generate-pw hide-if-no-js">Generate password</button>
-			<div class="wp-pwd">
-								<div class="password-input-wrapper">
-					<input type="password" name="pass1" id="pass1" class="regular-text ltr" autocomplete="new-password" spellcheck="false" data-reveal="1" data-pw="[[attr:gen_pw]]" aria-describedby="pass-strength-result" />
-					<div style="display:none" id="pass-strength-result" aria-live="polite"></div>
-				</div>
-				<button type="button" class="button wp-hide-pw user-new-password-toggle hide-if-no-js" data-toggle="0" aria-label="Hide password">
-					<span class="dashicons dashicons-hidden" aria-hidden="true"></span>
-					<span class="text">Hide</span>
-				</button>
-			</div>
-		</td>
-	</tr>
-	<tr class="form-field form-required user-pass2-wrap hide-if-js">
-		<th scope="row"><label for="pass2">Repeat Password <span class="description">(required)</span></label></th>
-		<td>
-		<input type="password" name="pass2" id="pass2" autocomplete="new-password" spellcheck="false" aria-describedby="pass2-desc" />
-		<p class="description" id="pass2-desc">Type the password again.</p>
-		</td>
-	</tr>
-	<tr class="pw-weak">
-		<th>Confirm Password</th>
-		<td>
-			<label>
-				<input type="checkbox" name="pw_weak" class="pw-checkbox"[[checked:pw_weak=on]] />
-				Confirm use of weak password			</label>
-		</td>
-	</tr>
-	<tr>
-		<th scope="row">Send User Notification</th>
-		<td>
-			<input type="checkbox" name="send_user_notification" id="send_user_notification" value="1"[[checked:send_user_notification=1]] />
-			<label for="send_user_notification">Send the new user an email about their account</label>
-		</td>
-	</tr>
-			<tr class="form-field">
-		<th scope="row"><label for="role">Role</label></th>
-		<td><select name="role" id="role">[[options:role]][[raw:roles]][[end]]</select>
-		</td>
-	</tr>
-		</table>
-
-	
-	<p class="submit"><input type="submit" name="createuser" id="createusersub" class="button button-primary" value="Add User"  /></p>
-</form>
-</div>
-"#
-
-

@@ -42,9 +42,49 @@ fn health_extra(env: AdminEnv, c: AdminCtx, screen: str, tests: [HealthTest]) ->
 fn handle_site_health(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     need_cap(c, "view_site_health_checks")?
     let debug = get_arg(c, "tab") == "debug"
-    let v: Map<str, str> = Map.new()
-    v.insert("tab_status", if debug { "" } else { "active" })
-    v.insert("tab_info", if debug { "active" } else { "" })
+    let b = bp.core.HtmlBuf.new()
+    b.open("div", [("class", "health-check-header")])
+    b.open("div", [("class", "health-check-title-section")])
+    b.el_text("h1", [], "Site Health")
+    b.close("div")
+    b.open("div", [("class", "health-check-title-section site-health-progress-wrapper loading hide-if-no-js")])
+    b.el_text("div", [("class", "site-health-progress-label")], "Results are still loading…")
+    b.close("div")
+    b.open("nav", [("class", "health-check-tabs-wrapper hide-if-no-js tab-count-2"), ("aria-label", "Secondary menu")])
+    b.link(admin_url(env, "site-health.php?tab"), [("class", if debug { "health-check-tab" } else { "health-check-tab active" })], "Status")
+    b.link(admin_url(env, "site-health.php?tab=debug"), [("class", if debug { "health-check-tab active" } else { "health-check-tab" })], "Info")
+    b.close("nav")
+    b.close("div")
+    b.void_el("hr", [("class", "wp-header-end")])
+    if debug {
+        b.raw(health_info(env, c)?)
+    } else {
+        b.open("div", [("class", "health-check-body health-check-status-tab hide-if-no-js")])
+        b.open("div", [("class", "site-status-all-clear hide")])
+        b.el_text("p", [("class", "encouragement")], "Great job!")
+        b.el_text("p", [], "Everything is running smoothly here.")
+        b.close("div")
+        b.open("div", [("class", "site-status-has-issues")])
+        b.el_text("h2", [], "Site Health Status")
+        b.el_text("p", [], "The site health check shows information about your configuration and items that may need your attention.")
+        for (slug, heading) in [("critical", "critical issues"), ("recommended", "recommended improvements")] {
+            b.open("div", [("class", "site-health-issues-wrapper hidden"), ("id", "health-check-issues-$slug")])
+            b.open("h3", [("class", "site-health-issue-count-title")])
+            b.el_text("span", [("class", "issue-count")], "0")
+            b.text(" $heading")
+            b.close("h3")
+            b.el_empty("div", [("id", "health-check-site-status-$slug"), ("class", "health-check-accordion issues")])
+            b.close("div")
+        }
+        b.close("div")
+        b.open("div", [("class", "site-health-view-more")])
+        b.el_text("button", [("type", "button"), ("class", "button site-health-view-passed"), ("aria-expanded", "false"), ("aria-controls", "health-check-issues-good")], "Passed tests")
+        b.close("div")
+        b.open("div", [("class", "site-health-issues-wrapper hidden"), ("id", "health-check-issues-good")])
+        b.el_empty("div", [("id", "health-check-site-status-good"), ("class", "health-check-accordion issues")])
+        b.close("div")
+        b.close("div")
+    }
     render_admin_page(env, c, AdminPage {
         title: if debug { "Site Health - Info" } else { "Site Health - Status" }
         screen_id: "site-health"
@@ -55,7 +95,7 @@ fn handle_site_health(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.re
         styles: ["site-health"]
         scripts: ["site-health"]
         extras: [("site-health", health_extra(env, c, "site-health", health_tests(env, c)?))]
-        content: "${fill(env, c, HEALTH_HEAD, v)}${if debug { health_info(env, c)? } else { HEALTH_STATUS }}"
+        content: b.into_str()
     })
 }
 
@@ -344,7 +384,19 @@ priv fn plugin_row(env: AdminEnv, c: AdminCtx, p: PluginDescriptor, on: bool) ->
 
 fn handle_tools(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     need_cap(c, "edit_posts")?
-    render_admin_page(env, c, AdminPage { title: "Tools", screen_id: "tools", hook: "tools.php", parent_file: "tools.php", submenu_file: "tools.php", content: "\n${fill(env, c, TOOLS, Map.new())}" })
+    let b = bp.core.HtmlBuf.new()
+    b.open("div", [("class", "wrap")])
+    b.el_text("h1", [], "Tools")
+    b.open("div", [("class", "card")])
+    b.el_text("h2", [("class", "title")], "Categories and Tags Converter")
+    b.open("p", [])
+    b.text("If you want to convert your categories to tags (or vice versa), use the ")
+    b.link("import.php", [], "Categories and Tags Converter")
+    b.text(" available from the Import screen.")
+    b.close("p")
+    b.close("div")
+    b.close("div")
+    render_admin_page(env, c, AdminPage { title: "Tools", screen_id: "tools", hook: "tools.php", parent_file: "tools.php", submenu_file: "tools.php", content: b.into_str() })
 }
 
 priv const IMPORTERS: [(str, str, str); 7] = [
@@ -361,38 +413,144 @@ priv const IMPORTERS: [(str, str, str); 7] = [
 /// listed with where to get them, without an install button that could not work.
 fn handle_import(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     need_cap(c, "import")?
-    let rows = "\n\n\t\n"
+    let b = bp.core.HtmlBuf.new()
+    b.open("div", [("class", "wrap")])
+    b.el_text("h1", [], "Import")
+    b.el_text("p", [], "If you have posts or comments in another system, WordPress can import those into this site. Choose a system to import from below:")
+    b.open("table", [("class", "widefat importers striped")])
+    b.open("tbody", [])
     for (name, slug, about) in IMPORTERS {
-        rows.push("\t\t\t<tr class='importer-item'>\n\t\t\t\t<td class='import-system'>\n\t\t\t\t\t<span class='importer-title'>${esc(name)}</span>\n\t\t\t\t\t<span class='importer-action'><a href=\"https://wordpress.org/plugins/$slug/\" aria-label=\"More information about ${esc(name)}\">Details</a></span>\n\t\t\t\t</td>\n\t\t\t\t<td class='desc'>\n\t\t\t\t\t<span class='importer-desc'>${esc(about)}</span>\n\t\t\t\t</td>\n\t\t\t</tr>\n")
+        b.open("tr", [("class", "importer-item")])
+        b.open("td", [("class", "import-system")])
+        b.el_text("span", [("class", "importer-title")], name)
+        b.open("span", [("class", "importer-action")])
+        b.link("https://wordpress.org/plugins/$slug/", [("aria-label", "More information about $name")], "Details")
+        b.close("span")
+        b.close("td")
+        b.open("td", [("class", "desc")])
+        b.el_text("span", [("class", "importer-desc")], about)
+        b.close("td")
+        b.close("tr")
     }
-    let v: Map<str, str> = Map.new()
-    v.insert("rows", rows)
-    render_admin_page(env, c, AdminPage { title: "Import", screen_id: "import", hook: "import.php", parent_file: "tools.php", submenu_file: "import.php", styles: ["thickbox"], scripts: ["thickbox"], content: "\n${fill(env, c, IMPORT, v)}" })
+    b.close("tbody")
+    b.close("table")
+    b.close("div")
+    render_admin_page(env, c, AdminPage { title: "Import", screen_id: "import", hook: "import.php", parent_file: "tools.php", submenu_file: "import.php", styles: ["thickbox"], scripts: ["thickbox"], content: b.into_str() })
 }
 
 /// More than this has to be exported in parts, by date or kind.
 priv const EXPORT_LIMIT: i64 = 5000
 
+priv fn push_export_date_filters(mut b: bp.core.HtmlBuf, prefix: str, months_html: str) {
+    b.open("li", [])
+    b.open("fieldset", [])
+    b.el_text("legend", [("class", "screen-reader-text")], "Date range:")
+    b.el_text("label", [("for", "$prefix-start-date"), ("class", "label-responsive")], "Start date:")
+    b.open("select", [("name", "${prefix}_start_date"), ("id", "$prefix-start-date")])
+    b.raw("<option value=\"0\">&mdash; Select &mdash;</option>$months_html")
+    b.close("select")
+    b.el_text("label", [("for", "$prefix-end-date"), ("class", "label-responsive")], "End date:")
+    b.open("select", [("name", "${prefix}_end_date"), ("id", "$prefix-end-date")])
+    b.raw("<option value=\"0\">&mdash; Select &mdash;</option>$months_html")
+    b.close("select")
+    b.close("fieldset")
+    b.close("li")
+}
+
+priv fn push_export_status_filter(mut b: bp.core.HtmlBuf, prefix: str) {
+    let statuses: Vec<(str, str)> = [("0", "All"), ("publish", "Published"), ("future", "Scheduled"), ("draft", "Draft"), ("pending", "Pending"), ("private", "Private")]
+    b.open("li", [])
+    b.el_text("label", [("for", "$prefix-status"), ("class", "label-responsive")], "Status:")
+    push_select(mut b, "$prefix-status", "${prefix}_status", statuses, "0")
+    b.close("li")
+}
+
 fn handle_export(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     need_cap(c, "export")?
     if has_field(c.req.get, "download") { return export_file(env, c)? }
-    let v: Map<str, str> = Map.new()
-    let authors = "\n\t<option value='0'>All</option>\n${author_options(env, 0)?}"
-    v.insert("content", "all")
-    v.insert("opts_cat", "\n\t<option value='0'>All</option>\n${term_options(env, "category", 0, 0)?}")
-    v.insert("opts_post_author", authors.clone())
-    v.insert("opts_page_author", authors)
-    for kind in ["post", "page", "attachment"] {
-        let months = ""
-        for m in bp.db.get_month_counts(kind)? { months.push("<option value=\"${m.year}-${two(m.month)}\">${month_name(m.month)} ${m.year}</option>") }
-        v.insert("months_$kind", months)
-    }
-    let custom = ""
+    let authors = "<option value='0'>All</option>\n${author_options(env, 0)?}"
+    let cats = "<option value='0'>All</option>\n${term_options(env, "category", 0, 0)?}"
+    let post_months = ""
+    let page_months = ""
+    let att_months = ""
+    for m in bp.db.get_month_counts("post")? { post_months.push("<option value=\"${m.year}-${two(m.month)}\">${month_name(m.month)} ${m.year}</option>") }
+    for m in bp.db.get_month_counts("page")? { page_months.push("<option value=\"${m.year}-${two(m.month)}\">${month_name(m.month)} ${m.year}</option>") }
+    for m in bp.db.get_month_counts("attachment")? { att_months.push("<option value=\"${m.year}-${two(m.month)}\">${month_name(m.month)} ${m.year}</option>") }
+
+    let b = bp.core.HtmlBuf.new()
+    b.open("div", [("class", "wrap")])
+    b.el_text("h1", [], "Export")
+    b.el_text("p", [], "When you click the button below BloodPress will create a WordPress eXtended RSS (WXR) XML file containing your posts, pages, comments, custom fields, categories, and tags.")
+    b.el_text("h2", [], "Choose what to export")
+    b.open("form", [("method", "get"), ("id", "export-filters")])
+    b.open("fieldset", [])
+    b.el_text("legend", [("class", "screen-reader-text")], "Content to export")
+    b.hidden("download", "true")
+    b.open("p", [])
+    push_radio(mut b, "", "content", "all", true, "All content")
+    b.close("p")
+    b.el_text("p", [("class", "description"), ("id", "all-content-desc")], "This will contain all of your posts, pages, comments, custom fields, terms, navigation menus, and custom posts.")
+
+    b.open("p", [])
+    push_radio(mut b, "", "content", "posts", false, "Posts")
+    b.close("p")
+    b.open("ul", [("id", "post-filters"), ("class", "export-filters")])
+    b.open("li", [])
+    b.open("label", [])
+    b.el_text("span", [("class", "label-responsive")], "Categories:")
+    b.open("select", [("name", "cat"), ("id", "cat"), ("class", "postform")])
+    b.raw(cats)
+    b.close("select")
+    b.close("label")
+    b.close("li")
+    b.open("li", [])
+    b.open("label", [])
+    b.el_text("span", [("class", "label-responsive")], "Authors:")
+    b.open("select", [("name", "post_author")])
+    b.raw(authors)
+    b.close("select")
+    b.close("label")
+    b.close("li")
+    push_export_date_filters(mut b, "post", post_months)
+    push_export_status_filter(mut b, "post")
+    b.close("ul")
+
+    b.open("p", [])
+    push_radio(mut b, "", "content", "pages", false, "Pages")
+    b.close("p")
+    b.open("ul", [("id", "page-filters"), ("class", "export-filters")])
+    b.open("li", [])
+    b.open("label", [])
+    b.el_text("span", [("class", "label-responsive")], "Authors:")
+    b.open("select", [("name", "page_author")])
+    b.raw(authors)
+    b.close("select")
+    b.close("label")
+    b.close("li")
+    push_export_date_filters(mut b, "page", page_months)
+    push_export_status_filter(mut b, "page")
+    b.close("ul")
+
     for t in env.rest.registry.post_types {
-        if has_own_menu(t) && t.slug != "post" && t.slug != "page" { custom.push("<p><label><input type=\"radio\" name=\"content\" value=\"${t.slug}\" /> ${esc(t.name)}</label></p>\n") }
+        if has_own_menu(t) && t.slug != "post" && t.slug != "page" {
+            b.open("p", [])
+            push_radio(mut b, "", "content", t.slug, false, t.name)
+            b.close("p")
+        }
     }
-    v.insert("custom_types", custom)
-    render_admin_page(env, c, AdminPage { title: "Export", screen_id: "export", hook: "export.php", parent_file: "tools.php", submenu_file: "export.php", content: "\n${fill(env, c, EXPORT, v)}", head_js: "$EXPORT_JS" })
+
+    b.open("p", [])
+    push_radio(mut b, "", "content", "attachment", false, "Media")
+    b.close("p")
+    b.open("ul", [("id", "attachment-filters"), ("class", "export-filters")])
+    push_export_date_filters(mut b, "attachment", att_months)
+    b.close("ul")
+
+    b.close("fieldset")
+    push_submit(mut b, "Download Export File", "submit", "submit")
+    b.close("form")
+    b.close("div")
+    render_admin_page(env, c, AdminPage { title: "Export", screen_id: "export", hook: "export.php", parent_file: "tools.php", submenu_file: "export.php", content: b.into_str(), head_js: "$EXPORT_JS" })
 }
 
 fn cdata(s: str) -> str { "<![CDATA[${s.replace("]]>", "]]]]><![CDATA[>")}]]>" }
@@ -542,273 +700,6 @@ priv const EXPORT_JS: str = r#"<script>
 
 
 priv const THEME_SETTINGS: str = r#"{"settings":{"canInstall":true,"installURI":"[[site]]/wp-admin/theme-install.php","confirmDelete":"Are you sure you want to delete this theme?\n\nClick 'Cancel' to go back, 'OK' to confirm the delete.","adminUrl":"/wp-admin/"},"l10n":{"addNew":"Add Theme","search":"Search installed themes","themesFound":"Number of Themes found: %d","noThemesFound":"No themes found. Try a different search.","themeViewed":"Theme details: %s"}}"#
-
-
-priv const TOOLS: str = r#"<div class="wrap">
-<h1>Tools</h1>
-		<div class="card">
-			<h2 class="title">Categories and Tags Converter</h2>
-			<p>
-			If you want to convert your categories to tags (or vice versa), use the <a href="import.php">Categories and Tags Converter</a> available from the Import screen.			</p>
-		</div>
-		</div>
-"#
-
-
-priv const IMPORT: str = r#"<div class="wrap">
-<h1>Import</h1>
-<p>If you have posts or comments in another system, WordPress can import those into this site. To get started, choose a system to import from below:</p>
-
-<table class="widefat importers striped">[[raw:rows]]</table>
-	<p>If the importer you need is not listed, <a href="[[site]]/wp-admin/plugin-install.php?tab=search&#038;type=tag&#038;s=importer">search the plugin directory</a> to see if an importer is available.</p>
-</div>
-
-	<script id="tmpl-wp-updates-admin-notice" type="text/html">
-		<div <# if ( data.id ) { #>id="{{ data.id }}"<# } #> class="notice {{ data.className }}"><p>{{{ data.message }}}</p></div>
-	</script>
-	<script id="tmpl-wp-bulk-updates-admin-notice" type="text/html">
-		<div id="{{ data.id }}" class="{{ data.className }} notice <# if ( data.errorMessage ) { #>notice-error<# } else { #>notice-success<# } #>">
-			<p>
-				<# if ( data.successMessage ) { #>
-					{{{ data.successMessage }}}
-				<# } #>
-				<# if ( data.errorMessage ) { #>
-					<button class="button-link bulk-action-errors-collapsed" aria-expanded="false">
-						{{{ data.errorMessage }}}
-						<span class="screen-reader-text">
-							Show more details						</span>
-						<span class="toggle-indicator" aria-hidden="true"></span>
-					</button>
-				<# } #>
-			</p>
-			<# if ( data.errorMessages ) { #>
-				<ul class="bulk-action-errors hidden">
-					<# _.each( data.errorMessages, function( errorMessage ) { #>
-						<li>{{ errorMessage }}</li>
-					<# } ); #>
-				</ul>
-			<# } #>
-		</div>
-	</script>
-"#
-
-
-priv const EXPORT: str = r#"<div class="wrap">
-<h1>Export</h1>
-
-<p>When you click the button below WordPress will create an XML file for you to save to your computer.</p>
-<p>This format, which is called WordPress eXtended RSS or WXR, will contain your posts, pages, comments, custom fields, categories, and tags.</p>
-<p>Once you&#8217;ve saved the download file, you can use the Import function in another WordPress installation to import the content from this site.</p>
-
-<h2>Choose what to export</h2>
-<form method="get" id="export-filters">
-<fieldset>
-<legend class="screen-reader-text">
-	Content to export</legend>
-<input type="hidden" name="download" value="true" />
-<p><label><input type="radio" name="content" value="all" aria-describedby="all-content-desc"[[checked:content=all]] /> All content</label></p>
-<p class="description" id="all-content-desc">This will contain all of your posts, pages, comments, custom fields, terms, navigation menus, and custom posts.</p>
-
-<p><label><input type="radio" name="content" value="posts"[[checked:content=posts]] /> Posts</label></p>
-<ul id="post-filters" class="export-filters">
-	<li>
-		<label><span class="label-responsive">Categories:</span>
-		<select  name='cat' id='cat' class='postform'>[[options:cat]][[raw:opts_cat]][[end]]</select>
-		</label>
-	</li>
-	<li>
-		<label><span class="label-responsive">Authors:</span>
-		<select name='post_author' class=''>[[options:post_author]][[raw:opts_post_author]][[end]]</select>		</label>
-	</li>
-	<li>
-		<fieldset>
-		<legend class="screen-reader-text">
-			Date range:		</legend>
-		<label for="post-start-date" class="label-responsive">Start date:</label>
-		<select name="post_start_date" id="post-start-date">[[options:post_start_date]]
-			<option value="0">&mdash; Select &mdash;</option>
-			[[raw:months_post]][[end]]</select>
-		<label for="post-end-date" class="label-responsive">End date:</label>
-		<select name="post_end_date" id="post-end-date">[[options:post_end_date]]
-			<option value="0">&mdash; Select &mdash;</option>
-			[[raw:months_post]][[end]]</select>
-		</fieldset>
-	</li>
-	<li>
-		<label for="post-status" class="label-responsive">Status:</label>
-		<select name="post_status" id="post-status">[[options:post_status]]
-			<option value="0">All</option>
-						<option value="publish">Published</option>
-						<option value="future">Scheduled</option>
-						<option value="draft">Draft</option>
-						<option value="pending">Pending</option>
-						<option value="private">Private</option>
-					[[end]]</select>
-	</li>
-</ul>
-
-<p><label><input type="radio" name="content" value="pages"[[checked:content=pages]] /> Pages</label></p>
-<ul id="page-filters" class="export-filters">
-	<li>
-		<label><span class="label-responsive">Authors:</span>
-		<select name='page_author' class=''>[[options:page_author]][[raw:opts_page_author]][[end]]</select>		</label>
-	</li>
-	<li>
-		<fieldset>
-		<legend class="screen-reader-text">
-			Date range:		</legend>
-		<label for="page-start-date" class="label-responsive">Start date:</label>
-		<select name="page_start_date" id="page-start-date">[[options:page_start_date]]
-			<option value="0">&mdash; Select &mdash;</option>
-			[[raw:months_page]][[end]]</select>
-		<label for="page-end-date" class="label-responsive">End date:</label>
-		<select name="page_end_date" id="page-end-date">[[options:page_end_date]]
-			<option value="0">&mdash; Select &mdash;</option>
-			[[raw:months_page]][[end]]</select>
-		</fieldset>
-	</li>
-	<li>
-		<label for="page-status" class="label-responsive">Status:</label>
-		<select name="page_status" id="page-status">[[options:page_status]]
-			<option value="0">All</option>
-						<option value="publish">Published</option>
-						<option value="future">Scheduled</option>
-						<option value="draft">Draft</option>
-						<option value="pending">Pending</option>
-						<option value="private">Private</option>
-					[[end]]</select>
-	</li>
-</ul>
-
-
-[[raw:custom_types]]<p><label><input type="radio" name="content" value="attachment"[[checked:content=attachment]] /> Media</label></p>
-<ul id="attachment-filters" class="export-filters">
-	<li>
-		<fieldset>
-		<legend class="screen-reader-text">
-			Date range:		</legend>
-		<label for="attachment-start-date" class="label-responsive">Start date:</label>
-		<select name="attachment_start_date" id="attachment-start-date">[[options:attachment_start_date]]
-			<option value="0">&mdash; Select &mdash;</option>
-					[[raw:months_attachment]][[end]]</select>
-		<label for="attachment-end-date" class="label-responsive">End date:</label>
-		<select name="attachment_end_date" id="attachment-end-date">[[options:attachment_end_date]]
-			<option value="0">&mdash; Select &mdash;</option>
-					[[raw:months_attachment]][[end]]</select>
-		</fieldset>
-	</li>
-</ul>
-
-</fieldset>
-
-<p class="submit"><input type="submit" name="submit" id="submit" class="button button-primary" value="Download Export File"  /></p></form>
-</div>
-"#
-
-
-priv const HEALTH_HEAD: str = r#"<div class="health-check-header">
-	<div class="health-check-title-section">
-		<h1>
-			Site Health		</h1>
-	</div>
-
-	
-	<div class="health-check-title-section site-health-progress-wrapper loading hide-if-no-js">
-		<div class="site-health-progress">
-			<svg aria-hidden="true" focusable="false" width="100%" height="100%" viewBox="0 0 200 200" version="1.1" xmlns="http://www.w3.org/2000/svg">
-				<circle r="90" cx="100" cy="100" fill="transparent" stroke-dasharray="565.48" stroke-dashoffset="0"></circle>
-				<circle id="bar" r="90" cx="100" cy="100" fill="transparent" stroke-dasharray="565.48" stroke-dashoffset="0"></circle>
-			</svg>
-		</div>
-		<div class="site-health-progress-label">
-			Results are still loading&hellip;		</div>
-	</div>
-
-	<nav class="health-check-tabs-wrapper hide-if-no-js tab-count-2" aria-label="Secondary menu">
-		<a href="[[site]]/wp-admin/site-health.php?tab" class="health-check-tab [[raw:tab_status]]">Status</a><a href="[[site]]/wp-admin/site-health.php?tab=debug" class="health-check-tab [[raw:tab_info]]">Info</a>
-			</nav>
-</div>
-
-<hr class="wp-header-end">
-
-<div class="notice notice-error hide-if-js"><p>The Site Health check requires JavaScript.</p></div>
-"#
-
-
-priv const HEALTH_STATUS: str = r#"<div class="health-check-body health-check-status-tab hide-if-no-js">
-	<div class="site-status-all-clear hide">
-		<p class="icon">
-			<span class="dashicons dashicons-smiley" aria-hidden="true"></span>
-		</p>
-
-		<p class="encouragement">
-			Great job!		</p>
-
-		<p>
-			Everything is running smoothly here.		</p>
-	</div>
-
-	<div class="site-status-has-issues">
-		<h2>
-			Site Health Status		</h2>
-
-		<p>The site health check shows information about your WordPress configuration and items that may need your attention.</p>
-
-		<div class="site-health-issues-wrapper hidden" id="health-check-issues-critical">
-			<h3 class="site-health-issue-count-title">
-				<span class="issue-count">0</span> critical issues			</h3>
-
-			<p>Critical issues are items that may have a high impact on your site&#8217;s performance or security. Resolving these issues should be prioritized.</p>
-
-			<div id="health-check-site-status-critical" class="health-check-accordion issues"></div>
-		</div>
-
-		<div class="site-health-issues-wrapper hidden" id="health-check-issues-recommended">
-			<h3 class="site-health-issue-count-title">
-				<span class="issue-count">0</span> recommended improvements			</h3>
-
-			<p>Recommended items are considered beneficial to your site, although not as important to prioritize as a critical issue. They may include improvements in areas such as security, performance, and user experience.</p>
-
-			<div id="health-check-site-status-recommended" class="health-check-accordion issues"></div>
-		</div>
-	</div>
-
-	<div class="site-health-view-more">
-		<button type="button" class="button site-health-view-passed" aria-expanded="false" aria-controls="health-check-issues-good">
-			Passed tests			<span class="icon"></span>
-		</button>
-	</div>
-
-	<div class="site-health-issues-wrapper hidden" id="health-check-issues-good">
-		<h3 class="site-health-issue-count-title">
-			<span class="issue-count">0</span> items with no issues detected		</h3>
-
-		<div id="health-check-site-status-good" class="health-check-accordion issues"></div>
-	</div>
-</div>
-
-<script id="tmpl-health-check-issue" type="text/template">
-	<h4 class="health-check-accordion-heading">
-		<button aria-expanded="false" class="health-check-accordion-trigger" aria-controls="health-check-accordion-block-{{ data.test }}" type="button">
-			<span class="title">{{ data.label }}</span>
-			<# if ( data.badge ) { #>
-				<span class="badge {{ data.badge.color }}">{{ data.badge.label }}</span>
-			<# } #>
-			<span class="icon"></span>
-		</button>
-	</h4>
-	<div id="health-check-accordion-block-{{ data.test }}" class="health-check-accordion-panel" hidden="hidden">
-		{{{ data.description }}}
-		<# if ( data.actions ) { #>
-			<div class="actions">
-				{{{ data.actions }}}
-			</div>
-		<# } #>
-	</div>
-</script>
-
-	
-"#
 
 
 priv const THEME_TEMPLATES: str = r#"<script id="tmpl-theme" type="text/template">

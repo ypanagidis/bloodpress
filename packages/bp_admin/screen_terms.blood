@@ -179,16 +179,43 @@ priv fn term_list(env: AdminEnv, c: AdminCtx, x: bp.core.TaxonomyDef, kind: str)
         pages: found.total_pages
         url: "${site_scheme_host(env)}${request_uri(c)}"
     }
+    let add_form = bp.core.HtmlBuf.new()
+    add_form.open("form", [("id", "addtag"), ("method", "post"), ("action", "edit-tags.php"), ("class", "validate")])
+    add_form.hidden("action", "add-tag")
+    add_form.hidden("screen", "edit-${x.slug}")
+    add_form.hidden("taxonomy", x.slug)
+    add_form.hidden("post_type", kind)
+    push_nonce_fields(mut add_form, env, c, "add-tag", "_wpnonce_add-tag")
+    add_form.open("div", [("class", "form-field form-required term-name-wrap")])
+    add_form.el_text("label", [("for", "tag-name")], "Name")
+    add_form.void_el("input", [("name", "tag-name"), ("id", "tag-name"), ("type", "text"), ("value", ""), ("size", "40"), ("aria-required", "true"), ("aria-describedby", "name-description")])
+    add_form.el_text("p", [("id", "name-description")], "The name is how it appears on your site.")
+    add_form.close("div")
+    add_form.open("div", [("class", "form-field term-slug-wrap")])
+    add_form.el_text("label", [("for", "tag-slug")], "Slug")
+    add_form.void_el("input", [("name", "slug"), ("id", "tag-slug"), ("type", "text"), ("value", ""), ("size", "40"), ("aria-describedby", "slug-description")])
+    add_form.el_text("p", [("id", "slug-description")], "The “slug” is the URL-friendly version of the name.")
+    add_form.close("div")
+    add_form.raw(parent_field(env, x, 0, 0, false)?)
+    add_form.open("div", [("class", "form-field term-description-wrap")])
+    add_form.el_text("label", [("for", "tag-description")], "Description")
+    add_form.el_empty("textarea", [("name", "description"), ("id", "tag-description"), ("rows", "5"), ("cols", "40"), ("aria-describedby", "description-description")])
+    add_form.el_text("p", [("id", "description-description")], "The description is not prominent by default; however, some themes may show it.")
+    add_form.close("div")
+    add_form.open("p", [("class", "submit")])
+    add_form.void_el("input", [("type", "submit"), ("name", "submit"), ("id", "submit"), ("class", "button button-primary"), ("value", "Add ${x.singular_name}")])
+    add_form.el_empty("span", [("class", "spinner")])
+    add_form.close("p")
+    add_form.close("form")
+
     let v: Map<str, str> = Map.new()
     v.insert("taxonomy", x.slug.clone())
     v.insert("post_type", kind.clone())
-    v.insert("add_label", "Add ${esc(x.singular_name)}")
     v.insert("update_label", "Update ${esc(x.singular_name)}")
-    v.insert("parent_row", parent_field(env, x, 0, 0, false)?)
     let types = "<input type=\"hidden\" name=\"taxonomy\" value=\"${x.slug}\" />\n<input type=\"hidden\" name=\"post_type\" value=\"$kind\" />\n"
     let h = bp.core.HtmlBuf.new()
     h.raw("\n<div class=\"wrap nosubsub\">\n<h1 class=\"wp-heading-inline\">${esc(x.name)}</h1>\n\n\n<hr class=\"wp-header-end\">\n${term_message(x, get_arg(c, "message"))}\n<div id=\"ajax-response\"></div>\n\n<form class=\"search-form wp-clearfix\" method=\"get\">\n$types\n${search_box("tag", "Search ${esc(x.name)}", search, found.total)}\n</form>\n\n<div id=\"col-container\" class=\"wp-clearfix\">\n\n<div id=\"col-left\">\n<div class=\"col-wrap\">\n\n\t\n<div class=\"form-wrap\">\n<h2>Add ${esc(x.singular_name)}</h2>\n")
-    h.raw(fill(env, c, TAG_ADD_FORM, v))
+    h.raw(add_form.into_str())
     h.raw("</div>\n</div>\n</div><!-- /col-left -->\n\n<div id=\"col-right\">\n<div class=\"col-wrap\">\n\n\n<form id=\"posts-filter\" method=\"post\">\n$types\n${nonce_field(env, c, "bulk-tags", "_wpnonce")}")
     h.raw(list_table(table))
     h.raw("\n</form>\n\n${term_notes(env, c, x)?}</div>\n</div><!-- /col-right -->\n\n</div><!-- /col-container -->\n\n</div><!-- /wrap -->\n\n<script>\ntry{document.forms.addtag['tag-name'].focus();}catch(e){}\n</script>\n\t\n\t\t<form method=\"get\">\n\t\t")
@@ -227,17 +254,42 @@ fn handle_term(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.Rest
     let id = to_id(get_arg(c, "tag_ID"))
     let .Some(t) = bp.db.get_term(id, x.slug)? else { fail .NotFound("You attempted to edit an item that does not exist. Perhaps it was deleted?") }
     let kind = term_post_type(c, x)
-    let v: Map<str, str> = Map.new()
-    v.insert("tag_id", "$id")
-    v.insert("taxonomy", x.slug.clone())
-    v.insert("nonce", nonce(env, c, "update-tag_$id"))
-    v.insert("name", t.name.clone())
-    v.insert("slug", bp.core.url_decode(t.slug))
-    v.insert("description", t.description.clone())
-    v.insert("edit_label", "Edit ${esc(x.singular_name)}")
-    v.insert("parent_row", parent_field(env, x, t.parent, id, true)?)
     let is_default = x.slug == "category" && option_int(c, "default_category", 0) == id
-    v.insert("delete_link", if is_default { "" } else { "<span id=\"delete-link\">\n\t\t\t<a class=\"delete\" href=\"${nonce_url(env, c, admin_url(env, "edit-tags.php?action=delete&taxonomy=${x.slug}&tag_ID=$id"), "delete-tag_$id")}\">Delete</a>\n\t\t</span>" })
+    let b = bp.core.HtmlBuf.new()
+    b.open("div", [("class", "wrap")])
+    b.el_text("h1", [], "Edit ${x.singular_name}")
+    b.el_empty("div", [("id", "ajax-response")])
+    b.open("form", [("name", "edittag"), ("id", "edittag"), ("method", "post"), ("action", "edit-tags.php"), ("class", "validate")])
+    b.hidden("action", "editedtag")
+    b.hidden("tag_ID", "$id")
+    b.hidden("taxonomy", x.slug)
+    b.hidden("_wp_original_http_referer", "")
+    push_nonce_fields(mut b, env, c, "update-tag_$id", "_wpnonce")
+    b.open("table", [("class", "form-table"), ("role", "presentation")])
+    b.open("tbody", [])
+    open_form_row_attrs(mut b, "", "form-field form-required term-name-wrap", "name", "Name")
+    push_input(mut b, "text", "name", "name", t.name, "", "The name is how it appears on your site.")
+    close_form_row(mut b)
+    open_form_row_attrs(mut b, "", "form-field term-slug-wrap", "slug", "Slug")
+    push_input(mut b, "text", "slug", "slug", bp.core.url_decode(t.slug), "", "The “slug” is the URL-friendly version of the name.")
+    close_form_row(mut b)
+    b.raw(parent_field(env, x, t.parent, id, true)?)
+    open_form_row_attrs(mut b, "", "form-field term-description-wrap", "description", "Description")
+    push_textarea(mut b, "description", "description", t.description, "5", "50", "large-text", "The description is not prominent by default; however, some themes may show it.")
+    close_form_row(mut b)
+    b.close("tbody")
+    b.close("table")
+    b.open("div", [("class", "edit-tag-actions")])
+    b.void_el("input", [("type", "submit"), ("class", "button button-primary"), ("value", "Update")])
+    if !is_default {
+        b.open("span", [("id", "delete-link")])
+        b.link(nonce_url(env, c, admin_url(env, "edit-tags.php?action=delete&taxonomy=${x.slug}&tag_ID=$id"), "delete-tag_$id"), [("class", "delete")], "Delete")
+        b.close("span")
+    }
+    b.close("div")
+    b.close("form")
+    b.close("div")
+    b.raw("\n<script>try{document.forms.edittag.name.focus();}catch(e){}</script>\n")
     render_admin_page(env, c, AdminPage {
         title: "Edit ${x.singular_name}"
         screen_id: "edit-${x.slug}"
@@ -249,41 +301,12 @@ fn handle_term(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.Rest
         help_id: "-"
         view_link: if x.public { .Some(("View ${x.singular_name}", bp.blocks.term_link(t, bp.blocks.RenderContext { site: live_config(env, c) }))) } else { .None }
         scripts: ["admin-tags"]
-        content: fill(env, c, TERM_EDIT, v)
+        content: b.into_str()
     })
 }
 
 
-// ---- Term templates ----
-
-priv const TAG_ADD_FORM: str = r#"<form id="addtag" method="post" action="edit-tags.php" class="validate"
-	>
-<input type="hidden" name="action" value="add-tag" />
-<input type="hidden" name="screen" value="edit-[[attr:taxonomy]]" />
-<input type="hidden" name="taxonomy" value="[[attr:taxonomy]]" />
-<input type="hidden" name="post_type" value="[[attr:post_type]]" />
-	<input type="hidden" id="_wpnonce_add-tag" name="_wpnonce_add-tag" value="[[nonce:add-tag]]" /><input type="hidden" name="_wp_http_referer" value="[[attr:_referer]]" />
-<div class="form-field form-required term-name-wrap">
-	<label for="tag-name">Name</label>
-	<input name="tag-name" id="tag-name" type="text" value="" size="40" aria-required="true" aria-describedby="name-description" />
-	<p id="name-description">The name is how it appears on your site.</p>
-</div>
-<div class="form-field term-slug-wrap">
-	<label for="tag-slug">Slug</label>
-	<input name="slug" id="tag-slug" type="text" value="" size="40" aria-describedby="slug-description" />
-	<p id="slug-description">The &#8220;slug&#8221; is the URL-friendly version of the name. It is usually all lowercase and contains only letters, numbers, and hyphens.</p>
-</div>
-[[raw:parent_row]]	<div class="form-field term-description-wrap">
-	<label for="tag-description">Description</label>
-	<textarea name="description" id="tag-description" rows="5" cols="40" aria-describedby="description-description"></textarea>
-	<p id="description-description">The description is not prominent by default; however, some themes may show it.</p>
-</div>
-
-		<p class="submit">
-		<input type="submit" name="submit" id="submit" class="button button-primary" value="[[raw:add_label]]"  />		<span class="spinner"></span>
-	</p>
-	</form>"#
-
+// ---- Term inline-edit template ----
 
 priv const TAX_INLINE: str = r#"<table style="display: none"><tbody id="inlineedit">
 
@@ -321,49 +344,5 @@ priv const TAX_INLINE: str = r#"<table style="display: none"><tbody id="inlineed
 			</td></tr>
 
 		</tbody></table>"#
-
-
-priv const TERM_EDIT: str = r#"<div class="wrap">
-<h1>[[raw:edit_label]]</h1>
-
-
-<div id="ajax-response"></div>
-
-<form name="edittag" id="edittag" method="post" action="edit-tags.php" class="validate"
->
-<input type="hidden" name="action" value="editedtag" />
-<input type="hidden" name="tag_ID" value="[[raw:tag_id]]" />
-<input type="hidden" name="taxonomy" value="[[attr:taxonomy]]" />
-<input type="hidden" name="_wp_original_http_referer" value="" /><input type="hidden" id="_wpnonce" name="_wpnonce" value="[[raw:nonce]]" /><input type="hidden" name="_wp_http_referer" value="[[attr:_referer]]" />	<table class="form-table" role="presentation">
-		<tr class="form-field form-required term-name-wrap">
-			<th scope="row"><label for="name">Name</label></th>
-			<td><input name="name" id="name" type="text" value="[[attr:name]]" size="40" aria-required="true" aria-describedby="name-description" />
-			<p class="description" id="name-description">The name is how it appears on your site.</p></td>
-		</tr>
-		<tr class="form-field term-slug-wrap">
-			<th scope="row"><label for="slug">Slug</label></th>
-						<td><input name="slug" id="slug" type="text" value="[[attr:slug]]" size="40" aria-describedby="slug-description" />
-			<p class="description" id="slug-description">The &#8220;slug&#8221; is the URL-friendly version of the name. It is usually all lowercase and contains only letters, numbers, and hyphens.</p></td>
-		</tr>
-[[raw:parent_row]]		<tr class="form-field term-description-wrap">
-			<th scope="row"><label for="description">Description</label></th>
-			<td><textarea name="description" id="description" rows="5" cols="50" class="large-text" aria-describedby="description-description">[[attr:description]]</textarea>
-			<p class="description" id="description-description">The description is not prominent by default; however, some themes may show it.</p></td>
-		</tr>
-			</table>
-
-<div class="edit-tag-actions">
-
-	<input type="submit" class="button button-primary" value="Update"  />
-	[[raw:delete_link]]
-</div>
-
-</form>
-</div>
-
-<script>
-try{document.forms.edittag.name.focus();}catch(e){}
-</script>
-"#
 
 

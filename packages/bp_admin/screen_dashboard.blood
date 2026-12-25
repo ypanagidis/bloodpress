@@ -133,9 +133,27 @@ priv fn quick_draft_post(env: AdminEnv, c: AdminCtx) -> i64 needs { bp.rest.Rest
 
 /// The inside of the Quick Draft box, which saving a draft answers with as well.
 priv fn quick_draft_box(env: AdminEnv, c: AdminCtx) -> str needs { bp.rest.RestServices } fails { bp.core.BpError } {
-    let v: Map<str, str> = Map.new()
-    v.insert("draft_id", "${quick_draft_post(env, c)?}")
-    let out = "\n${fill(env, c, QUICK_DRAFT, v)}\t"
+    let draft_id = quick_draft_post(env, c)?
+    let b = bp.core.HtmlBuf.new()
+    b.open("form", [("name", "post"), ("action", admin_url(env, "post.php")), ("method", "post"), ("id", "quick-press"), ("class", "initial-form hide-if-no-js")])
+    b.open("div", [("class", "input-text-wrap"), ("id", "title-wrap")])
+    b.el_text("label", [("for", "title")], "Title")
+    b.void_el("input", [("type", "text"), ("name", "post_title"), ("id", "title"), ("autocomplete", "off")])
+    b.close("div")
+    b.open("div", [("class", "textarea-wrap"), ("id", "description-wrap")])
+    b.el_text("label", [("for", "content")], "Content")
+    b.el_empty("textarea", [("name", "content"), ("id", "content"), ("placeholder", "What's on your mind?"), ("class", "mceEditor"), ("rows", "3"), ("cols", "15"), ("autocomplete", "off")])
+    b.close("div")
+    b.open("p", [("class", "submit")])
+    b.hidden("action", "post-quickdraft-save")
+    b.hidden("post_ID", "$draft_id")
+    b.hidden("post_type", "post")
+    push_nonce_fields(mut b, env, c, "add-post", "_wpnonce")
+    b.void_el("input", [("type", "submit"), ("name", "save"), ("id", "save-post"), ("class", "button button-primary"), ("value", "Save Draft")])
+    b.el_empty("br", [("class", "clear")])
+    b.close("p")
+    b.close("form")
+    let out = b.into_str()
     let drafts = bp.db.query_posts(bp.core.PostQuery { statuses: ["draft"], author: .Some(c.user.id), orderby: "modified", per_page: 4 })?
     if drafts.items.is_empty() {
         out.push("<div class=\"no-drafts\"><p>There are no recent drafts.</p></div>")
@@ -187,14 +205,31 @@ priv fn dashboard_box(env: AdminEnv, c: AdminCtx, id: str) -> str needs { bp.res
             for t in health_tests(env, c)? {
                 if t.status != "good" { open += 1 }
             }
-            let v: Map<str, str> = Map.new()
-            v.insert("issues", items_text(open))
-            fill(env, c, HEALTH_WIDGET, v)
+            let b = bp.core.HtmlBuf.new()
+            b.open("div", [("class", "health-check-widget")])
+            b.open("div", [("class", "health-check-widget-title-section site-health-progress-wrapper loading hide-if-no-js")])
+            b.el_text("div", [("class", "site-health-progress-label")], if open == 0 { "Good" } else { "Should be improved (${items_text(open)})" })
+            b.close("div")
+            b.open("div", [("class", "site-health-details")])
+            b.open("p", [])
+            b.text("Visit the ")
+            b.link(admin_url(env, "site-health.php"), [], "Site Health screen")
+            b.text(" to review runtime checks.")
+            b.close("p")
+            b.close("div")
+            b.close("div")
+            b.into_str()
         }
         "dashboard_right_now" => at_a_glance(env, c)?
         "dashboard_activity" => activity_box(env, c)?
         "dashboard_quick_press" => quick_draft_box(env, c)?
-        _ => fill(env, c, EVENTS_WIDGET, Map.new())
+        _ => {
+            let b = bp.core.HtmlBuf.new()
+            b.open("div", [("id", "community-events"), ("class", "community-events")])
+            b.el_text("p", [], "WordPress Events and News.")
+            b.close("div")
+            b.into_str()
+        }
     }
 }
 
@@ -231,9 +266,16 @@ fn handle_index(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.Res
     let welcome = user_flag(env, c, "show_welcome_panel") != "0"
     let movable = user_flag(env, c, "${env.rest.config.table_prefix}meta_box_reordering") != "disabled"
     if can(c, "edit_theme_options") {
-        let v: Map<str, str> = Map.new()
-        v.insert("hidden", if welcome { "" } else { " hidden" })
-        h.raw(fill(env, c, WELCOME, v))
+        h.open("div", [("id", "welcome-panel"), ("class", if welcome { "welcome-panel" } else { "welcome-panel hidden" })])
+        h.raw(hidden_nonce(env, c, "welcome-panel-nonce", "welcomepanelnonce"))
+        h.link(admin_url(env, "?welcome=0"), [("class", "welcome-panel-close"), ("aria-label", "Dismiss the welcome panel")], "Dismiss")
+        h.open("div", [("class", "welcome-panel-content")])
+        h.open("div", [("class", "welcome-panel-header")])
+        h.el_text("h2", [], "Welcome to BloodPress!")
+        h.el_text("p", [], "Native WordPress compatible publishing powered by Blood and PostgreSQL.")
+        h.close("div")
+        h.close("div")
+        h.close("div")
     }
     h.raw("\t<div id=\"dashboard-widgets-wrap\">\n\t<div id=\"dashboard-widgets\" class=\"metabox-holder\">\n")
     for i in 0..4u64 {
@@ -289,124 +331,6 @@ priv fn dashboard_options(c: AdminCtx, hidden: [str], welcome: bool, movable: bo
 
 // ---- Dashboard templates ----
 
-priv const WELCOME: str = r##"	<div id="welcome-panel" class="welcome-panel[[raw:hidden]]">
-		<input type="hidden" id="welcomepanelnonce" name="welcomepanelnonce" value="[[nonce:welcome-panel-nonce]]" />		<a class="welcome-panel-close" href="[[site]]/wp-admin/?welcome=0" aria-label="Dismiss the welcome panel">Dismiss</a>
-			<div class="welcome-panel-content">
-	<div class="welcome-panel-header-wrap">
-		<div class="welcome-panel-header">
-			<div class="welcome-panel-header-image">
-				<svg preserveAspectRatio="xMidYMin slice" fill="none" viewBox="0 0 1232 240" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false">
-  <g clip-path="url(#a)">
-    <path fill="#151515" d="M0 0h1232v240H0z"/>
-    <ellipse cx="616" cy="232" fill="url(#b)" opacity=".05" rx="1497" ry="249"/>
-    <mask id="d" width="1000" height="400" x="232" y="20" maskUnits="userSpaceOnUse" style="mask-type:alpha">
-      <path fill="url(#c)" d="M0 0h1000v400H0z" transform="translate(232 20)"/>
-    </mask>
-    <g stroke-width="2" mask="url(#d)">
-      <path stroke="url(#e)" d="M387 20v1635"/>
-      <path stroke="url(#f)" d="M559.5 20v1635"/>
-      <path stroke="url(#g)" d="M732 20v1635"/>
-      <path stroke="url(#h)" d="M904.5 20v1635"/>
-      <path stroke="url(#i)" d="M1077 20v1635"/>
-    </g>
-  </g>
-  <defs>
-    <linearGradient id="e" x1="387.5" x2="387.5" y1="20" y2="1655" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#3858E9" stop-opacity="0"/>
-      <stop offset=".297" stop-color="#3858E9"/>
-      <stop offset=".734" stop-color="#3858E9"/>
-      <stop offset="1" stop-color="#3858E9" stop-opacity="0"/>
-      <stop offset="1" stop-color="#3858E9" stop-opacity="0"/>
-    </linearGradient>
-    <linearGradient id="f" x1="560" x2="560" y1="20" y2="1655" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#FFFCB5" stop-opacity="0"/>
-      <stop offset="0" stop-color="#FFFCB5" stop-opacity="0"/>
-      <stop offset=".297" stop-color="#FFFCB5"/>
-      <stop offset=".734" stop-color="#FFFCB5"/>
-      <stop offset="1" stop-color="#FFFCB5" stop-opacity="0"/>
-    </linearGradient>
-    <linearGradient id="g" x1="732.5" x2="732.5" y1="20" y2="1655" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#C7FFDB" stop-opacity="0"/>
-      <stop offset=".297" stop-color="#C7FFDB"/>
-      <stop offset=".693" stop-color="#C7FFDB"/>
-      <stop offset="1" stop-color="#C7FFDB" stop-opacity="0"/>
-    </linearGradient>
-    <linearGradient id="h" x1="905" x2="905" y1="20" y2="1655" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#FFB7A7" stop-opacity="0"/>
-      <stop offset=".297" stop-color="#FFB7A7"/>
-      <stop offset=".734" stop-color="#FFB7A7"/>
-      <stop offset="1" stop-color="#3858E9" stop-opacity="0"/>
-      <stop offset="1" stop-color="#FFB7A7" stop-opacity="0"/>
-    </linearGradient>
-    <linearGradient id="i" x1="1077.5" x2="1077.5" y1="20" y2="1655" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#7B90FF" stop-opacity="0"/>
-      <stop offset=".297" stop-color="#7B90FF"/>
-      <stop offset=".734" stop-color="#7B90FF"/>
-      <stop offset="1" stop-color="#3858E9" stop-opacity="0"/>
-      <stop offset="1" stop-color="#7B90FF" stop-opacity="0"/>
-    </linearGradient>
-    <radialGradient id="b" cx="0" cy="0" r="1" gradientTransform="matrix(0 249 -1497 0 616 232)" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#3858E9"/>
-      <stop offset="1" stop-color="#151515" stop-opacity="0"/>
-    </radialGradient>
-    <radialGradient id="c" cx="0" cy="0" r="1" gradientTransform="matrix(0 765 -1912.5 0 500 -110)" gradientUnits="userSpaceOnUse">
-      <stop offset=".161" stop-color="#151515" stop-opacity="0"/>
-      <stop offset=".682"/>
-    </radialGradient>
-    <clipPath id="a">
-      <path fill="#fff" d="M0 0h1232v240H0z"/>
-    </clipPath>
-  </defs>
-</svg>
-			</div>
-			<h2>Welcome to WordPress!</h2>
-			<p>
-				<a href="[[site]]/wp-admin/about.php">
-				Learn more about the [[ver]] version.				</a>
-			</p>
-		</div>
-	</div>
-	<div class="welcome-panel-column-container">
-		<div class="welcome-panel-column">
-			<svg width="48" height="48" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false">
-				<rect width="48" height="48" rx="4" fill="#1E1E1E"/>
-				<path fill-rule="evenodd" clip-rule="evenodd" d="M32.0668 17.0854L28.8221 13.9454L18.2008 24.671L16.8983 29.0827L21.4257 27.8309L32.0668 17.0854ZM16 32.75H24V31.25H16V32.75Z" fill="white"/>
-			</svg>
-			<div class="welcome-panel-column-content">
-				<h3>Author rich content with blocks and patterns</h3>
-				<p>Block patterns are pre-configured block layouts. Use them to get inspired or create new pages in a flash.</p>
-				<a href="[[site]]/wp-admin/post-new.php?post_type=page">Add a new page</a>
-			</div>
-		</div>
-		<div class="welcome-panel-column">
-			<svg width="48" height="48" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false">
-				<rect width="48" height="48" rx="4" fill="#1E1E1E"/>
-				<path fill-rule="evenodd" clip-rule="evenodd" d="M18 16h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H18a2 2 0 0 1-2-2V18a2 2 0 0 1 2-2zm12 1.5H18a.5.5 0 0 0-.5.5v3h13v-3a.5.5 0 0 0-.5-.5zm.5 5H22v8h8a.5.5 0 0 0 .5-.5v-7.5zm-10 0h-3V30a.5.5 0 0 0 .5.5h2.5v-8z" fill="#fff"/>
-			</svg>
-			<div class="welcome-panel-column-content">
-							<h3>Customize your entire site with block themes</h3>
-				<p>Design everything on your site &#8212; from the header down to the footer, all using blocks and patterns.</p>
-				<a href="[[site]]/wp-admin/site-editor.php">Open site editor</a>
-						</div>
-		</div>
-		<div class="welcome-panel-column">
-			<svg width="48" height="48" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false">
-				<rect width="48" height="48" rx="4" fill="#1E1E1E"/>
-				<path fill-rule="evenodd" clip-rule="evenodd" d="M31 24a7 7 0 0 1-7 7V17a7 7 0 0 1 7 7zm-7-8a8 8 0 1 1 0 16 8 8 0 0 1 0-16z" fill="#fff"/>
-			</svg>
-			<div class="welcome-panel-column-content">
-							<h3>Switch up your site&#8217;s look & feel with Styles</h3>
-				<p>Tweak your site, or give it a whole new look! Get creative &#8212; how about a new color palette or font?</p>
-				<a href="[[site]]/wp-admin/site-editor.php?p=%2Fstyles">Edit styles</a>
-						</div>
-		</div>
-	</div>
-	</div>
-		</div>
-
-"##
-
-
 priv const POSTBOX_HANDLES: str = r#"<div class="handle-actions hide-if-no-js"><span class="wp-tooltip wp-is-tooltip">
 				<button aria-label="Move up" type="button" class="handle-order-higher wp-tooltip__toggle" aria-describedby="[[raw:id]]-title">
 							<span class="screen-reader-text">Move up</span>
@@ -423,98 +347,6 @@ priv const POSTBOX_HANDLES: str = r#"<div class="handle-actions hide-if-no-js"><
 							<span class="toggle-indicator" aria-hidden="true"></span>
 						</button>
 				<span popover="hint" id="[[raw:id]]-handlediv" class="wp-tooltip__bubble" role="tooltip"><span id="[[raw:id]]-handlediv-text" class="wp-tooltip__text">Show or hide panel</span></span></span></div></div>"#
-
-
-priv const HEALTH_WIDGET: str = r#"	<div class="health-check-widget">
-		<div class="health-check-widget-title-section site-health-progress-wrapper loading">
-			<div class="site-health-progress">
-				<svg aria-hidden="true" focusable="false" width="100%" height="100%" viewBox="0 0 200 200" version="1.1" xmlns="http://www.w3.org/2000/svg">
-					<circle r="90" cx="100" cy="100" fill="transparent" stroke-dasharray="565.48" stroke-dashoffset="0"></circle>
-					<circle id="bar" r="90" cx="100" cy="100" fill="transparent" stroke-dasharray="565.48" stroke-dashoffset="0"></circle>
-				</svg>
-			</div>
-			<div class="site-health-progress-label">
-									Results are still loading&hellip;							</div>
-		</div>
-
-		<div class="site-health-details">
-							<p>
-											Your site&#8217;s health is looking good, but there are still some things you can do to improve its performance and security.									</p>
-			
-							<p>
-					Take a look at the <strong>[[raw:issues]]</strong> on the <a href="[[site]]/wp-admin/site-health.php">Site Health screen</a>.				</p>
-					</div>
-	</div>
-
-	"#
-
-
-priv const QUICK_DRAFT: str = r#"	<form name="post" action="[[site]]/wp-admin/post.php" method="post" id="quick-press" class="hide-if-no-js">
-
-		
-		<div class="input-text-wrap" id="title-wrap">
-			<label for="title">
-				Title			</label>
-			<input type="text" name="post_title" id="title" autocomplete="off" />
-		</div>
-
-		<div class="textarea-wrap" id="description-wrap">
-			<label for="content">Content</label>
-			<textarea name="content" id="content" placeholder="What&#8217;s on your mind?" class="mceEditor" rows="3" cols="15" autocomplete="off"></textarea>
-		</div>
-
-		<p class="submit">
-			<input type="hidden" name="action" id="quickpost-action" value="post-quickdraft-save" />
-			<input type="hidden" name="post_ID" value="[[raw:draft_id]]" />
-			<input type="hidden" name="post_type" value="post" />
-			<input type="hidden" id="_wpnonce" name="_wpnonce" value="[[nonce:add-post]]" /><input type="hidden" name="_wp_http_referer" value="[[attr:_referer]]" />			<input type="submit" name="save" id="save-post" class="button button-primary" value="Save Draft"  />			<br class="clear" />
-		</p>
-
-	</form>
-"#
-
-
-priv const EVENTS_WIDGET: str = r#"<div class="notice notice-error community-events-errors inline hide-if-js"><p class="hide-if-js">The WordPress Events and News feeds require JavaScript.</p><p aria-hidden="true" class="community-events-error-occurred">An error occurred. Please try again.</p><p aria-hidden="true" class="community-events-could-not-locate"></p></div>	<div id="community-events" class="community-events" aria-hidden="true">
-		<div class="activity-block">
-			<p>
-				<span id="community-events-location-message"></span>
-
-				<button class="button-link community-events-toggle-location" aria-expanded="false">
-					<span class="dashicons dashicons-location" aria-hidden="true"></span>
-					<span class="community-events-location-edit">Select location</span>
-				</button>
-			</p>
-
-			<form class="community-events-form" aria-hidden="true" action="[[site]]/wp-admin/admin-ajax.php" method="post">
-				<label for="community-events-location">
-					City:				</label>
-								<input id="community-events-location" class="regular-text" type="text" name="community-events-location" placeholder="Cincinnati" />
-
-				<input type="submit" name="community-events-submit" id="community-events-submit" class="button" value="Submit"  />
-				<button class="community-events-cancel button-link" type="button" aria-expanded="false">
-					Cancel				</button>
-
-				<span class="spinner"></span>
-			</form>
-		</div>
-
-		<ul class="community-events-results activity-block last"></ul>
-	</div>
-
-	
-	<div class="wordpress-news hide-if-no-js">
-	</div>
-
-	<p class="community-events-footer">
-		<a href="https://make.wordpress.org/community/meetups-landing-page" target="_blank">Meetups <span class="screen-reader-text"> (opens in a new tab)</span><span aria-hidden="true" class="dashicons dashicons-external"></span></a>
-		|
-
-		<a href="https://central.wordcamp.org/schedule/" target="_blank">WordCamps <span class="screen-reader-text"> (opens in a new tab)</span><span aria-hidden="true" class="dashicons dashicons-external"></span></a>
-		|
-
-		<a href="https://wordpress.org/news/" target="_blank">News <span class="screen-reader-text"> (opens in a new tab)</span><span aria-hidden="true" class="dashicons dashicons-external"></span></a>	</p>
-
-	"#
 
 
 priv const EVENTS_TEMPLATES: str = r#"	<script id="tmpl-community-events-attend-event-near" type="text/template">
