@@ -1,0 +1,38 @@
+namespace bp.core
+
+/// An outgoing transactional email message.
+pub struct MailMessage {
+    pub to: str
+    pub subject: str
+    pub body: str
+}
+
+/// Transactional mail delivery service.
+///
+/// Defaults to `Mail.Noop`. Production sites typically provide `bp.db.DbMail`
+/// (which enqueues into `bp_cron_jobs`) or a custom SMTP/HTTP mailer layer.
+pub shareable service Mail default Mail.Noop {
+    fn send(msg: MailMessage) fails { BpError }
+}
+
+/// Discards outgoing mail silently.
+pub layer Mail.Noop: Mail {
+    fn send(_msg: MailMessage) fails { BpError } {}
+}
+
+priv fn release_outbox(move outbox: Shared<Mutex<Vec<MailMessage>>>) {
+    Shared.release_with(move outbox, { move m => { let _ = Mutex.into_inner(move m) } })
+}
+
+priv fn push_mail(m: Mutex<Vec<MailMessage>>, msg: MailMessage) {
+    Mutex.with(m, { mut list => list.push(msg.clone()) })
+}
+
+/// Captures outgoing messages in memory (useful for unit tests).
+pub layer Mail.Memory(move outbox: Shared<Mutex<Vec<MailMessage>>>): Mail {
+    defer release_outbox(move outbox)
+
+    fn send(msg: MailMessage) fails { BpError } {
+        Shared.with(outbox, { m => push_mail(m, msg) })
+    }
+}

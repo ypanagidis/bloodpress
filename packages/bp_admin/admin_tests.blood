@@ -104,7 +104,7 @@ priv fn misplaced(html: str, wanted: [str]) -> str {
 }
 
 test "login: form, wrong password, session, cookies, logout" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.core.Mail.Noop, bp.core.Storage.Disabled, bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
         provide { bp.db.Database.Using(f.db) } {
@@ -162,10 +162,10 @@ test "login: form, wrong password, session, cookies, logout" {
 }
 
 test "login: a lost password is reset once with the mailed key" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.core.Mail.Noop, bp.core.Storage.Disabled, bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
-        provide { bp.db.Database.Using(f.db) } {
+        provide { bp.db.Database.Using(f.db) } { provide { bp.db.DbMail } {
         assert body_of(send(f, "GET", "/wp-login.php?action=lostpassword", "", "")).contains("id=\"lostpasswordform\"")
         assert body_of(send(f, "POST", "/wp-login.php?action=lostpassword", "", "user_login=nobody")).contains("There is no account with that username or email address.")
         assert send(f, "POST", "/wp-login.php?action=lostpassword", "", "user_login=admin").status == 302
@@ -187,12 +187,12 @@ test "login: a lost password is reset once with the mailed key" {
         let protected = send(f, "POST", "/wp-login.php?action=postpass", "", "post_password=sesame&redirect_to=%2Fsecret%2F")
         assert protected.status == 302
         assert protected.headers.contains("wp-postpass_") && protected.headers.contains("Location: /secret/\r\n")
-        }
+        } }
     } }
 }
 
 test "frame: menu, toolbar, styles, scripts and footer in WordPress's order" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.core.Mail.Noop, bp.core.Storage.Disabled, bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
         provide { bp.db.Database.Using(f.db) } {
@@ -227,7 +227,7 @@ test "frame: menu, toolbar, styles, scripts and footer in WordPress's order" {
 }
 
 test "every screen renders, with nothing left to fill in" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.core.Mail.Noop, bp.core.Storage.Disabled, bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
         provide { bp.db.Database.Using(f.db) } {
@@ -258,7 +258,7 @@ test "every screen renders, with nothing left to fill in" {
 }
 
 test "post-new.php: auto-draft, lock, boot scripts, preload and editor DOM" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.core.Mail.Noop, bp.core.Storage.Disabled, bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
         provide { bp.db.Database.Using(f.db) } {
@@ -320,7 +320,7 @@ priv fn preloaded(html: str) -> bp.core.J {
 priv fn answer_of(html: str, path: str) -> bp.core.J { preloaded(html).copy_at([path.clone(), "body"]) }
 
 test "preload cache: a contributor never gets what was prepared for an administrator" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.core.Mail.Noop, bp.core.Storage.Disabled, bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
         provide { bp.db.Database.Using(f.db) } {
@@ -389,7 +389,7 @@ test "preload cache: a contributor never gets what was prepared for an administr
 }
 
 test "editor caches: options, styles and templates show at once, and a hit prints the same page" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.core.Mail.Noop, bp.core.Storage.Disabled, bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
         provide { bp.db.Database.Using(f.db) } {
@@ -420,7 +420,7 @@ test "editor caches: options, styles and templates show at once, and a hit print
 }
 
 test "post-new.php: the quick draft is the post bp.db would have made" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.core.Mail.Noop, bp.core.Storage.Disabled, bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
         provide { bp.db.Database.Using(f.db) } {
@@ -449,7 +449,7 @@ test "post-new.php: the quick draft is the post bp.db would have made" {
 }
 
 test "editors: modules the REST API names, and the styles of functions.php" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.core.Mail.Noop, bp.core.Storage.Disabled, bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
         provide { bp.db.Database.Using(f.db) } {
@@ -467,7 +467,7 @@ test "editors: modules the REST API names, and the styles of functions.php" {
 }
 
 test "post.php: someone else's lock, taking over, trash and the site editor" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.core.Mail.Noop, bp.core.Storage.Disabled, bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
         provide { bp.db.Database.Using(f.db) } {
@@ -494,7 +494,7 @@ test "post.php: someone else's lock, taking over, trash and the site editor" {
 }
 
 test "revision.php: compare and restore" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.core.Mail.Noop, bp.core.Storage.Disabled, bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
         provide { bp.db.Database.Using(f.db) } {
@@ -516,7 +516,7 @@ test "revision.php: compare and restore" {
 }
 
 test "edit.php: tabs from the counters and the Quick Edit DOM" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.core.Mail.Noop, bp.core.Storage.Disabled, bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
         provide { bp.db.Database.Using(f.db) } {
@@ -545,7 +545,7 @@ test "edit.php: tabs from the counters and the Quick Edit DOM" {
 }
 
 test "pages: children under their parents, page fields in Quick Edit" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.core.Mail.Noop, bp.core.Storage.Disabled, bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
         provide { bp.db.Database.Using(f.db) } {
@@ -559,7 +559,7 @@ test "pages: children under their parents, page fields in Quick Edit" {
 }
 
 test "admin-ajax.php: refusals, rest-nonce, heartbeat, locks" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.core.Mail.Noop, bp.core.Storage.Disabled, bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
         provide { bp.db.Database.Using(f.db) } {
@@ -615,7 +615,7 @@ test "admin-ajax.php: refusals, rest-nonce, heartbeat, locks" {
 }
 
 test "admin-ajax.php: inline-save returns the new row" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.core.Mail.Noop, bp.core.Storage.Disabled, bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
         provide { bp.db.Database.Using(f.db) } {
@@ -640,7 +640,7 @@ test "admin-ajax.php: inline-save returns the new row" {
 }
 
 test "admin-ajax.php: terms, comments and preferences" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.core.Mail.Noop, bp.core.Storage.Disabled, bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
         provide { bp.db.Database.Using(f.db) } {
@@ -687,7 +687,7 @@ test "admin-ajax.php: terms, comments and preferences" {
 }
 
 test "options.php: saves what the page allows, and nothing else" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.core.Mail.Noop, bp.core.Storage.Disabled, bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
         provide { bp.db.Database.Using(f.db) } {
@@ -750,10 +750,10 @@ priv fn upload(f: Fixture, cookie: str, name: str, data: [u8]) -> http.Response 
 }
 
 test "async-upload.php: stores the image with its sizes and describes it" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.core.Mail.Noop, bp.core.Storage.Disabled, bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
-        provide { bp.db.Database.Using(f.db) } {
+        provide { bp.db.Database.Using(f.db), bp.core.Storage.LocalDisk(f.uploads) } {
         let cookie = log_in(f, "admin", "s3cret-Pass")
         let r = upload(f, cookie, "Η φωτογραφία μου.png", image.png_encode(picture(1200, 800))?)?
         let j = bp.core.J.parse(body_of(r)) ?? bp.core.J.null()
@@ -790,10 +790,10 @@ test "async-upload.php: stores the image with its sizes and describes it" {
 }
 
 test "async-upload.php: refuses what it should" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.core.Mail.Noop, bp.core.Storage.Disabled, bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
-        provide { bp.db.Database.Using(f.db) } {
+        provide { bp.db.Database.Using(f.db), bp.core.Storage.LocalDisk(f.uploads) } {
         let cookie = log_in(f, "admin", "s3cret-Pass")
         let problem = ""
         for (name, text) in [("shell.php", "<?php echo 1;"), ("photo.jpg", "<?php echo 1;"), ("paper.pdf", "<script>alert(1)</script>"), ("drawing.svg", "<svg/>"), ("noext", "x"), ("empty.txt", "")] {
@@ -835,7 +835,7 @@ test "images: turned upright, cropped and fitted as WordPress does" {
 }
 
 test "users: create, edit, change the password and delete" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.core.Mail.Noop, bp.core.Storage.Disabled, bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
         provide { bp.db.Database.Using(f.db) } {
@@ -874,7 +874,7 @@ test "users: create, edit, change the password and delete" {
 }
 
 test "dashboard: Quick Draft saves, export downloads" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.core.Mail.Noop, bp.core.Storage.Disabled, bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
         provide { bp.db.Database.Using(f.db) } {

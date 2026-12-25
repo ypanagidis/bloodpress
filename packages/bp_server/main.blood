@@ -51,13 +51,15 @@ pub fn main() -> u8 {
         let BootResources { config, secrets, db, cache, pages } = move r
         let es = config.es.clone()
         let plugin_secrets = config.plugin_secrets.clone()
+        let uploads_dir = config.uploads_dir.clone()
         provide {
             bp.core.Secrets.FromKeys(secrets, plugin_secrets),
+            bp.core.Storage.LocalDisk(uploads_dir),
             bp.db.Database.Postgres(move db),
             bp.db.ObjectCache.Live(move cache),
             bp.front.PageStore.Memory(move pages),
         } {
-            provide { bp.search.Search.Elasticsearch(es) } {
+            provide { bp.db.DbMail, bp.search.Search.Elasticsearch(es) } {
                 provide { NoPlugins } { serve_ready(config) }
             }
         }
@@ -484,9 +486,9 @@ priv fn serve_with_services(c: ServerConfig) needs { SiteServices, std.sys.Stdio
 
 priv fn serve(c: ServerConfig) needs { SiteIo, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, Plugins } fails { Stop } {
     let db = bp.db.Db.open(c.db) catch { e => fail stop("cannot use the database ${database(c)}", e) }
-    provide { bp.db.Database.Postgres(move db) } {
+    provide { bp.db.Database.Postgres(move db), bp.core.Storage.LocalDisk(c.uploads_dir) } {
         let pages = bp.front.PageCache.open(bp.front.PageCacheConfig {}) catch { e => fail stop("cannot start the page cache", e) }
-        provide { bp.front.PageStore.Memory(move pages), bp.search.Search.Elasticsearch(c.es) } {
+        provide { bp.front.PageStore.Memory(move pages), bp.db.DbMail, bp.search.Search.Elasticsearch(c.es) } {
             let keys = fill_secrets(c.secrets) catch { e => fail stop("cannot load secret keys", e) }
             let cache = bp.db.BpCache.open(bp.db.CacheConfig.from_db(c.db)) catch { e => fail stop("cannot start the object cache", e) }
             provide { bp.core.Secrets.FromKeys(keys, c.plugin_secrets), bp.db.ObjectCache.Live(move cache) } {

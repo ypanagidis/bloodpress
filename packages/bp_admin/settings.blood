@@ -153,7 +153,7 @@ priv fn request_admin_email(env: AdminEnv, c: AdminCtx, email: str) needs { bp.r
     bp.db.set_option("adminhash", j.encode(), false)?
     bp.db.set_option("new_admin_email", email, true)?
     let blog = bp.core.decode_entities(blog_name(c, env))
-    queue_mail(env, email, "[$blog] New Admin Email Address", "Howdy ${c.user.user_login},\r\n\r\nSomeone with administrator capabilities recently requested to have the administration email address changed on this site:\r\n${home_url(env)}\r\n\r\nTo confirm this change, please click on the following link:\r\n${admin_url(env, "options.php?adminhash=$hash")}\r\n\r\nYou can safely ignore and delete this email if you do not want to take this action.\r\n")?
+    bp.core.Mail.send(bp.core.MailMessage { to: email.clone(), subject: "[$blog] New Admin Email Address", body: "Howdy ${c.user.user_login},\r\n\r\nSomeone with administrator capabilities recently requested to have the administration email address changed on this site:\r\n${home_url(env)}\r\n\r\nTo confirm this change, please click on the following link:\r\n${admin_url(env, "options.php?adminhash=$hash")}\r\n\r\nYou can safely ignore and delete this email if you do not want to take this action.\r\n" })?
 }
 
 /// The link in that message.

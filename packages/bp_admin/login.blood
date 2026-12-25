@@ -296,17 +296,6 @@ priv fn random_password(len: u64, special: bool) -> str needs { std.sys.Random }
     std.text.from_utf8_lossy(out.view_of())
 }
 
-/// Hands a message to the background jobs, which send it.
-priv fn queue_mail(env: AdminEnv, to: str, subject: str, message: str) needs { bp.rest.RestServices } fails { bp.core.BpError } {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("to", to)
-    w.field_str("subject", subject)
-    w.field_str("message", message)
-    w.end_object()
-    let _ = bp.db.Database.exec("INSERT INTO bp_cron_jobs (hook, args) VALUES ('bp_send_mail', $1::text::jsonb)", [bp.db.p_str(w.finish())], 0)?
-}
-
 /// Stores the hash of a new key and mails the link to choose a password with it.
 priv fn send_reset_link(env: AdminEnv, c: AdminCtx, user: bp.core.User) needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let key = random_password(20, false)?
@@ -315,7 +304,7 @@ priv fn send_reset_link(env: AdminEnv, c: AdminCtx, user: bp.core.User) needs { 
     let blog = bp.core.decode_entities(blog_name(c, env))
     let link = "${site_url(env)}/wp-login.php?login=${bp.core.url_encode(user.user_login)}&key=$key&action=rp&wp_lang=en_US"
     let text = "Someone has requested a password reset for the following account:\r\n\r\nSite Name: $blog\r\n\r\nUsername: ${user.user_login}\r\n\r\nIf this was a mistake, ignore this email and nothing will happen.\r\n\r\nTo reset your password, visit the following address:\r\n\r\n$link\r\n\r\n"
-    queue_mail(env, user.user_email, "[$blog] Password Reset", text)?
+    bp.core.Mail.send(bp.core.MailMessage { to: user.user_email.clone(), subject: "[$blog] Password Reset", body: text })?
 }
 
 priv fn lost_password(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {

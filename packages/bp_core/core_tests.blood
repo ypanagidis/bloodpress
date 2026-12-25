@@ -899,3 +899,25 @@ test "typed HTML builder escapes text and attributes by default" {
     let out = b.into_str()
     assert out == "<div class=\"wrap\" data-x=\"&quot;quoted&quot; &amp; &lt;tag&gt;\"><h1>Hello &lt;script&gt; &amp; 'friends'</h1><input type=\"hidden\" name=\"nonce\" value=\"a&amp;b&quot;c\" /><select id=\"s\" name=\"s\"><option value=\"1\">One &lt;1&gt;</option><option value=\"2\" selected=\"selected\">Two &amp; More</option></select><a href=\"/go?a=1&amp;b=2\" class=\"btn\">Go &gt;</a></div>"
 }
+
+test "Mail and Storage services work cleanly in memory" {
+    let outbox: Shared<Mutex<Vec<MailMessage>>> = Shared.new(Mutex.new([]))
+    defer Shared.release_with(move outbox, { move m => { let _ = Mutex.into_inner(move m) } })
+    let files: Shared<Mutex<Map<str, Vec<u8>>>> = Shared.new(Mutex.new(Map.new()))
+    defer Shared.release_with(move files, { move m => { let _ = Mutex.into_inner(move m) } })
+    provide { Mail.Memory(outbox.share()), Storage.Memory(files.share()) } {
+        Mail.send(MailMessage { to: "a@example.com", subject: "Hello", body: "World" })?
+        assert Shared.with(outbox, { m => Mutex.with(m, { list => list.len() == 1 && list[0].to == "a@example.com" }) })
+        assert Storage.is_healthy()
+        Storage.write("2026/12/photo.txt", std.bytes.of_str("hello"))?
+        assert Storage.exists("2026/12/photo.txt")
+        assert Storage.read("2026/12/photo.txt")? == .Some(std.bytes.of_str("hello"))
+        assert (try Storage.write("../escape.txt", b"x")) is .Err(.BadRequest(_))
+        Storage.delete("2026/12/photo.txt")?
+        assert !Storage.exists("2026/12/photo.txt")
+    }
+    assert in_list(["a", "b"], "b") && !in_list(["a", "b"], "c")
+    assert header_value([("Content-Type", "text/html")], "content-type") == .Some("text/html")
+    assert before("a=b=c", "=") == "a" && after("a=b=c", "=") == "b=c"
+    assert cut_bytes("Ελλάδα", 4) == "Ελ" && parse_int_or(" 42 ", 0) == 42 && parse_int_or("nope", -1) == -1
+}

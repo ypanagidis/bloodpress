@@ -19,7 +19,7 @@ fn health_tests(env: AdminEnv, c: AdminCtx) -> Vec<HealthTest> needs { bp.rest.R
     out.push(HealthTest { name: "https_status", label: if secure { "Your website is using an active HTTPS connection" } else { "Your website does not use HTTPS" }, status: if secure { "good" } else { "recommended" }, badge: "Security", text: "An HTTPS connection is a more secure way of browsing the web. Many services now have HTTPS as a requirement." })
     let public = option(c, "blog_public") != "0"
     out.push(HealthTest { name: "search_engine_visibility", label: if public { "Search engines may index this site" } else { "Search engines are discouraged from indexing this site" }, status: if public { "good" } else { "recommended" }, badge: "Privacy", text: "This is the Search engine visibility setting on the Reading screen." })
-    let writable = (try std.sys.Fs.stat(env.rest.config.uploads_dir)).is_ok()
+    let writable = bp.core.Storage.is_healthy()
     out.push(HealthTest { name: "file_uploads", label: if writable { "Files can be uploaded" } else { "The uploads directory is missing" }, status: if writable { "good" } else { "critical" }, badge: "Performance", text: "Media files are kept in the uploads directory of this server." })
     let weak = !bp.core.Secrets.is_strong()
     out.push(HealthTest { name: "secret_keys", label: if weak { "The secret keys are still the ones from the example" } else { "The secret keys are your own" }, status: if weak { "critical" } else { "good" }, badge: "Security", text: "Logins and forms are signed with these keys. Anyone who knows them can log in as anyone." })

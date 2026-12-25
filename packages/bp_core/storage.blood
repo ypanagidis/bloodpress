@@ -1,0 +1,135 @@
+namespace bp.core
+
+/// Pluggable media/uploads storage service.
+///
+/// Provide `Storage.LocalDisk(root)` for standard local filesystem uploads,
+/// `Storage.Memory(files)` for diskless unit tests, or a custom object-store layer.
+pub shareable service Storage default Storage.Disabled {
+    /// Stores `data` at a clean relative path (e.g. `2026/12/photo.jpg`), creating parent directories.
+    fn write(rel_path: str, data: [u8]) fails { BpError }
+    /// Reads the object at `rel_path`, returning `.None` if absent.
+    fn read(rel_path: str) -> Option<Vec<u8>> fails { BpError }
+    /// True if an object exists at `rel_path`.
+    fn exists(rel_path: str) -> bool
+    /// Removes the object at `rel_path` (no-op if already absent).
+    fn delete(rel_path: str) fails { BpError }
+    /// True when the backing storage is configured and reachable.
+    fn is_healthy() -> bool
+}
+
+/// Rejects traversal, backslashes, NUL bytes, and absolute paths.
+pub fn storage_safe_rel(rel: str) -> Option<str> {
+    let clean = rel.trim()
+    while clean.starts_with("/") { clean = clean[1..].clone() }
+    if clean.is_empty() || clean.contains("\\") || clean.contains("\0") { return .None }
+    for seg in clean.split("/") {
+        if seg.is_empty() || seg == "." || seg == ".." { return .None }
+    }
+    .Some(clean)
+}
+
+priv fn parent_of(path: str) -> str {
+    let at = std.text.rfind(path, "/") ?? return ""
+    path[..at].clone()
+}
+
+priv fn trim_right_slash(s: str) -> str {
+    let out = s.clone()
+    while out.len() > 1 && out.ends_with("/") { out = out[..out.len() - 1].clone() }
+    out
+}
+
+/// Disabled storage layer (default when no storage is configured).
+pub layer Storage.Disabled: Storage {
+    fn write(_rel_path: str, _data: [u8]) fails { BpError } { fail .Internal("uploads storage is not configured") }
+    fn read(_rel_path: str) -> Option<Vec<u8>> fails { BpError } { .None }
+    fn exists(_rel_path: str) -> bool { false }
+    fn delete(_rel_path: str) fails { BpError } {}
+    fn is_healthy() -> bool { false }
+}
+
+/// Local filesystem storage rooted at `root`.
+pub layer Storage.LocalDisk(root: str): Storage needs { std.sys.Fs } {
+    fn write(rel_path: str, data: [u8]) fails { BpError } {
+        if root.is_empty() { fail .Internal("no uploads directory") }
+        let rel = storage_safe_rel(rel_path) ?? fail .BadRequest("invalid upload path")
+        let full = "${trim_right_slash(root)}/$rel"
+        let dir = parent_of(full)
+        if !dir.is_empty() {
+            std.sys.Fs.make_dir_all(dir) catch { _ => fail .Io("cannot create uploads directory") }
+        }
+        std.sys.Fs.write(full, data.to_vec()) catch { _ => fail .Io("cannot write uploaded file") }
+    }
+
+    fn read(rel_path: str) -> Option<Vec<u8>> fails { BpError } {
+        if root.is_empty() { return .None }
+        let .Some(rel) = storage_safe_rel(rel_path) else { return .None }
+        let full = "${trim_right_slash(root)}/$rel"
+        try { .Some(std.sys.Fs.read(full)?) } catch { _ => .None }
+    }
+
+    fn exists(rel_path: str) -> bool {
+        if root.is_empty() { return false }
+        let .Some(rel) = storage_safe_rel(rel_path) else { return false }
+        let full = "${trim_right_slash(root)}/$rel"
+        (try std.sys.Fs.exists(full)).ok() ?? false
+    }
+
+    fn delete(rel_path: str) fails { BpError } {
+        if root.is_empty() { return }
+        let .Some(rel) = storage_safe_rel(rel_path) else { return }
+        let full = "${trim_right_slash(root)}/$rel"
+        let _ = try std.sys.Fs.remove(full)
+    }
+
+    fn is_healthy() -> bool {
+        !root.is_empty() && (try std.sys.Fs.stat(root)).is_ok()
+    }
+}
+
+priv fn release_mem_storage(move files: Shared<Mutex<Map<str, Vec<u8>>>>) {
+    Shared.release_with(move files, { move m => { let _ = Mutex.into_inner(move m) } })
+}
+
+priv fn mem_write(m: Mutex<Map<str, Vec<u8>>>, rel: str, data: [u8]) {
+    Mutex.with(m, { mut map => map.insert(rel.clone(), data.to_vec()) })
+}
+
+priv fn mem_read(m: Mutex<Map<str, Vec<u8>>>, rel: str) -> Option<Vec<u8>> {
+    Mutex.with(m, { map => map.lookup(rel) })
+}
+
+priv fn mem_exists(m: Mutex<Map<str, Vec<u8>>>, rel: str) -> bool {
+    Mutex.with(m, { map => map.lookup(rel).is_some() })
+}
+
+priv fn mem_delete(m: Mutex<Map<str, Vec<u8>>>, rel: str) {
+    Mutex.with(m, { mut map => { let _ = map.remove(rel) } })
+}
+
+/// In-memory object store (useful for unit tests without touching the filesystem).
+pub layer Storage.Memory(move files: Shared<Mutex<Map<str, Vec<u8>>>>): Storage {
+    defer release_mem_storage(move files)
+
+    fn write(rel_path: str, data: [u8]) fails { BpError } {
+        let rel = storage_safe_rel(rel_path) ?? fail .BadRequest("invalid upload path")
+        Shared.with(files, { m => mem_write(m, rel, data) })
+    }
+
+    fn read(rel_path: str) -> Option<Vec<u8>> fails { BpError } {
+        let .Some(rel) = storage_safe_rel(rel_path) else { return .None }
+        Shared.with(files, { m => mem_read(m, rel) })
+    }
+
+    fn exists(rel_path: str) -> bool {
+        let .Some(rel) = storage_safe_rel(rel_path) else { return false }
+        Shared.with(files, { m => mem_exists(m, rel) })
+    }
+
+    fn delete(rel_path: str) fails { BpError } {
+        let .Some(rel) = storage_safe_rel(rel_path) else { return }
+        Shared.with(files, { m => mem_delete(m, rel) })
+    }
+
+    fn is_healthy() -> bool { true }
+}

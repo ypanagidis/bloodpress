@@ -1,0 +1,14 @@
+namespace bp.db
+
+/// Queues outgoing mail into `bp_cron_jobs` (`hook = 'bp_send_mail'`).
+pub layer DbMail: bp.core.Mail needs { Database, Io } {
+    fn send(msg: bp.core.MailMessage) fails { bp.core.BpError } {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("to", msg.to)
+        w.field_str("subject", msg.subject)
+        w.field_str("message", msg.body)
+        w.end_object()
+        let _ = Database.exec("INSERT INTO bp_cron_jobs (hook, args) VALUES ('bp_send_mail', $1::text::jsonb)", [p_str(w.finish())], 0)?
+    }
+}

@@ -126,7 +126,7 @@ test "es-reindex reads its flags in any order and refuses the rest" {
 }
 
 test "es-reindex needs an Elasticsearch, and says so before it opens the database" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), bp.front.PageStore.Memory(bp.front.PageCache.open(bp.front.PageCacheConfig {})?), NoPlugins } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.core.Mail.Noop, bp.core.Storage.Disabled, bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), bp.front.PageStore.Memory(bp.front.PageCache.open(bp.front.PageCacheConfig {})?), NoPlugins } {
         let nowhere = ServerConfig { db: bp.db.DbConfig { port: 1 } }
         match try es_reindex(nowhere, ["es-reindex"]) {
             .Ok(_) => { assert false }
@@ -353,7 +353,7 @@ priv fn between(s: str, from: str, to: str) -> str {
 }
 
 test "every kind of address reaches its handler" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), bp.front.PageStore.Memory(bp.front.PageCache.open(bp.front.PageCacheConfig {})?), NoPlugins } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.core.Mail.Noop, bp.core.Storage.Disabled, bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), bp.front.PageStore.Memory(bp.front.PageCache.open(bp.front.PageCacheConfig {})?), NoPlugins } {
         let f = open_fixture()?
         defer close_fixture(move f)
         provide { bp.db.Database.Using(f.db) } { provide { bp.search.Search.Elasticsearch(f.config.es) } {
@@ -390,7 +390,7 @@ test "every kind of address reaches its handler" {
 }
 
 test "a cached page needs no worker, and a write makes it stale" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), bp.front.PageStore.Memory(bp.front.PageCache.open(bp.front.PageCacheConfig {})?), NoPlugins } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.core.Mail.Noop, bp.core.Storage.Disabled, bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), bp.front.PageStore.Memory(bp.front.PageCache.open(bp.front.PageCacheConfig {})?), NoPlugins } {
         let f = open_fixture()?
         defer close_fixture(move f)
         provide { bp.db.Database.Using(f.db) } { provide { bp.search.Search.Elasticsearch(f.config.es) } {
@@ -426,7 +426,7 @@ test "a cached page needs no worker, and a write makes it stale" {
 }
 
 test "logging in, saving settings and seeing them at once" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), bp.front.PageStore.Memory(bp.front.PageCache.open(bp.front.PageCacheConfig {})?), NoPlugins } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.core.Mail.Noop, bp.core.Storage.Disabled, bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), bp.front.PageStore.Memory(bp.front.PageCache.open(bp.front.PageCacheConfig {})?), NoPlugins } {
         let f = open_fixture()?
         defer close_fixture(move f)
         provide { bp.db.Database.Using(f.db) } { provide { bp.search.Search.Elasticsearch(f.config.es) } {
@@ -461,7 +461,7 @@ priv fn sql_text(_live: Live, sql: str) -> str needs { bp.db.Database, SiteIo } 
 }
 
 test "secrets are made once and kept, and a missing schema is no site" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), bp.front.PageStore.Memory(bp.front.PageCache.open(bp.front.PageCacheConfig {})?), NoPlugins } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.core.Mail.Noop, bp.core.Storage.Disabled, bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), bp.front.PageStore.Memory(bp.front.PageCache.open(bp.front.PageCacheConfig {})?), NoPlugins } {
         let f = open_fixture()?
         defer close_fixture(move f)
         provide { bp.db.Database.Using(f.db) } { provide { bp.search.Search.Elasticsearch(f.config.es) } {
@@ -536,7 +536,7 @@ priv fn all_clients(clients: [u64], port: u16, asks: [(str, str)], server: http.
 }
 
 test "many keep-alive clients are served at once by few workers" {
-    provide { std.sys.Host, std.tasks.PoolTasks } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), bp.front.PageStore.Memory(bp.front.PageCache.open(bp.front.PageCacheConfig {})?), NoPlugins } {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.core.Mail.Noop, bp.core.Storage.Disabled, bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), bp.front.PageStore.Memory(bp.front.PageCache.open(bp.front.PageCacheConfig {})?), NoPlugins } {
         let f = open_fixture()?
         defer close_fixture(move f)
         provide { bp.db.Database.Using(f.db) } { provide { bp.search.Search.Elasticsearch(f.config.es) } {
@@ -607,7 +607,7 @@ test "Bedrock: its addresses are WordPress's own by another name" {
 }
 
 test "Bedrock: files of the site, and the admin side below /wp" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), bp.front.PageStore.Memory(bp.front.PageCache.open(bp.front.PageCacheConfig {})?), NoPlugins } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.core.Mail.Noop, bp.core.Storage.Disabled, bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), bp.front.PageStore.Memory(bp.front.PageCache.open(bp.front.PageCacheConfig {})?), NoPlugins } {
         let schema = "bpsrvt_${bp.core.random_hex(6)?}"
         let root = "/tmp/$schema"
         make_bedrock(root)?
@@ -643,7 +643,7 @@ test "Bedrock: files of the site, and the admin side below /wp" {
 }
 
 test "the folders of Bedrock are not there for a plain WordPress" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), bp.front.PageStore.Memory(bp.front.PageCache.open(bp.front.PageCacheConfig {})?), NoPlugins } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.core.Mail.Noop, bp.core.Storage.Disabled, bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), bp.front.PageStore.Memory(bp.front.PageCache.open(bp.front.PageCacheConfig {})?), NoPlugins } {
         let f = open_fixture()?
         defer close_fixture(move f)
         provide { bp.db.Database.Using(f.db) } { provide { bp.search.Search.Elasticsearch(f.config.es) } {
@@ -669,7 +669,7 @@ priv fn route_goal(r: http.Response) -> str fails { std.json.Bad } { std.json.Cu
 priv fn epoch_of(r: http.Response) -> u64 { std.num.parse_u64(r.header("X-BP-Cache-Epoch") ?? "") ?? 0 }
 
 test "route API: any page as JSON, kept without a worker" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), bp.front.PageStore.Memory(bp.front.PageCache.open(bp.front.PageCacheConfig {})?), NoPlugins } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.core.Mail.Noop, bp.core.Storage.Disabled, bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), bp.front.PageStore.Memory(bp.front.PageCache.open(bp.front.PageCacheConfig {})?), NoPlugins } {
         let f = open_fixture()?
         defer close_fixture(move f)
         provide { bp.db.Database.Using(f.db) } { provide { bp.search.Search.Elasticsearch(f.config.es) } {
@@ -705,7 +705,7 @@ test "route API: any page as JSON, kept without a worker" {
 }
 
 test "route API: the epoch only goes up, also when the site is loaded again" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), bp.front.PageStore.Memory(bp.front.PageCache.open(bp.front.PageCacheConfig {})?), NoPlugins } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.core.Mail.Noop, bp.core.Storage.Disabled, bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), bp.front.PageStore.Memory(bp.front.PageCache.open(bp.front.PageCacheConfig {})?), NoPlugins } {
         let f = open_fixture()?
         defer close_fixture(move f)
         provide { bp.db.Database.Using(f.db) } { provide { bp.search.Search.Elasticsearch(f.config.es) } {
@@ -798,7 +798,7 @@ priv fn json_at(json: str, path: [str]) -> str fails { std.json.Bad } {
 }
 
 test "status: how the server is, for anyone and without secrets" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), bp.front.PageStore.Memory(bp.front.PageCache.open(bp.front.PageCacheConfig {})?), NoPlugins } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.core.Mail.Noop, bp.core.Storage.Disabled, bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), bp.front.PageStore.Memory(bp.front.PageCache.open(bp.front.PageCacheConfig {})?), NoPlugins } {
         let f = open_fixture()?
         defer close_fixture(move f)
         provide { bp.db.Database.Using(f.db) } { provide { bp.search.Search.Elasticsearch(f.config.es) } {
@@ -823,7 +823,7 @@ test "status: how the server is, for anyone and without secrets" {
 }
 
 test "status: an Elasticsearch and a Redis out of reach are told, their secrets are not" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), bp.front.PageStore.Memory(bp.front.PageCache.open(bp.front.PageCacheConfig {})?), NoPlugins } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.core.Mail.Noop, bp.core.Storage.Disabled, bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), bp.front.PageStore.Memory(bp.front.PageCache.open(bp.front.PageCacheConfig {})?), NoPlugins } {
         let f = open_fixture_with(bp.search.EsConfig { url: "http://127.0.0.1:1", index: "bp_test", username: "es-USER", password: "es-SECRET", api_key: "es-KEY" })?
         defer close_fixture(move f)
         let config = f.config.clone()
@@ -872,7 +872,7 @@ priv fn link_with(html: str, part: str) -> str {
 }
 
 test "Elasticsearch follows every write of an article" {
-    provide { std.sys.Host, std.tasks.PoolTasks } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), bp.front.PageStore.Memory(bp.front.PageCache.open(bp.front.PageCacheConfig {})?), NoPlugins } {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.core.Mail.Noop, bp.core.Storage.Disabled, bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), bp.front.PageStore.Memory(bp.front.PageCache.open(bp.front.PageCacheConfig {})?), NoPlugins } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 32 })?
         defer std.sys.Net.close_quiet(move listener)
         let es: Mutex<FakeEs> = Mutex.new(FakeEs {})
