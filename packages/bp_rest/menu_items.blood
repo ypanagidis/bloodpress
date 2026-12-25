@@ -1,0 +1,200 @@
+namespace bp.rest
+
+// Items of classic menus: posts of type `nav_menu_item` whose data is in post meta, as WordPress
+// stores it.
+
+priv struct MenuItem {
+    kind: str = "custom"
+    object: str = ""
+    object_id: i64 = 0
+    parent: i64 = 0
+    url: str = ""
+    target: str = ""
+    classes: Vec<str> = []
+    xfn: str = ""
+    title: str = ""
+    type_label: str = ""
+    invalid: bool = false
+}
+
+priv const ITEM_META: str = "_menu_item_"
+
+/// `wp_setup_nav_menu_item()`
+priv fn load_item(x: Cx, p: bp.core.Post) -> MenuItem needs { RestIo } fails { bp.core.BpError } {
+    let m = MenuItem { title: p.post_title.clone() }
+    for e in bp.db.get_all_postmeta(x.env.db, p.id)? {
+        if !e.meta_key.starts_with(ITEM_META) { continue }
+        let v = e.meta_value
+        match cut(e.meta_key, ITEM_META.len(), e.meta_key.len()) {
+            "type" => { m.kind = v.clone() }
+            "object" => { m.object = v.clone() }
+            "object_id" => { m.object_id = to_int(v) }
+            "menu_item_parent" => { m.parent = to_int(v) }
+            "url" => { m.url = v.clone() }
+            "target" => { m.target = v.clone() }
+            "classes" => { m.classes = if v.starts_with("[") { as_strs(bp.blocks.J.parse(v) ?? bp.blocks.J.list()) } else { std.text.split_whitespace(v) } }
+            "xfn" => { m.xfn = v.clone() }
+            _ => {}
+        }
+    }
+    if m.classes.len() == 0 { m.classes = [""] }
+    resolve_item(x, mut m)?
+    m
+}
+
+/// Takes the address, label and default title from what the item points at.
+priv fn resolve_item(x: Cx, mut m: MenuItem) needs { RestIo } fails { bp.core.BpError } {
+    match m.kind {
+        "post_type" => {
+            m.type_label = if x.env.registry.get_post_type(m.object) is .Some(pt) { pt.singular_name } else { m.object.clone() }
+            match bp.db.get_post(x.env.db, m.object_id)? {
+                .Some(p) => {
+                    m.url = post_link(x, p)?
+                    m.invalid = p.post_status == "trash"
+                    if m.title.len() == 0 { m.title = if p.post_title.len() > 0 { p.post_title.clone() } else { "#${p.id} (no title)" } }
+                }
+                .None => { m.invalid = true }
+            }
+        }
+        "taxonomy" => {
+            m.type_label = if x.env.registry.get_taxonomy(m.object) is .Some(t) { t.singular_name } else { m.object.clone() }
+            match bp.db.get_term(x.env.db, m.object_id, m.object)? {
+                .Some(t) => {
+                    m.url = term_url(x, t)?
+                    if m.title.len() == 0 { m.title = t.name.clone() }
+                }
+                .None => { m.invalid = true }
+            }
+        }
+        "post_type_archive" => {
+            m.type_label = "Post Type Archive"
+            match x.env.registry.get_post_type(m.object) {
+                .Some(pt) => {
+                    m.url = "${home_url(x)}/${if pt.archive_slug.len() > 0 { pt.archive_slug } else { pt.slug }}/"
+                    if m.title.len() == 0 { m.title = pt.name }
+                }
+                .None => { m.invalid = true }
+            }
+        }
+        _ => {
+            m.type_label = "Custom Link"
+            m.object = "custom"
+        }
+    }
+}
+
+priv fn write_menu_item(mut s: Sink, x: Cx, set: PostSet, p: bp.core.Post) needs { RestIo } fails { bp.core.BpError } {
+    let f = set.f
+    let m = load_item(x, p)?
+    put_int(mut s, f, "id", p.id)
+    if has(f, "title") {
+        s.w.key("title")
+        s.w.begin_object()
+        if has(f, "title.raw") { s.w.field_str("raw", m.title) }
+        if has(f, "title.rendered") { s.w.field_str("rendered", bp.core.wptexturize(m.title).trim()) }
+        s.w.end_object()
+    }
+    put_str(mut s, f, "status", p.post_status)
+    put_str(mut s, f, "url", m.url)
+    put_str(mut s, f, "attr_title", p.post_excerpt)
+    put_str(mut s, f, "description", p.post_content)
+    put_str(mut s, f, "type", m.kind)
+    put_str(mut s, f, "type_label", m.type_label)
+    put_str(mut s, f, "object", m.object)
+    put_int(mut s, f, "object_id", if m.object_id > 0 { m.object_id } else { p.id })
+    put_int(mut s, f, "parent", m.parent)
+    put_int(mut s, f, "menu_order", p.menu_order)
+    put_str(mut s, f, "target", m.target)
+    put_j(mut s, f, "classes", str_list(m.classes))
+    put_j(mut s, f, "xfn", str_list(m.xfn.split(" ")))
+    put_bool(mut s, f, "invalid", m.invalid)
+    put_j(mut s, f, "meta", bp.blocks.J.list())
+    if has(f, "menus") {
+        let terms = terms_of(set, p.id)
+        if terms.len() > 0 { s.w.field_i64("menus", terms[0].term_id) }
+    }
+}
+
+priv fn menu_item_links(x: Cx, p: bp.core.Post, move links: Vec<Link>) -> Vec<Link> needs { RestIo } fails { bp.core.BpError } {
+    let m = load_item(x, p)?
+    if m.object_id <= 0 || m.invalid { return links }
+    let path = match m.kind {
+        "post_type" => post_route_of(x, m.object, m.object_id)
+        "taxonomy" => if x.env.registry.get_taxonomy(m.object) is .Some(t) { if t.show_in_rest { "${term_base(t)}/${m.object_id}" } else { "" } } else { "" }
+        _ => ""
+    }
+    if path.len() > 0 { links.push(Link { attrs: [(m.kind.clone(), "\"${m.object}\"")], ..embeddable("wp:menu-item-object", "${x.root}$path") }) }
+    links
+}
+
+/// Creates or changes an item: `wp_update_nav_menu_item()`.
+priv fn save_menu_item(x: Cx, mut r: Req, old: Option<bp.core.Post>) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+    let p = match old {
+        .Some(o) => o.clone()
+        .None => bp.core.Post { post_type: "nav_menu_item", post_author: uid(x), post_status: "publish", menu_order: 1, comment_status: "closed", ping_status: "closed" }
+    }
+    let m = match old {
+        .Some(o) => load_item(x, o)?
+        .None => MenuItem {}
+    }
+    if given(r, "type") { m.kind = p_text(r, "type") }
+    if given(r, "object") { m.object = p_text(r, "object") }
+    if given(r, "object_id") { m.object_id = p_int(r, "object_id") }
+    if given(r, "parent") { m.parent = p_int(r, "parent") }
+    if given(r, "url") { m.url = clean_url(p_text(r, "url")) }
+    if given(r, "target") { m.target = p_text(r, "target") }
+    if given(r, "classes") { m.classes = [html_class(c) for c in p_strs(r, "classes")] }
+    if given(r, "xfn") { m.xfn = std.text.join([html_class(c) for c in p_strs(r, "xfn")], " ") }
+    if given(r, "description") { p.post_content = clean_content(x, p_text(r, "description")) }
+    if given(r, "attr_title") { p.post_excerpt = clean_line(x, p_text(r, "attr_title")) }
+    if given(r, "menu_order") { p.menu_order = std.num.clamp(p_int(r, "menu_order"), 1, 2_000_000_000) }
+    if raw_param(r, "title") is .Some(t) {
+        p.post_title = clean_line(x, t)
+        m.title = p.post_title.clone()
+    }
+    if given(r, "status") { p.post_status = if p_text(r, "status") == "publish" { "publish" } else { "draft" } }
+    check_item(x, mut m)?
+    if old is .None { if p.post_name.len() == 0 { p.post_name = bp.core.sanitize_title(m.title) } }
+    let saved = match old {
+        .Some(o) => bp.db.update_post(x.env.db, o, p, false, uid(x))?
+        .None => bp.db.create_post(x.env.db, p)?
+    }
+    if old is .None { settle_identity(x, mut saved)? }
+    // Resolved values belong to the target; only what the item itself says is stored.
+    let own_url = if m.kind == "custom" { m.url.clone() } else { "" }
+    let object_id = if m.kind == "custom" { saved.id } else { m.object_id }
+    for e in [("type", m.kind.clone()), ("menu_item_parent", "${m.parent}"), ("object_id", "$object_id"), ("object", m.object.clone()), ("target", m.target.clone()), ("classes", str_list(m.classes).encode()), ("xfn", m.xfn.clone()), ("url", own_url)] {
+        bp.db.set_postmeta(x.env.db, saved.id, "$ITEM_META${e.0}", e.1)?
+    }
+    if p_int(r, "menus") > 0 { bp.db.set_post_terms(x.env.db, saved, "nav_menu", [p_int(r, "menus")])? }
+    posts_changed(x)
+    set_context(x, mut r, "edit")
+    if old is .None { created(x, r, saved)? } else { Out { body: post_json(x, r, saved)? } }
+}
+
+/// `sanitize_html_class()`
+priv fn html_class(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(s) { if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-' { out.push_byte(b) } }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn check_item(x: Cx, mut m: MenuItem) needs { RestIo } fails { RestErr, bp.core.BpError } {
+    match m.kind {
+        "taxonomy" => if m.object.len() == 0 {
+            let res = x.env.db.query("SELECT taxonomy FROM bp_term_taxonomy WHERE term_id = $1 LIMIT 1", [bp.db.p_i64(m.object_id)], 0)?
+            if res.rows.len() == 0 { fail err("rest_term_invalid_id", "Invalid term ID.", 400) }
+            m.object = bp.db.col_str(res.rows[0], 0)
+        }
+        "post_type" => if m.object.len() == 0 {
+            let .Some(p) = bp.db.get_post(x.env.db, m.object_id)? else { fail err("rest_post_invalid_id", "Invalid post ID.", 400) }
+            m.object = p.post_type.clone()
+        }
+        "post_type_archive" => if x.env.registry.get_post_type(m.object) is .None { fail err("rest_post_invalid_type", "Invalid post type.", 400) }
+        _ => {
+            m.object = "custom"
+            if m.title.len() == 0 { fail err("rest_title_required", "The title is required when using a custom menu item type.", 400) }
+            if m.url.len() == 0 { fail err("rest_url_required", "The url is required when using a custom menu item type.", 400) }
+        }
+    }
+}

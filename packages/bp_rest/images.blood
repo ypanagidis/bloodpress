@@ -1,0 +1,337 @@
+namespace bp.rest
+
+// Pictures: what a file is, what its camera wrote into it, and turning, cutting and scaling it.
+// Uploaded bytes are hostile: every offset read from them is checked before it is used.
+
+/// The largest picture that is taken apart into pixels, about 200 MB of memory.
+priv const MAX_PIXELS: u64 = 50_000_000
+priv const HUGE: u64 = 1_000_000_000
+
+/// A number of `n` bytes at `at`, 0 when the file ends before it.
+priv fn number_at(d: [u8], at: u64, n: u64, little: bool) -> u64 {
+    if at > d.len() || d.len() - at < n { return 0 }
+    let v: u64 = 0
+    for i in 0..n { v = (v << 8) | d[if little { at + n - 1 - i } else { at + i }].to_u64() }
+    v
+}
+
+priv fn starts_at(d: [u8], at: u64, what: [u8]) -> bool {
+    if at > d.len() || d.len() - at < what.len() { return false }
+    for i in 0..what.len() { if d[at + i] != what[i] { return false } }
+    true
+}
+
+/// The type the bytes themselves show, "" when they are no picture.
+priv fn picture_mime(d: [u8]) -> str {
+    if starts_at(d, 0, b"\xff\xd8\xff") { return "image/jpeg" }
+    if starts_at(d, 0, b"\x89PNG\r\n") { return "image/png" }
+    if starts_at(d, 0, b"GIF8") { return "image/gif" }
+    if starts_at(d, 0, b"RIFF") && starts_at(d, 8, b"WEBP") { return "image/webp" }
+    if starts_at(d, 0, b"BM") && number_at(d, 2, 4, true) == d.len() { return "image/bmp" }
+    if starts_at(d, 0, b"II*\0") || starts_at(d, 0, b"MM\0*") { return "image/tiff" }
+    if starts_at(d, 0, b"\0\0\x01\0") { return "image/x-icon" }
+    if starts_at(d, 4, b"ftypavif") || starts_at(d, 4, b"ftypavis") { return "image/avif" }
+    for brand in [b"ftypheic", b"ftypheix", b"ftypmif1", b"ftypheim", b"ftypheis"] { if starts_at(d, 4, brand) { return "image/heic" } }
+    ""
+}
+
+/// Width and height, without decoding the picture.
+priv fn picture_size(d: [u8]) -> Option<(i64, i64)> {
+    if image.probe(d, image.Caps { max_pixels: HUGE }) is .Some(h) { return if h.w > 0 && h.h > 0 { .Some((h.w.to_i64(), h.h.to_i64())) } else { .None } }
+    let mime = picture_mime(d)
+    if mime != "image/avif" && mime != "image/heic" { return .None }
+    // The largest `ispe` box; smaller ones belong to thumbnails and tiles.
+    let head = d[0..std.num.min(d.len(), 65_536)]
+    let best: (i64, i64) = (0, 0)
+    let at: u64 = 0
+    while find_bytes(head, at, b"ispe") is .Some(i) {
+        let one = (number_at(head, i + 8, 4, false).to_i64(), number_at(head, i + 12, 4, false).to_i64())
+        if one.0 < 100_000 && one.1 < 100_000 && one.0 * one.1 > best.0 * best.1 { best = one }
+        at = i + 4
+    }
+    if best.0 > 0 && best.1 > 0 { .Some(best) } else { .None }
+}
+
+/// Pictures this server can scale and write again.
+priv fn is_editable(mime: str) -> bool { mime == "image/jpeg" || mime == "image/png" || mime == "image/gif" || mime == "image/webp" }
+
+/// The pixels. A photo much larger than `enough` on both sides comes scaled down already, which
+/// saves most of the time and memory.
+priv fn pixels_of(d: [u8], enough: u64) -> Option<image.Image> {
+    let h = image.probe(d, image.Caps { max_pixels: HUGE }) ?? return .None
+    let longest = std.num.max(h.w, h.h).to_u64()
+    if h.format is .Jpeg {
+        if enough > 0 && longest / 4 >= enough { return .Some(image.jpeg_decode(d, image.Caps { max_pixels: MAX_PIXELS * 8 }, 2) catch { _ => return .None }) }
+        if enough > 0 && longest / 2 >= enough { return .Some(image.jpeg_decode(d, image.Caps { max_pixels: MAX_PIXELS * 4 }, 4) catch { _ => return .None }) }
+    }
+    .Some(image.decode(d, image.Caps { max_pixels: MAX_PIXELS }) catch { _ => return .None })
+}
+
+priv fn encoded(im: image.Image, mime: str) -> Option<Vec<u8>> {
+    let bytes = try {
+        match mime {
+            "image/jpeg" => image.jpeg_encode_420(im, 82)?
+            "image/png" => image.png_encode(im)?
+            "image/gif" => image.gif_encode(im)?
+            "image/webp" => image.webp_encode(im)?
+            _ => return .None
+        }
+    } catch { _ => return .None }
+    .Some(bytes)
+}
+
+priv fn blank_image(w: u64, h: u64) -> image.Image { image.Image { w: w.to_u32(), h: h.to_u32(), pixels: Vec.filled(w * h * 4, 0) } }
+
+/// The picture turned upright from one of the eight EXIF orientations: 2 mirrors it, 4 flips it
+/// upside down, 6, 3 and 8 turn it clockwise by 90, 180 and 270 degrees.
+priv fn upright(im: image.Image, orientation: i64) -> image.Image {
+    let w = im.w.to_u64()
+    let h = im.h.to_u64()
+    if orientation < 2 || orientation > 8 || w == 0 || h == 0 { return im.clone() }
+    let out = if orientation >= 5 { blank_image(h, w) } else { blank_image(w, h) }
+    let dw = out.w.to_u64()
+    for y in 0..out.h.to_u64() {
+        for x in 0..dw {
+            let from = match orientation {
+                2 => (w - 1 - x, y)
+                3 => (w - 1 - x, h - 1 - y)
+                4 => (x, h - 1 - y)
+                5 => (y, x)
+                6 => (y, h - 1 - x)
+                7 => (w - 1 - y, h - 1 - x)
+                _ => (w - 1 - y, x)
+            }
+            let s = (from.1 * w + from.0) * 4
+            let t = (y * dw + x) * 4
+            for k in 0..4 { out.pixels[t + k] = im.pixels[s + k] }
+        }
+    }
+    out
+}
+
+priv fn cropped(im: image.Image, x: u64, y: u64, w: u64, h: u64) -> image.Image {
+    let left = std.num.min(x, im.w.to_u64() - 1)
+    let top = std.num.min(y, im.h.to_u64() - 1)
+    let cw = std.num.clamp(w, 1, im.w.to_u64() - left)
+    let ch = std.num.clamp(h, 1, im.h.to_u64() - top)
+    let out = image.Image { w: cw.to_u32(), h: ch.to_u32(), pixels: Vec.with_capacity(cw * ch * 4) }
+    for row in 0..ch {
+        let from = ((top + row) * im.w.to_u64() + left) * 4
+        for i in from..from + cw * 4 { out.pixels.push(im.pixels[i]) }
+    }
+    out
+}
+
+/// Turned clockwise by any angle, on a canvas that holds all of it. What was outside is clear.
+priv fn rotated(im: image.Image, degrees: i64) -> image.Image {
+    let turn = ((degrees % 360) + 360) % 360
+    match turn {
+        0 => { return im.clone() }
+        90 => { return upright(im, 6) }
+        180 => { return upright(im, 3) }
+        270 => { return upright(im, 8) }
+        _ => {}
+    }
+    let a = turn.to_f64() * 3.141592653589793 / 180.0
+    let sin = a.sin()
+    let cos = a.cos()
+    let w = im.w.to_f64()
+    let h = im.h.to_f64()
+    let ow = (w * cos.abs() + h * sin.abs()).ceil()
+    let oh = (w * sin.abs() + h * cos.abs()).ceil()
+    let out = blank_image(ow.to_u64(), oh.to_u64())
+    for y in 0..out.h.to_u64() {
+        for x in 0..out.w.to_u64() {
+            let dx = x.to_f64() + 0.5 - ow / 2.0
+            let dy = y.to_f64() + 0.5 - oh / 2.0
+            let sx = dx * cos + dy * sin + w / 2.0
+            let sy = dy * cos - dx * sin + h / 2.0
+            if sx < 0.0 || sy < 0.0 || sx >= w || sy >= h { continue }
+            let s = (sy.to_u64() * im.w.to_u64() + sx.to_u64()) * 4
+            let t = (y * out.w.to_u64() + x) * 4
+            for k in 0..4 { out.pixels[t + k] = im.pixels[s + k] }
+        }
+    }
+    out
+}
+
+// Sizes.
+
+priv fn rounded(v: f64) -> i64 { (v + 0.5).floor().to_i64() }
+
+/// `wp_constrain_dimensions()`: as large as fits, with 0 for no limit.
+priv fn constrained(w: i64, h: i64, max_w: i64, max_h: i64) -> (i64, i64) {
+    if (max_w <= 0 && max_h <= 0) || w <= 0 || h <= 0 { return (w, h) }
+    let rw = if max_w > 0 && w > max_w { max_w.to_f64() / w.to_f64() } else { 1.0 }
+    let rh = if max_h > 0 && h > max_h { max_h.to_f64() / h.to_f64() } else { 1.0 }
+    let larger = std.num.max(rw, rh)
+    let ratio = if rounded(w.to_f64() * larger) > max_w || rounded(h.to_f64() * larger) > max_h { std.num.min(rw, rh) } else { larger }
+    let nw = std.num.max(1, rounded(w.to_f64() * ratio))
+    let nh = std.num.max(1, rounded(h.to_f64() * ratio))
+    // Rounding may miss the limit by one pixel.
+    if rw < 1.0 && nw == max_w - 1 { nw = max_w }
+    if rh < 1.0 && nh == max_h - 1 { nh = max_h }
+    (nw, nh)
+}
+
+/// A size sites register, such as `medium`; 0 leaves a side free.
+priv struct SizeDef { name: str, w: i64, h: i64, crop: bool }
+
+/// `image_resize_dimensions()`: the part of the picture to take and the size to give it, nothing
+/// when the picture is not larger than that size.
+priv fn fitted(w: i64, h: i64, s: SizeDef) -> Option<(image.Rect, i64, i64)> {
+    if w <= 0 || h <= 0 || (s.w <= 0 && s.h <= 0) { return .None }
+    if s.h <= 0 { if w < s.w { return .None } } else if s.w <= 0 { if h < s.h { return .None } } else if w < s.w && h < s.h { return .None }
+    let part = image.Rect { x: 0, y: 0, w: w.to_u32(), h: h.to_u32() }
+    let size = constrained(w, h, s.w, s.h)
+    if s.crop {
+        let aspect = w.to_f64() / h.to_f64()
+        let nw = if s.w > 0 { std.num.min(s.w, w) } else { rounded(std.num.min(s.h, h).to_f64() * aspect) }
+        let nh = if s.h > 0 { std.num.min(s.h, h) } else { rounded(nw.to_f64() / aspect) }
+        let ratio = std.num.max(nw.to_f64() / w.to_f64(), nh.to_f64() / h.to_f64())
+        let cw = std.num.clamp(rounded(nw.to_f64() / ratio), 1, w)
+        let ch = std.num.clamp(rounded(nh.to_f64() / ratio), 1, h)
+        part = image.Rect { x: ((w - cw) / 2).to_u32(), y: ((h - ch) / 2).to_u32(), w: cw.to_u32(), h: ch.to_u32() }
+        size = (nw, nh)
+    }
+    if (size.0 - w).abs() <= 1 && (size.1 - h).abs() <= 1 { return .None }
+    .Some((part, size.0, size.1))
+}
+
+// What the camera and the photo agency wrote into a JPEG: `wp_read_image_metadata()`.
+
+/// Text of a file, which older tools write in Latin-1.
+priv fn file_text(d: [u8]) -> str {
+    let end: u64 = 0
+    while end < d.len() && d[end] != 0 { end += 1 }
+    let s = std.text.from_utf8_slice(d[0..end]) catch { std.Malformed { .. } => "\u{fffd}" }
+    if s == "\u{fffd}" {
+        let b = std.bytes.Bytes.new()
+        for i in 0..end { b.push_scalar(d[i].to_u32()) }
+        s = std.text.from_utf8_lossy(b.view_of())
+    }
+    s.trim()
+}
+
+/// The data of the first JPEG segment with this marker that starts with `tag`.
+priv fn segment(d: [u8], marker: u8, tag: [u8]) -> [u8] {
+    let at: u64 = 2
+    while at + 4 <= d.len() && d[at] == 0xff {
+        let len = number_at(d, at + 2, 2, false)
+        if d[at + 1] == 0xda || len < 2 { break }
+        let end = std.num.min(at + 2 + len, d.len())
+        if d[at + 1] == marker && starts_at(d, at + 4, tag) && at + 4 + tag.len() <= end { return d[at + 4 + tag.len()..end] }
+        at += 2 + len
+    }
+    d[0..0]
+}
+
+/// A value of a TIFF directory: its type, how many, and where.
+priv fn tiff_tag(t: [u8], little: bool, dir: u64, tag: u64) -> Option<(u64, u64, u64)> {
+    if dir == 0 || dir + 2 > t.len() { return .None }
+    for i in 0..std.num.min(number_at(t, dir, 2, little), 500) {
+        let e = dir + 2 + i * 12
+        if e + 12 > t.len() { break }
+        if number_at(t, e, 2, little) != tag { continue }
+        let kind = number_at(t, e + 2, 2, little)
+        let count = number_at(t, e + 4, 4, little)
+        let width: u64 = match kind { 3 => 2, 4 | 9 => 4, 5 | 10 => 8, _ => 1 }
+        let at = if count * width <= 4 { e + 8 } else { number_at(t, e + 8, 4, little) }
+        if at > t.len() || t.len() - at < count * width { return .None }
+        return .Some((kind, count, at))
+    }
+    .None
+}
+
+priv fn tiff_text(t: [u8], little: bool, dir: u64, tag: u64) -> str { if tiff_tag(t, little, dir, tag) is .Some(v) { file_text(t[v.2..v.2 + v.1]) } else { "" } }
+
+priv fn tiff_number(t: [u8], little: bool, dir: u64, tag: u64) -> i64 { if tiff_tag(t, little, dir, tag) is .Some(v) { number_at(t, v.2, if v.0 == 3 { 2 } else { 4 }, little).to_i64() } else { 0 } }
+
+/// A fraction as PHP prints it.
+priv fn tiff_fraction(t: [u8], little: bool, dir: u64, tag: u64, decimals: Option<u8>) -> str {
+    let .Some(v) = tiff_tag(t, little, dir, tag) else { return "0" }
+    let low = number_at(t, v.2 + 4, 4, little)
+    if low == 0 { return "0" }
+    let f = number_at(t, v.2, 4, little).to_f64() / low.to_f64()
+    let s = ""
+    if decimals is .Some(n) { std.text.push_f64(mut s, f, n) } else { std.text.push_f64(mut s, f, 14) }
+    while s.contains(".") && (s.ends_with("0") || s.ends_with(".")) { s = cut(s, 0, s.len() - 1) }
+    s
+}
+
+/// `2026:12:24 10:00:00` as Unix time.
+priv fn camera_time(s: str) -> i64 { if s.len() < 19 { 0 } else { bp.core.iso_to_unix("${cut(s, 0, 10).replace(":", "-")}T${cut(s, 11, 19)}") ?? 0 } }
+
+/// The records of an IPTC block, as `iptcparse()` gives those of the second dataset.
+priv fn iptc_records(d: [u8]) -> Vec<(u8, str)> {
+    let out: Vec<(u8, str)> = []
+    let block = segment(d, 0xed, b"Photoshop 3.0\0")
+    let at: u64 = 0
+    // Photoshop's resources: "8BIM", an id, a name padded to an even length, a size, the data.
+    while at + 12 <= block.len() && starts_at(block, at, b"8BIM") {
+        let id = number_at(block, at + 4, 2, false)
+        let name = block[at + 6].to_u64() + 1
+        let head = at + 6 + name + name % 2
+        let len = number_at(block, head, 4, false)
+        let from = head + 4
+        if from > block.len() || len > block.len() - from { break }
+        if id == 0x0404 {
+            let i = from
+            while i + 5 <= from + len && block[i] == 0x1c {
+                let n = number_at(block, i + 3, 2, false)
+                if i + 5 + n > from + len || out.len() >= 200 { break }
+                if block[i + 1] == 2 { out.push((block[i + 2], file_text(block[i + 5..i + 5 + n]))) }
+                i += 5 + n
+            }
+            break
+        }
+        at = from + len + len % 2
+    }
+    out
+}
+
+priv fn iptc_text(all: Vec<(u8, str)>, wanted_ids: [u8]) -> str {
+    for id in wanted_ids { for r in all { if r.0 == id && r.1.len() > 0 { return r.1.clone() } } }
+    ""
+}
+
+priv const PHOTO_KEYS: [str; 13] = ["aperture", "credit", "camera", "caption", "created_timestamp", "copyright", "focal_length", "iso", "shutter_speed", "title", "orientation", "keywords", "alt"]
+
+priv fn photo_meta(d: [u8]) -> bp.blocks.J {
+    let j = bp.blocks.J.obj()
+    for k in PHOTO_KEYS { j.set(k, bp.blocks.J.str(if k == "aperture" || k == "created_timestamp" || k == "focal_length" || k == "iso" || k == "shutter_speed" || k == "orientation" { "0" } else { "" })) }
+    j.set("keywords", bp.blocks.J.list())
+    if !starts_at(d, 0, b"\xff\xd8") { return j }
+    let iptc = iptc_records(d)
+    let title = iptc_text(iptc, [105, 5])
+    let caption = iptc_text(iptc, [120])
+    if title.len() == 0 && caption.len() < 80 { title = caption.clone() }
+    let credit = iptc_text(iptc, [110, 80])
+    let copyright = iptc_text(iptc, [116])
+    let day = iptc_text(iptc, [55])
+    let hour = iptc_text(iptc, [60])
+    let when: i64 = 0
+    if day.len() == 8 && hour.len() >= 6 { when = bp.core.iso_to_unix("${cut(day, 0, 4)}-${cut(day, 4, 6)}-${cut(day, 6, 8)}T${cut(hour, 0, 2)}:${cut(hour, 2, 4)}:${cut(hour, 4, 6)}") ?? 0 }
+    j.set("keywords", str_list([r.1.clone() for r in iptc if r.0 == 25]))
+    let t = segment(d, 0xe1, b"Exif\0\0")
+    let little = starts_at(t, 0, b"II")
+    if little || starts_at(t, 0, b"MM") {
+        let dir = number_at(t, 4, 4, little)
+        let shot = tiff_number(t, little, dir, 0x8769).to_u64()
+        let described = tiff_text(t, little, dir, 0x010e)
+        if title.len() == 0 && described.len() < 80 { title = described.clone() }
+        if caption.len() == 0 { caption = described.clone() }
+        if credit.len() == 0 { credit = tiff_text(t, little, dir, 0x013b) }
+        if copyright.len() == 0 { copyright = tiff_text(t, little, dir, 0x8298) }
+        if when == 0 { when = camera_time(tiff_text(t, little, shot, 0x9004)) }
+        j.set("camera", bp.blocks.J.str(bp.core.kses_post(tiff_text(t, little, dir, 0x0110))))
+        j.set("aperture", bp.blocks.J.str(tiff_fraction(t, little, shot, 0x829d, .Some(2))))
+        j.set("focal_length", bp.blocks.J.str(tiff_fraction(t, little, shot, 0x920a, .None)))
+        j.set("shutter_speed", bp.blocks.J.str(tiff_fraction(t, little, shot, 0x829a, .None)))
+        j.set("iso", bp.blocks.J.str("${tiff_number(t, little, shot, 0x8827)}"))
+        j.set("orientation", bp.blocks.J.str("${tiff_number(t, little, dir, 0x0112)}"))
+    }
+    for e in [("title", title), ("caption", caption), ("credit", credit), ("copyright", copyright)] { j.set(e.0, bp.blocks.J.str(bp.core.kses_post(e.1))) }
+    j.set("created_timestamp", bp.blocks.J.str("$when"))
+    j
+}

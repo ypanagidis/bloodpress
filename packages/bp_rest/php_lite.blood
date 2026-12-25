@@ -1,0 +1,341 @@
+namespace bp.rest
+
+// Reads the PHP files of block patterns. They are HTML with calls such as `esc_html_e( 'Text',
+// 'theme' )` in it; this evaluates those calls and nothing else, so a pattern can never run code.
+
+@derive(Copy, Eq)
+priv enum TokenKind { Text, Name, Var, Number, Punct, End }
+
+priv struct Token { kind: TokenKind, text: str }
+
+/// The site's addresses that patterns ask for.
+priv struct PhpSite { theme_uri: str, home: str }
+
+priv struct Php {
+    tokens: Vec<Token>
+    at: u64 = 0
+    vars: Map<str, bp.blocks.J> = Map.new()
+    out: str = ""
+    returned: bp.blocks.J = bp.blocks.J {}
+    site: PhpSite
+    depth: u64 = 0
+}
+
+priv fn is_name_byte(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '\\' }
+
+/// The bytes `from..to`; code between string delimiters is always whole characters.
+priv fn span_text(d: [u8], from: u64, to: u64) -> str { std.text.from_utf8_lossy(d[from..std.num.min(to, d.len())]) }
+
+priv fn tokenize(code: str) -> Vec<Token> {
+    let d = std.bytes.of_str(code)
+    let out: Vec<Token> = []
+    let i: u64 = 0
+    while i < d.len() {
+        let c = d[i]
+        let next: u8 = if i + 1 < d.len() { d[i + 1] } else { 0 }
+        if c == '/' && next == '*' {
+            i = (find_bytes(d, i + 2, b"*/") ?? d.len()) + 2
+        } else if (c == '/' && next == '/') || c == '#' {
+            i = find_bytes(d, i, b"\n") ?? d.len()
+        } else if c == '\'' || c == '"' {
+            let read = quoted(d, i)
+            out.push(Token { kind: .Text, text: read.0 })
+            i = read.1
+        } else if c == '$' || is_name_byte(c) {
+            let from = i
+            i += 1
+            while i < d.len() && is_name_byte(d[i]) { i += 1 }
+            let kind: TokenKind = if c == '$' { .Var } else if c >= '0' && c <= '9' { .Number } else { .Name }
+            out.push(Token { kind, text: span_text(d, from, i) })
+        } else if c <= ' ' {
+            i += 1
+        } else {
+            let two = (c == '=' && next == '>') || (c == '-' && next == '>') || (c == ':' && next == ':')
+            let end = if two { i + 2 } else { i + 1 }
+            out.push(Token { kind: .Punct, text: span_text(d, i, end) })
+            i = end
+        }
+    }
+    out
+}
+
+/// The value of the string literal at `from` and where the code goes on after it.
+priv fn quoted(d: [u8], from: u64) -> (str, u64) {
+    let q = d[from]
+    let out = std.bytes.Bytes.new()
+    let i = from + 1
+    while i < d.len() && d[i] != q {
+        if d[i] == '\\' && i + 1 < d.len() {
+            let n = d[i + 1]
+            if n == q || n == '\\' { out.push_byte(n) } else if q == '"' && n == 'n' { out.push_byte('\n') } else if q == '"' && n == 't' { out.push_byte('\t') } else {
+                out.push_byte('\\')
+                out.push_byte(n)
+            }
+            i += 2
+            continue
+        }
+        out.push_byte(d[i])
+        i += 1
+    }
+    (std.text.from_utf8_lossy(out.view_of()), i + 1)
+}
+
+priv fn peek(p: Php) -> Token { if p.at < p.tokens.len() { p.tokens[p.at].clone() } else { Token { kind: .End, text: "" } } }
+
+priv fn take_if(mut p: Php, text: str) -> bool {
+    let t = peek(p)
+    if t.kind == .Text || t.kind == .End || t.text != text { return false }
+    p.at += 1
+    true
+}
+
+/// Runs statements up to the end of the code. What cannot be understood is skipped to the next `;`.
+priv fn run_php(mut p: Php) {
+    while p.at < p.tokens.len() {
+        let from = p.at
+        // The body of an `if` runs like the code around it.
+        if take_if(mut p, "{") || take_if(mut p, "}") { continue }
+        let t = peek(p)
+        if take_if(mut p, "return") {
+            p.returned = expression(mut p)
+            return
+        }
+        if take_if(mut p, "echo") {
+            p.out.push(expression(mut p).scalar())
+            while take_if(mut p, ",") { p.out.push(expression(mut p).scalar()) }
+        } else if t.kind == .Var && p.at + 1 < p.tokens.len() && p.tokens[p.at + 1].kind == .Punct && p.tokens[p.at + 1].text == "=" {
+            p.at += 2
+            let v = expression(mut p)
+            p.vars.insert(t.text.clone(), v)
+        } else {
+            let _ = expression(mut p)
+        }
+        while p.at < p.tokens.len() && !take_if(mut p, ";") {
+            if peek(p).kind == .Punct && (peek(p).text == "{" || peek(p).text == "}") { break }
+            p.at += 1
+        }
+        if p.at == from { p.at += 1 }
+    }
+}
+
+priv const PHP_DEPTH: u64 = 50
+
+priv fn expression(mut p: Php) -> bp.blocks.J {
+    if p.depth > PHP_DEPTH { return bp.blocks.J.null() }
+    p.depth += 1
+    let v = joined(mut p)
+    if take_if(mut p, "?") {
+        let yes = expression(mut p)
+        let _ = take_if(mut p, ":")
+        let no = expression(mut p)
+        v = if v.is_empty() { no } else { yes }
+    }
+    p.depth -= 1
+    v
+}
+
+priv fn joined(mut p: Php) -> bp.blocks.J {
+    let v = operand(mut p)
+    while take_if(mut p, ".") {
+        let s = v.scalar()
+        s.push(operand(mut p).scalar())
+        v = bp.blocks.J.str(s)
+    }
+    v
+}
+
+priv fn operand(mut p: Php) -> bp.blocks.J {
+    let t = peek(p)
+    if t.kind == .End { return bp.blocks.J.null() }
+    p.at += 1
+    match t.kind {
+        .Text => bp.blocks.J.str(t.text)
+        .Number => bp.blocks.J.num(t.text)
+        .Var => p.vars.lookup(t.text) ?? bp.blocks.J.null()
+        .Name => {
+            let name = std.text.lower(t.text)
+            if name == "true" || name == "false" { return bp.blocks.J.bool(name == "true") }
+            if !take_if(mut p, "(") { return bp.blocks.J.null() }
+            if name == "array" { return array_items(mut p, ")") }
+            let args: Vec<bp.blocks.J> = []
+            while !take_if(mut p, ")") {
+                if peek(p).kind == .End { break }
+                let before_arg = p.at
+                args.push(expression(mut p))
+                let _ = take_if(mut p, ",")
+                if p.at == before_arg { p.at += 1 }
+            }
+            call(mut p, name, args)
+        }
+        _ => {
+            if t.text == "[" { return array_items(mut p, "]") }
+            if t.text == "(" {
+                let v = expression(mut p)
+                let _ = take_if(mut p, ")")
+                return v
+            }
+            bp.blocks.J.null()
+        }
+    }
+}
+
+priv fn array_items(mut p: Php, close: str) -> bp.blocks.J {
+    let out = bp.blocks.J.list()
+    while !take_if(mut p, close) {
+        if peek(p).kind == .End { break }
+        let from = p.at
+        let v = expression(mut p)
+        if take_if(mut p, "=>") {
+            let item = expression(mut p)
+            if out.kind == .List { to_object(mut out) }
+            out.set(v.scalar(), item)
+        } else {
+            if out.kind == .Obj { out.set("${out.items.len()}", v) } else { out.items.push(v) }
+        }
+        let _ = take_if(mut p, ",")
+        if p.at == from { p.at += 1 }
+    }
+    out
+}
+
+/// `esc_html()` and `esc_attr()`: entities that are there already stay.
+priv fn esc_html(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let d = std.bytes.of_str(s)
+    for i in 0..d.len() {
+        match d[i] {
+            '<' => out.push_str("&lt;")
+            '>' => out.push_str("&gt;")
+            '"' => out.push_str("&quot;")
+            '\'' => out.push_str("&#039;")
+            '&' => out.push_str(if starts_entity(d, i) { "&" } else { "&amp;" })
+            b => out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn starts_entity(d: [u8], at: u64) -> bool {
+    let i = at + 1
+    if i < d.len() && d[i] == '#' { i += 1 }
+    let from = i
+    while i < d.len() && i < at + 12 && ((d[i] >= '0' && d[i] <= '9') || (d[i] >= 'a' && d[i] <= 'z') || (d[i] >= 'A' && d[i] <= 'Z')) { i += 1 }
+    i > from && i < d.len() && d[i] == ';'
+}
+
+priv fn call(mut p: Php, name: str, args: Vec<bp.blocks.J>) -> bp.blocks.J {
+    let first = if args.len() > 0 { args[0].scalar() } else { "" }
+    match name {
+        "__" | "_x" | "translate" => bp.blocks.J.str(first)
+        "esc_html" | "esc_html__" | "esc_html_x" | "esc_attr" | "esc_attr__" | "esc_attr_x" => bp.blocks.J.str(esc_html(first))
+        "esc_html_e" | "esc_attr_e" => {
+            p.out.push(esc_html(first))
+            bp.blocks.J.null()
+        }
+        "_e" | "_ex" => {
+            p.out.push(first)
+            bp.blocks.J.null()
+        }
+        "esc_url" => bp.blocks.J.str(clean_url(first).replace("&", "&#038;").replace("'", "&#039;"))
+        "wp_kses_post" => bp.blocks.J.str(bp.core.kses_post(first))
+        "wp_kses" => bp.blocks.J.str(bp.core.kses_post(first))
+        "sanitize_text_field" => bp.blocks.J.str(text_field(first))
+        "is_rtl" => bp.blocks.J.bool(false)
+        "get_template_directory_uri" | "get_stylesheet_directory_uri" => bp.blocks.J.str(p.site.theme_uri)
+        "get_parent_theme_file_uri" | "get_theme_file_uri" => bp.blocks.J.str(if first.len() == 0 { p.site.theme_uri } else { "${p.site.theme_uri}/${first.trim_matches("/")}" })
+        "home_url" => bp.blocks.J.str("${p.site.home}$first")
+        "serialize_block_attributes" => bp.blocks.J.str(if args.len() > 0 { block_attributes(args[0]) } else { "" })
+        "sprintf" => bp.blocks.J.str(sprintf(first, args))
+        "printf" => {
+            p.out.push(sprintf(first, args))
+            bp.blocks.J.null()
+        }
+        _ => bp.blocks.J.null()
+    }
+}
+
+priv fn block_attributes(j: bp.blocks.J) -> str {
+    j.encode().replace("--", "\\u002d\\u002d").replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026").replace("\\\"", "\\u0022")
+}
+
+/// `%s`, `%d` and `%1$s`.
+priv fn sprintf(format: str, args: Vec<bp.blocks.J>) -> str {
+    let parts = format.split("%")
+    let out = parts[0].clone()
+    let next: u64 = 1
+    let i: u64 = 1
+    while i < parts.len() {
+        let part = parts[i]
+        i += 1
+        if part.len() == 0 {
+            out.push("%")
+            if i < parts.len() { out.push(parts[i]) }
+            i += 1
+            continue
+        }
+        let which = next
+        let rest = part.clone()
+        let dollar = index_of(part, "$$") ?? 0
+        if dollar > 0 && is_digits(cut(part, 0, dollar)) {
+            which = std.num.parse_u64(cut(part, 0, dollar)) ?? 0
+            rest = cut(part, dollar + 1, part.len())
+        } else {
+            next += 1
+        }
+        if args.get_view(which) is .Some(v) { out.push(v.scalar()) }
+        out.push(cut(rest, 1, rest.len()))
+    }
+    out
+}
+
+priv fn new_php(code: str, site: PhpSite) -> Php { Php { tokens: tokenize(code), site: site.clone() } }
+
+/// The output of a file that mixes HTML and PHP.
+priv fn php_output(text: str, site: PhpSite) -> str {
+    let d = std.bytes.of_str(text)
+    let out = ""
+    let vars: Map<str, bp.blocks.J> = Map.new()
+    let at: u64 = 0
+    while at < d.len() {
+        let open = find_bytes(d, at, b"<?php") ?? d.len()
+        out.push(span_text(d, at, open))
+        if open >= d.len() { break }
+        let close = find_bytes(d, open, b"?>") ?? d.len()
+        let p = new_php(span_text(d, open + 5, close), site)
+        p.vars = vars
+        run_php(mut p)
+        vars = p.vars.clone()
+        out.push(p.out)
+        at = close + 2
+        // PHP swallows one line break after its closing tag.
+        if at < d.len() && d[at] == '\n' { at += 1 }
+    }
+    out
+}
+
+/// The arguments of every call of `name` in a file, wherever it stands.
+priv fn php_calls(text: str, name: str, site: PhpSite) -> Vec<Vec<bp.blocks.J>> {
+    let p = new_php(after(text, "<?php"), site)
+    let out: Vec<Vec<bp.blocks.J>> = []
+    while p.at < p.tokens.len() {
+        let t = peek(p)
+        p.at += 1
+        if t.kind != .Name || t.text != name || !take_if(mut p, "(") { continue }
+        let args: Vec<bp.blocks.J> = []
+        while !take_if(mut p, ")") && peek(p).kind != .End {
+            let from = p.at
+            args.push(expression(mut p))
+            let _ = take_if(mut p, ",")
+            if p.at == from { p.at += 1 }
+        }
+        out.push(args)
+    }
+    out
+}
+
+/// The array a file returns: `<?php return array( .. );`
+priv fn php_returned(text: str, site: PhpSite) -> bp.blocks.J {
+    let p = new_php(after(text, "<?php"), site)
+    run_php(mut p)
+    p.returned.clone()
+}

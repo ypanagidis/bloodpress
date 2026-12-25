@@ -1,0 +1,114 @@
+# syntax=docker/dockerfile:1
+
+# BloodPress: compiles the server with Blood, adds the files of a stock WordPress that it serves
+# (Gutenberg, wp-admin, block themes), and puts both in a small image without a compiler or PHP.
+#
+#   docker build -f Dockerfile.bloodpress -t bloodpress .
+
+# The builder and the runtime share this image, so the binary always meets the glibc it was linked
+# with (2.39). Blood 0.0.22 itself needs glibc 2.27 and Clang 16 or later: Ubuntu 24.04 has Clang 18,
+# while the Clang 14 of Debian bookworm rejects the LLVM code Blood writes ("expected type" at `ptr`).
+ARG BASE_IMAGE=ubuntu:24.04
+
+# ---------------------------------------------------------------------------
+FROM ${BASE_IMAGE} AS builder
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates clang curl git lld \
+ && rm -rf /var/lib/apt/lists/*
+
+# Must match `toolchain` in workspace.blood. The checksum is the release's own, from SHA256SUMS.txt.
+ARG BLOOD_VERSION=0.0.22
+ARG BLOOD_SHA256=f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b
+RUN set -eu; \
+    [ "$(uname -m)" = x86_64 ] || { echo "this image builds on x86_64 only" >&2; exit 1; }; \
+    dir="/root/.blood/toolchains/v${BLOOD_VERSION}"; \
+    curl -fsSL --retry 3 -o /tmp/blood.tar.gz \
+      "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"; \
+    echo "${BLOOD_SHA256}  /tmp/blood.tar.gz" | sha256sum -c -; \
+    mkdir -p "$dir"; \
+    tar -xzf /tmp/blood.tar.gz -C "$dir"; \
+    rm /tmp/blood.tar.gz; \
+    ln -s "$dir/blood" /usr/local/bin/blood; \
+    blood --version
+
+WORKDIR /src
+COPY workspace.blood package.lock ./
+COPY packages/ packages/
+
+# Gets the packages of package.lock (http, cache, ...) and checks them against its hashes.
+RUN blood pkg fetch
+
+# More jobs are barely faster and need much more memory.
+ARG BLOOD_JOBS=4
+RUN BLOOD_JOBS="${BLOOD_JOBS}" blood build --release bp.server.main -o /out/bloodpress \
+ && /out/bloodpress --version
+
+# ---------------------------------------------------------------------------
+FROM ${BASE_IMAGE} AS wp-assets
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl \
+ && rm -rf /var/lib/apt/lists/*
+
+# "latest", or a release such as 7.2 for a build that can be repeated.
+ARG WORDPRESS_VERSION=latest
+RUN set -eu; \
+    case "$WORDPRESS_VERSION" in \
+      latest) url=https://wordpress.org/latest.tar.gz ;; \
+      *) url="https://wordpress.org/wordpress-${WORDPRESS_VERSION}.tar.gz" ;; \
+    esac; \
+    curl -fsSL --retry 3 -o /tmp/wp.tar.gz "$url"; \
+    echo "$(curl -fsSL --retry 3 "$url.sha1")  /tmp/wp.tar.gz" | sha1sum -c -; \
+    mkdir -p /opt/wp-assets; \
+    tar -xzf /tmp/wp.tar.gz -C /opt/wp-assets --strip-components=1; \
+    rm /tmp/wp.tar.gz
+
+# BloodPress never runs PHP, but it does parse some of it: version.php, script-loader.php,
+# assets/*.php, block-patterns/*.php and blocks/*.php in wp-includes, and functions.php and
+# patterns/*.php in themes. So wp-includes, wp-admin and the themes stay whole. Only PHP's entry
+# points in the root and the two sample plugins go.
+RUN set -eu; cd /opt/wp-assets; \
+    rm -f ./*.php readme.html; \
+    rm -rf wp-content/plugins/akismet wp-content/plugins/hello.php; \
+    for f in wp-includes/version.php wp-includes/script-loader.php wp-includes/theme.json \
+             wp-includes/assets/script-loader-packages.php wp-includes/assets/script-modules-packages.php \
+             wp-includes/blocks/paragraph/block.json wp-includes/blocks/social-link.php \
+             wp-includes/block-patterns/query-standard-posts.php \
+             wp-includes/js/dist/block-editor.min.js wp-admin/css/common.min.css; do \
+      [ -s "$f" ] || { echo "this WordPress release has no $f, which BloodPress needs" >&2; exit 1; }; \
+    done; \
+    chmod -R a+rX .
+
+# ---------------------------------------------------------------------------
+FROM ${BASE_IMAGE} AS runtime
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl postgresql-client tini \
+ && rm -rf /var/lib/apt/lists/* \
+ && groupadd --gid 10001 bloodpress \
+ && useradd --uid 10001 --gid bloodpress --home-dir /data --no-create-home --shell /usr/sbin/nologin bloodpress \
+ && install -d -o bloodpress -g bloodpress /data /data/uploads
+
+COPY --from=wp-assets /opt/wp-assets /opt/wp-assets
+COPY schema/ /app/schema/
+COPY --chmod=0755 deploy/entrypoint-bloodpress.sh /usr/local/bin/entrypoint.sh
+COPY --from=builder /out/bloodpress /usr/local/bin/bloodpress
+
+ENV HOST=0.0.0.0 \
+    PORT=8080 \
+    SCHEMA_DIR=/app/schema \
+    WP_ASSETS_DIR=/opt/wp-assets \
+    UPLOADS_DIR=/data/uploads
+
+USER bloodpress
+WORKDIR /data
+EXPOSE 8080
+VOLUME /data/uploads
+
+HEALTHCHECK --interval=10s --timeout=3s --start-period=60s --retries=6 \
+  CMD curl -fsS -o /dev/null "http://127.0.0.1:${PORT}/healthz" || exit 1
+
+# tini passes SIGTERM on, so a stop drains open requests, and collects the background indexer.
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/entrypoint.sh"]
+CMD ["serve"]

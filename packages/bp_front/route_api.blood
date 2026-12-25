@@ -1,0 +1,737 @@
+namespace bp.front
+
+// `GET /wp-json/bp/v1/route`: everything one page shows, as one JSON document for frontends that
+// write their own HTML. `docs/ASTRO_API.md` is the contract.
+//
+// Pages are found by `resolve()` and their articles by the loaders of the news theme, so a frontend sees
+// what the site itself shows. Three things differ from the theme's pages: addresses of this site have no
+// host, text has no HTML entities, and no article but the one being read has its text loaded.
+//
+// Answers are for everyone: whoever asks, only published articles are in them. A site whose frontend needs
+// more writes `FrontPlugins.handle_route_api()`, and its documents are kept and sent like these.
+
+/// What a frontend asks for, as `resolve()` takes it.
+priv struct RouteAsk { path: str, query: str }
+
+/// A finished document before it is packed for one client.
+priv struct RouteAnswer {
+    body: Vec<u8> = []
+    /// For the page cache.
+    tags: Vec<str> = []
+    /// Redirects are found anew each time, so that they are counted.
+    keep: bool = true
+}
+
+/// How many articles a page of an archive or search has.
+priv const ROUTE_PER_PAGE: i64 = 20
+priv const ROUTE_LATEST: u64 = 5
+priv const ROUTE_RELATED: i64 = 8
+/// Frontends and shared caches may use an answer this long, and a little longer while they ask again.
+priv const ROUTE_SHARED: str = "Cache-Control: public, max-age=30, stale-while-revalidate=60\r\nVary: Accept-Encoding\r\n"
+/// What `CachedPage.respond()` says instead.
+priv const PAGE_SHARED: str = "Cache-Control: public, max-age=0, must-revalidate\r\nVary: Accept-Encoding, Cookie\r\n"
+
+// ---------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------
+
+/// Moves on whenever an article is published or changed or a setting saved. A document of a plugin has it as
+/// `epoch`, for frontends that keep what they get.
+pub fn route_epoch(env: FrontEnv) -> u64 { env.page_cache.lists.load(.SeqCst) }
+
+/// Starts the epoch at the time of day in milliseconds. A site that is loaded again, after a change of
+/// settings or a restart, has a new page cache, and its epoch must not go back to one that frontends
+/// have seen. Call it once for each loaded site.
+pub fn start_route_epoch(env: FrontEnv) needs { std.sys.Clock } {
+    let now = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+    if now > route_epoch(env) { env.page_cache.lists.store(now, .SeqCst) }
+}
+
+priv fn route_ask(path: str, query: str) -> RouteAsk {
+    let a = RouteAsk { path: path.trim(), query: query.trim() }
+    if a.query.starts_with("?") { a.query = part(a.query, 1, a.query.len()) }
+    if (try a.path.find("?")).ok() is .Some(at) {
+        let own = part(a.path, at + 1, a.path.len())
+        a.query = if a.query.len() > 0 { "$own&${a.query}" } else { own }
+        a.path = part(a.path, 0, at)
+    }
+    if !a.path.starts_with("/") { a.path = "/${a.path}" }
+    a
+}
+
+/// Whether the client wants the answer made anew: people who are logged in, and benchmarks.
+priv fn route_bypass(headers: [(str, str)]) -> bool {
+    if header_of(headers, "x-bp-bypass-cache").trim() == "1" { return true }
+    headers.any({ h => std.text.eq_ignore_ascii_case(h.0, "cookie") && h.1.contains("wordpress_logged_in_") })
+}
+
+/// The key has the epoch in it, so that an answer never says another one than its headers do, and all
+/// answers are made anew once something is published.
+priv fn route_key(env: FrontEnv, a: RouteAsk, epoch: u64) -> str {
+    let kept: Vec<str> = []
+    for q in bp.core.parse_query(a.query) { if in_list(KEY_PARAMS, q.0) || q.0 == "preview" || env.registry.get_taxonomy(q.0).is_some() { kept.push("${bp.core.url_encode(q.0)}=${bp.core.url_encode(q.1)}") } }
+    "route $epoch ${a.path}?${std.text.join(kept, "&")}"
+}
+
+priv fn route_headers(epoch: u64) -> str { "X-BP-Cache-Epoch: $epoch\r\nX-Content-Type-Options: nosniff\r\nX-Robots-Tag: noindex\r\n" }
+
+priv fn shared_for_a_while(move r: http.Response) -> http.Response {
+    let out = move r
+    out.headers = out.headers.replace(PAGE_SHARED, ROUTE_SHARED)
+    out
+}
+
+/// The answer when it is in the page cache, `.None` when it has to be made.
+pub fn cached_route_api(env: FrontEnv, path_param: str, query_param: str, headers: [(str, str)]) -> Option<http.Response> needs { std.sys.Clock } {
+    if route_bypass(headers) { return .None }
+    let hit = env.page_cache.get(route_key(env, route_ask(path_param, query_param), route_epoch(env)), PageRequest.from_headers("GET", headers), std.sys.Clock.now())
+    match move hit {
+        .Some(r) => .Some(shared_for_a_while(move r))
+        .None => .None
+    }
+}
+
+/// Answers for the page at `path_param` with the query string `query_param`. A page that is not there and
+/// a redirect are answers as well: their HTTP status is 200, and the document has the page's own.
+pub fn handle_route_api(env: FrontEnv, path_param: str, query_param: str, headers: [(str, str)]) -> http.Response needs { FrontIo, FrontPlugins, BlockPlugins } {
+    if cached_route_api(env, path_param, query_param, headers) is .Some(hit) { return hit }
+    let a = route_ask(path_param, query_param)
+    let begun = env.page_cache.begin()
+    let epoch = route_epoch(env)
+    let made = try route_made(env, a, epoch, route_bypass(headers))
+    if made is .Ok(x) { if x.keep && !route_bypass(headers) {
+        let page = CachedPage.make(200, "application/json; charset=UTF-8", route_headers(epoch), x.body.clone())
+        let out = page.respond(PageRequest.from_headers("GET", headers))
+        env.page_cache.put(route_key(env, a, epoch), page, x.tags, begun, std.sys.Clock.now())
+        return shared_for_a_while(move out)
+    } }
+    route_response(move made, epoch, headers)
+}
+
+/// A plugin's document, or else BloodPress's own.
+priv fn route_made(env: FrontEnv, a: RouteAsk, epoch: u64, bypass: bool) -> RouteAnswer needs { FrontIo, FrontPlugins, BlockPlugins } fails { bp.core.BpError } {
+    let .Some(json) = FrontPlugins.handle_route_api(env, a.path, a.query, bypass)? else { return route_answer(env, a, epoch)? }
+    let kind = try { std.json.Cursor.new(std.bytes.of_str(json)).opt_field("kind")? } catch { std.json.Bad { .. } => fail .Internal("a plugin's document is no JSON") }
+    let what = if kind is .Some(k) { (try k.as_str()).ok() ?? "" } else { "" }
+    let redirects = what == "redirect" || what == "not_found"
+    // Which articles are in it is not known, so a comment on any makes it stale.
+    RouteAnswer { body: std.bytes.of_str(json), tags: ["comments"], keep: !redirects }
+}
+
+/// An answer that is made for this request alone, though others may use it.
+priv fn route_response(move made: Result<RouteAnswer, bp.core.BpError>, epoch: u64, headers: [(str, str)]) -> http.Response {
+    match move made {
+        .Ok(x) => {
+            let more = "${route_headers(epoch)}$ROUTE_SHARED"
+            let body = x.body.clone()
+            if accepts_gzip(header_of(headers, "accept-encoding")) && body.len() > 1024 {
+                body = std.compress.gzip.compress_level(body, 1)
+                more.push("Content-Encoding: gzip\r\n")
+            }
+            http.Response { status: 200, content_type: "application/json; charset=UTF-8", headers: more, body: .Bytes(body) }
+        }
+        .Err(e) => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("code", "internal_server_error")
+            w.field_str("message", "The site is having trouble.")
+            w.end_object()
+            http.Response { status: if e is .Db(_) | .Io(_) { 503 } else { 500 }, content_type: "application/json; charset=UTF-8", headers: "${route_headers(epoch)}Cache-Control: no-store\r\nRetry-After: 5\r\n", body: .Text(w.finish()) }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The parts that every page has
+// ---------------------------------------------------------------------------
+
+/// An address of this site without its host, which is not the frontend's. Other addresses stay whole.
+pub fn local_url(url: str, cfg: bp.core.SiteConfig) -> str {
+    let home = home_of(cfg)
+    if !url.starts_with(home) { return url.clone() }
+    let rest = part(url, home.len(), url.len())
+    if rest.len() == 0 || rest.starts_with("?") { return "${home_path(cfg)}/$rest" }
+    // "https://example.com.evil" begins like "https://example.com".
+    if rest.starts_with("/") { "${home_path(cfg)}$rest" } else { url.clone() }
+}
+
+/// What the head of a page says about it.
+priv struct RouteSeo {
+    title: str = ""
+    description: str = ""
+    canonical: str = ""
+    robots: str = ""
+    og_title: str = ""
+    og_description: str = ""
+    og_image: str = ""
+    og_type: str = ""
+    json_ld: str = ""
+}
+
+/// Reads it from the head that a plugin writes, or WordPress's own, so that a frontend says the same to
+/// search engines as the site.
+priv fn read_seo(head: str) -> RouteSeo {
+    let s = RouteSeo {}
+    let at: u64 = 0
+    while bp.blocks.find_tag(head, at, ["title", "meta", "link", "script"]) is .Some(t) {
+        at = t.resume
+        if t.name == "title" { s.title = plain(part(head, t.end, head.find_from("</title>", t.end) ?? head.len())) }
+        if t.name == "link" && t.attr(head, "rel") == .Some("canonical") { s.canonical = t.attr(head, "href") ?? "" }
+        if t.name == "script" && t.attr(head, "type") == .Some("application/ld+json") { s.json_ld = part(head, t.end, head.find_from("</script>", t.end) ?? head.len()).trim() }
+        if t.name != "meta" { continue }
+        let text = t.attr(head, "content") ?? ""
+        match t.attr(head, "name") ?? t.attr(head, "property") ?? "" {
+            "description" => s.description = text
+            "robots" => s.robots = text
+            "og:title" => s.og_title = text
+            "og:description" => s.og_description = text
+            "og:image" => s.og_image = text
+            "og:type" => s.og_type = text
+            _ => {}
+        }
+    }
+    if s.og_title.len() == 0 { s.og_title = s.title.clone() }
+    if s.og_description.len() == 0 { s.og_description = s.description.clone() }
+    if s.og_type.len() == 0 { s.og_type = "website" }
+    if s.robots.len() == 0 { s.robots = "index, follow, max-image-preview:large" }
+    s
+}
+
+/// The head of a page. `extra` is what the news theme adds to the head of an article.
+priv fn route_seo(env: FrontEnv, info: PageInfo, extra: str) -> RouteSeo needs { FrontPlugins } fails { bp.core.BpError } {
+    if FrontPlugins.render_seo_head(env, info.kind, info.post, info.term, info)? is .Some(head) { return read_seo(head) }
+    let s = read_seo("${head_start(info, env.config)}$extra")
+    if info.kind == "404" { s.robots = "noindex, follow" } else if s.canonical.len() == 0 { s.canonical = paged_url(info.url, info.listing.page, env.config) }
+    s
+}
+
+/// `route_seo()` of a page without an article, kept for a while: a plugin may read a dozen settings for it.
+priv fn kept_seo(env: FrontEnv, info: PageInfo) -> str needs { bp.db.Io, FrontPlugins } fails { bp.core.BpError } {
+    let now = std.sys.Clock.now()
+    let key = "${env.page_cache.lists_mark()} route seo ${info.kind} ${info.post_type} ${info.url} ${info.listing.page} ${info.listing.pages}"
+    if env.cache.get(LISTS, key, now) is .Some(had) { return had }
+    let w = std.json.Writer.new()
+    put_seo(mut w, route_seo(env, info, "")?)
+    let text = w.finish()
+    env.cache.set(LISTS, key, text, LISTS_LIFE, now)
+    text
+}
+
+priv fn put_seo(mut w: std.json.Writer, s: RouteSeo) {
+    w.begin_object()
+    w.field_str("title", s.title)
+    w.field_str("description", s.description)
+    w.field_str("canonical", s.canonical)
+    w.field_str("robots", s.robots)
+    w.field_str("og_title", s.og_title)
+    w.field_str("og_description", s.og_description)
+    w.field_str("og_image", s.og_image)
+    w.field_str("og_type", s.og_type)
+    w.field_str("json_ld", s.json_ld)
+    w.end_object()
+}
+
+/// One entry of a menu.
+priv struct RouteLink { id: i64 = 0, parent: i64 = 0, title: str, url: str }
+
+/// The masthead, menu and footer, the same on all pages and kept for a while.
+priv fn route_chrome(env: FrontEnv) -> str needs { bp.db.Io } fails { bp.core.BpError } {
+    let now = std.sys.Clock.now()
+    let key = "${env.page_cache.lists_mark()} route chrome"
+    if env.cache.get(LISTS, key, now) is .Some(had) { return had }
+    let cats = load_cats(env)?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("site_name", bp.core.decode_entities(env.config.blog_name))
+    w.field_str("tagline", bp.core.decode_entities(env.config.blog_description))
+    w.field_str("theme_assets_base", "${env.theme.path}/assets")
+    w.key("nav")
+    put_nav(mut w, env, section_links(env, cats, home_terms(env, load_options(env.db)?)?), 0, 0)
+    w.key("footer_links")
+    w.begin_array()
+    // The pages of the site, as WordPress lists them when there is no menu.
+    for p in bp.db.query_post_cards(env.db, bp.core.PostQuery { post_type: "page", parent: .Some(0), orderby: "menu_order", order: "asc", per_page: 10, no_found_rows: true })?.items {
+        if locked(p) || (env.config.show_on_front == "page" && (p.id == env.config.page_on_front || p.id == env.config.page_for_posts)) { continue }
+        put_link(mut w, plain_title(p), local_url(post_url(p, PostFacts {}, env.config, env.registry), env.config))
+    }
+    w.end_array()
+    w.end_object()
+    let text = w.finish()
+    env.cache.set(LISTS, key, text, LISTS_LIFE, now)
+    text
+}
+
+/// These categories and the ones below them as a menu.
+priv fn section_links(env: FrontEnv, cats: [bp.core.Term], tops: [bp.core.Term]) -> Vec<RouteLink> {
+    let up: Map<i64, bp.core.Term> = Map.new()
+    for t in cats { up.insert(t.term_id, t.clone()) }
+    let out: Vec<RouteLink> = []
+    for t in tops {
+        out.push(RouteLink { id: t.term_id, title: t.name.clone(), url: term_url(t, up, env.config, env.registry) })
+        for x in cats { if x.parent == t.term_id && x.count > 0 { out.push(RouteLink { id: x.term_id, parent: t.term_id, title: x.name.clone(), url: term_url(x, up, env.config, env.registry) }) } }
+    }
+    out
+}
+
+/// The items below `parent`. A menu whose items are each other's parents ends at the fourth level.
+priv fn put_nav(mut w: std.json.Writer, env: FrontEnv, items: [RouteLink], parent: i64, depth: u64) {
+    w.begin_array()
+    if depth < 4 { for m in items { if m.parent == parent {
+        w.begin_object()
+        w.field_str("label", plain(m.title))
+        w.field_str("url", local_url(m.url, env.config))
+        w.key("children")
+        put_nav(mut w, env, items, m.id, depth + 1)
+        w.end_object()
+    } } }
+    w.end_array()
+}
+
+priv fn put_link(mut w: std.json.Writer, label: str, url: str) {
+    w.begin_object()
+    w.field_str("label", label)
+    w.field_str("url", url)
+    w.end_object()
+}
+
+/// Opens the document with what all kinds have. `seo` and `chrome` are JSON.
+priv fn begin_route(kind: str, status: i64, epoch: u64, seo: str, chrome: str) -> std.json.Writer fails { bp.core.BpError } {
+    let w = std.json.Writer.with_capacity(65_536)
+    w.begin_object()
+    w.field_str("kind", kind)
+    w.field_i64("status", status)
+    w.field_u64("epoch", epoch)
+    put_json(mut w, "seo", seo)?
+    put_json(mut w, "chrome", chrome)?
+    w
+}
+
+priv fn put_json(mut w: std.json.Writer, name: str, json: str) fails { bp.core.BpError } { if (try w.field_raw(name, json)).is_err() { fail .Internal("a part of the page is no JSON") } }
+
+priv fn end_route(move w: std.json.Writer, shown: [bp.core.Post]) -> RouteAnswer {
+    let out = move w
+    out.end_object()
+    let bytes = out.finish_bytes()
+    // A comment changes the articles it is counted on, and does not move the epoch.
+    RouteAnswer { body: std.bytes.Bytes.into_vec(move bytes), tags: ["post:${p.id}" for p in shown] }
+}
+
+// ---------------------------------------------------------------------------
+// Cards
+// ---------------------------------------------------------------------------
+
+priv struct RouteTerm { id: i64 = 0, name: str = "", slug: str = "", url: str = "" }
+priv struct RouteWriter { name: str, slug: str, url: str, avatar: str = "" }
+priv struct RouteImage { url: str = "", alt: str = "", caption: str = "", credits: str = "" }
+
+/// An article in a list.
+priv struct RouteCard {
+    id: i64 = 0
+    title: str = ""
+    subtitle: str = ""
+    excerpt: str = ""
+    slug: str = ""
+    url: str = ""
+    /// Local time, "2026-12-25T12:00:00".
+    date: str = ""
+    post_type: str = "post"
+    category: RouteTerm = RouteTerm {}
+    authors: Vec<RouteWriter> = []
+    image: RouteImage = RouteImage {}
+    breaking: bool = false
+    live: bool = false
+    comments: i64 = 0
+}
+
+priv fn route_term(env: FrontEnv, n: News, t: bp.core.Term) -> RouteTerm { RouteTerm { id: t.term_id, name: plain(t.name), slug: t.slug.clone(), url: local_url(term_url(t, n.facts.ancestors, env.config, env.registry), env.config) } }
+
+/// The picture of a post, with no address when there is none.
+priv fn route_image(env: FrontEnv, n: News, p: bp.core.Post, size: str) -> RouteImage {
+    let .Some(m) = media_by_id(n, p.featured_media) else { return RouteImage {} }
+    let url = m.url.clone()
+    for s in m.sizes { if s.name == size { url = s.url.clone() } }
+    RouteImage { url: local_url(url, env.config), alt: if m.alt.trim_view().len() > 0 { m.alt.trim() } else { plain_title(p) }, caption: plain(m.caption), credits: std.text.join(plain(news_meta(n, m.id, "image_credits")).split_whitespace(), " ") }
+}
+
+/// Who signs an article: the account it was written with.
+priv fn route_writers(env: FrontEnv, n: News, p: bp.core.Post) -> Vec<RouteWriter> {
+    let .Some(a) = n.facts.authors.get_view(p.post_author) else { return [] }
+    [RouteWriter { name: a.name.clone(), slug: a.slug.clone(), url: local_url(author_url(a.slug, a.id, env.config), env.config), avatar: avatar_url(a.email, 96) }]
+}
+
+priv fn route_card(env: FrontEnv, n: News, p: bp.core.Post, size: str) -> RouteCard {
+    let c = RouteCard { id: p.id, title: plain_title(p), slug: p.post_name.clone(), url: local_url(post_url(p, n.facts, env.config, env.registry), env.config), date: p.post_date.clone(), post_type: p.post_type.clone(), image: route_image(env, n, p, size), authors: route_writers(env, n, p), comments: p.comment_count }
+    if !locked(p) { c.subtitle = plain(news_meta(n, p.id, "subtitle")) }
+    c.excerpt = news_excerpt(n, p)
+    if news_section(p, n.facts) is .Some(t) { c.category = route_term(env, n, t) }
+    c.breaking = news_flag(n, p.id, "is_breaking")
+    c.live = news_flag(n, p.id, "is_live")
+    c
+}
+
+priv fn put_term(mut w: std.json.Writer, t: RouteTerm) {
+    w.begin_object()
+    w.field_i64("id", t.id)
+    w.field_str("name", t.name)
+    w.field_str("slug", t.slug)
+    w.field_str("url", t.url)
+    w.end_object()
+}
+
+priv fn put_writers(mut w: std.json.Writer, list: [RouteWriter]) {
+    w.key("authors")
+    w.begin_array()
+    for a in list {
+        w.begin_object()
+        w.field_str("name", a.name)
+        w.field_str("slug", a.slug)
+        w.field_str("url", a.url)
+        w.field_str("avatar", a.avatar)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn put_image(mut w: std.json.Writer, i: RouteImage) {
+    w.key("image")
+    w.begin_object()
+    w.field_str("url", i.url)
+    w.field_str("alt", i.alt)
+    w.field_str("caption", i.caption)
+    w.field_str("credits", i.credits)
+    w.end_object()
+}
+
+priv fn put_dates(mut w: std.json.Writer, local: str) {
+    w.field_str("date", date_text("d/m/Y H:i", local, 0))
+    w.field_str("date_iso", part(local, 0, 19))
+}
+
+priv fn put_card(mut w: std.json.Writer, c: RouteCard) {
+    w.begin_object()
+    w.field_i64("id", c.id)
+    w.field_str("title", c.title)
+    w.field_str("subtitle", c.subtitle)
+    w.field_str("excerpt", c.excerpt)
+    w.field_str("slug", c.slug)
+    w.field_str("url", c.url)
+    put_dates(mut w, c.date)
+    w.field_str("post_type", c.post_type)
+    w.key("category")
+    put_term(mut w, c.category)
+    put_writers(mut w, c.authors)
+    put_image(mut w, c.image)
+    w.field_bool("is_breaking", c.breaking)
+    w.field_bool("is_live", c.live)
+    w.field_i64("comment_count", c.comments)
+    w.end_object()
+}
+
+/// A list of articles, the first of them with a large picture when it leads the others.
+priv fn put_posts(mut w: std.json.Writer, env: FrontEnv, n: News, name: str, posts: [bp.core.Post], leads: bool) {
+    w.key(name)
+    w.begin_array()
+    for i in 0..posts.len() { put_card(mut w, route_card(env, n, posts[i], if leads && i == 0 { "large" } else { "medium_large" })) }
+    w.end_array()
+}
+
+// ---------------------------------------------------------------------------
+// Which page
+// ---------------------------------------------------------------------------
+
+priv fn route_answer(env: FrontEnv, a: RouteAsk, epoch: u64) -> RouteAnswer needs { FrontIo, FrontPlugins, BlockPlugins } fails { bp.core.BpError } {
+    let found = resolve(env, bp.core.AuthContext {}, a.path, a.query)?
+    let info = PageInfo { now: now_unix() }
+    match found {
+        .Redirect { location, status } => route_redirect(env, location, status, epoch)?
+        .SinglePost { post } | .SinglePage { post } => {
+            info.kind = if post.post_type == "page" { "page" } else { "single" }
+            info.post = .Some(post.clone())
+            if is_front(info, env.config) { route_home(env, mut info, epoch)? } else { route_article(env, mut info, post, epoch)? }
+        }
+        .Home { page } => {
+            info.kind = "home"
+            info.url = if env.config.show_on_front == "page" && env.config.page_for_posts > 0 { "${home_of(env.config)}/${page_paths(env.db, [env.config.page_for_posts])?.lookup(env.config.page_for_posts) ?? ""}/" } else { "${home_of(env.config)}/" }
+            if is_front(info, env.config) { return route_home(env, mut info, epoch)? }
+            info.name = say(News { greek: language(load_options(env.db)?).starts_with("el") }, "Τελευταία νέα", "Latest news")
+            route_archive(env, mut info, "", part(trim_slashes(info.url), (trim_slashes(info.url).rfind("/") ?? 0) + 1, info.url.len()), page, epoch)?
+        }
+        .CategoryArchive { term, page } | .TagArchive { term, page } | .TaxonomyArchive { term, page, .. } => {
+            info.kind = if term.taxonomy == "category" { "category" } else if term.taxonomy == "post_tag" { "tag" } else { "taxonomy" }
+            info.name = esc(term.name)
+            info.url = term_url(term, term_ancestors(env.db, [term.parent])?, env.config, env.registry)
+            info.term = .Some(term.clone())
+            route_archive(env, mut info, term.taxonomy, term.slug, page, epoch)?
+        }
+        .PostTypeArchive { post_type, page } => {
+            let .Some(d) = env.registry.get_post_type(post_type) else { return route_missing(env, 404, epoch)? }
+            info.kind = "type"
+            info.post_type = post_type.clone()
+            info.name = esc(d.name)
+            info.url = slashed(env.config, "${home_of(env.config)}/${trim_slashes(d.archive_slug)}")
+            route_archive(env, mut info, post_type, trim_slashes(d.archive_slug), page, epoch)?
+        }
+        .AuthorArchive { user, page } => {
+            info.kind = "author"
+            info.name = esc(user.display_name)
+            info.url = author_url(user.user_nicename, user.id, env.config)
+            info.author = .Some(user.clone())
+            route_archive(env, mut info, "author", user.user_nicename, page, epoch)?
+        }
+        .DateArchive { year, month, day, page } => {
+            let q = bp.core.PostQuery {}
+            date_query(year, month, day, mut info, mut q, home_of(env.config), env.config)
+            route_list(env, mut info, "date", trim_slashes(part(info.url, home_of(env.config).len(), info.url.len())), move q, page, epoch)?
+        }
+        .Search { query, page } => route_search(env, mut info, query, page, epoch)?
+        // Feeds, sitemaps and robots.txt are files of this server, not pages.
+        .Feed { .. } | .Sitemap { .. } | .RobotsTxt | .NotFound => route_missing(env, 404, epoch)?
+    }
+}
+
+priv fn route_missing(env: FrontEnv, status: u16, epoch: u64) -> RouteAnswer needs { bp.db.Io, FrontPlugins } fails { bp.core.BpError } {
+    let w = begin_route("not_found", status.to_i64(), epoch, kept_seo(env, PageInfo { now: now_unix() })?, route_chrome(env)?)?
+    end_route(move w, [])
+}
+
+priv fn route_redirect(env: FrontEnv, location: str, status: u16, epoch: u64) -> RouteAnswer needs { bp.db.Io, FrontPlugins } fails { bp.core.BpError } {
+    if location.len() == 0 {
+        let gone = route_missing(env, status, epoch)?
+        gone.keep = false
+        return gone
+    }
+    let w = begin_route("redirect", status.to_i64(), epoch, kept_seo(env, PageInfo { now: now_unix() })?, route_chrome(env)?)?
+    w.key("redirect")
+    w.begin_object()
+    w.field_str("location", local_url(clean_url(location), env.config))
+    w.field_i64("status", status.to_i64())
+    w.end_object()
+    let out = end_route(move w, [])
+    out.keep = false
+    out
+}
+
+/// The document for an address that a plugin sends elsewhere, for `FrontPlugins.handle_route_api()`. Without a
+/// location the page is gone, and `status` says how, as 410 does.
+pub fn redirect_document(env: FrontEnv, location: str, status: u16) -> str needs { bp.db.Io } fails { bp.core.BpError } {
+    let info = PageInfo { now: now_unix(), options: load_options(env.db)? }
+    let seo = std.json.Writer.new()
+    put_seo(mut seo, RouteSeo { robots: "noindex, follow", ..read_seo(head_start(info, env.config)) })
+    let kind = if location.len() > 0 { "redirect" } else { "not_found" }
+    let w = begin_route(kind, status.to_i64(), route_epoch(env), seo.finish(), route_chrome(env)?)?
+    if location.len() > 0 {
+        w.key("redirect")
+        w.begin_object()
+        w.field_str("location", local_url(clean_url(location), env.config))
+        w.field_i64("status", status.to_i64())
+        w.end_object()
+    }
+    w.end_object()
+    w.finish()
+}
+
+// ---------------------------------------------------------------------------
+// The home page
+// ---------------------------------------------------------------------------
+
+priv fn route_home(env: FrontEnv, mut info: PageInfo, epoch: u64) -> RouteAnswer needs { bp.db.Io, FrontPlugins } fails { bp.core.BpError } {
+    if info.url.len() == 0 { info.url = "${home_of(env.config)}/" }
+    info.options = load_options(env.db)?
+    let sections = home_sections(env, info.options, 9)?
+    let shown: Vec<bp.core.Post> = []
+    for s in sections { for p in s.posts { shown.push(p.clone()) } }
+    let n = load_news(env, info, shown)?
+    let w = begin_route("home", 200, epoch, kept_seo(env, info)?, route_chrome(env)?)?
+    w.key("sections")
+    w.begin_array()
+    for i in 0..sections.len() {
+        let s = sections[i]
+        if s.posts.len() == 0 { continue }
+        w.begin_object()
+        w.field_str("id", if i == 0 { "hero" } else { "section-$i" })
+        w.field_str("template", if i == 0 { "hero" } else { "category" })
+        w.field_str("title", plain(s.title))
+        w.field_str("link", local_url(s.url, env.config))
+        put_posts(mut w, env, n, "posts", s.posts, true)
+        w.end_object()
+    }
+    w.end_array()
+    end_route(move w, shown)
+}
+
+// ---------------------------------------------------------------------------
+// Archives and search
+// ---------------------------------------------------------------------------
+
+/// The newest articles for the column beside a list, as `put_posts()` needs them.
+priv fn route_latest(env: FrontEnv) -> Vec<bp.core.Post> needs { bp.db.Io } fails { bp.core.BpError } {
+    let ids = others(feed_ids(env, FeedAsk { types: ["post"], count: 10 })?, [], ROUTE_LATEST)
+    filled(stubs(ids), cards_of(env, ids)?)
+}
+
+/// The archive of a term, an author or a post type.
+priv fn route_archive(env: FrontEnv, mut info: PageInfo, taxonomy: str, slug: str, page: i64, epoch: u64) -> RouteAnswer needs { bp.db.Io, FrontPlugins } fails { bp.core.BpError } {
+    let q = bp.core.PostQuery {}
+    if info.term is .Some(t) { term_query(env, t, mut q)? }
+    if info.kind == "type" { q.post_type = info.post_type.clone() }
+    if info.author is .Some(u) { q.author = .Some(u.id) }
+    route_list(env, mut info, taxonomy, slug, move q, page, epoch)?
+}
+
+/// How many articles an archive has. Counting those of a large section with all below it takes far
+/// longer than finding a page of them, so a total may be a few minutes old.
+priv fn route_total(env: FrontEnv, q: bp.core.PostQuery, key: str) -> i64 needs { bp.db.Io } fails { bp.core.BpError } {
+    let now = std.sys.Clock.now()
+    let k = "${env.page_cache.seed} route $key"
+    if env.cache.get(COUNTS, k, now) is .Some(text) { return to_i64(text) }
+    let total = bp.db.count_posts(env.db, q)?
+    env.cache.set(COUNTS, k, "$total", TREES_LIFE, now)
+    total
+}
+
+priv fn route_list(env: FrontEnv, mut info: PageInfo, taxonomy: str, slug: str, move q: bp.core.PostQuery, page: i64, epoch: u64) -> RouteAnswer needs { bp.db.Io, FrontPlugins } fails { bp.core.BpError } {
+    let ask = bp.core.PostQuery { page, per_page: ROUTE_PER_PAGE, no_found_rows: true, ..q.clone() }
+    let posts = bp.db.query_post_cards(env.db, ask)?.items
+    if posts.len() == 0 && (page > 1 || info.kind == "date") { return route_missing(env, 404, epoch)? }
+    let before = (page - 1) * ROUTE_PER_PAGE
+    let shown = before + posts.len().to_i64()
+    // A page that is not full is the last one.
+    let total = if posts.len().to_i64() < ROUTE_PER_PAGE { shown } else { std.num.max(route_total(env, ask, info.url)?, shown) }
+    let pages = (total + ROUTE_PER_PAGE - 1) / ROUTE_PER_PAGE
+    info.listing = Listing { posts: posts.clone(), total, pages, page }
+    let latest = route_latest(env)?
+    let cats = load_cats(env)?
+    let all = posts.clone()
+    for p in latest { if !all.any({ x => x.id == p.id }) { all.push(p.clone()) } }
+    let n = load_news(env, info, all)?
+    let kind = match taxonomy {
+        "category" => "category"
+        "post_tag" => "tag"
+        "author" => "author"
+        // Other taxonomies, types and days say what they are in `taxonomy`.
+        _ => "archive"
+    }
+    let about = ""
+    if info.term is .Some(t) { about = plain(t.description) }
+    if info.author is .Some(u) { about = plain(u.description) }
+
+    let w = begin_route(kind, 200, epoch, kept_seo(env, info)?, route_chrome(env)?)?
+    w.key("archive")
+    w.begin_object()
+    w.field_str("title", plain(info.name))
+    w.field_str("slug", slug)
+    w.field_str("taxonomy", taxonomy)
+    w.field_str("description", about)
+    w.key("children")
+    w.begin_array()
+    let below = News {}
+    for x in cats { below.facts.ancestors.insert(x.term_id, x.clone()) }
+    if info.term is .Some(t) { if t.taxonomy == "category" { for x in cats { if x.parent == t.term_id && x.count > 0 { put_term(mut w, route_term(env, below, x)) } } } }
+    w.end_array()
+    put_posts(mut w, env, n, "posts", posts, page == 1)
+    put_posts(mut w, env, n, "latest", latest, false)
+    put_pages(mut w, page, total, pages)
+    w.end_object()
+    end_route(move w, all)
+}
+
+priv fn put_pages(mut w: std.json.Writer, page: i64, total: i64, pages: i64) {
+    w.field_i64("page", page)
+    w.field_i64("total", total)
+    w.field_i64("total_pages", pages)
+}
+
+priv fn route_search(env: FrontEnv, mut info: PageInfo, words: str, page: i64, epoch: u64) -> RouteAnswer needs { bp.db.Io, FrontPlugins } fails { bp.core.BpError } {
+    let r = bp.search.search_articles_with_es(env.db, env.es, bp.search.SearchQuery { text: words.clone(), post_types: public_types(env.registry), page, per_page: ROUTE_PER_PAGE, facets: false })?
+    let posts = [h.post.clone() for h in r.hits]
+    if posts.len() == 0 && page > 1 { return route_missing(env, 404, epoch)? }
+    info.kind = "search"
+    info.search = words.clone()
+    info.url = bp.core.add_query_arg("${home_of(env.config)}/", "s", words)
+    info.listing = Listing { posts: posts.clone(), total: r.total, pages: r.total_pages, page }
+    let n = load_news(env, info, posts)?
+    // What people look for is not worth keeping a head for.
+    let s = std.json.Writer.new()
+    put_seo(mut s, route_seo(env, info, "")?)
+    let w = begin_route("search", 200, epoch, s.finish(), route_chrome(env)?)?
+    w.key("search")
+    w.begin_object()
+    w.field_str("query", words)
+    put_posts(mut w, env, n, "posts", posts, false)
+    put_pages(mut w, page, r.total, r.total_pages)
+    w.end_object()
+    end_route(move w, posts)
+}
+
+// ---------------------------------------------------------------------------
+// One article
+// ---------------------------------------------------------------------------
+
+priv fn route_article(env: FrontEnv, mut info: PageInfo, p: bp.core.Post, epoch: u64) -> RouteAnswer needs { FrontIo, FrontPlugins, BlockPlugins } fails { bp.core.BpError } {
+    let facts = load_facts(env.db, env.registry, [p.clone()], false)?
+    info.options = load_options(env.db)?
+    info.url = post_url(p, facts, env.config, env.registry)
+
+    // What stands around it. No article is there twice.
+    let related: Vec<bp.core.Post> = []
+    let latest: Vec<i64> = []
+    let commented: Vec<i64> = []
+    if info.kind == "single" {
+        related = related_posts(env, p, facts, ROUTE_RELATED)?
+        let shown: Vec<i64> = [p.id]
+        for x in related { shown.push(x.id) }
+        latest = others(feed_ids(env, FeedAsk { types: ["post"], count: 20 })?, shown, ROUTE_LATEST)
+        commented = others(commented_ids(env, part(bp.core.unix_to_iso(info.now + site_offset(env.config) - 604800), 0, 19), 6)?, [p.id], 5)
+    }
+    let ids = latest.clone()
+    for id in commented { if !ids.contains(id) { ids.push(id) } }
+    let cards = cards_of(env, ids)?
+    let all: Vec<bp.core.Post> = [p.clone()]
+    for x in related { all.push(x.clone()) }
+    for x in cards.values_view() { if !all.any({ y => y.id == x.id }) { all.push(x.clone()) } }
+    let n = load_news(env, info, all)?
+
+    let s = std.json.Writer.new()
+    put_seo(mut s, route_seo(env, info, article_head(env, info, n, p, if locked(p) { "" } else { news_subtitle(n, p) }))?)
+    let w = begin_route(info.kind, 200, epoch, s.finish(), route_chrome(env)?)?
+    w.key("article")
+    w.begin_object()
+    put_article(mut w, env, n, p)
+    let b = Build {}
+    let (html, css) = article_body(env, info, mut b, p)?
+    w.field_str("content_html", html)
+    w.field_str("content_css", css)
+    w.key("tags")
+    w.begin_array()
+    if n.facts.terms.get_view(p.id) is .Some(list) { for i in 0..list.len() { if list[i].taxonomy == "post_tag" { put_term(mut w, route_term(env, n, list[i])) } } }
+    w.end_array()
+    put_posts(mut w, env, n, "related", related, false)
+    put_posts(mut w, env, n, "latest", filled(stubs(latest), cards), false)
+    put_posts(mut w, env, n, "most_commented", filled(stubs(commented), cards), false)
+    w.field_bool("comments_enabled", !locked(p) && p.comment_status == "open")
+    w.field_str("comments_html", news_comments(env, info, mut b, p, n)?)
+    w.end_object()
+    end_route(move w, all)
+}
+
+/// The fields of an article before its text.
+priv fn put_article(mut w: std.json.Writer, env: FrontEnv, n: News, p: bp.core.Post) {
+    let c = route_card(env, n, p, "large")
+    w.field_i64("id", p.id)
+    w.field_str("post_type", p.post_type)
+    w.field_str("title", c.title)
+    w.field_str("subtitle", c.subtitle)
+    w.field_str("excerpt", c.excerpt)
+    w.field_str("slug", c.slug)
+    w.field_str("url", c.url)
+    put_dates(mut w, p.post_date)
+    w.field_str("modified_iso", part(p.post_modified, 0, 19))
+    w.field_i64("reading_time", news_minutes(n, p))
+    w.key("category")
+    put_term(mut w, c.category)
+    put_writers(mut w, c.authors)
+    put_image(mut w, c.image)
+    w.field_bool("is_breaking", c.breaking)
+    w.field_bool("is_live", c.live)
+    w.field_i64("comment_count", c.comments)
+}

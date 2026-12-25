@@ -1,0 +1,116 @@
+{
+    "shortcodes": [
+        {
+            "in": "plain [nope a=1] text",
+            "out": "plain [nope a=1] text"
+        },
+        {
+            "in": "[[caption width=\"10\"]x[/caption]]",
+            "out": "[caption width=\"10\"]x[/caption]"
+        },
+        {
+            "in": "[caption id=\"attachment_6\" align=\"alignleft\" width=\"300\"]<img src=\"/a.jpg\" /> The <b>caption</b>[/caption]",
+            "out": "<figure id=\"attachment_6\" aria-describedby=\"caption-attachment-6\" style=\"width: 300px\" class=\"wp-caption alignleft\"><img src=\"/a.jpg\" /><figcaption id=\"caption-attachment-6\" class=\"wp-caption-text\">The <b>caption</b></figcaption></figure>"
+        },
+        {
+            "in": "[caption width=\"100\" caption=\"Given\"]<a href=\"#\"><img src=\"/a.jpg\" /></a>[/caption]",
+            "out": "<figure style=\"width: 100px\" class=\"wp-caption alignnone\"><a href=\"#\"><img src=\"/a.jpg\" /></a><figcaption class=\"wp-caption-text\">Given</figcaption></figure>"
+        },
+        {
+            "in": "[caption]<img src=\"/a.jpg\" /> no width[/caption]",
+            "out": "<img src=\"/a.jpg\" />"
+        },
+        {
+            "in": "[gallery]",
+            "out": ""
+        },
+        {
+            "in": "a [gallery ids=\"1,2\"] b",
+            "out": "a  b"
+        },
+        {
+            "in": "[audio src=\"https://example.org/a.mp3\"]",
+            "out": "<audio class=\"wp-audio-shortcode\" id=\"audio-0-1\" preload=\"none\" style=\"width: 100%;\" controls=\"controls\"><source type=\"audio/mpeg\" src=\"https://example.org/a.mp3?_=1\" /><a href=\"https://example.org/a.mp3\">https://example.org/a.mp3</a></audio>"
+        },
+        {
+            "in": "[audio mp3=\"https://example.org/a.mp3\" ogg=\"https://example.org/a.ogg\" loop=\"on\" preload=\"auto\"][/audio]",
+            "out": "<audio class=\"wp-audio-shortcode\" id=\"audio-0-2\" loop preload=\"auto\" style=\"width: 100%;\" controls=\"controls\"><source type=\"audio/mpeg\" src=\"https://example.org/a.mp3?_=2\" /><source type=\"audio/ogg\" src=\"https://example.org/a.ogg?_=2\" /><a href=\"https://example.org/a.mp3\">https://example.org/a.mp3</a></audio>"
+        },
+        {
+            "in": "[audio src=\"https://example.org/a.txt\"]",
+            "out": "<a class=\"wp-embedded-audio\" href=\"https://example.org/a.txt\">https://example.org/a.txt</a>"
+        },
+        {
+            "in": "[video src=\"https://example.org/v.mp4\" width=\"320\" height=\"200\" poster=\"https://example.org/p.jpg\" autoplay=\"1\"]",
+            "out": "<div style=\"width: 320px;\" class=\"wp-video\"><video class=\"wp-video-shortcode\" id=\"video-0-1\" width=\"320\" height=\"200\" poster=\"https://example.org/p.jpg\" autoplay preload=\"metadata\" controls=\"controls\"><source type=\"video/mp4\" src=\"https://example.org/v.mp4?_=1\" /><a href=\"https://example.org/v.mp4\">https://example.org/v.mp4</a></video></div>"
+        },
+        {
+            "in": "[video mp4=\"https://example.org/v.mp4\"]<track src=\"x.vtt\">[/video]",
+            "out": "<div style=\"width: 640px;\" class=\"wp-video\"><video class=\"wp-video-shortcode\" id=\"video-0-2\" width=\"640\" height=\"360\" preload=\"metadata\" controls=\"controls\"><source type=\"video/mp4\" src=\"https://example.org/v.mp4?_=2\" /><track src=\"x.vtt\"><a href=\"https://example.org/v.mp4\">https://example.org/v.mp4</a></video></div>"
+        },
+        {
+            "in": "[video src=\"https://www.youtube.com/watch?v=dQw4w9WgXcQ\"]",
+            "out": "<div style=\"width: 640px;\" class=\"wp-video\"><video class=\"wp-video-shortcode\" id=\"video-0-3\" width=\"640\" height=\"360\" preload=\"metadata\" controls=\"controls\"><source type=\"video/youtube\" src=\"https://www.youtube.com/watch?v=dQw4w9WgXcQ&#038;_=3\" /><a href=\"https://www.youtube.com/watch?v=dQw4w9WgXcQ\">https://www.youtube.com/watch?v=dQw4w9WgXcQ</a></video></div>"
+        },
+        {
+            "in": "<a title=\"[gallery]\">x</a> [gallery",
+            "out": "<a title=\"\">x</a> [gallery"
+        },
+        {
+            "in": "[caption width=200]\n<img src='/a.jpg'> it&#8217;s[/caption]",
+            "out": "<figure style=\"width: 200px\" class=\"wp-caption alignnone\"><img src='/a.jpg'><figcaption class=\"wp-caption-text\">it&#8217;s</figcaption></figure>"
+        },
+        {
+            "in": "[wp_caption width=\"50\" caption=\"x\"]y[/wp_caption]",
+            "out": "<figure style=\"width: 50px\" class=\"wp-caption alignnone\">y<figcaption class=\"wp-caption-text\">x</figcaption></figure>"
+        },
+        {
+            "in": "<!-- [gallery] --> [audio]",
+            "out": "<!-- [gallery] --> "
+        }
+    ],
+    "atts": [
+        {
+            "in": "a=\"1\" B='two' c=three four \"five six\" 'seven'",
+            "out": {
+                "a": "1",
+                "b": "two",
+                "c": "three",
+                "0": "four",
+                "1": "five six",
+                "2": "seven"
+            }
+        },
+        {
+            "in": "x = \"sp aced\"  y=1/2",
+            "out": {
+                "x": "sp aced",
+                "y": "1/2"
+            }
+        },
+        {
+            "in": "bad=\"<b\" ok=\"<b>\"",
+            "out": {
+                "bad": "",
+                "ok": "<b>"
+            }
+        },
+        {
+            "in": "a= b nb",
+            "out": {
+                "a": "b",
+                "0": "nb"
+            }
+        },
+        {
+            "in": "e=\"a\\\"b\"",
+            "out": [
+                "e=\"a\"b\""
+            ]
+        },
+        {
+            "in": "",
+            "out": []
+        }
+    ]
+}

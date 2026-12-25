@@ -1,0 +1,328 @@
+namespace bp.db
+
+// Fresh installation: schema, default site, and a news archive of any size for benchmarks.
+
+priv const WP_DB_VERSION: str = "64486"
+/// Set once the default content exists, so that running the installer again does not bring back a
+/// post or page someone deleted.
+priv const INSTALLED_OPTION: str = "bp_schema_version"
+
+/// Creates every table, index and function that is missing: those of BloodPress, then those of plugins
+/// in the order of `more`. All of it or nothing. Safe to run at each start, as long as every statement
+/// of a plugin is too.
+pub fn apply_schema(db: Db, core_sql: str, more: [str]) needs { Io } fails { bp.core.BpError } {
+    db.tx({ c => conn_apply_schema(mut c, core_sql, more)? })?
+}
+
+priv fn conn_apply_schema(mut c: pg.Conn, core_sql: str, more: [str]) needs { std.sys.Net, std.sys.Poll } fails { bp.core.BpError } {
+    // Two servers starting together would otherwise both try to create the same objects.
+    let _ = conn_simple(mut c, "SELECT pg_advisory_xact_lock(hashtextextended('bp_schema', 0)); SET LOCAL client_min_messages = warning")?
+    let _ = conn_simple(mut c, core_sql)?
+    for sql in more { if !sql.trim_view().is_empty() { let _ = conn_simple(mut c, sql)? } }
+}
+
+// ---------------------------------------------------------------------------
+// Default site
+// ---------------------------------------------------------------------------
+
+priv struct Defaults { names: Vec<str>, values: Vec<str>, autoload: Vec<str> }
+
+priv fn put(mut d: Defaults, name: str, value: str) {
+    d.names.push(name.clone())
+    d.values.push(value.clone())
+    // WordPress keeps these out of the autoloaded set because they can grow large.
+    let fat = name == "moderation_keys" || name == "recently_edited" || name == "disallowed_keys" || name == "uninstall_plugins" || name == "auto_plugin_theme_update_emails"
+    d.autoload.push(if fat { "f" } else { "t" })
+}
+
+/// The options `populate_options()` creates in WordPress 7.2. Lists and maps are stored as JSON
+/// where WordPress stores serialized PHP.
+priv fn default_options(site_url: str, blog_name: str, admin_email: str) -> Defaults {
+    let d = Defaults { names: [], values: [], autoload: [] }
+    put(mut d, "siteurl", site_url)
+    put(mut d, "home", site_url)
+    put(mut d, "blogname", blog_name)
+    put(mut d, "admin_email", admin_email)
+    let fixed: Vec<(str, str)> = [
+        ("blogdescription", ""), ("users_can_register", "0"), ("start_of_week", "1"), ("use_balanceTags", "0"),
+        ("use_smilies", "1"), ("require_name_email", "1"), ("comments_notify", "1"), ("posts_per_rss", "10"),
+        ("rss_use_excerpt", "0"), ("mailserver_url", "mail.example.com"), ("mailserver_login", "login@example.com"), ("mailserver_pass", ""),
+        ("mailserver_port", "110"), ("default_comment_status", "open"), ("default_ping_status", "open"), ("default_pingback_flag", "1"),
+        ("posts_per_page", "10"), ("date_format", "F j, Y"), ("time_format", "g:i a"), ("links_updated_date_format", "F j, Y g:i a"),
+        ("comment_moderation", "0"), ("moderation_notify", "1"), ("permalink_structure", "/%year%/%monthnum%/%day%/%postname%/"), ("rewrite_rules", ""),
+        ("hack_file", "0"), ("blog_charset", "UTF-8"), ("moderation_keys", ""), ("active_plugins", "[]"),
+        ("category_base", ""), ("ping_sites", "https://rpc.pingomatic.com/"), ("comment_max_links", "2"), ("gmt_offset", "0"),
+        ("recently_edited", ""), ("template", "ipsum"), ("stylesheet", "ipsum"), ("comment_registration", "0"),
+        ("html_type", "text/html"), ("use_trackback", "0"), ("default_role", "subscriber"), ("db_version", WP_DB_VERSION),
+        ("uploads_use_yearmonth_folders", "1"), ("upload_path", ""), ("blog_public", "1"), ("default_link_category", "2"),
+        ("show_on_front", "posts"), ("tag_base", ""), ("show_avatars", "1"), ("avatar_rating", "G"),
+        ("upload_url_path", ""), ("thumbnail_size_w", "150"), ("thumbnail_size_h", "150"), ("thumbnail_crop", "1"),
+        ("medium_size_w", "300"), ("medium_size_h", "300"), ("avatar_default", "mystery"), ("large_size_w", "1024"),
+        ("large_size_h", "1024"), ("image_default_link_type", "none"), ("image_default_size", ""), ("image_default_align", ""),
+        ("close_comments_for_old_posts", "0"), ("close_comments_days_old", "14"), ("thread_comments", "1"), ("thread_comments_depth", "5"),
+        ("page_comments", "0"), ("comments_per_page", "50"), ("default_comments_page", "newest"), ("comment_order", "asc"),
+        ("sticky_posts", "[]"), ("widget_categories", "[]"), ("widget_text", "[]"), ("widget_rss", "[]"),
+        ("uninstall_plugins", "[]"), ("timezone_string", ""), ("page_for_posts", "0"), ("page_on_front", "0"),
+        ("default_post_format", "0"), ("link_manager_enabled", "0"), ("finished_splitting_shared_terms", "1"), ("site_icon", "0"),
+        ("medium_large_size_w", "768"), ("medium_large_size_h", "0"), ("wp_page_for_privacy_policy", "0"), ("show_comments_cookies_opt_in", "1"),
+        ("disallowed_keys", ""), ("comment_previously_approved", "1"), ("auto_plugin_theme_update_emails", "[]"), ("auto_update_core_dev", "enabled"),
+        ("auto_update_core_minor", "enabled"), ("auto_update_core_major", "enabled"), ("wp_force_deactivated_plugins", "[]"), ("wp_attachment_pages_enabled", "0"),
+        ("wp_notes_notify", "1"), ("wp_random_base", ""), ("initial_db_version", WP_DB_VERSION), ("fresh_site", "1"),
+    ]
+    for o in fixed { put(mut d, o.0, o.1) }
+    d
+}
+
+/// Sets up a new site: options, the Uncategorized category, the administrator, "Hello world!" and
+/// a sample page. Anything that already exists is left as it is, so this can run again safely.
+pub fn seed_default_site(db: Db, site_url: str, blog_name: str, admin_login: str, admin_pass_hash: str, admin_email: str) needs { Io } fails { bp.core.BpError } {
+    db.tx({ c => conn_seed_site(mut c, site_url, blog_name, admin_login, admin_pass_hash, admin_email)? })?
+}
+
+priv fn conn_seed_site(mut c: pg.Conn, site_url: str, blog_name: str, admin_login: str, admin_pass_hash: str, admin_email: str) needs { std.sys.Net, std.sys.Poll } fails { bp.core.BpError } {
+    let _ = conn_query(mut c, "SELECT pg_advisory_xact_lock(hashtextextended('bp_seed_site', 0))", [], 0)?
+    let url = site_url.clone()
+    while url.ends_with("/") { url = url[0..url.len() - 1].clone() }
+    let d = default_options(url, blog_name, admin_email)
+    let _ = conn_exec(mut c, "INSERT INTO bp_options (option_name, option_value, autoload) SELECT * FROM unnest($1::text[], $2::text[], $3::boolean[]) ON CONFLICT (option_name) DO NOTHING", [p_strs(d.names), p_strs(d.values), p_strs(d.autoload)], 0)?
+    let _ = conn_exec(mut c, "INSERT INTO bp_options (option_name, option_value, autoload) VALUES ('admin_email_lifespan', (EXTRACT(EPOCH FROM now())::bigint + 15552000)::text, true) ON CONFLICT (option_name) DO NOTHING", [], 0)?
+
+    let category = seed_default_category(mut c)?
+    let admin = seed_admin(mut c, admin_login, admin_pass_hash, admin_email, url)?
+    let done = conn_exec(mut c, "INSERT INTO bp_options (option_name, option_value, autoload) VALUES ($1, $2, true) ON CONFLICT (option_name) DO NOTHING", [p_str(INSTALLED_OPTION), p_i64(SCHEMA_VERSION)], 0)?
+    if done > 0 { seed_default_content(mut c, admin, category, url)? }
+}
+
+priv fn seed_default_category(mut c: pg.Conn) -> i64 needs { std.sys.Net, std.sys.Poll } fails { bp.core.BpError } {
+    let have = conn_query(mut c, "SELECT tt.term_id FROM $TERM_FROM WHERE tt.taxonomy = 'category' AND t.slug = 'uncategorized' LIMIT 1", [], 0)?
+    let id = first_i64(have)
+    if id == 0 {
+        let made = conn_create_term(mut c, bp.core.Term { taxonomy: "category", name: "Uncategorized", slug: "uncategorized" })?
+        id = made.term_id
+    }
+    let _ = conn_exec(mut c, "INSERT INTO bp_options (option_name, option_value, autoload) VALUES ('default_category', $1, true), ('default_email_category', $1, true) ON CONFLICT (option_name) DO NOTHING", [p_i64(id)], 0)?
+    id
+}
+
+priv fn seed_admin(mut c: pg.Conn, login: str, pass_hash: str, email: str, url: str) -> i64 needs { std.sys.Net, std.sys.Poll } fails { bp.core.BpError } {
+    let have = conn_query(mut c, "SELECT id FROM bp_users WHERE user_login = $1", [p_str(login)], 0)?
+    if have.rows.len() > 0 { return first_i64(have) }
+    let made = conn_create_user(mut c, bp.core.User { user_login: login.clone(), user_pass: pass_hash.clone(), user_nicename: nicename(login), user_email: email.clone(), user_url: url.clone(), roles: ["administrator"] })?
+    made.id
+}
+
+/// A URL-safe author slug: lowercase ASCII letters, digits and single dashes.
+priv fn nicename(login: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let dash = false
+    for b in std.bytes.of_str(login) {
+        let low = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if (low >= 'a' && low <= 'z') || (low >= '0' && low <= '9') || low == '_' {
+            if dash && out.len() > 0 { out.push_byte('-') }
+            dash = false
+            out.push_byte(low)
+        } else {
+            dash = true
+        }
+    }
+    if out.len() == 0 { "user" } else { std.text.from_utf8_lossy(out.view_of()) }
+}
+
+priv const HELLO_CONTENT: str = "<!-- wp:paragraph -->\n<p>Welcome to BloodPress. This is your first post. Edit or delete it, then start writing!</p>\n<!-- /wp:paragraph -->"
+priv const PAGE_INTRO: str = "<!-- wp:paragraph -->\n<p>This is an example page. It's different from a blog post because it will stay in one place and will show up in your site navigation (in most themes). Most people start with an About page that introduces them to potential site visitors. It might say something like this:</p>\n<!-- /wp:paragraph -->\n\n<!-- wp:quote -->\n<blockquote class=\"wp-block-quote\">\n<!-- wp:paragraph -->\n<p>Hi there! I'm a bike messenger by day, aspiring actor by night, and this is my website. I live in Los Angeles, have a great dog named Jack, and I like pi&#241;a coladas. (And gettin' caught in the rain.)</p>\n<!-- /wp:paragraph -->\n</blockquote>\n<!-- /wp:quote -->"
+
+priv fn seed_default_content(mut c: pg.Conn, admin: i64, category: i64, url: str) needs { std.sys.Net, std.sys.Poll } fails { bp.core.BpError } {
+    let hello = conn_create_post(mut c, bp.core.Post { post_author: admin, post_title: "Hello world!", post_name: "hello-world", post_content: HELLO_CONTENT })?
+    set_guid(mut c, hello.id, "$url/?p=${hello.id}")?
+    conn_set_post_terms(mut c, hello.id, "category", [category])?
+    let outro = "<!-- wp:paragraph -->\n<p>As a new user, you should go to <a href=\"$url/wp-admin/\">your dashboard</a> to delete this page and create new pages for your content. Have fun!</p>\n<!-- /wp:paragraph -->"
+    let page = conn_create_post(mut c, bp.core.Post { post_author: admin, post_type: "page", post_title: "Sample Page", post_name: "sample-page", comment_status: "closed", post_content: "$PAGE_INTRO\n\n$outro" })?
+    set_guid(mut c, page.id, "$url/?page_id=${page.id}")?
+}
+
+priv fn set_guid(mut c: pg.Conn, id: i64, guid: str) needs { std.sys.Net, std.sys.Poll } fails { bp.core.BpError } {
+    let _ = conn_exec(mut c, "UPDATE bp_posts SET guid = $2 WHERE id = $1", [p_i64(id), p_str(guid)], 0)?
+}
+
+// ---------------------------------------------------------------------------
+// News benchmark archive
+// ---------------------------------------------------------------------------
+
+priv const BENCH_BATCH: i64 = 50_000
+/// From this size on it pays to rebuild the secondary indexes of `bp_posts` after loading.
+priv const BENCH_BULK: i64 = 20_000
+
+priv const BENCH_CATEGORIES: str = "('Πολιτική', 'politiki'), ('Ελλάδα', 'ellada'), ('Οικονομία', 'oikonomia'), ('Κόσμος', 'kosmos'), ('Αθλητισμός', 'athlitismos'), ('Πολιτισμός', 'politismos'), ('Τεχνολογία', 'texnologia'), ('Υγεία', 'ygeia'), ('Περιβάλλον', 'perivallon'), ('Επιστήμη', 'epistimi'), ('World News', 'world-news'), ('Opinion', 'opinion')"
+
+priv const BENCH_TAGS: str = "('Κυβέρνηση', 'kyvernisi'), ('Βουλή', 'vouli'), ('Εκλογές', 'ekloges'), ('Πληθωρισμός', 'plithorismos'), ('Φορολογία', 'forologia'), ('Τουρισμός', 'tourismos'), ('Ενέργεια', 'energeia'), ('Ακίνητα', 'akinita'), ('Αθήνα', 'athina'), ('Θεσσαλονίκη', 'thessaloniki'), ('Κρήτη', 'kriti'), ('Πάτρα', 'patra'), ('Καιρός', 'kairos'), ('Πυρκαγιές', 'pyrkagies'), ('Σεισμός', 'seismos'), ('Παιδεία', 'paideia'), ('Πανεπιστήμια', 'panepistimia'), ('Νοσοκομεία', 'nosokomeia'), ('Δικαιοσύνη', 'dikaiosyni'), ('Αστυνομία', 'astynomia'), ('Ευρωπαϊκή Ένωση', 'evropaiki-enosi'), ('ΗΠΑ', 'ipa'), ('Ουκρανία', 'oukrania'), ('Μέση Ανατολή', 'mesi-anatoli'), ('Κύπρος', 'kypros'), ('Τουρκία', 'tourkia'), ('Ποδόσφαιρο', 'podosfairo'), ('Μπάσκετ', 'basket'), ('Στίβος', 'stivos'), ('Σινεμά', 'sinema'), ('Θέατρο', 'theatro'), ('Μουσική', 'mousiki'), ('Βιβλίο', 'vivlio'), ('Τεχνητή Νοημοσύνη', 'texniti-noimosyni'), ('Διάστημα', 'diastima'), ('Κλιματική Αλλαγή', 'klimatiki-allagi'), ('Startups', 'startups'), ('Cybersecurity', 'cybersecurity'), ('Markets', 'markets'), ('Banks', 'banks'), ('Shipping', 'shipping'), ('Transport', 'transport'), ('Elections', 'elections'), ('Champions League', 'champions-league'), ('EuroLeague', 'euroleague'), ('Olympics', 'olympics'), ('Health Policy', 'health-policy'), ('Research', 'research'), ('Interview', 'interview'), ('Analysis', 'analysis')"
+
+/// Adds `article_count` news articles in Greek (70%) and English, spread over the last ten years:
+/// 12 categories, 50 tags, 20 authors, about 4 terms per article, 98.5% published.
+///
+/// Everything is generated inside PostgreSQL. Links, term feed, term counts and all counters end up
+/// exactly as if each article had been created on its own. A large load holds `bp_posts` locked and
+/// runs in one transaction, so it is meant for development and benchmark databases.
+pub fn seed_news_benchmark(db: Db, article_count: i64) needs { Io } fails { bp.core.BpError } {
+    if article_count <= 0 { return }
+    db.tx({ c => conn_seed_news(mut c, article_count)? })?
+    // Fresh statistics, and the visibility map that index-only scans rely on.
+    let _ = db.simple_query("VACUUM (ANALYZE) bp_posts, bp_term_feed, bp_term_relationships, bp_term_taxonomy, bp_post_status_counts, bp_post_author_counts, bp_post_month_counts")?
+}
+
+priv fn conn_seed_news(mut c: pg.Conn, count: i64) needs { std.sys.Net, std.sys.Poll } fails { bp.core.BpError } {
+    let _ = conn_simple(mut c, "SELECT pg_advisory_xact_lock(hashtextextended('bp_seed_news', 0)); SET LOCAL synchronous_commit = off")?
+    seed_bench_terms(mut c, "category", BENCH_CATEGORIES)?
+    seed_bench_terms(mut c, "post_tag", BENCH_TAGS)?
+    let _ = conn_simple(mut c, "INSERT INTO bp_users (user_login, user_pass, user_nicename, display_name, nickname, roles) SELECT 'bench-author-' || i, '*', 'bench-author-' || i, 'Συντάκτης ' || i, 'bench-author-' || i, ARRAY['author'] FROM generate_series(1, 20) AS i ON CONFLICT DO NOTHING")?
+    let _ = conn_simple(mut c, bench_setup_sql())?
+
+    let index_defs = if count >= BENCH_BULK { drop_secondary_indexes(mut c, count)? } else { [] }
+    skip_row_triggers(mut c)?
+    let from: i64 = 1
+    while from <= count {
+        let to = std.num.min(std.i64.saturating_add(from, BENCH_BATCH - 1), count)
+        let _ = conn_simple(mut c, bench_rows_sql(from, to, count))?
+        let _ = conn_simple(mut c, bench_posts_sql())?
+        let _ = conn_simple(mut c, BENCH_LINKS)?
+        let _ = conn_simple(mut c, BENCH_COUNTERS)?
+        if to == count { break }
+        from = to + 1
+    }
+    for def in index_defs { let _ = conn_simple(mut c, def)? }
+}
+
+priv fn seed_bench_terms(mut c: pg.Conn, taxonomy: str, rows: str) needs { std.sys.Net, std.sys.Poll } fails { bp.core.BpError } {
+    let missing = "SELECT v.name, v.slug FROM (VALUES $rows) AS v(name, slug) WHERE NOT EXISTS (SELECT 1 FROM $TERM_FROM WHERE t.slug = v.slug AND tt.taxonomy = '$taxonomy')"
+    let _ = conn_simple(mut c, "WITH made AS (INSERT INTO bp_terms (name, slug) $missing RETURNING term_id) INSERT INTO bp_term_taxonomy (term_id, taxonomy) SELECT term_id, '$taxonomy' FROM made")?
+}
+
+/// Foreign keys hold by construction here; checking them row by row would take most of the time.
+/// Only a superuser may skip the checks, so others keep them.
+priv fn skip_row_triggers(mut c: pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { bp.core.BpError } {
+    let res = conn_simple(mut c, "SELECT rolsuper FROM pg_roles WHERE rolname = current_user")?
+    let may = res.len() > 0 && res[0].rows.len() > 0 && col_bool(res[0].rows[0], 0)
+    if !may { return }
+    // Nobody may delete the terms the new links will point to before this transaction ends.
+    let _ = conn_simple(mut c, "SELECT 1 FROM bp_term_taxonomy WHERE term_taxonomy_id IN (SELECT ttid FROM bench_terms) FOR KEY SHARE; SET LOCAL session_replication_role = 'replica'")?
+}
+
+/// Drops the non-unique indexes of `bp_posts` when the load outweighs what is there already, and
+/// returns the statements that bring them back.
+priv fn drop_secondary_indexes(mut c: pg.Conn, count: i64) -> Vec<str> needs { std.sys.Net, std.sys.Poll } fails { bp.core.BpError } {
+    if first_i64(conn_query(mut c, "SELECT COALESCE(sum(total), 0)::bigint FROM bp_post_status_counts", [], 0)?) >= count { return [] }
+    let _ = conn_simple(mut c, "LOCK TABLE bp_posts IN ACCESS EXCLUSIVE MODE")?
+    let res = conn_simple(mut c, "SELECT indexrelid::regclass, pg_get_indexdef(indexrelid) FROM pg_index WHERE indrelid = 'bp_posts'::regclass AND NOT indisunique ORDER BY indexrelid")?
+    let defs: Vec<str> = []
+    if res.len() == 0 { return defs }
+    for r in res[0].rows {
+        defs.push(col_str(r, 1))
+        let _ = conn_simple(mut c, "DROP INDEX ${col_str(r, 0)}")?
+    }
+    defs
+}
+
+/// Temporary tables: `bench_terms` and `bench_authors` number the terms and authors from 0, and
+/// `bench_new` holds the rows of the batch being loaded.
+priv fn bench_setup_sql() -> str {
+    """
+    CREATE TEMP TABLE bench_terms ON COMMIT DROP AS
+        SELECT tt.taxonomy, tt.term_taxonomy_id AS ttid, tt.term_id,
+               row_number() OVER (PARTITION BY tt.taxonomy ORDER BY tt.term_taxonomy_id) - 1 AS i
+        FROM bp_term_taxonomy tt JOIN bp_terms t ON t.term_id = tt.term_id
+        WHERE (tt.taxonomy = 'category' AND t.slug IN (SELECT slug FROM (VALUES $BENCH_CATEGORIES) AS a(name, slug)))
+           OR (tt.taxonomy = 'post_tag' AND t.slug IN (SELECT slug FROM (VALUES $BENCH_TAGS) AS b(name, slug)));
+    CREATE TEMP TABLE bench_authors ON COMMIT DROP AS
+        SELECT id, row_number() OVER (ORDER BY id) - 1 AS i FROM bp_users WHERE user_login LIKE 'bench-author-%';
+    CREATE TEMP TABLE bench_new (id bigint, n bigint, greek boolean, author bigint, gmt timestamptz, local timestamptz, status text, cats int[], tags int[]) ON COMMIT DROP;
+    """
+}
+
+/// Decides everything about articles `from`..`to` except their text. The choices are hashes of
+/// the article number, so an archive of a given size always comes out the same.
+priv fn bench_rows_sql(from: i64, to: i64, count: i64) -> str {
+    // Newest first, evenly spread over ten years.
+    let step = std.num.max(315_360_000 / count, 1)
+    """
+    TRUNCATE bench_new;
+    WITH ${sql_zone()}, r AS (
+        SELECT g.n, date_trunc('second', now() AT TIME ZONE 'UTC') - g.n * $step * interval '1 second' AS at,
+               hashint8extended(g.n, 1) & 1073741823 AS h1, hashint8extended(g.n, 2) & 1073741823 AS h2,
+               hashint8extended(g.n, 3) & 1073741823 AS h3, hashint8extended(g.n, 4) & 1073741823 AS h4
+        FROM generate_series($from::bigint, $to::bigint) AS g(n)
+    )
+    INSERT INTO bench_new
+    SELECT nextval(pg_get_serial_sequence('bp_posts', 'id')), r.n, r.h1 % 10 < 7, a.id,
+           r.at AT TIME ZONE 'UTC', ${sql_to_local("r.at")} AT TIME ZONE 'UTC',
+           CASE WHEN r.h2 % 200 < 2 THEN 'draft' WHEN r.h2 % 200 = 2 THEN 'pending' ELSE 'publish' END,
+           -- Squaring favours the first categories: politics gets several times what opinion gets.
+           CASE WHEN r.h3 % 10 < 3 THEN ARRAY[floor(12 * power((r.h3 % 9973) / 9973.0, 2))::int, (r.h4 % 12)::int]
+                ELSE ARRAY[floor(12 * power((r.h3 % 9973) / 9973.0, 2))::int] END,
+           ARRAY[(r.h1 % 50)::int, (r.h2 % 50)::int, (r.h4 % 50)::int]
+    FROM r CROSS JOIN z JOIN bench_authors a ON a.i = r.h4 % 20;
+    """
+}
+
+priv const BENCH_SUBJ_EL: str = "'Η κυβέρνηση', 'Ο πρωθυπουργός', 'Το υπουργείο Οικονομικών', 'Η αντιπολίτευση', 'Ο δήμος', 'Η Ευρωπαϊκή Επιτροπή', 'Οι επιστήμονες', 'Η Εθνική ποδοσφαίρου', 'Η Τράπεζα της Ελλάδος', 'Οι εργαζόμενοι', 'Το Συμβούλιο της Επικρατείας', 'Η Πολιτική Προστασία'"
+priv const BENCH_SUBJ_EL_SLUG: str = "'kyvernisi', 'prothypourgos', 'ypourgeio-oikonomikon', 'antipolitefsi', 'dimos', 'evropaiki-epitropi', 'epistimones', 'ethniki-podosfairou', 'trapeza-tis-ellados', 'ergazomenoi', 'symvoulio-epikrateias', 'politiki-prostasia'"
+priv const BENCH_VERB_EL: str = "'ανακοίνωσε', 'εξετάζει', 'παρουσίασε', 'απορρίπτει', 'επιταχύνει', 'συζητά', 'ζητά', 'προετοιμάζει'"
+priv const BENCH_OBJ_EL: str = "'νέα μέτρα στήριξης', 'αλλαγές στη φορολογία', 'το σχέδιο για την ενέργεια', 'την αύξηση των μισθών', 'έργα υποδομής', 'τη μεταρρύθμιση στην παιδεία', 'πρόγραμμα για τη στέγη', 'την ενίσχυση των νοσοκομείων', 'νέους κανόνες για την τεχνητή νοημοσύνη', 'μέτρα κατά της ακρίβειας', 'την προστασία των δασών', 'το νέο εκλογικό σύστημα'"
+priv const BENCH_OBJ_EL_SLUG: str = "'nea-metra-stirixis', 'allages-sti-forologia', 'schedio-energeia', 'afxisi-misthon', 'erga-ypodomis', 'metarrythmisi-paideia', 'programma-stegi', 'enischysi-nosokomeion', 'kanones-texniti-noimosyni', 'metra-akriveia', 'prostasia-dason', 'eklogiko-systima'"
+priv const BENCH_PLACE_EL: str = "'στην Αθήνα', 'στη Θεσσαλονίκη', 'στην Κρήτη', 'στην Πάτρα', 'στις Βρυξέλλες', 'στη Βουλή', 'για το 2027', 'μετά τις αντιδράσεις', 'πριν από τις γιορτές', 'εν μέσω πιέσεων'"
+priv const BENCH_SENT_EL: str = "'Σύμφωνα με πληροφορίες από κυβερνητικές πηγές, οι τελικές αποφάσεις θα ληφθούν μέσα στις επόμενες εβδομάδες.', 'Οι ενδιαφερόμενοι φορείς κατέθεσαν τις προτάσεις τους και ζητούν συγκεκριμένο χρονοδιάγραμμα.', 'Το κόστος του προγράμματος υπολογίζεται σε εκατοντάδες εκατομμύρια ευρώ, με συμμετοχή ευρωπαϊκών πόρων.', 'Οι κάτοικοι της περιοχής εκφράζουν ανησυχία για τις συνέπειες στην καθημερινότητά τους.', 'Ειδικοί επισημαίνουν ότι τα πρώτα αποτελέσματα θα φανούν σε βάθος χρόνου.', 'Η αντιπολίτευση κάνει λόγο για καθυστερήσεις και ζητά εξηγήσεις στη Βουλή.', 'Στην ίδια συνεδρίαση συζητήθηκαν ακόμη η ασφάλεια, η υγεία και η στήριξη των νέων.', 'Τα στοιχεία της Στατιστικής Αρχής δείχνουν άνοδο σε σχέση με την προηγούμενη χρονιά.', 'Νεότερη ενημέρωση αναμένεται το απόγευμα από τον αρμόδιο υπουργό.'"
+priv const BENCH_SUBJ_EN: str = "'Government', 'Central bank', 'Researchers', 'City council', 'European Commission', 'National team', 'Energy regulator', 'Shipping industry', 'Universities', 'Health ministry', 'Tech startups', 'Tourism board'"
+priv const BENCH_VERB_EN: str = "'unveils', 'weighs', 'backs', 'rejects', 'fast-tracks', 'reviews', 'delays', 'prepares'"
+priv const BENCH_OBJ_EN: str = "'new support measures', 'tax reform', 'energy strategy', 'wage increases', 'infrastructure projects', 'education overhaul', 'housing programme', 'hospital funding', 'artificial intelligence rules', 'price controls', 'forest protection plan', 'electoral changes'"
+priv const BENCH_PLACE_EN: str = "'in Athens', 'in Thessaloniki', 'in Brussels', 'for 2027', 'after public backlash', 'ahead of holidays', 'amid market pressure', 'as talks continue', 'following report', 'despite criticism'"
+priv const BENCH_SENT_EN: str = "'Officials said a final decision would be taken in the coming weeks after consultation with local authorities.', 'The plan is expected to cost several hundred million euros, partly covered by European funds.', 'Residents have raised concerns about the effect on daily life and local businesses.', 'Analysts noted that the first results are unlikely to be visible before next year.', 'Opposition parties called for a debate in parliament and more detailed figures.', 'Data released by the statistics authority show an increase compared with the previous year.', 'The same meeting also covered public safety, health care and support for young people.', 'Industry groups welcomed the announcement but asked for a clear timetable.', 'A further statement is expected later in the day.'"
+
+/// Writes the articles of the batch: headline, slug, excerpt and a body of core blocks.
+priv fn bench_posts_sql() -> str {
+    """
+    WITH t AS (
+        SELECT ARRAY[$BENCH_SUBJ_EL] AS s_el, ARRAY[$BENCH_SUBJ_EL_SLUG] AS s_el_slug, ARRAY[$BENCH_VERB_EL] AS v_el, ARRAY[$BENCH_OBJ_EL] AS o_el,
+               ARRAY[$BENCH_OBJ_EL_SLUG] AS o_el_slug, ARRAY[$BENCH_PLACE_EL] AS p_el, ARRAY[$BENCH_SENT_EL] AS x_el,
+               ARRAY[$BENCH_SUBJ_EN] AS s_en, ARRAY[$BENCH_VERB_EN] AS v_en, ARRAY[$BENCH_OBJ_EN] AS o_en, ARRAY[$BENCH_PLACE_EN] AS p_en, ARRAY[$BENCH_SENT_EN] AS x_en
+    ), h AS (
+        SELECT b.*, hashint8extended(b.n, 5) & 1073741823 AS a, hashint8extended(b.n, 6) & 1073741823 AS c FROM bench_new b
+    ), w AS (
+        SELECT h.*, CASE WHEN greek THEN x_el ELSE x_en END AS x,
+               CASE WHEN greek THEN s_el[1 + a % 12] || ' ' || v_el[1 + c % 8] || ' ' || o_el[1 + a / 12 % 12] || ' ' || p_el[1 + c / 8 % 10]
+                    ELSE s_en[1 + a % 12] || ' ' || v_en[1 + c % 8] || ' ' || o_en[1 + a / 12 % 12] || ' ' || p_en[1 + c / 8 % 10] END AS title,
+               CASE WHEN greek THEN s_el_slug[1 + a % 12] || '-' || o_el_slug[1 + a / 12 % 12]
+                    ELSE lower(replace(s_en[1 + a % 12] || '-' || o_en[1 + a / 12 % 12], ' ', '-')) END || '-' || id AS slug
+        FROM h CROSS JOIN t
+    )
+    INSERT INTO bp_posts (id, post_author, post_date, post_date_gmt, post_modified, post_modified_gmt, post_title, post_name, post_excerpt, post_content, post_status, primary_category_id)
+    SELECT w.id, w.author, w.local, w.gmt, w.local, w.gmt, w.title, w.slug, w.x[1 + w.c % 9],
+           '<!-- wp:paragraph --><p>' || w.title || '. ' || w.x[1 + w.c % 9] || ' ' || w.x[1 + w.a % 9] || '</p><!-- /wp:paragraph -->'
+           || '<!-- wp:heading --><h2 class="wp-block-heading">' || w.title || '</h2><!-- /wp:heading -->'
+           || '<!-- wp:paragraph --><p>' || w.x[1 + (w.a + 1) % 9] || ' ' || w.x[1 + (w.a + 2) % 9] || ' ' || w.x[1 + (w.a + 3) % 9] || '</p><!-- /wp:paragraph -->'
+           || '<!-- wp:paragraph --><p>' || w.x[1 + (w.a + 4) % 9] || ' ' || w.x[1 + (w.a + 5) % 9] || '</p><!-- /wp:paragraph -->',
+           w.status, bt.term_id
+    FROM w JOIN bench_terms bt ON bt.taxonomy = 'category' AND bt.i = w.cats[1]
+    ORDER BY w.id
+    """
+}
+
+priv const BENCH_LINKS: str = """
+    INSERT INTO bp_term_relationships (object_id, term_taxonomy_id)
+        SELECT DISTINCT b.id, bt.ttid FROM bench_new b JOIN bench_terms bt
+            ON (bt.taxonomy = 'category' AND bt.i = ANY(b.cats)) OR (bt.taxonomy = 'post_tag' AND bt.i = ANY(b.tags));
+    INSERT INTO bp_term_feed (term_taxonomy_id, post_id, post_type, post_status, post_date)
+        SELECT r.term_taxonomy_id, b.id, 'post', b.status, b.local FROM bench_new b JOIN bp_term_relationships r ON r.object_id = b.id;
+    UPDATE bp_term_taxonomy tt SET count = tt.count + n.n
+        FROM (SELECT r.term_taxonomy_id, count(*) AS n FROM bench_new b JOIN bp_term_relationships r ON r.object_id = b.id WHERE b.status = 'publish' GROUP BY 1) n
+        WHERE tt.term_taxonomy_id = n.term_taxonomy_id;
+    """
+
+priv const BENCH_COUNTERS: str = """
+    INSERT INTO bp_post_status_counts AS t (post_type, post_status, total)
+        SELECT 'post', status, count(*) FROM bench_new GROUP BY 1, 2 ORDER BY 1, 2
+        ON CONFLICT (post_type, post_status) DO UPDATE SET total = t.total + EXCLUDED.total;
+    INSERT INTO bp_post_author_counts AS t (post_type, post_status, post_author, total)
+        SELECT 'post', status, author, count(*) FROM bench_new GROUP BY 1, 2, 3 ORDER BY 1, 2, 3
+        ON CONFLICT (post_type, post_status, post_author) DO UPDATE SET total = t.total + EXCLUDED.total;
+    INSERT INTO bp_post_month_counts AS t (post_type, year, month, total)
+        SELECT 'post', EXTRACT(YEAR FROM local AT TIME ZONE 'UTC'), EXTRACT(MONTH FROM local AT TIME ZONE 'UTC'), count(*) FROM bench_new GROUP BY 1, 2, 3 ORDER BY 1, 2, 3
+        ON CONFLICT (post_type, year, month) DO UPDATE SET total = t.total + EXCLUDED.total;
+    """

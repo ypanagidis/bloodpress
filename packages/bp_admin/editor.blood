@@ -1,0 +1,3055 @@
+namespace bp.admin
+
+// The block editor (`post-new.php`, `post.php`), the site editor and the revisions screen.
+//
+// The editors are WordPress's own JavaScript. This file gives them what PHP would: the page around
+// them, their settings, the block definitions, and the answers to the REST requests they make
+// first, so that they start without waiting for them.
+
+// ---------------------------------------------------------------------------
+// post-new.php and post.php
+// ---------------------------------------------------------------------------
+
+/// A type with an editor of its own, or a failure.
+priv fn editable_type(env: AdminEnv, slug: str) -> bp.core.PostTypeDef fails { bp.core.BpError } {
+    let t = env.rest.registry.get_post_type(slug) ?? fail .BadRequest("Invalid post type.")
+    if !t.show_ui || !t.show_in_rest { fail .BadRequest("Sorry, you are not allowed to edit posts in this post type.") }
+    t
+}
+
+/// Creates the auto-draft that the editor then fills, locks it and opens it.
+priv fn handle_post_new(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestIo, AdminPlugins } fails { bp.core.BpError } {
+    let slug = clean_key(get_arg(c, "post_type"))
+    if slug.is_empty() { slug = "post" }
+    if slug == "attachment" { return redirect(admin_url(env, "media-new.php")) }
+    let t = editable_type(env, slug)?
+    let caps = bp.core.post_type_caps(slug)
+    if !can(c, caps.edit) || !can(c, caps.create) { fail .Forbidden("Sorry, you are not allowed to create posts as this user.") }
+    let open = if t.supports.contains("comments") { option(c, "default_comment_status") } else { "closed" }
+    let pings = if t.supports.contains("trackbacks") { option(c, "default_ping_status") } else { "closed" }
+    let post = create_draft(env, c, bp.core.Post {
+        post_author: c.user.id
+        post_type: slug
+        post_status: "auto-draft"
+        post_title: "Auto Draft"
+        comment_status: if open.is_empty() { "closed" } else { open }
+        ping_status: if pings.is_empty() { "closed" } else { pings }
+    })?
+    editor_page(env, c, t, post, true)?
+}
+
+/// `bp.db.create_post()` and `bp.db.acquire_lock()` for an auto-draft, in one statement that does
+/// not wait for the disk. An auto-draft holds nothing anyone wrote and its lock lasts minutes, so
+/// all a crash of the database could lose is a page that was opened within the last second.
+///
+/// The post, status and author rows are locked in the order `bp.db` locks them everywhere: each
+/// step reads from the one before it.
+priv const CREATE_DRAFT: str = "WITH d AS (SELECT date_trunc('second', now()) AS n, set_config('synchronous_commit', 'off', true)), p AS (INSERT INTO bp_posts (post_author, post_type, post_status, post_title, comment_status, ping_status, post_date, post_date_gmt, post_modified, post_modified_gmt) SELECT $1::bigint, $2, $3, $4, $5, $6, d.n + $7::bigint * interval '1 second', d.n, d.n + $7::bigint * interval '1 second', d.n FROM d RETURNING id, post_type, post_status, post_author), l AS (INSERT INTO bp_post_locks (post_id, user_id, locked_at) SELECT p.id, p.post_author, $8::bigint FROM p RETURNING post_id), s AS (INSERT INTO bp_post_status_counts AS t (post_type, post_status, total) SELECT p.post_type, p.post_status, 1 FROM p JOIN l ON l.post_id = p.id ON CONFLICT (post_type, post_status) DO UPDATE SET total = GREATEST(0, t.total + EXCLUDED.total) RETURNING post_type, post_status), a AS (INSERT INTO bp_post_author_counts AS t (post_type, post_status, post_author, total) SELECT s.post_type, s.post_status, $1::bigint, 1 FROM s ON CONFLICT (post_type, post_status, post_author) DO UPDATE SET total = GREATEST(0, t.total + EXCLUDED.total) RETURNING post_author) SELECT p.id FROM p, a"
+
+/// Stores `draft` with a lock for its author. Only the fields named here are saved.
+priv fn create_draft(env: AdminEnv, c: AdminCtx, draft: bp.core.Post) -> bp.core.Post needs { bp.rest.RestIo } fails { bp.core.BpError } {
+    let res = env.rest.db.query(CREATE_DRAFT, [
+        bp.db.p_i64(draft.post_author), bp.db.p_str(draft.post_type), bp.db.p_str(draft.post_status), bp.db.p_str(draft.post_title),
+        bp.db.p_str(draft.comment_status), bp.db.p_str(draft.ping_status), bp.db.p_i64(c.tz_offset), bp.db.p_i64(c.now),
+    ], 0)?
+    let id = bp.db.first_i64(res)
+    if id <= 0 { fail .Db("the draft returned no id") }
+    let out = draft.clone()
+    out.id = id
+    out
+}
+
+priv fn find_post(env: AdminEnv, id: i64) -> bp.core.Post needs { bp.rest.RestIo } fails { bp.core.BpError } {
+    bp.db.get_post(env.rest.db, id)? ?? fail .NotFound("You attempted to edit an item that does not exist. Perhaps it was deleted?")
+}
+
+pub fn list_file(post_type: str) -> str {
+    match post_type {
+        "post" => "edit.php"
+        "attachment" => "upload.php"
+        t => "edit.php?post_type=$t"
+    }
+}
+
+/// `post.php`: opening an editor, and the actions of the row links.
+priv fn handle_post(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestIo, AdminPlugins } fails { bp.core.BpError } {
+    let action = any_arg(c, "action")
+    if action == "post-quickdraft-save" { return save_quick_draft(env, c)? }
+    if action == "toggle-custom-fields" { return toggle_custom_fields(env, c)? }
+    let id = to_id(any_arg(c, "post"))
+    if id == 0 { id = to_id(any_arg(c, "post_ID")) }
+    if id == 0 { return redirect(admin_url(env, "edit.php")) }
+    let post = find_post(env, id)?
+    match action {
+        "edit" => open_post(env, c, post)?
+        "trash" => {
+            need_nonce(env, c, "trash-post_$id")?
+            trash_one(env, c, post)?
+            redirect(with_arg(with_arg(after_removal(env, c, post), "trashed", "1"), "ids", "$id"))
+        }
+        "untrash" => {
+            need_nonce(env, c, "untrash-post_$id")?
+            if !bp.core.user_can_delete_post(c.user, post) { fail .Forbidden("Sorry, you are not allowed to restore this item from the Trash.") }
+            let _ = bp.db.untrash_post(env.rest.db, id)?
+            redirect(with_arg(with_arg(after_removal(env, c, post), "untrashed", "1"), "ids", "$id"))
+        }
+        "delete" => {
+            need_nonce(env, c, "delete-post_$id")?
+            delete_one(env, c, post)?
+            redirect(with_arg(after_removal(env, c, post), "deleted", "1"))
+        }
+        "editpost" if is_post(c) && post.post_type != "attachment" => save_meta_boxes(env, c, post)?
+        "editattachment" | "editpost" => save_attachment_form(env, c, post)?
+        _ => redirect(admin_url(env, list_file(post.post_type)))
+    }
+}
+
+/// Back to the list, unless the form was on the item that is gone now.
+priv fn after_removal(env: AdminEnv, c: AdminCtx, post: bp.core.Post) -> str {
+    let list = admin_url(env, list_file(post.post_type))
+    let from = back_to(env, c, list)
+    if from.contains("post.php") || from.contains("post-new.php") { list } else { from }
+}
+
+/// Refuses while someone else is editing, as `wp_check_post_lock()` lets WordPress do.
+priv fn check_lock(env: AdminEnv, c: AdminCtx, id: i64) -> Option<bp.core.User> needs { bp.rest.RestIo } fails { bp.core.BpError } {
+    let .Some(l) = bp.db.get_lock(env.rest.db, id)? else { return .None }
+    if l.user_id == c.user.id || l.locked_at + bp.db.LOCK_WINDOW_SEC <= c.now { return .None }
+    bp.db.get_user(env.rest.db, l.user_id)?
+}
+
+/// `delete_post`, which for the front page and the posts page also takes `manage_options`.
+priv fn may_delete(c: AdminCtx, p: bp.core.Post) -> bool {
+    let special = p.post_type == "page" && (option_int(c, "page_on_front", 0) == p.id || option_int(c, "page_for_posts", 0) == p.id)
+    bp.core.user_can_delete_post(c.user, p) && (!special || can(c, "manage_options"))
+}
+
+priv fn trash_one(env: AdminEnv, c: AdminCtx, post: bp.core.Post) needs { bp.rest.RestIo } fails { bp.core.BpError } {
+    if !may_delete(c, post) { fail .Forbidden("Sorry, you are not allowed to move this item to the Trash.") }
+    if check_lock(env, c, post.id)? is .Some(u) { fail .Conflict("You cannot move this item to the Trash. ${u.display_name} is currently editing.") }
+    // WordPress keeps no trash for media by default.
+    if post.post_type == "attachment" { return delete_one(env, c, post)? }
+    let _ = bp.db.trash_post(env.rest.db, post.id, c.user.id)?
+}
+
+priv fn delete_one(env: AdminEnv, c: AdminCtx, post: bp.core.Post) needs { bp.rest.RestIo } fails { bp.core.BpError } {
+    if !may_delete(c, post) { fail .Forbidden("Sorry, you are not allowed to delete this item.") }
+    if post.post_type == "attachment" { delete_files(env, post)? }
+    bp.db.delete_post(env.rest.db, post.id)?
+}
+
+priv fn toggle_custom_fields(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestIo } fails { bp.core.BpError } {
+    if !nonce_ok(env, c, any_arg(c, "toggle-custom-fields-nonce"), "toggle-custom-fields") { fail .Forbidden("The link you followed has expired.") }
+    let on = bp.db.get_usermeta(env.rest.db, c.user.id, "enable_custom_fields")?
+    let now = if !on.is_empty() && on[0] == "1" { "" } else { "1" }
+    bp.db.set_usermeta(env.rest.db, c.user.id, "enable_custom_fields", now)?
+    redirect(back_to(env, c, admin_url(env, "edit.php")))
+}
+
+priv fn open_post(env: AdminEnv, c: AdminCtx, post: bp.core.Post) -> http.Response needs { bp.rest.RestIo, AdminPlugins } fails { bp.core.BpError } {
+    if !bp.core.user_can_edit_post(c.user, post) { fail .Forbidden("Sorry, you are not allowed to edit this item.") }
+    if post.post_status == "trash" { fail .Conflict("You cannot edit this item because it is in the Trash. Please restore it and try again.") }
+    if !get_arg(c, "get-post-lock").is_empty() {
+        need_nonce(env, c, "lock-post_${post.id}")?
+        let _ = bp.db.take_over_lock(env.rest.db, post.id, c.user.id, c.now)?
+        return redirect(admin_url(env, "post.php?post=${post.id}&action=edit"))
+    }
+    // The editor comes here after it has saved the meta boxes, and does not read the answer.
+    if !get_arg(c, "meta-box-loader").is_empty() { return html_page(200, "") }
+    if post.post_type == "attachment" { return attachment_form(env, c, post)? }
+    editor_page(env, c, editable_type(env, post.post_type)?, post, false)?
+}
+
+// ---------------------------------------------------------------------------
+// The block editor
+// ---------------------------------------------------------------------------
+
+priv fn editor_styles() -> Vec<str> {
+    ["media-views", "imgareaselect", "editor-buttons", "wp-edit-post", "wp-block-directory", "wp-format-library"]
+}
+
+priv fn media_scripts() -> Vec<str> {
+    ["media-editor", "media-audiovideo", "mce-view", "image-edit"]
+}
+
+/// The media library, for pages that open it.
+priv fn media_footer(env: AdminEnv, c: AdminCtx) -> str { fill(env, c, MEDIA_TEMPLATES, Map.new()) }
+
+priv fn editor_page(env: AdminEnv, ctx: AdminCtx, t: bp.core.PostTypeDef, post: bp.core.Post, is_new: bool) -> http.Response needs { bp.rest.RestIo, AdminPlugins } fails { bp.core.BpError } {
+    let c = ctx.clone()
+    let route = "/wp/v2/${t.rest_base}/${post.id}"
+    let state = content_state(env, c)?
+    let parts = editor_parts(env, c)
+    // `create_draft` has taken the lock already, and a new post has no autosaves.
+    let lock = if is_new { own_lock(c.now, c.user.id) } else { lock_details(env, c, post)? }
+    let more = AdminPlugins.editor_assets(env, c, post)?
+    let own = "${post_settings(env, c, t, post, lock, is_new, more.hides_custom_fields)?}${plugin_settings(more)}"
+    c.classic_layout = more.classic_layout
+    let initial = bp.blocks.J.obj()
+    if is_new {
+        if t.supports.contains("title") { initial.set("title", bp.blocks.J.str(get_arg(c, "post_title"))) }
+        if t.supports.contains("editor") { initial.set("content", bp.blocks.J.str(get_arg(c, "content"))) }
+        if t.supports.contains("excerpt") { initial.set("excerpt", bp.blocks.J.str(get_arg(c, "excerpt"))) }
+    }
+    let edits = if initial.is_empty() { "[]" } else { script_json(initial.encode()) }
+    let boot_start = "( function() {\n\twindow._wpLoadBlockEditor = new Promise( function( resolve ) {\n\t\twp.domReady( function() {\n\t\t\tresolve( wp.editPost.initializeEditor( 'editor', \"${t.slug}\", ${post.id}, "
+    let boxes = meta_boxes(env, c, post)?
+    let boot_end = ", $edits ) );\n\t\t} );\n\t} );\n} )();\nwindow._wpLoadBlockEditor.then( function() {\n\t\twp.data.dispatch( 'core/edit-post' ).setAvailableMetaBoxesPerLocation( {\"side\":[${boxes.side.names}],\"normal\":[${boxes.normal.names}],\"advanced\":[${boxes.advanced.names}]} );\n\t} );"
+    let box_url = "${admin_url(env, "post.php")}?post=${post.id}&action=edit&meta-box-loader=1&meta-box-loader-nonce=${nonce(env, c, "meta-box-loader")}"
+    let heading = if is_new { "Add ${t.singular_name}" } else { "Edit ${t.singular_name}" }
+    let page = AdminPage {
+        title: if is_new { heading.clone() } else { "$heading “${bp.core.strip_all_tags(post.post_title)}”" }
+        screen_id: t.slug.clone()
+        hook: if is_new { "post-new.php" } else { "post.php" }
+        parent_file: list_file(t.slug)
+        submenu_file: if is_new { if t.slug == "post" { "post-new.php" } else { "post-new.php?post_type=${t.slug}" } } else { list_file(t.slug) }
+        post_type: t.slug.clone()
+        body_class: "is-fullscreen-mode"
+        is_block_editor: true
+        styles: editor_styles()
+        modules: ["@wordpress/latex-to-mathml/loader"]
+        imported: entity_modules(env)
+        head_extra: parts.head
+        view_link: if post.post_status == "publish" && t.viewable { .Some(("View ${t.singular_name}", permalink(env, c, post))) } else { .None }
+        scripts: ["heartbeat", "wp-edit-post"]
+        extras: editor_extras(env, c, post)?
+        ready_js: [
+            editor_answers(env, c, state, post_preload_paths(env, c, t, post, route, state.styles_id), own_paths(post, route)),
+            ReadyScript { handle: "wp-blocks", pieces: [parts.blocks] },
+            ReadyScript { handle: "wp-edit-post", pieces: [safe_js(boot_start), "{", static_settings(env, c, .Some(t.clone()), more.frame_styles), ",", own, "}", safe_js(boot_end)] },
+        ]
+        inline_styles: [InlineScript { handle: "wp-block-library", after: [parts.block_css] }]
+        content: editor_dom(env, c, t, post, heading, boxes)
+        footer: parts.media
+        after_scripts: "${parts.block_js}${editor_defaults(env, c, if more.language.is_empty() { "en-US" } else { more.language.clone() })}${fill(env, c, LINK_DIALOG, Map.new())}"
+    }
+    for s in media_scripts() { page.scripts.push(s.clone()) }
+    for s in more.scripts { page.scripts.push(s.handle.clone()) }
+    for s in ["quicktags", "wplink", "jquery-ui-autocomplete", "thickbox", "media-upload"] { page.scripts.push(s.clone()) }
+    page.late_scripts = ["wp-block-directory", "wp-format-library"]
+    if is_classic_layout(env, c) { page.late_styles.push("classic-theme-styles") }
+    add_editor_assets(mut page, more)
+    page.inlines.push(InlineScript { handle: "wp-editor", before: ["var _wpMetaBoxUrl = ${js_str(box_url)};"] })
+    page.inlines.push(InlineScript { handle: "wp-block-library", before: [classic_block_js(more, parts.classic)] })
+    page.inlines.push(InlineScript { handle: "heartbeat", after: [HEARTBEAT_AFTER] })
+    render_admin_page(env, c, page)
+}
+
+/// The variables of theme.json for the page itself, which the editor's own controls use.
+priv fn preset_styles(env: AdminEnv) -> str {
+    let styles = json_const(env.rest.render_env.theme.editor_settings_features_json()).copy_at(["styles"])
+    if styles.items.is_empty() { return "" }
+    let css = std.bytes.Bytes.new()
+    push_css(mut css, styles.items[0].str_at(["css"]))
+    "<style id=\"global-styles-css-custom-properties-inline-css\">\n${std.text.from_utf8_lossy(css.view_of())}\n/*# sourceURL=global-styles-css-custom-properties-inline-css */\n</style>\n"
+}
+
+/// `_WP_Editors::print_default_editor_scripts()`. A Classic block needs TinyMCE on the page; its "Edit"
+/// button does nothing without it.
+priv fn editor_defaults(env: AdminEnv, c: AdminCtx, language: str) -> str {
+    let plain = fill(env, c, EDITOR_DEFAULTS, Map.new())
+    if !c.user.rich_editing { return plain }
+    let settings = TINYMCE_DEFAULTS.replace("[[site]]", site_url(env)).replace("[[version]]", bp.core.url_encode(env.assets.version.version)).replace("[[js:lang]]", js_str(language))
+    let before = "var tinyMCEPreInit = {\n\t\t\t\tbaseURL: ${js_str("${site_url(env)}/wp-includes/js/tinymce")},\n\t\t\t\tsuffix: \".min\",\n\t\t\t\tmceInit: {},\n\t\t\t\tqtInit: {},\n\t\t\t\tload_ext: function(url,lang){var sl=tinymce.ScriptLoader;sl.markDone(url+'/langs/'+lang+'.js');sl.markDone(url+'/langs/'+lang+'_dlg.js');}\n\t\t\t};\n"
+    let html = plain.replace("tinymce: {},", "tinymce: $settings,").replace("\t\t\t\t</script>", "$before\t\t\t\t</script>")
+    html.push(render_scripts_html(env.assets, env.assets.resolve_scripts(["wp-tinymce"]), [], site_url(env)))
+    html.push("<script>\ntinymce.addI18n( 'en', $TINYMCE_WORDS );\n</script>\n")
+    html
+}
+
+/// The settings of an editor that a script opens without its own.
+priv const TINYMCE_DEFAULTS: str = r##"{theme:"modern",skin:"lightgray",language:"en",formats:{alignleft: [{selector: "p,h1,h2,h3,h4,h5,h6,td,th,div,ul,ol,li", styles: {textAlign:"left"}},{selector: "img,table,dl.wp-caption", classes: "alignleft"}],aligncenter: [{selector: "p,h1,h2,h3,h4,h5,h6,td,th,div,ul,ol,li", styles: {textAlign:"center"}},{selector: "img,table,dl.wp-caption", classes: "aligncenter"}],alignright: [{selector: "p,h1,h2,h3,h4,h5,h6,td,th,div,ul,ol,li", styles: {textAlign:"right"}},{selector: "img,table,dl.wp-caption", classes: "alignright"}],strikethrough: {inline: "del"}},relative_urls:false,remove_script_host:false,convert_urls:false,browser_spellcheck:true,fix_list_elements:true,entities:"38,amp,60,lt,62,gt",entity_encoding:"raw",keep_styles:false,resize:"vertical",menubar:false,branding:false,preview_styles:"font-family font-size font-weight font-style text-decoration text-transform",end_container_on_empty_block:true,wpeditimage_html5_captions:true,wp_lang_attr:[[js:lang]],wp_shortcut_labels:{"Heading 1":"access1","Heading 2":"access2","Heading 3":"access3","Heading 4":"access4","Heading 5":"access5","Heading 6":"access6","Paragraph":"access7","Blockquote":"accessQ","Underline":"metaU","Strikethrough":"accessD","Bold":"metaB","Italic":"metaI","Code":"accessX","Align center":"accessC","Align right":"accessR","Align left":"accessL","Justify":"accessJ","Cut":"metaX","Copy":"metaC","Paste":"metaV","Select all":"metaA","Undo":"metaZ","Redo":"metaY","Bullet list":"accessU","Numbered list":"accessO","Insert\/edit image":"accessM","Insert\/edit link":"metaK","Remove link":"accessS","Toolbar Toggle":"accessZ","Insert Read More tag":"accessT","Insert Page Break tag":"accessP","Distraction-free writing mode":"accessW","Add Media":"accessM","Keyboard Shortcuts":"accessH"},content_css:"[[site]]/wp-includes/css/dashicons.min.css?ver=[[version]],[[site]]/wp-includes/js/tinymce/skins/wordpress/wp-content.css?ver=[[version]]",toolbar1:"bold,italic,bullist,numlist,link",wpautop:false,indent:true,elementpath:false,plugins:"charmap,colorpicker,hr,lists,paste,tabfocus,textcolor,fullscreen,wordpress,wpautoresize,wpeditimage,wpemoji,wpgallery,wplink,wptextpattern"}"##
+
+/// `wp_mce_translation()`: what WordPress says differently from TinyMCE.
+priv const TINYMCE_WORDS: str = r##"{"Ok":"OK","Bullet list":"Bulleted list","Insert\/Edit code sample":"Insert\/edit code sample","Url":"URL","Spellcheck":"Check Spelling","Row properties":"Table row properties","Cell properties":"Table cell properties","Cols":"Columns","Paste row before":"Paste table row before","Paste row after":"Paste table row after","Cut row":"Cut table row","Copy row":"Copy table row","Merge cells":"Merge table cells","Split cell":"Split table cell","Paste is now in plain text mode. Contents will now be pasted as plain text until you toggle this option off.":"Paste is now in plain text mode. Contents will now be pasted as plain text until you toggle this option off.\n\nIf you are looking to paste rich content from Microsoft Word, try turning this option off. The editor will clean up text pasted from Word automatically.","Rich Text Area. Press ALT-F9 for menu. Press ALT-F10 for toolbar. Press ALT-0 for help":"Rich Text Area. Press Alt-Shift-H for help.","You have unsaved changes are you sure you want to navigate away?":"The changes you made will be lost if you navigate away from this page.","Your browser doesn't support direct access to the clipboard. Please use the Ctrl+X\/C\/V keyboard shortcuts instead.":"Your browser does not support direct access to the clipboard. Please use keyboard shortcuts or your browser\u2019s edit menu instead.","Edit|button":"Edit","Code|tab":"Code"}"##
+
+/// A block style, and the CSS that goes with it when PHP registers it.
+priv struct BlockStyle { block: str, name: str, label: str, css: str = "" }
+
+/// The block styles of a theme: those its functions.php registers with literal texts, then those in
+/// `styles/blocks/*.json`.
+priv fn block_styles(env: AdminEnv) -> Vec<BlockStyle> needs { std.sys.Fs } {
+    let out: Vec<BlockStyle> = []
+    let toks = php_lex(text_file("${env.rest.config.theme_dir}/functions.php"))
+    // `_x( 'Evening', .. )` reads as a list that starts with the text itself.
+    for t in mut toks { if t.kind == TokKind.Word && (t.text == "_x" || t.text == "__") { t.text = "array" } }
+    let known: Map<str, PhpVal> = Map.new()
+    for i in 0..toks.len() {
+        if !is_word(toks, i, "register_block_style") || !is_punct(toks, i + 1, "(") { continue }
+        let args = parse_args(toks, i + 2, known)
+        let about = arg_at(args, 1)
+        let label = entry_of(about, "label")
+        let text = if label is .List(_) { strings_of(label).get_cloned(0) ?? "" } else { string_of(label) }
+        let one = BlockStyle { block: string_of(arg_at(args, 0)), name: string_of(entry_of(about, "name")), label: text, css: string_of(entry_of(about, "inline_style")) }
+        if !one.block.is_empty() && !one.name.is_empty() { out.push(one) }
+    }
+    let dir = "${env.rest.config.theme_dir}/styles/blocks"
+    let files: Vec<str> = []
+    for e in (try std.sys.Fs.list(dir)).ok() ?? [] {
+        if e.name.ends_with(".json") { files.push(e.name.clone()) }
+    }
+    files.sort()
+    for n in files {
+        let .Some(j) = bp.blocks.J.parse(text_file("$dir/$n")) else { continue }
+        let name = j.str_at(["slug"])
+        if name.is_empty() { continue }
+        for b in j.copy_at(["blockTypes"]).items { out.push(BlockStyle { block: b.text.clone(), name: name.clone(), label: j.str_at(["title"]) }) }
+    }
+    out
+}
+
+/// What `enqueue_editor_block_styles_assets()` prints.
+priv fn block_styles_js(styles: [BlockStyle]) -> str {
+    let out = ""
+    for s in styles { out.push("\twp.blocks.registerBlockStyle( ${js_str(s.block)}, {\"name\":${js_str(s.name)},\"label\":${js_str(s.label)}} );\n") }
+    if out.is_empty() { "" } else { "<script id=\"wp-block-styles-js-after\">\n( function() {\n$out} )();\n//# sourceURL=wp-block-styles-js-after\n</script>\n" }
+}
+
+priv fn block_styles_css(styles: [BlockStyle]) -> str {
+    let out: Vec<str> = []
+    for s in styles { if !s.css.is_empty() { out.push(s.css.clone()) } }
+    std.text.join(out, "\n")
+}
+
+/// The modules behind the actions and fields of posts, templates and media. The editor imports
+/// them by the names the REST API gives; see `_wp_add_entity_modules_to_editor_script()`.
+priv fn entity_modules(env: AdminEnv) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in env.assets.modules {
+        if m.id.starts_with("@wordpress/core-actions/") || m.id.starts_with("@wordpress/core-fields/") { out.push(m.id.clone()) }
+    }
+    out
+}
+
+/// The post media is added to, and heartbeats that stop when nobody is there.
+priv fn editor_extras(env: AdminEnv, c: AdminCtx, post: bp.core.Post) -> Vec<(str, str)> needs { bp.rest.RestIo } fails { bp.core.BpError } {
+    let featured = if post.featured_media > 0 { post.featured_media } else { -1 }
+    let about = "{\"id\":${post.id},\"nonce\":\"${nonce(env, c, "update-post_${post.id}")}\",\"featuredImageId\":$featured}"
+    let months = bp.db.get_month_counts(env.rest.db, "attachment")?
+    [
+        ("heartbeat", "var heartbeatSettings = {\"nonce\":\"${nonce(env, c, "heartbeat-nonce")}\",\"suspension\":\"disable\"};"),
+        ("media-views", media_views_extra(env, c, about, months)),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Cached parts of the editors
+// ---------------------------------------------------------------------------
+
+priv const STATIC_LIFE: u64 = 300_000_000_000
+priv const PRELOAD_LIFE: u64 = 60_000_000_000
+
+/// The options, which settings and answers are made from.
+priv fn options_key(c: AdminCtx) -> str {
+    let all: Vec<str> = []
+    for name in c.options.keys() {
+        all.push(name.clone())
+        all.push(option(c, name))
+    }
+    digest(key_of(all))
+}
+
+/// Everything a user's answers may depend on besides who they are: two users with the same roles
+/// and the same capabilities of their own are allowed the same things. Kept whole, not hashed.
+priv fn role_key(u: bp.core.User) -> str { key_of(["${u.id > 0}", key_of(u.roles), u.extra_caps_json.clone()]) }
+
+/// The types and taxonomies of the site, which plugins add to.
+priv fn types_key(env: AdminEnv) -> str {
+    let all: Vec<str> = ["${env.rest.render_env.registry.blocks.len()}"]
+    for t in env.rest.registry.post_types { all.push(t.slug.clone()) }
+    for t in env.rest.registry.taxonomies { all.push(t.slug.clone()) }
+    digest(key_of(all))
+}
+
+/// Parts that every editor page of the site has.
+priv struct EditorParts {
+    head: str = ""
+    block_css: str = ""
+    block_js: str = ""
+    classic: str = ""
+    media: str = ""
+    /// The categories, definitions and sources of blocks, as code that is safe to print.
+    blocks: str = ""
+}
+
+priv fn editor_parts(env: AdminEnv, c: AdminCtx) -> EditorParts needs { bp.rest.RestIo } {
+    let key = key_of(["parts", release_key(env, c), types_key(env)])
+    let now = std.sys.Clock.now()
+    if env.rest.cache.get("editor_static", key, now) is .Some(text) {
+        let x = text.split("\0")
+        if x.len() == 6 { return EditorParts { head: x[0].clone(), block_css: x[1].clone(), block_js: x[2].clone(), classic: x[3].clone(), media: x[4].clone(), blocks: x[5].clone() } }
+    }
+    let styles = block_styles(env)
+    let made = EditorParts { head: preset_styles(env), block_css: block_styles_css(styles), block_js: block_styles_js(styles), classic: fill(env, c, CLASSIC_L10N, Map.new()), media: media_footer(env, c), blocks: blocks_js(env) }
+    env.rest.cache.set("editor_static", key, std.text.join([made.head.clone(), made.block_css.clone(), made.block_js.clone(), made.classic.clone(), made.media.clone(), made.blocks.clone()], "\0"), STATIC_LIFE, now)
+    made
+}
+
+/// Code that cannot end the script element it is printed in.
+pub fn safe_js(code: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(code.len())
+    push_js(mut b, code)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// Tells the editor which blocks there are.
+priv fn blocks_js(env: AdminEnv) -> str {
+    let reg = env.rest.render_env.registry
+    let categories = "wp.blocks.setCategories( ${bp.blocks.categories_json(reg)} );"
+    let blocks = "wp.blocks.unstable__bootstrapServerSideBlockDefinitions(${bp.blocks.bootstrap_definitions_json(reg)});"
+    let sources = "for ( const source of [{\"name\":\"core/pattern-overrides\",\"label\":\"Pattern Overrides\",\"usesContext\":[\"pattern/overrides\"]},{\"name\":\"core/post-data\",\"label\":\"Post Data\",\"usesContext\":[\"postId\",\"postType\"]},{\"name\":\"core/post-meta\",\"label\":\"Post Meta\",\"usesContext\":[\"postId\",\"postType\"]},{\"name\":\"core/term-data\",\"label\":\"Term Data\",\"usesContext\":[\"termId\",\"taxonomy\"]}] ) { wp.blocks.registerBlockBindingsSource( source ); }"
+    safe_js("$categories\n$blocks\n$sources")
+}
+
+// ---------------------------------------------------------------------------
+// Preloading
+// ---------------------------------------------------------------------------
+
+/// The saved templates, template parts and styles of the site.
+priv struct ContentState {
+    /// Differs after every change to any of them: PostgreSQL gives each version of a row the number
+    /// of the transaction that wrote it.
+    version: str = ""
+    /// The post with the changed styles of the active theme.
+    styles_id: i64 = 0
+}
+
+priv fn read_state(env: AdminEnv, c: AdminCtx) -> ContentState needs { bp.rest.RestIo } fails { bp.core.BpError } {
+    let sql = "WITH p AS (SELECT id, post_name, post_type, post_status, xmin::text AS x FROM bp_posts WHERE post_type IN ('wp_template', 'wp_template_part', 'wp_global_styles')) SELECT COALESCE((SELECT id FROM p WHERE post_name = $1 AND post_type = 'wp_global_styles' ORDER BY (post_status = 'publish') DESC, id DESC LIMIT 1), 0), md5(COALESCE((SELECT string_agg(id || ':' || x, ',' ORDER BY id) FROM p), '') || ';' || COALESCE((SELECT string_agg(r.object_id || ':' || r.term_taxonomy_id || ':' || r.xmin::text, ',' ORDER BY r.object_id, r.term_taxonomy_id) FROM bp_term_relationships r JOIN p ON p.id = r.object_id), ''))"
+    let res = env.rest.db.query(sql, [bp.db.p_str(global_styles_slug(env, c))], 0)?
+    if res.rows.len() == 0 { fail .Db("the state of the templates returned no row") }
+    ContentState { styles_id: bp.db.col_i64(res.rows[0], 0), version: bp.db.col_str(res.rows[0], 1) }
+}
+
+priv fn content_state(env: AdminEnv, c: AdminCtx) -> ContentState needs { bp.rest.RestIo } fails { bp.core.BpError } {
+    let s = read_state(env, c)?
+    if s.styles_id > 0 { return s }
+    let _ = global_styles_id(env, c)?
+    read_state(env, c)?
+}
+
+/// Answers for the preloading middleware, as the members of its two maps.
+priv struct Answers {
+    gets: str = ""
+    options: str = ""
+    /// Whether no answer is missing for a reason that may be gone at the next request.
+    settled: bool = true
+}
+
+/// `rest_preload_api_request()` over (method, path) pairs: successful answers by path, and those
+/// to OPTIONS in a map of their own.
+priv fn answer_paths(env: AdminEnv, c: AdminCtx, paths: [(str, str)]) -> Answers needs { bp.rest.RestIo } {
+    let auth = bp.core.AuthContext { user: .Some(c.user.clone()), token: c.token.clone(), auth_method: "cookie", nonce_valid: true }
+    let gets: Vec<str> = []
+    let options: Vec<str> = []
+    let settled = true
+    for p in paths {
+        let r = bp.rest.preload(env.rest, auth, p.0, p.1)
+        if r.status >= 500 || r.status == 429 { settled = false }
+        if r.status != 200 || r.body.is_empty() { continue }
+        let entry = "${js_str(p.1)}:{\"body\":${script_json(r.body)},\"headers\":${headers_json(r.headers)}}"
+        if p.0 == "OPTIONS" { options.push(entry) } else { gets.push(entry) }
+    }
+    Answers { gets: std.text.join(gets, ","), options: std.text.join(options, ","), settled }
+}
+
+/// The key of answers that are the same for everyone who may do the same things. It names the
+/// role and its capabilities, so nobody is shown what was prepared for someone who may see more.
+priv fn preload_key(env: AdminEnv, c: AdminCtx, state: ContentState, paths: [(str, str)]) -> str {
+    let all: Vec<str> = []
+    for p in paths {
+        all.push(p.0.clone())
+        all.push(p.1.clone())
+    }
+    key_of([role_key(c.user), release_key(env, c), types_key(env), options_key(c), state.version.clone(), key_of(all)])
+}
+
+/// Answers to `paths` from the cache, or from the API for a minute to come.
+priv fn shared_answers(env: AdminEnv, c: AdminCtx, state: ContentState, paths: [(str, str)]) -> Answers needs { bp.rest.RestIo } {
+    let key = preload_key(env, c, state, paths)
+    let now = std.sys.Clock.now()
+    if env.rest.cache.get("editor_preload", key, now) is .Some(text) {
+        let parts = text.split("\0")
+        if parts.len() == 2 { return Answers { gets: parts[0].clone(), options: parts[1].clone() } }
+    }
+    let a = answer_paths(env, c, paths)
+    if a.settled { env.rest.cache.set("editor_preload", key, "${a.gets}\0${a.options}", PRELOAD_LIFE, now) }
+    a
+}
+
+/// The preloading middleware. The answers to the paths in `own` belong to this user or this post
+/// and are always asked for; those to the rest are shared.
+priv fn editor_answers(env: AdminEnv, c: AdminCtx, state: ContentState, paths: [(str, str)], own: [str]) -> ReadyScript needs { bp.rest.RestIo } {
+    let mine: Vec<(str, str)> = []
+    let shared: Vec<(str, str)> = []
+    for p in paths { if in_list(own, p.1) { mine.push((p.0.clone(), p.1.clone())) } else { shared.push((p.0.clone(), p.1.clone())) } }
+    let a = answer_paths(env, c, mine)
+    let b = shared_answers(env, c, state, shared)
+    let members: Vec<str> = []
+    for x in [a.gets, b.gets] { if !x.is_empty() { members.push(x.clone()) } }
+    let options: Vec<str> = []
+    for x in [a.options, b.options] { if !x.is_empty() { options.push(x.clone()) } }
+    if !options.is_empty() { members.push("\"OPTIONS\":{${std.text.join(options, ",")}}") }
+    let json = if members.is_empty() { "[]" } else { "{${std.text.join(members, ",")}}" }
+    // Every `<` of the answers is escaped already, see `script_json`.
+    ReadyScript { handle: "wp-api-fetch", pieces: ["wp.apiFetch.use( wp.apiFetch.createPreloadingMiddleware( ", json, " ) );"] }
+}
+
+/// The paths of `post_preload_paths` whose answers are about this post or this user.
+priv fn own_paths(post: bp.core.Post, route: str) -> Vec<str> {
+    let out: Vec<str> = ["/wp/v2/users/me", "$route?context=edit", "$route/autosaves?context=edit"]
+    if !post.post_name.is_empty() { out.push("/wp/v2/templates/lookup?slug=${lookup_slug(post.post_type, post)}") }
+    out
+}
+
+/// The name of the most specific template for a post.
+priv fn lookup_slug(post_type: str, post: bp.core.Post) -> str {
+    let base = if post_type == "page" { "page" } else { "single-$post_type" }
+    if post.post_name.is_empty() { base } else { "$base-${post.post_name}" }
+}
+
+priv fn headers_json(headers: [(str, str)]) -> str {
+    let out: Vec<str> = []
+    for h in headers {
+        // The browser's own fetch would not show the rest to the editor either.
+        if h.0 == "Allow" || h.0 == "Link" || h.0.starts_with("X-WP-") { out.push("${js_str(h.0)}:${js_str(h.1)}") }
+    }
+    if out.is_empty() { "[]" } else { "{${std.text.join(out, ",")}}" }
+}
+
+/// The fields of the site index the editor asks for. The address must match its request exactly.
+priv fn index_fields(env: AdminEnv) -> str {
+    let v = env.assets.version.clone()
+    // 6.9 did not resize images in the browser yet.
+    let images = if v.major < 7 { "" } else { "image_max_bit_depth,image_sizes,image_size_threshold,image_strip_meta," }
+    let animated = if v.is_7_2_or_newer { "generate_animated_image_subsizes," } else { "" }
+    "/?_fields=description,${animated}gmt_offset,home,${images}name,site_icon,site_icon_url,site_logo,timezone_string,url,page_for_posts,page_on_front,show_on_front"
+}
+
+priv fn get(mut out: Vec<(str, str)>, path: str) { out.push(("GET", path.clone())) }
+priv fn options_of(mut out: Vec<(str, str)>, path: str) { out.push(("OPTIONS", path.clone())) }
+
+/// What `edit-form-blocks.php` preloads, by release.
+priv fn post_preload_paths(env: AdminEnv, c: AdminCtx, t: bp.core.PostTypeDef, post: bp.core.Post, route: str, styles: i64) -> Vec<(str, str)> {
+    let theme = theme_slug(env, c)
+    let v = env.assets.version.clone()
+    let out: Vec<(str, str)> = []
+    get(mut out, "/wp/v2/types?context=view")
+    get(mut out, "/wp/v2/taxonomies?context=view")
+    get(mut out, "$route?context=edit")
+    get(mut out, "/wp/v2/types/${t.slug}?context=edit")
+    get(mut out, "/wp/v2/users/me")
+    for base in ["media", "pages", "blocks", "templates"] { options_of(mut out, "/wp/v2/$base") }
+    get(mut out, "$route/autosaves?context=edit")
+    get(mut out, "/wp/v2/settings")
+    options_of(mut out, "/wp/v2/settings")
+    get(mut out, "/wp/v2/global-styles/themes/$theme?context=view")
+    get(mut out, "/wp/v2/global-styles/themes/$theme/variations?context=view")
+    get(mut out, "/wp/v2/themes?context=edit&status=active")
+    options_of(mut out, "/wp/v2/global-styles/$styles")
+    get(mut out, "/wp/v2/global-styles/$styles?context=${if can(c, "edit_theme_options") { "edit" } else { "view" }}")
+    get(mut out, "/wp/v2/block-patterns/categories")
+    get(mut out, index_fields(env))
+    get(mut out, "/wp/v2/templates/lookup?slug=${lookup_slug(t.slug, post)}")
+    if v.major >= 7 {
+        get(mut out, "/wp/v2/templates/lookup?slug=front-page")
+        get(mut out, "/wp/v2/taxonomies?context=edit")
+        options_of(mut out, "/wp/v2/${t.rest_base}")
+    }
+    if v.is_7_2_or_newer {
+        get(mut out, "/wp/v2/view-config?kind=postType&name=${t.slug}&_fields=form")
+        get(mut out, "/wp/v2/entity-actions?kind=postType&name=${t.slug}")
+        get(mut out, "/wp/v2/entity-fields?kind=postType&name=${t.slug}")
+    }
+    out
+}
+
+/// What `site-editor.php` preloads. `post` is the post or page the address names.
+priv fn site_preload_paths(env: AdminEnv, c: AdminCtx, post: Option<bp.core.Post>, styles: i64) -> Vec<(str, str)> {
+    let theme = theme_slug(env, c)
+    let out: Vec<(str, str)> = []
+    options_of(mut out, "/wp/v2/media")
+    options_of(mut out, "/wp/v2/pages")
+    get(mut out, "/wp/v2/types?context=view")
+    get(mut out, "/wp/v2/types/wp_template?context=edit")
+    get(mut out, "/wp/v2/types/wp_template_part?context=edit")
+    get(mut out, "/wp/v2/templates?context=edit&per_page=-1")
+    get(mut out, "/wp/v2/template-parts?context=edit&per_page=-1")
+    get(mut out, "/wp/v2/themes?context=edit&status=active")
+    get(mut out, "/wp/v2/global-styles/$styles?context=edit")
+    options_of(mut out, "/wp/v2/global-styles/$styles")
+    get(mut out, "/wp/v2/global-styles/themes/$theme?context=view")
+    get(mut out, "/wp/v2/global-styles/themes/$theme/variations?context=view")
+    options_of(mut out, "/wp/v2/navigation")
+    get(mut out, NAVIGATION_PATH)
+    get(mut out, "/wp/v2/settings")
+    options_of(mut out, "/wp/v2/settings")
+    get(mut out, "/wp/v2/block-patterns/categories")
+    get(mut out, index_fields(env))
+    if post is .Some(p) {
+        if env.rest.registry.get_post_type(p.post_type) is .Some(d) { get(mut out, "/wp/v2/${d.rest_base}/${p.id}?context=edit") }
+        if p.post_type == "page" {
+            get(mut out, "/wp/v2/templates/lookup?slug=${if p.post_name.is_empty() { "page" } else { "page-${p.post_name}" }}")
+        }
+    } else {
+        get(mut out, "/wp/v2/templates/lookup?slug=front-page")
+        get(mut out, "/wp/v2/templates/lookup?slug=home")
+    }
+    out
+}
+
+/// The menus, whose blocks may show pages: their answer changes with other content.
+priv const NAVIGATION_PATH: str = "/wp/v2/navigation?context=edit&per_page=100&order=desc&orderby=date&status[0]=publish&status[1]=draft"
+
+/// The paths of `site_preload_paths` whose answers are about one post, or change with the content.
+priv fn own_site_paths(env: AdminEnv, post: Option<bp.core.Post>) -> Vec<str> {
+    let out: Vec<str> = [NAVIGATION_PATH]
+    if post is .Some(p) {
+        if env.rest.registry.get_post_type(p.post_type) is .Some(d) { out.push("/wp/v2/${d.rest_base}/${p.id}?context=edit") }
+        if !p.post_name.is_empty() { out.push("/wp/v2/templates/lookup?slug=page-${p.post_name}") }
+    }
+    out
+}
+
+priv fn global_styles_slug(env: AdminEnv, c: AdminCtx) -> str { "wp-global-styles-${bp.core.url_encode(theme_slug(env, c))}" }
+
+/// The post that holds the user's global styles for the active theme; made when it is missing,
+/// as `WP_Theme_JSON_Resolver::get_user_global_styles_post_id()` does.
+priv fn global_styles_id(env: AdminEnv, c: AdminCtx) -> i64 needs { bp.rest.RestIo } fails { bp.core.BpError } {
+    let slug = global_styles_slug(env, c)
+    if bp.db.get_post_by_slug(env.rest.db, slug, "wp_global_styles")? is .Some(p) { return p.id }
+    let made = bp.db.create_post(env.rest.db, bp.core.Post {
+        post_author: c.user.id
+        post_type: "wp_global_styles"
+        post_status: "publish"
+        post_title: "Custom Styles"
+        post_name: slug
+        post_content: "{\"version\": 3, \"isGlobalStylesUserThemeJSON\": true }"
+        comment_status: "closed"
+        ping_status: "closed"
+    })?
+    made.id
+}
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+
+pub fn json_const(text: str) -> bp.blocks.J { bp.blocks.J.parse(text) ?? bp.blocks.J.null() }
+
+pub fn text_file(path: str) -> str needs { std.sys.Fs } {
+    let read = try std.sys.Fs.read(path)
+    match read {
+        .Ok(b) => std.text.from_utf8_lossy(b)
+        .Err(_) => ""
+    }
+}
+
+priv fn theme_uri(env: AdminEnv, c: AdminCtx) -> str { "${site_url(env)}/wp-content/themes/${theme_slug(env, c)}" }
+
+priv const DEFAULT_EDITOR_CSS: str = "body{font-family:-apple-system,system-ui,\"Segoe UI\",Roboto,Oxygen-Sans,Ubuntu,Cantarell,\"Helvetica Neue\",sans-serif;font-size:18px;line-height:1.5;--wp--style--block-gap:2em}p{line-height:1.8}"
+
+/// `get_block_editor_settings()`: what every block editor gets, the theme's part included.
+priv fn common_settings(env: AdminEnv, c: AdminCtx, frame: [StyleDef]) -> bp.blocks.J needs { bp.rest.RestIo } {
+    let s = bp.blocks.J.obj()
+    s.set("alignWide", bp.blocks.J.bool(false))
+    s.set("allowedBlockTypes", bp.blocks.J.bool(true))
+    s.set("allowedMimeTypes", json_const(MIME_TYPES))
+    s.set("autoAttachMediaEnabled", bp.blocks.J.bool(true))
+    let defaults = bp.blocks.J.list()
+    let sheet = bp.blocks.J.obj()
+    // A file until 7.1, a line of PHP since.
+    let css = text_file("${env.rest.config.wp_assets_dir}/wp-includes/css/dist/block-editor/default-editor-styles.min.css").trim()
+    sheet.set("css", bp.blocks.J.str(if css.is_empty() { "$DEFAULT_EDITOR_CSS" } else { css }))
+    defaults.items.push(sheet)
+    s.set("defaultEditorStyles", defaults)
+    s.set("blockCategories", json_const(bp.blocks.categories_json(env.rest.render_env.registry)))
+    s.set("isRTL", bp.blocks.J.bool(false))
+    let size = option(c, "image_default_size")
+    s.set("imageDefaultSize", bp.blocks.J.str(if size.is_empty() { "large" } else { size }))
+    set_image_sizes(mut s, c)
+    s.set("maxUploadFileSize", bp.blocks.J.int(MAX_UPLOAD_BYTES.to_i64()))
+    s.set("__experimentalDashboardLink", bp.blocks.J.str(admin_url(env, "")))
+    s.set("__unstableGalleryWithImageBlocks", bp.blocks.J.bool(true))
+    for name in ["disableCustomColors", "disableCustomFontSizes", "disableCustomGradients", "disableLayoutStyles", "enableCustomLineHeight", "enableCustomSpacing"] { s.set(name, bp.blocks.J.bool(false)) }
+    s.set("enableCustomUnits", json_const("[\"%\",\"px\",\"em\",\"rem\",\"vh\",\"vw\"]"))
+    s.set("supportsLayout", bp.blocks.J.bool(env.rest.render_env.theme.has_theme_json))
+    s.set("__experimentalAdditionalBlockPatterns", bp.blocks.J.list())
+    s.set("__experimentalAdditionalBlockPatternCategories", bp.blocks.J.list())
+    s.set("defaultTemplatePartAreas", json_const(PART_AREAS))
+    s.set("__experimentalBlockBindingsSupportedAttributes", json_const(BINDINGS_ATTRIBUTES))
+    let theme = json_const(env.rest.render_env.theme.editor_settings_features_json())
+    for i in 0..theme.keys.len() { s.set(theme.keys[i], theme.items[i].clone()) }
+    add_theme_stylesheets(mut s, env, c)
+    s.set("__unstableResolvedAssets", resolved_assets(env, c, frame))
+    s.set("__unstableIsBlockBasedTheme", bp.blocks.J.bool(is_block_theme(env)))
+    s.set("localAutosaveInterval", bp.blocks.J.int(15))
+    s.set("__experimentalDiscussionSettings", discussion_settings(c))
+    s.set("canUpdateBlockBindings", bp.blocks.J.bool(can(c, "edit_posts")))
+    s.set("canEditCSS", bp.blocks.J.bool(can(c, "edit_css")))
+    s
+}
+
+/// The members of the settings that do not depend on the post or the session, for a script. They
+/// are made from the theme, the options and two capabilities. `t` is none for the site editor. `frame`
+/// are stylesheets of plugins for the frame the content is edited in.
+priv fn static_settings(env: AdminEnv, c: AdminCtx, t: Option<bp.core.PostTypeDef>, frame: [StyleDef]) -> str needs { bp.rest.RestIo } {
+    let kind = if t is .Some(d) { "type:${d.slug}:${std.text.join(d.supports, ",")}" } else { "site" }
+    let key = key_of(["settings", kind, release_key(env, c), types_key(env), options_key(c), "${can(c, "edit_posts")}.${can(c, "edit_css")}.${c.classic_layout}", key_of([key_of([f.handle.clone(), f.src.clone(), f.ver.clone(), key_of(f.deps)]) for f in frame])])
+    let now = std.sys.Clock.now()
+    if env.rest.cache.get("editor_static", key, now) is .Some(text) { return text }
+    let s = common_settings(env, c, frame)
+    if t is .Some(d) { add_type_settings(mut s, env, d) } else { add_site_settings(mut s, env, c) }
+    let text = members_of(s)
+    env.rest.cache.set("editor_static", key, text, STATIC_LIFE, now)
+    text
+}
+
+/// The members of an object, without its braces, safe in a script.
+priv fn members_of(j: bp.blocks.J) -> str {
+    let text = script_json(j.encode())
+    if text.len() < 2 { "" } else { text[1..text.len() - 1].clone() }
+}
+
+priv fn is_block_theme(env: AdminEnv) -> bool needs { std.sys.Fs } {
+    is_file("${env.rest.config.theme_dir}/templates/index.html") || is_file("${env.rest.config.theme_dir}/block-templates/index.html")
+}
+
+/// `! wp_theme_has_theme_json()`, for themes made of PHP. The editor then lays out the page itself.
+priv fn is_classic_theme(env: AdminEnv) -> bool needs { std.sys.Fs } { !env.rest.render_env.theme.has_theme_json && !is_block_theme(env) }
+
+/// Whether the editor uses the column of classic themes: for those themes, or because a plugin asks.
+priv fn is_classic_layout(env: AdminEnv, c: AdminCtx) -> bool needs { std.sys.Fs } { c.classic_layout || is_classic_theme(env) }
+
+/// What the `functions.php` of a classic theme says about the editor, where it says so in plain words.
+priv struct ClassicSupport {
+    /// `add_editor_style()`
+    styles: Vec<str> = []
+    features: Vec<str> = []
+}
+
+priv fn classic_support(env: AdminEnv) -> ClassicSupport needs { std.sys.Fs } {
+    let out = ClassicSupport {}
+    let toks = php_lex(text_file("${env.rest.config.theme_dir}/functions.php"))
+    let known: Map<str, PhpVal> = Map.new()
+    for i in 0..toks.len() {
+        if toks[i].kind == TokKind.Word && toks[i].text.starts_with("$$") && is_punct(toks, i + 1, "=") {
+            let at = i + 2
+            // Of several, the first is the usual one and the others are for special cases.
+            if parse_primary(toks, mut at, known) is .Str(s) { if !known.contains_str(toks[i].text) { known.insert(toks[i].text.clone(), PhpVal.Str(s.clone())) } }
+        }
+        if !is_punct(toks, i + 1, "(") { continue }
+        if is_word(toks, i, "add_theme_support") { out.features.push(string_of(arg_at(parse_args(toks, i + 2, known), 0))) }
+        if !is_word(toks, i, "add_editor_style") { continue }
+        let files = arg_at(parse_args(toks, i + 2, known), 0)
+        let names = strings_of(files)
+        if names.is_empty() { names.push(string_of(files)) }
+        for f in names { if !f.is_empty() { out.styles.push(f.clone()) } }
+    }
+    out
+}
+
+/// What the stylesheet of blocks needs besides for a classic theme: margins, a column for the text,
+/// and WordPress's opinions about blocks when the theme wants them and has none of its own.
+priv fn classic_block_styles(env: AdminEnv) -> Vec<str> needs { std.sys.Fs } {
+    let has = classic_support(env)
+    let out: Vec<str> = ["wp-editor-classic-layout-styles"]
+    if has.features.contains("wp-block-styles") && has.styles.is_empty() { out.push("wp-block-library-theme") }
+    out
+}
+
+priv fn set_image_sizes(mut s: bp.blocks.J, c: AdminCtx) {
+    let dims = bp.blocks.J.obj()
+    let sizes = bp.blocks.J.list()
+    for (slug, name) in [("thumbnail", "Thumbnail"), ("medium", "Medium"), ("large", "Large"), ("full", "Full Size")] {
+        let one = bp.blocks.J.obj()
+        one.set("slug", bp.blocks.J.str(slug))
+        one.set("name", bp.blocks.J.str(name))
+        sizes.items.push(one)
+        if slug == "full" { continue }
+        let d = bp.blocks.J.obj()
+        d.set("width", bp.blocks.J.int(option_int(c, "${slug}_size_w", 0)))
+        d.set("height", bp.blocks.J.int(option_int(c, "${slug}_size_h", 0)))
+        d.set("crop", bp.blocks.J.bool(slug == "thumbnail" && option(c, "thumbnail_crop") == "1"))
+        dims.set(slug, d)
+    }
+    s.set("imageDimensions", dims)
+    s.set("imageEditing", bp.blocks.J.bool(true))
+    s.set("imageSizes", sizes)
+}
+
+priv fn discussion_settings(c: AdminCtx) -> bp.blocks.J {
+    let d = bp.blocks.J.obj()
+    for (key, name) in [("commentOrder", "comment_order"), ("commentsPerPage", "comments_per_page"), ("defaultCommentsPage", "default_comments_page"), ("pageComments", "page_comments"), ("threadComments", "thread_comments"), ("threadCommentsDepth", "thread_comments_depth"), ("defaultCommentStatus", "default_comment_status")] {
+        d.set(key, bp.blocks.J.str(option(c, name)))
+    }
+    d.set("avatarURL", bp.blocks.J.str("https://secure.gravatar.com/avatar/?s=96&d=mm&f=y&r=g"))
+    d
+}
+
+/// The theme's own stylesheets, which themes give the editor with `add_editor_style()`.
+priv fn add_theme_stylesheets(mut s: bp.blocks.J, env: AdminEnv, c: AdminCtx) needs { std.sys.Fs } {
+    let styles = s.copy_at(["styles"])
+    if !styles.is_arr() { styles = bp.blocks.J.list() }
+    let files: Vec<str> = ["style.css", "editor-style.css", "assets/css/editor-style.css"]
+    if is_classic_layout(env, c) {
+        // The styles of its pages are not made for the editor. It gets those the theme names.
+        let has = classic_support(env)
+        files = []
+        if has.features.contains("editor-styles") { for f in has.styles { if !f.contains("..") && !f.contains("//") { files.push(std.text.strip_prefix(f, "./") ?? f.clone()) } } }
+    }
+    for file in files {
+        let css = text_file("${env.rest.config.theme_dir}/$file")
+        if css.is_empty() { continue }
+        let one = bp.blocks.J.obj()
+        one.set("css", bp.blocks.J.str(css))
+        one.set("baseURL", bp.blocks.J.str("${theme_uri(env, c)}/$file"))
+        one.set("__unstableType", bp.blocks.J.str("theme"))
+        one.set("isGlobalStyles", bp.blocks.J.bool(false))
+        styles.items.push(one)
+    }
+    s.set("styles", styles)
+}
+
+/// The stylesheets and scripts of the frame the content is edited in.
+priv fn resolved_assets(env: AdminEnv, c: AdminCtx, frame: [StyleDef]) -> bp.blocks.J needs { std.sys.Fs } {
+    let roots: Vec<str> = []
+    if env.assets.style("wp-edit-blocks") is .Some(def) {
+        for d in def.deps {
+            // Undoes the admin's styles, which the frame never loads.
+            if d != "wp-reset-editor-styles" { roots.push(d.clone()) }
+        }
+        let classic = is_classic_layout(env, c)
+        if classic {
+            // Classic themes rely on the reset of list items, since every block gets margins.
+            roots = def.deps.clone()
+            for s in classic_block_styles(env) { roots.push(s.clone()) }
+        }
+        let sheets = env.assets.resolve_styles(roots)
+        sheets.push(def.clone())
+        if classic {
+            let after: Vec<str> = if classic_support(env).features.contains("wp-block-styles") { ["wp-block-library-theme"] } else { [] }
+            after.push("classic-theme-styles")
+            for s in env.assets.resolve_styles(after) { if !roots.contains(s.handle) { sheets.push(s.clone()) } }
+        }
+        for s in frame { sheets.push(s.clone()) }
+        let css = block_styles_css(block_styles(env))
+        let html = render_styles_html(sheets, [InlineScript { handle: "wp-block-library", after: [css] }], site_url(env))
+        html.push(font_faces(env, c))
+        let out = bp.blocks.J.obj()
+        out.set("styles", bp.blocks.J.str(html))
+        out.set("scripts", bp.blocks.J.str(render_scripts_html(env.assets, env.assets.resolve_scripts(["wp-polyfill"]), [], site_url(env))))
+        return out
+    }
+    json_const("{\"styles\":\"\",\"scripts\":\"\"}")
+}
+
+/// `wp_print_font_faces()` for the fonts in the theme's theme.json.
+priv fn font_faces(env: AdminEnv, c: AdminCtx) -> str {
+    let families = env.rest.render_env.theme.data.copy_at(["settings", "typography", "fontFamilies", "theme"])
+    let css = ""
+    for f in families.items {
+        let name = f.str_at(["fontFamily"])
+        let first = name[..name.find(",") ?? name.len()].trim().replace("\"", "").replace("'", "")
+        for face in f.copy_at(["fontFace"]).items { css.push(font_face(face, first, theme_uri(env, c))) }
+    }
+    if css.is_empty() { "" } else { "<style class=\"wp-fonts-local\">\n${css.replace("</", "<\\/")}</style>\n" }
+}
+
+priv fn font_face(face: bp.blocks.J, family: str, base: str) -> str {
+    let own = face.str_at(["fontFamily"]).replace("\"", "").replace("'", "")
+    let name = if own.is_empty() { family.clone() } else { own }
+    let out = "@font-face{font-family:${if name.contains(" ") { "\"$name\"" } else { name.clone() }};"
+    for (key, prop, fallback) in [("fontStyle", "font-style", "normal"), ("fontWeight", "font-weight", "400"), ("fontDisplay", "font-display", "fallback")] {
+        let v = face.str_at([key.clone()])
+        out.push("$prop:${if v.is_empty() { fallback.clone() } else { v }};")
+    }
+    let src = face.copy_at(["src"])
+    let urls: Vec<str> = []
+    if src.is_str() { urls.push(src.text.clone()) }
+    for one in src.items { urls.push(one.text.clone()) }
+    let parts: Vec<str> = []
+    for u in urls {
+        let full = u.replace("file:./", "$base/")
+        let format = if full.ends_with(".woff2") { "woff2" } else if full.ends_with(".woff") { "woff" } else if full.ends_with(".ttf") { "truetype" } else { "opentype" }
+        parts.push("url('$full') format('$format')")
+    }
+    if parts.is_empty() { return "" }
+    out.push("src:${std.text.join(parts, ", ")};")
+    let stretch = face.str_at(["fontStretch"])
+    if !stretch.is_empty() { out.push("font-stretch:$stretch;") }
+    out.push("}\n")
+    out
+}
+
+/// Templates the theme offers for a post type, by slug: `customTemplates` in theme.json.
+priv fn page_templates(env: AdminEnv, post_type: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    if is_classic_theme(env) { return classic_templates(env, post_type) }
+    let out: Vec<(str, str)> = []
+    let .Some(j) = bp.blocks.J.parse(text_file("${env.rest.config.theme_dir}/theme.json")) else { return out }
+    for t in j.copy_at(["customTemplates"]).items {
+        let types = t.copy_at(["postTypes"])
+        let fits = types.items.is_empty() && post_type == "page"
+        for x in types.items { fits = fits || x.text == post_type }
+        if fits { out.push((t.str_at(["name"]), t.str_at(["title"]))) }
+    }
+    out
+}
+
+/// The parts of a list with commas.
+priv fn names_in(list: str) -> Vec<str> { [x.trim() for x in list.split(",") if !x.trim().is_empty()] }
+
+/// The value of a header such as `Template Name:` at the start of a PHP file.
+priv fn php_header(head: str, name: str) -> str {
+    for line in head.split("\n") {
+        let at = line.find("$name:") ?? continue
+        // Only the marks of a comment may come before it.
+        let before = line[..at].clone().replace("<?php", "").replace("/", "").replace("*", "").replace("#", "").replace("@", "").trim()
+        if before.is_empty() { return line[at + name.len() + 1..].clone().replace("*/", "").replace("?>", "").trim() }
+    }
+    ""
+}
+
+/// `WP_Theme::get_post_templates()`: PHP files of the theme, and of the folders in it, that name
+/// themselves templates. Those that name no type are for pages.
+priv fn classic_templates(env: AdminEnv, post_type: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let root = no_slash(env.rest.config.theme_dir)
+    let files: Vec<str> = []
+    for e in (try std.sys.Fs.list(root)).ok() ?? [] {
+        if e.name.ends_with(".php") { files.push(e.name.clone()) }
+        if !(e.kind is .Dir) || e.name.starts_with(".") || e.name == "node_modules" { continue }
+        for x in (try std.sys.Fs.list("$root/${e.name}")).ok() ?? [] { if x.name.ends_with(".php") { files.push("${e.name}/${x.name}") } }
+    }
+    files.sort()
+    let out: Vec<(str, str)> = []
+    for file in files {
+        let head = cut(text_file("$root/$file"), 8192)
+        let name = php_header(head, "Template Name")
+        if name.is_empty() { continue }
+        let types = php_header(head, "Template Post Type")
+        if (if types.is_empty() { post_type == "page" } else { names_in(types).contains(post_type) }) { out.push((file.clone(), name)) }
+    }
+    out
+}
+
+/// What the editor is told about a lock its user holds.
+priv fn own_lock(at: i64, user_id: i64) -> bp.blocks.J {
+    let out = bp.blocks.J.obj()
+    out.set("isLocked", bp.blocks.J.bool(false))
+    out.set("activePostLock", bp.blocks.J.str("$at:$user_id"))
+    out
+}
+
+/// Takes the lock, or says who has it.
+priv fn lock_details(env: AdminEnv, c: AdminCtx, post: bp.core.Post) -> bp.blocks.J needs { bp.rest.RestIo } fails { bp.core.BpError } {
+    let lock = bp.db.acquire_lock(env.rest.db, post.id, c.user.id, c.now)?
+    if lock.user_id == c.user.id { return own_lock(lock.locked_at, lock.user_id) }
+    let out = bp.blocks.J.obj()
+    out.set("isLocked", bp.blocks.J.bool(true))
+    let who = bp.blocks.J.obj()
+    if bp.db.get_user(env.rest.db, lock.user_id)? is .Some(u) {
+        who.set("name", bp.blocks.J.str(u.display_name))
+        if option(c, "show_avatars") == "1" { who.set("avatar", bp.blocks.J.str(avatar_url(u.user_email, 128))) }
+    }
+    out.set("user", who)
+    out
+}
+
+/// Settings that depend on the post type alone.
+priv fn add_type_settings(mut s: bp.blocks.J, env: AdminEnv, t: bp.core.PostTypeDef) needs { std.sys.Fs } {
+    let templates = bp.blocks.J.obj()
+    for (slug, title) in page_templates(env, t.slug) {
+        if templates.is_empty() { templates.set("", bp.blocks.J.str("Default template")) }
+        templates.set(slug, bp.blocks.J.str(title))
+    }
+    s.set("availableTemplates", if templates.is_empty() { bp.blocks.J.list() } else { templates })
+    // Classic themes choose formats in PHP; block themes have templates instead.
+    let formats = t.supports.contains("post-formats") && (!is_classic_theme(env) || classic_support(env).features.contains("post-formats"))
+    s.set("disablePostFormats", bp.blocks.J.bool(is_block_theme(env) || !formats))
+    s.set("titlePlaceholder", bp.blocks.J.str("Add title"))
+    s.set("bodyPlaceholder", bp.blocks.J.str("Type / to choose a block"))
+    s.set("autosaveInterval", bp.blocks.J.int(60))
+    s.set("supportsTemplateMode", bp.blocks.J.bool(is_block_theme(env)))
+}
+
+priv fn add_site_settings(mut s: bp.blocks.J, env: AdminEnv, c: AdminCtx) {
+    s.set("siteUrl", bp.blocks.J.str(site_url(env)))
+    s.set("postsPerPage", bp.blocks.J.str(option(c, "posts_per_page")))
+    s.set("defaultTemplateTypes", json_const(TEMPLATE_TYPES))
+    s.set("supportsTemplatePartsMode", bp.blocks.J.bool(false))
+}
+
+/// The members of the settings that belong to this post and this user, for a script. They are
+/// never cached: they hold nonces, the lock and the user's own choices.
+priv fn post_settings(env: AdminEnv, c: AdminCtx, t: bp.core.PostTypeDef, post: bp.core.Post, lock: bp.blocks.J, is_new: bool, no_custom_fields: bool) -> str needs { bp.rest.RestIo } fails { bp.core.BpError } {
+    let s = bp.blocks.J.obj()
+    s.set("richEditingEnabled", bp.blocks.J.bool(c.user.rich_editing))
+    s.set("postLock", lock.clone())
+    let utils = bp.blocks.J.obj()
+    utils.set("nonce", bp.blocks.J.str(nonce(env, c, "lock-post_${post.id}")))
+    utils.set("unlockNonce", bp.blocks.J.str(nonce(env, c, "update-post_${post.id}")))
+    utils.set("ajaxUrl", bp.blocks.J.str(admin_url(env, "admin-ajax.php")))
+    s.set("postLockUtils", utils)
+    if t.supports.contains("custom-fields") && !no_custom_fields {
+        let on = bp.db.get_usermeta(env.rest.db, c.user.id, "enable_custom_fields")?
+        s.set("enableCustomFields", bp.blocks.J.bool(!on.is_empty() && on[0] == "1"))
+    }
+    if is_new { return members_of(s) }
+    for a in bp.db.list_autosaves(env.rest.db, post.id)? {
+        if a.author_id != c.user.id { continue }
+        let newer = (bp.core.iso_to_unix(a.created_at) ?? 0) > (bp.core.iso_to_unix(post.post_modified_gmt) ?? 0)
+        if newer {
+            let link = bp.blocks.J.obj()
+            link.set("editLink", bp.blocks.J.str(admin_url(env, "revision.php?revision=${a.id}")))
+            s.set("autosave", link)
+        } else {
+            let _ = bp.db.delete_revision(env.rest.db, a.id)?
+        }
+    }
+    members_of(s)
+}
+
+// ---------------------------------------------------------------------------
+// The page around the editor
+// ---------------------------------------------------------------------------
+
+pub fn hidden(id: str, name: str, value: str) -> str {
+    "<input type=\"hidden\" id=\"$id\" name=\"$name\" value=\"${esc(value)}\" />"
+}
+
+priv fn meta_box_area(place: str, inside: str) -> str {
+    "\t\t\t<form class=\"metabox-location-$place\" onsubmit=\"return false;\">\n\t\t\t<div id=\"poststuff\" class=\"sidebar-open\">\n\t\t\t\t<div id=\"postbox-container-2\" class=\"postbox-container\">\n\t\t\t\t\t<div id=\"$place-sortables\" class=\"meta-box-sortables\">$inside</div>\t\t\t\t</div>\n\t\t\t</div>\n\t\t</form>\n"
+}
+
+priv fn editor_dom(env: AdminEnv, c: AdminCtx, t: bp.core.PostTypeDef, post: bp.core.Post, heading: str, boxes: MetaBoxAreas) -> str {
+    let h = bp.core.HtmlBuf.new()
+    let title = esc(heading)
+    h.raw("\n<div class=\"block-editor\">\n\t<h1 class=\"screen-reader-text hide-if-no-js\">$title</h1>\n\t<div id=\"editor\" class=\"block-editor__container hide-if-no-js\"></div>\n\t<div id=\"metaboxes\" class=\"hidden\">\n\t\t\t<form class=\"metabox-base-form\">\n\t")
+    h.raw(nonce_field(env, c, "update-post_${post.id}", "_wpnonce"))
+    h.raw("\t${hidden("user-id", "user_ID", "${c.user.id}")}\n\t${hidden("hiddenaction", "action", "editpost")}\n\t${hidden("originalaction", "originalaction", "editpost")}\n\t${hidden("post_type", "post_type", t.slug)}\n\t${hidden("original_post_status", "original_post_status", post.post_status)}\n\t${hidden("referredby", "referredby", "")}\n\n\t")
+    if post.post_status != "draft" { h.raw("<input type=\"hidden\" name=\"_wp_original_http_referer\" value=\"\" />") }
+    h.raw("<input type='hidden' id='post_ID' name='post_ID' value='${post.id}' />")
+    if post.post_status == "auto-draft" { h.raw("<input type='hidden' id='auto_draft' name='auto_draft' value='1' />") }
+    for (action, name) in [("meta-box-order", "meta-box-order-nonce"), ("closedpostboxes", "closedpostboxesnonce"), ("samplepermalink", "samplepermalinknonce")] {
+        h.raw(hidden(name, name, nonce(env, c, action)))
+    }
+    h.raw("\t</form>\n\t<form id=\"toggle-custom-fields-form\" method=\"post\" action=\"${admin_url(env, "post.php")}\">\n\t\t")
+    h.raw(nonce_field(env, c, "toggle-custom-fields", "toggle-custom-fields-nonce"))
+    h.raw("\t\t<input type=\"hidden\" name=\"action\" value=\"toggle-custom-fields\" />\n\t</form>\n")
+    h.raw(meta_box_area("side", boxes.side.html))
+    h.raw(meta_box_area("normal", boxes.normal.html))
+    h.raw(meta_box_area("advanced", boxes.advanced.html))
+    h.raw("\t\t\t</div>\n\n\t\t<div class=\"wrap hide-if-js block-editor-no-js\">\n\t\t<h1 class=\"wp-heading-inline\">$title</h1>\n\t\t<div class=\"notice notice-error\"><p>The block editor requires JavaScript. Please enable JavaScript in your browser settings.</p></div>\t</div>\n</div>\n")
+    h.into_str()
+}
+
+// ---------------------------------------------------------------------------
+// Meta boxes of plugins
+// ---------------------------------------------------------------------------
+
+/// The boxes of one place beside or below the editor.
+priv struct MetaBoxArea {
+    html: str = ""
+    /// `{"id":..,"title":..}` of each, for a script: the editor shows a place only when it is told
+    /// what is there.
+    names: str = ""
+}
+
+priv struct MetaBoxAreas {
+    side: MetaBoxArea = MetaBoxArea {}
+    normal: MetaBoxArea = MetaBoxArea {}
+    advanced: MetaBoxArea = MetaBoxArea {}
+}
+
+priv fn meta_boxes(env: AdminEnv, c: AdminCtx, post: bp.core.Post) -> MetaBoxAreas needs { AdminPlugins } fails { bp.core.BpError } {
+    let out = MetaBoxAreas {}
+    let all = AdminPlugins.editor_metaboxes(env, c, post)?
+    // The order in which `do_meta_boxes()` prints them.
+    for rank in ["high", "core", "default", "low"] { for b in all {
+        let own = if in_list(["high", "core", "low"], b.priority) { b.priority.clone() } else { "default" }
+        if own != rank { continue }
+        let html = postbox(b.id, b.title, b.html, false, false)
+        if !b.class.is_empty() { html = html.replace("<div id=\"${b.id}\" class=\"postbox ", "<div id=\"${b.id}\" class=\"postbox ${esc(b.class)} ") }
+        let name = "{\"id\":${js_str(b.id)},\"title\":${js_str(b.title)}}"
+        match b.context {
+            "side" => add_box(mut out.side, html, name)
+            "advanced" => add_box(mut out.advanced, html, name)
+            _ => add_box(mut out.normal, html, name)
+        }
+    } }
+    out
+}
+
+priv fn add_box(mut area: MetaBoxArea, html: str, name: str) {
+    if !area.names.is_empty() { area.names.push(",") }
+    area.names.push(name)
+    area.html.push(html)
+}
+
+/// Saves the boxes a form carries. The editor sends all of them after it has saved the post itself
+/// over the REST API, with `meta-box-loader=1` in the address.
+priv fn save_meta_boxes(env: AdminEnv, c: AdminCtx, post: bp.core.Post) -> http.Response needs { bp.rest.RestIo, AdminPlugins } fails { bp.core.BpError } {
+    need_nonce(env, c, "update-post_${post.id}")?
+    if !bp.core.user_can_edit_post(c.user, post) { fail .Forbidden("Sorry, you are not allowed to edit this item.") }
+    if post.post_status == "trash" { fail .Conflict("You cannot edit this item because it is in the Trash. Please restore it and try again.") }
+    AdminPlugins.save_metaboxes(env, c, post)?
+    let back = admin_url(env, "post.php?post=${post.id}&action=edit&message=4")
+    if !get_arg(c, "meta-box-loader").is_empty() { back = with_arg(with_arg(back, "meta-box-loader", "1"), "meta-box-loader-nonce", nonce(env, c, "meta-box-loader")) }
+    redirect(back)
+}
+
+// ---------------------------------------------------------------------------
+// The site editor
+// ---------------------------------------------------------------------------
+
+/// The post a site editor address names: `?postId=5` or `?p=/page/5`.
+priv fn site_editor_post(env: AdminEnv, c: AdminCtx) -> Option<bp.core.Post> needs { bp.rest.RestIo } fails { bp.core.BpError } {
+    let id = to_id(get_arg(c, "postId"))
+    if id == 0 { id = to_id(std.text.strip_prefix(get_arg(c, "p"), "/page/") ?? "") }
+    if id == 0 { return .None }
+    let .Some(p) = bp.db.get_post(env.rest.db, id)? else { return .None }
+    if bp.core.user_can_edit_post(c.user, p) { .Some(p) } else { .None }
+}
+
+priv fn handle_site_editor(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestIo } fails { bp.core.BpError } {
+    if !can(c, "edit_theme_options") {
+        return die_page(403, "WordPress › Error", "<h1>You need a higher level of permission.</h1><p>Sorry, you are not allowed to edit theme options on this site.</p>")
+    }
+    let kind = get_arg(c, "postType")
+    if !kind.is_empty() && get_arg(c, "postId").is_empty() && env.rest.registry.get_post_type(kind).is_none() { fail .BadRequest("Invalid post type.") }
+    let post = site_editor_post(env, c)?
+    let state = content_state(env, c)?
+    let parts = editor_parts(env, c)
+    let page = AdminPage {
+        title: "Editor"
+        screen_id: "site-editor"
+        hook: "site-editor.php"
+        parent_file: "themes.php"
+        body_class: "is-fullscreen-mode"
+        is_block_editor: true
+        styles: ["wp-edit-site", "wp-format-library", "media-views", "imgareaselect", "wp-block-directory"]
+        modules: ["@wordpress/latex-to-mathml/loader"]
+        imported: entity_modules(env)
+        head_extra: parts.head
+        scripts: ["wp-edit-site", "wp-format-library"]
+        ready_js: [
+            editor_answers(env, c, state, site_preload_paths(env, c, post, state.styles_id), own_site_paths(env, post)),
+            ReadyScript { handle: "wp-blocks", pieces: [parts.blocks] },
+            ReadyScript { handle: "wp-edit-site", pieces: ["wp.domReady( function() {\n\t\t\twp.editSite.initializeEditor( \"site-editor\", {", static_settings(env, c, .None, []), "} );\n\t\t} );"] },
+        ]
+        inline_styles: [InlineScript { handle: "wp-block-library", after: [parts.block_css] }]
+        content: "\n<div class=\"edit-site\" id=\"site-editor\">\n\t\t<div class=\"wrap hide-if-js site-editor-no-js\">\n\t\t<h1 class=\"wp-heading-inline\">Edit Site</h1>\n\t\t<div class=\"notice notice-error hide-if-js\"><p>The site editor requires JavaScript. Please enable JavaScript in your browser settings.</p></div>\t</div>\n</div>\n"
+        footer: parts.media
+        after_scripts: parts.block_js
+    }
+    for x in media_scripts() { page.scripts.push(x.clone()) }
+    page.late_scripts = ["wp-block-directory"]
+    render_admin_page(env, c, page)
+}
+
+// ---------------------------------------------------------------------------
+// Differences between texts
+// ---------------------------------------------------------------------------
+
+/// Larger comparisons show everything as replaced instead of holding up the server.
+priv const DIFF_CELLS: u64 = 4_000_000
+
+@derive(Copy, Eq)
+priv enum Edit { Same, Gone, New }
+
+/// The shortest way from `a` to `b`, as steps over their items.
+priv fn diff_steps(a: [str], b: [str]) -> Vec<(Edit, str)> {
+    let out: Vec<(Edit, str)> = []
+    let head: u64 = 0
+    while head < a.len() && head < b.len() && a[head] == b[head] {
+        out.push((Edit.Same, a[head].clone()))
+        head += 1
+    }
+    let ea = a.len()
+    let eb = b.len()
+    while ea > head && eb > head && a[ea - 1] == b[eb - 1] {
+        ea -= 1
+        eb -= 1
+    }
+    let n = ea - head
+    let m = eb - head
+    if n > 0 && m > 0 && n < DIFF_CELLS / m {
+        // `len[i * w + j]`: the longest common part of what follows `i` in `a` and `j` in `b`.
+        let w = m + 1
+        let len: Vec<u32> = Vec.filled((n + 1) * w, 0)
+        for x in 0..n {
+            let i = n - 1 - x
+            for y in 0..m {
+                let j = m - 1 - y
+                len[i * w + j] = if a[head + i] == b[head + j] { len[(i + 1) * w + j + 1] + 1 } else { std.num.max(len[(i + 1) * w + j], len[i * w + j + 1]) }
+            }
+        }
+        let i: u64 = 0
+        let j: u64 = 0
+        while i < n || j < m {
+            if i < n && j < m && a[head + i] == b[head + j] {
+                out.push((Edit.Same, a[head + i].clone()))
+                i += 1
+                j += 1
+            } else if j >= m || (i < n && len[(i + 1) * w + j] >= len[i * w + j + 1]) {
+                out.push((Edit.Gone, a[head + i].clone()))
+                i += 1
+            } else {
+                out.push((Edit.New, b[head + j].clone()))
+                j += 1
+            }
+        }
+    } else {
+        for k in head..ea { out.push((Edit.Gone, a[k].clone())) }
+        for k in head..eb { out.push((Edit.New, b[k].clone())) }
+    }
+    for k in ea..a.len() { out.push((Edit.Same, a[k].clone())) }
+    out
+}
+
+/// Words and the spaces between them.
+priv fn diff_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == ' ' {
+            if i > start { out.push(s[start..i].clone()) }
+            out.push(" ")
+            start = i + 1
+        }
+    }
+    if start < s.len() { out.push(s[start..].clone()) }
+    out
+}
+
+/// A changed line, old and new, with the changed words marked.
+priv fn word_diff(old: str, new: str) -> (str, str) {
+    let left = ""
+    let right = ""
+    for (kind, word) in diff_steps(diff_words(old), diff_words(new)) {
+        let w = esc_text(word)
+        if kind != Edit.New { left.push(if kind == Edit.Gone { "<del>$w</del>" } else { w.clone() }) }
+        if kind != Edit.Gone { right.push(if kind == Edit.New { "<ins>$w</ins>" } else { w }) }
+    }
+    (left.replace("</del><del>", ""), right.replace("</ins><ins>", ""))
+}
+
+priv fn esc_text(s: str) -> str {
+    let h = bp.core.HtmlBuf.new()
+    h.text(s)
+    h.into_str().replace("\"", "&quot;")
+}
+
+/// `wp_text_diff()` as a two-column table; empty when the texts are the same.
+priv fn text_diff(old: str, new: str) -> str {
+    let a = old.replace("\r\n", "\n").trim()
+    let b = new.replace("\r\n", "\n").trim()
+    if a == b { return "" }
+    let gone_cell = "<td class='diff-deletedline'><span aria-hidden='true' class='dashicons dashicons-minus'></span><span class='screen-reader-text'>Deleted: </span>"
+    let new_cell = "<td class='diff-addedline'><span aria-hidden='true' class='dashicons dashicons-plus'></span><span class='screen-reader-text'>Added: </span>"
+    let same_cell = "<td class='diff-context'><span class='screen-reader-text'>Unchanged: </span>"
+    let h = bp.core.HtmlBuf.new()
+    h.raw("<table class='diff is-split-view'>\n<thead><tr class='diff-sub-title'>\n\t<th>Removed</th>\n\t<th>Added</th>\n</tr>\n</thead>\n<tbody>\n")
+    let steps = diff_steps(a.split("\n"), b.split("\n"))
+    let at: u64 = 0
+    while at < steps.len() {
+        if steps[at].0 == Edit.Same {
+            let line = esc_text(steps[at].1)
+            h.raw("<tr>$same_cell$line</td>$same_cell$line</td></tr>\n")
+            at += 1
+            continue
+        }
+        let old_lines: Vec<str> = []
+        let new_lines: Vec<str> = []
+        while at < steps.len() && steps[at].0 != Edit.Same {
+            if steps[at].0 == Edit.Gone { old_lines.push(steps[at].1.clone()) } else { new_lines.push(steps[at].1.clone()) }
+            at += 1
+        }
+        for i in 0..std.num.max(old_lines.len(), new_lines.len()) {
+            if i < old_lines.len() && i < new_lines.len() {
+                let (l, r) = word_diff(old_lines[i], new_lines[i])
+                h.raw("<tr>$gone_cell$l</td>$new_cell$r</td></tr>\n")
+            } else if i < old_lines.len() {
+                h.raw("<tr>$gone_cell${esc_text(old_lines[i])}</td><td>&nbsp;</td></tr>\n")
+            } else {
+                h.raw("<tr><td>&nbsp;</td>$new_cell${esc_text(new_lines[i])}</td></tr>\n")
+            }
+        }
+    }
+    h.raw("\n</tbody>\n</table>")
+    h.into_str()
+}
+
+// ---------------------------------------------------------------------------
+// Revisions
+// ---------------------------------------------------------------------------
+
+/// `wp_get_revision_ui_diff()` as JSON. Without `from`, everything in `to` is new.
+priv fn revision_diff(from: Option<bp.core.Revision>, to: bp.core.Revision) -> bp.blocks.J {
+    let old = if from is .Some(r) { r.clone() } else { bp.core.Revision {} }
+    let out = bp.blocks.J.list()
+    let shown = if to.post_title.is_empty() { "(no title)" } else { to.post_title.clone() }
+    for (id, name, a, b) in [("post_title", "Title", old.post_title.clone(), shown.clone()), ("post_content", "Content", old.post_content.clone(), to.post_content.clone()), ("post_excerpt", "Excerpt", old.post_excerpt.clone(), to.post_excerpt.clone())] {
+        let diff = text_diff(a, b)
+        // The title is always there, so that one sees what is being compared.
+        if diff.is_empty() && id == "post_title" {
+            diff = "<table class=\"diff\"><colgroup><col class=\"content diffsplit left\"><col class=\"content diffsplit middle\"><col class=\"content diffsplit right\"></colgroup><tbody><tr><td>${esc_text(shown)}</td><td></td><td>${esc_text(shown)}</td></tr></tbody></table>"
+        }
+        if diff.is_empty() { continue }
+        let one = bp.blocks.J.obj()
+        one.set("id", bp.blocks.J.str(id))
+        one.set("name", bp.blocks.J.str(name))
+        one.set("diff", bp.blocks.J.str(diff))
+        out.items.push(one)
+    }
+    out
+}
+
+/// "3 hours": `human_time_diff()`.
+priv fn time_diff(from: i64, to: i64) -> str {
+    let s = if to > from { to - from } else { from - to }
+    let units: [(i64, str); 7] = [(31536000, "year"), (2592000, "month"), (604800, "week"), (86400, "day"), (3600, "hour"), (60, "minute"), (1, "second")]
+    for (size, name) in units {
+        if s >= size {
+            let n = (s + size / 2) / size
+            return "$n $name${if n == 1 { "" } else { "s" }}"
+        }
+    }
+    "1 second"
+}
+
+/// Everything saved for a post, oldest first.
+priv fn all_revisions(env: AdminEnv, post_id: i64) -> Vec<bp.core.Revision> needs { bp.rest.RestIo } fails { bp.core.BpError } {
+    let out = bp.db.list_revisions(env.rest.db, post_id)?
+    for a in bp.db.list_autosaves(env.rest.db, post_id)? { out.push(a.clone()) }
+    out.sort_by { a, b => a.id.cmp(b.id) }
+    out
+}
+
+priv fn revision_json(env: AdminEnv, c: AdminCtx, post: bp.core.Post, r: bp.core.Revision, author: bp.core.User, current: bool) -> bp.blocks.J {
+    let when = bp.core.iso_to_unix(r.created_at) ?? 0
+    let local = bp.core.unix_to_iso(when + c.tz_offset)
+    let j = bp.blocks.J.obj()
+    j.set("id", bp.blocks.J.int(r.id))
+    j.set("title", bp.blocks.J.str(post.post_title))
+    let who = bp.blocks.J.obj()
+    who.set("id", bp.blocks.J.int(r.author_id))
+    who.set("avatar", bp.blocks.J.str(if option(c, "show_avatars") == "1" { avatar(author.user_email, 32) } else { "" }))
+    who.set("name", bp.blocks.J.str(author.display_name))
+    j.set("author", who)
+    j.set("date", bp.blocks.J.str(php_date("M j, Y @ H:i", local)))
+    j.set("dateShort", bp.blocks.J.str(php_date("j M Y @ H:i", local)))
+    j.set("timeAgo", bp.blocks.J.str("${time_diff(when, c.now)} ago"))
+    j.set("autosave", bp.blocks.J.bool(r.is_autosave))
+    j.set("current", bp.blocks.J.bool(current))
+    j.set("restoreUrl", bp.blocks.J.str("${admin_url(env, "revision.php")}?revision=${r.id}&action=restore&_wpnonce=${nonce(env, c, "restore-post_${r.id}")}"))
+    j
+}
+
+/// `wp_prepare_revisions_for_js()`.
+priv fn revisions_settings(env: AdminEnv, c: AdminCtx, post: bp.core.Post, selected: bp.core.Revision, from: i64) -> str needs { bp.rest.RestIo } fails { bp.core.BpError } {
+    let all = all_revisions(env, post.id)?
+    let newest: i64 = 0
+    for r in all {
+        if !r.is_autosave { newest = r.id }
+    }
+    let data = bp.blocks.J.list()
+    let ids = bp.blocks.J.list()
+    let previous: Option<bp.core.Revision> = .None
+    let last: Option<bp.core.Revision> = .None
+    let authors: Map<i64, bp.core.User> = Map.new()
+    for r in all {
+        if !authors.contains(r.author_id) { authors.insert(r.author_id, bp.db.get_user(env.rest.db, r.author_id)? ?? bp.core.User {}) }
+        data.items.push(revision_json(env, c, post, r, authors.lookup(r.author_id) ?? bp.core.User {}, r.id == newest))
+        ids.items.push(bp.blocks.J.int(r.id))
+        if (from > 0 && r.id == from) || (from == 0 && r.id == selected.id) { previous = if from > 0 { .Some(r.clone()) } else { last.clone() } }
+        last = .Some(r.clone())
+    }
+    let before = if previous is .Some(p) { p.id } else { 0 }
+    let diffs = bp.blocks.J.list()
+    let one = bp.blocks.J.obj()
+    one.set("id", bp.blocks.J.str("$before:${selected.id}"))
+    one.set("fields", revision_diff(previous, selected))
+    diffs.items.push(one)
+    let j = bp.blocks.J.obj()
+    j.set("postId", bp.blocks.J.str("${post.id}"))
+    j.set("nonce", bp.blocks.J.str(nonce(env, c, "revisions-ajax-nonce")))
+    j.set("revisionData", data)
+    j.set("to", bp.blocks.J.str("${selected.id}"))
+    j.set("from", bp.blocks.J.str("$before"))
+    j.set("diffData", diffs)
+    j.set("baseUrl", bp.blocks.J.str("${site_path(env)}wp-admin/revision.php"))
+    j.set("compareTwoMode", bp.blocks.J.str(if from > 0 { "1" } else { "0" }))
+    j.set("revisionIds", ids)
+    "var _wpRevisionsSettings = ${script_json(j.encode())};"
+}
+
+priv fn handle_revision(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestIo } fails { bp.core.BpError } {
+    let id = to_id(any_arg(c, "revision"))
+    if id == 0 { id = to_id(any_arg(c, "to")) }
+    let .Some(rev) = bp.db.get_revision(env.rest.db, id)? else { return redirect(admin_url(env, "edit.php")) }
+    let .Some(post) = bp.db.get_post(env.rest.db, rev.post_id)? else { return redirect(admin_url(env, "edit.php")) }
+    if !bp.core.user_can_edit_post(c.user, post) { return redirect(admin_url(env, "edit.php")) }
+    let edit_link = admin_url(env, "post.php?post=${post.id}&action=edit")
+    if any_arg(c, "action") == "restore" {
+        if check_lock(env, c, post.id)? is .Some(_) { return redirect(admin_url(env, "edit.php")) }
+        need_nonce(env, c, "restore-post_$id")?
+        let next = bp.core.Post { post_title: rev.post_title.clone(), post_content: rev.post_content.clone(), post_excerpt: rev.post_excerpt.clone(), ..post.clone() }
+        let _ = bp.db.update_post(env.rest.db, post, next, true, c.user.id)?
+        return redirect("$edit_link&message=5&revision=$id")
+    }
+    let title = if post.post_title.is_empty() { "(no title)" } else { post.post_title.clone() }
+    let link = esc_url(edit_link)
+    render_admin_page(env, c, AdminPage {
+        title: "Revisions"
+        screen_id: "revision"
+        hook: "revision.php"
+        parent_file: list_file(post.post_type)
+        submenu_file: list_file(post.post_type)
+        scripts: ["revisions"]
+        extras: [("revisions", revisions_settings(env, c, post, rev, to_id(any_arg(c, "from")))?)]
+        content: "\n<div class=\"wrap\">\n\t<h1 class=\"long-header\">Compare Revisions of &#8220;<a href=\"$link\">${esc(title)}</a>&#8221;</h1>\n\t<a href=\"$link\">&larr; Go to editor</a></div>\n$REVISION_TEMPLATES"
+    })
+}
+
+// ---- Markup of WordPress 7.2 (GPL-2.0-or-later) ----
+
+/// The templates `wp_print_media_templates()` prints for the media library.
+priv const MEDIA_TEMPLATES: str = r##"		<script type="text/html" id="tmpl-media-frame">
+		<div class="media-frame-title"></div>
+		<h2 class="media-frame-menu-heading">Actions</h2>
+		<button type="button" class="button button-link media-frame-menu-toggle" aria-expanded="false">
+			Menu			<span class="dashicons dashicons-arrow-down" aria-hidden="true"></span>
+		</button>
+		<div class="media-frame-menu"></div>
+		<div class="media-frame-tab-panel">
+			<div class="media-frame-router"></div>
+			<div class="media-frame-content"></div>
+		</div>
+		<h2 class="media-frame-actions-heading screen-reader-text">
+		Selected media actions		</h2>
+		<div class="media-frame-toolbar"></div>
+		<div class="media-frame-uploader"></div>
+	</script>
+
+		<script type="text/html" id="tmpl-media-modal">
+		<div id="wp-media-modal" tabindex="0" class="media-modal wp-core-ui" role="dialog" aria-labelledby="{{ data.titleId }}">
+			<# if ( data.hasCloseButton ) { #>
+				<button type="button" class="media-modal-close"><span class="media-modal-icon" aria-hidden="true"></span><span class="screen-reader-text">
+					Close				</span></button>
+			<# } #>
+			<div class="media-modal-content" role="document"></div>
+		</div>
+		<div class="media-modal-backdrop"></div>
+	</script>
+
+		<script type="text/html" id="tmpl-uploader-window">
+		<div class="uploader-window-content">
+			<div class="uploader-editor-title">Drop files to upload</div>
+		</div>
+	</script>
+
+		<script type="text/html" id="tmpl-uploader-editor">
+		<div class="uploader-editor-content">
+			<div class="uploader-editor-title">Drop files to upload</div>
+		</div>
+	</script>
+
+		<script type="text/html" id="tmpl-uploader-inline">
+		<# var messageClass = data.message ? 'has-upload-message' : 'no-upload-message'; #>
+		<# if ( data.canClose ) { #>
+		<button class="close dashicons dashicons-no"><span class="screen-reader-text">
+			Close uploader		</span></button>
+		<# } #>
+		<div class="uploader-inline-content {{ messageClass }}">
+		<# if ( data.message ) { #>
+			<h2 class="upload-message">{{ data.message }}</h2>
+		<# } #>
+					<div class="upload-ui">
+				<h2 class="upload-instructions drop-instructions">Drop files to upload</h2>
+				<p class="upload-instructions drop-instructions">or</p>
+				<button type="button" class="browser button button-hero" aria-describedby="post-upload-info">Select Files</button>
+			</div>
+
+			<div class="upload-inline-status"></div>
+
+			<div class="post-upload-ui" id="post-upload-info">
+				
+				<p class="max-upload-size">
+				Maximum upload file size: 2 MB.				</p>
+
+				<# if ( data.suggestedWidth && data.suggestedHeight ) { #>
+					<p class="suggested-dimensions">
+						Suggested image dimensions: {{data.suggestedWidth}} by {{data.suggestedHeight}} pixels.					</p>
+				<# } #>
+
+							</div>
+				</div>
+	</script>
+
+		<script type="text/html" id="tmpl-media-library-view-switcher">
+		<a href="[[site]]/wp-admin/upload.php?mode=list" class="view-list">
+			<span class="screen-reader-text">
+				List view			</span>
+		</a>
+		<a href="[[site]]/wp-admin/upload.php?mode=grid" class="view-grid current" aria-current="page">
+			<span class="screen-reader-text">
+				Grid view			</span>
+		</a>
+	</script>
+
+		<script type="text/html" id="tmpl-uploader-status">
+		<h2>Uploading</h2>
+
+		<div class="media-progress-bar"><div></div></div>
+		<div class="upload-details">
+			<span class="upload-count">
+				<span class="upload-index"></span> / <span class="upload-total"></span>
+			</span>
+			<span class="upload-detail-separator">&ndash;</span>
+			<span class="upload-filename"></span>
+		</div>
+		<div class="upload-errors"></div>
+		<button type="button" class="button upload-dismiss-errors">Dismiss errors</button>
+	</script>
+
+		<script type="text/html" id="tmpl-uploader-status-error">
+		<span class="upload-error-filename word-wrap-break-word">{{{ data.filename }}}</span>
+		<span class="upload-error-message">{{ data.message }}</span>
+	</script>
+
+		<script type="text/html" id="tmpl-edit-attachment-frame">
+		<div class="edit-media-header">
+			<button class="left dashicons"<# if ( ! data.hasPrevious ) { #> aria-disabled='true'<# } #>><span class="screen-reader-text">Previous</span></button>
+			<button class="right dashicons"<# if ( ! data.hasNext ) { #> aria-disabled='true'<# } #>><span class="screen-reader-text">Next</span></button>
+			<button type="button" class="media-modal-close"><span class="media-modal-icon" aria-hidden="true"></span><span class="screen-reader-text">Close</span></button>
+		</div>
+		<div class="media-frame-title"></div>
+		<div class="media-frame-content"></div>
+	</script>
+
+		<script type="text/html" id="tmpl-attachment-details-two-column">
+		<div class="attachment-media-view {{ data.orientation }}">
+						<h2 class="screen-reader-text">Attachment Preview</h2>
+			<div class="thumbnail thumbnail-{{ data.type }}">
+				<# if ( data.uploading ) { #>
+					<div class="media-progress-bar"><div></div></div>
+				<# } else if ( data.sizes && data.sizes.full ) { #>
+					<img class="details-image" src="{{ data.sizes.full.url }}" draggable="false" alt="" />
+				<# } else if ( data.sizes && data.sizes.large ) { #>
+					<img class="details-image" src="{{ data.sizes.large.url }}" draggable="false" alt="" />
+				<# } else if ( -1 === jQuery.inArray( data.type, [ 'audio', 'video' ] ) ) { #>
+					<img class="details-image icon" src="{{ data.icon }}" draggable="false" alt="" />
+				<# } #>
+
+				<# if ( 'audio' === data.type ) { #>
+				<div class="wp-media-wrapper wp-audio">
+					<audio style="visibility: hidden" controls class="wp-audio-shortcode" width="100%" preload="none">
+						<source type="{{ data.mime }}" src="{{ data.url }}" />
+					</audio>
+				</div>
+				<# } else if ( 'video' === data.type ) {
+					var w_rule = '';
+					if ( data.width ) {
+						w_rule = 'width: ' + data.width + 'px;';
+					} else if ( wp.media.view.settings.contentWidth ) {
+						w_rule = 'width: ' + wp.media.view.settings.contentWidth + 'px;';
+					}
+				#>
+				<div style="{{ w_rule }}" class="wp-media-wrapper wp-video">
+					<video controls="controls" class="wp-video-shortcode" preload="metadata"
+						<# if ( data.width ) { #>width="{{ data.width }}"<# } #>
+						<# if ( data.height ) { #>height="{{ data.height }}"<# } #>
+						<# if ( data.image && data.image.src !== data.icon ) { #>poster="{{ data.image.src }}"<# } #>>
+						<source type="{{ data.mime }}" src="{{ data.url }}" />
+					</video>
+				</div>
+				<# } #>
+
+				<div class="attachment-actions">
+					<# if ( 'image' === data.type && ! data.uploading && data.sizes && data.can.save ) { #>
+					<button type="button" class="button edit-attachment">Edit Image</button>
+					<# } else if ( 'pdf' === data.subtype && data.sizes ) { #>
+					<p>Document Preview</p>
+					<# } #>
+				</div>
+			</div>
+		</div>
+		<div class="attachment-info">
+			<span class="settings-save-status" role="status">
+				<span class="spinner"></span>
+				<span class="saved">Saved.</span>
+			</span>
+			<div class="details">
+				<h2 class="screen-reader-text">
+					Details				</h2>
+				<div class="uploaded"><strong>Uploaded on:</strong> {{ data.dateFormatted }}</div>
+				<div class="uploaded-by word-wrap-break-word">
+					<strong>Uploaded by:</strong>
+						<# if ( data.authorLink ) { #>
+							<a href="{{ data.authorLink }}">{{ data.authorName }}</a>
+						<# } else { #>
+							{{ data.authorName }}
+						<# } #>
+				</div>
+				<# if ( data.uploadedToTitle ) { #>
+					<div class="uploaded-to">
+						<strong>Uploaded to:</strong>
+						<# if ( data.uploadedToLink ) { #>
+							<a href="{{ data.uploadedToLink }}">{{ data.uploadedToTitle }}</a>
+						<# } else { #>
+							{{ data.uploadedToTitle }}
+						<# } #>
+					</div>
+				<# } #>
+				<div class="filename"><strong>File name:</strong> {{ data.filename }}</div>
+				<div class="file-type"><strong>File type:</strong> {{ data.mime }}</div>
+				<div class="file-size"><strong>File size:</strong> {{ data.filesizeHumanReadable }}</div>
+				<# if ( 'image' === data.type && ! data.uploading ) { #>
+					<# if ( data.width && data.height ) { #>
+						<div class="dimensions"><strong>Dimensions:</strong>
+							{{ data.width }} by {{ data.height }} pixels						</div>
+					<# } #>
+
+					<# if ( data.originalImageURL && data.originalImageName ) { #>
+						<div class="word-wrap-break-word">
+							<strong>Original image:</strong>
+							<a href="{{ data.originalImageURL }}">{{data.originalImageName}}</a>
+						</div>
+					<# } #>
+				<# } #>
+
+				<# if ( data.fileLength && data.fileLengthHumanReadable ) { #>
+					<div class="file-length"><strong>Length:</strong>
+						<span aria-hidden="true">{{ data.fileLengthHumanReadable }}</span>
+						<span class="screen-reader-text">{{ data.fileLengthHumanReadable }}</span>
+					</div>
+				<# } #>
+
+				<# if ( 'audio' === data.type && data.meta.bitrate ) { #>
+					<div class="bitrate">
+						<strong>Bitrate:</strong> {{ Math.round( data.meta.bitrate / 1000 ) }}kb/s
+						<# if ( data.meta.bitrate_mode ) { #>
+						{{ ' ' + data.meta.bitrate_mode.toUpperCase() }}
+						<# } #>
+					</div>
+				<# } #>
+
+				<# if ( data.mediaStates ) { #>
+					<div class="media-states"><strong>Used as:</strong> {{ data.mediaStates }}</div>
+				<# } #>
+
+				<div class="compat-meta">
+					<# if ( data.compat && data.compat.meta ) { #>
+						{{{ data.compat.meta }}}
+					<# } #>
+				</div>
+			</div>
+
+			<div class="settings">
+				<# var maybeReadOnly = data.can.save || data.allowLocalEdits ? '' : 'readonly'; #>
+				<# if ( 'image' === data.type ) { #>
+					<span class="setting alt-text has-description" data-setting="alt">
+						<label for="attachment-details-two-column-alt-text" class="name">Alternative Text</label>
+						<textarea id="attachment-details-two-column-alt-text" aria-describedby="alt-text-description" {{ maybeReadOnly }}>{{ data.alt }}</textarea>
+					</span>
+					<p class="description" id="alt-text-description"><a href="https://www.w3.org/WAI/tutorials/images/decision-tree/" target="_blank">Learn how to describe the purpose of the image<span class="screen-reader-text"> (opens in a new tab)</span><span aria-hidden="true" class="dashicons dashicons-external"></span></a>. Leave empty if the image is purely decorative.</p>
+				<# } #>
+								<span class="setting" data-setting="title">
+					<label for="attachment-details-two-column-title" class="name">Title</label>
+					<input type="text" id="attachment-details-two-column-title" value="{{ data.title }}" {{ maybeReadOnly }} />
+				</span>
+								<# if ( 'audio' === data.type ) { #>
+								<span class="setting" data-setting="artist">
+					<label for="attachment-details-two-column-artist" class="name">Artist</label>
+					<input type="text" id="attachment-details-two-column-artist" value="{{ data.artist || data.meta.artist || '' }}" />
+				</span>
+								<span class="setting" data-setting="album">
+					<label for="attachment-details-two-column-album" class="name">Album</label>
+					<input type="text" id="attachment-details-two-column-album" value="{{ data.album || data.meta.album || '' }}" />
+				</span>
+								<# } #>
+				<span class="setting" data-setting="caption">
+					<# if ( 'image' === data.type ) { #>
+					<label for="attachment-details-two-column-caption" class="name">Image Caption</label>
+					<# } else { #>
+					<label for="attachment-details-two-column-caption" class="name">Short Description</label>
+					<# } #>
+					<textarea id="attachment-details-two-column-caption" {{ maybeReadOnly }}>{{ data.caption }}</textarea>
+				</span>
+				<span class="setting" data-setting="description">
+					<label for="attachment-details-two-column-description" class="name">Description</label>
+					<textarea id="attachment-details-two-column-description" {{ maybeReadOnly }}>{{ data.description }}</textarea>
+				</span>
+				<span class="setting" data-setting="url">
+					<label for="attachment-details-two-column-copy-link" class="name">File URL:</label>
+					<input type="text" class="attachment-details-copy-link ltr" id="attachment-details-two-column-copy-link" value="{{ data.url }}" readonly />
+					<span class="copy-to-clipboard-container">
+						<button type="button" class="button button-small copy-attachment-url" data-clipboard-target="#attachment-details-two-column-copy-link">Copy URL to clipboard</button>
+						<span class="success hidden" aria-hidden="true">Copied!</span>
+					</span>
+				</span>
+				<div class="attachment-compat"></div>
+			</div>
+
+			<div class="actions">
+				<# if ( data.link ) { #>
+										<a class="view-attachment" href="{{ data.link }}">View media file</a>
+				<# } #>
+				<# if ( data.can.save ) { #>
+					<# if ( data.link ) { #>
+						<span class="links-separator">|</span>
+					<# } #>
+					<a href="{{ data.editLink }}">Edit more details</a>
+				<# } #>
+				<# if ( data.can.save && data.link ) { #>
+					<span class="links-separator">|</span>
+					<a href="{{ data.url }}" download>Download file</a>
+				<# } #>
+				<# if ( ! data.uploading && data.can.remove ) { #>
+					<# if ( data.link || data.can.save ) { #>
+						<span class="links-separator">|</span>
+					<# } #>
+											<button type="button" class="button-link delete-attachment">Delete permanently</button>
+									<# } #>
+			</div>
+		</div>
+	</script>
+
+		<script type="text/html" id="tmpl-attachment">
+		<div class="attachment-preview js--select-attachment type-{{ data.type }} subtype-{{ data.subtype }} {{ data.orientation }}">
+			<div class="thumbnail">
+				<# if ( data.uploading ) { #>
+					<div class="media-progress-bar"><div style="width: {{ data.percent }}%"></div></div>
+				<# } else if ( 'image' === data.type && data.size && data.size.url ) { #>
+					<div class="centered">
+						<img src="{{ data.size.url }}" draggable="false" alt="" />
+					</div>
+				<# } else { #>
+					<div class="centered">
+						<# if ( data.image && data.image.src && data.image.src !== data.icon ) { #>
+							<img src="{{ data.image.src }}" class="thumbnail" draggable="false" alt="" />
+						<# } else if ( data.sizes ) {
+								if ( data.sizes.medium ) { #>
+									<img src="{{ data.sizes.medium.url }}" class="thumbnail" draggable="false" alt="" />
+								<# } else { #>
+									<img src="{{ data.sizes.full.url }}" class="thumbnail" draggable="false" alt="" />
+								<# } #>
+						<# } else { #>
+							<img src="{{ data.icon }}" class="icon" draggable="false" alt="" />
+						<# } #>
+					</div>
+					<div class="filename">
+						<div>{{ data.filename }}</div>
+					</div>
+				<# } #>
+			</div>
+			<# if ( data.buttons.close ) { #>
+				<button type="button" class="button-link attachment-close"><span class="media-modal-icon" aria-hidden="true"></span><span class="screen-reader-text">
+					Remove				</span></button>
+			<# } #>
+		</div>
+		<# if ( data.buttons.check ) { #>
+			<button type="button" class="check" tabindex="-1"><span class="media-modal-icon" aria-hidden="true"></span><span class="screen-reader-text">
+				Deselect			</span></button>
+		<# } #>
+		<#
+		var maybeReadOnly = data.can.save || data.allowLocalEdits ? '' : 'readonly';
+		if ( data.describe ) {
+			if ( 'image' === data.type ) { #>
+				<input type="text" value="{{ data.caption }}" class="describe" data-setting="caption"
+					aria-label="Caption"
+					placeholder="Caption&hellip;" {{ maybeReadOnly }} />
+			<# } else { #>
+				<input type="text" value="{{ data.title }}" class="describe" data-setting="title"
+					<# if ( 'video' === data.type ) { #>
+						aria-label="Video title"
+						placeholder="Video title&hellip;"
+					<# } else if ( 'audio' === data.type ) { #>
+						aria-label="Audio title"
+						placeholder="Audio title&hellip;"
+					<# } else { #>
+						aria-label="Media title"
+						placeholder="Media title&hellip;"
+					<# } #> {{ maybeReadOnly }} />
+			<# }
+		} #>
+	</script>
+
+		<script type="text/html" id="tmpl-attachment-details">
+		<h2>
+			Attachment Details			<span class="settings-save-status" role="status">
+				<span class="spinner"></span>
+				<span class="saved">Saved.</span>
+			</span>
+		</h2>
+		<div class="attachment-info">
+
+			<# if ( 'audio' === data.type ) { #>
+				<div class="wp-media-wrapper wp-audio">
+					<audio style="visibility: hidden" controls class="wp-audio-shortcode" width="100%" preload="none">
+						<source type="{{ data.mime }}" src="{{ data.url }}" />
+					</audio>
+				</div>
+			<# } else if ( 'video' === data.type ) {
+				var w_rule = '';
+				if ( data.width ) {
+					w_rule = 'width: ' + data.width + 'px;';
+				} else if ( wp.media.view.settings.contentWidth ) {
+					w_rule = 'width: ' + wp.media.view.settings.contentWidth + 'px;';
+				}
+			#>
+				<div style="{{ w_rule }}" class="wp-media-wrapper wp-video">
+					<video controls="controls" class="wp-video-shortcode" preload="metadata"
+						<# if ( data.width ) { #>width="{{ data.width }}"<# } #>
+						<# if ( data.height ) { #>height="{{ data.height }}"<# } #>
+						<# if ( data.image && data.image.src !== data.icon ) { #>poster="{{ data.image.src }}"<# } #>>
+						<source type="{{ data.mime }}" src="{{ data.url }}" />
+					</video>
+				</div>
+			<# } else { #>
+				<div class="thumbnail thumbnail-{{ data.type }}">
+					<# if ( data.uploading ) { #>
+						<div class="media-progress-bar"><div></div></div>
+					<# } else if ( 'image' === data.type && data.size && data.size.url ) { #>
+						<img src="{{ data.size.url }}" draggable="false" alt="" />
+					<# } else { #>
+						<img src="{{ data.icon }}" class="icon" draggable="false" alt="" />
+					<# } #>
+				</div>
+			<# } #>
+
+			<div class="details">
+				<div class="filename">{{ data.filename }}</div>
+				<div class="uploaded">{{ data.dateFormatted }}</div>
+
+				<div class="file-size">{{ data.filesizeHumanReadable }}</div>
+				<# if ( 'image' === data.type && ! data.uploading ) { #>
+					<# if ( data.width && data.height ) { #>
+						<div class="dimensions">
+							{{ data.width }} by {{ data.height }} pixels						</div>
+					<# } #>
+
+					<# if ( data.originalImageURL && data.originalImageName ) { #>
+						<div class="word-wrap-break-word">
+							Original image:							<a href="{{ data.originalImageURL }}">{{data.originalImageName}}</a>
+						</div>
+					<# } #>
+
+					<# if ( data.can.save && data.sizes ) { #>
+						<a class="edit-attachment" href="{{ data.editLink }}&amp;image-editor" target="_blank">Edit Image</a>
+					<# } #>
+				<# } #>
+
+				<# if ( data.fileLength && data.fileLengthHumanReadable ) { #>
+					<div class="file-length">Length:						<span aria-hidden="true">{{ data.fileLengthHumanReadable }}</span>
+						<span class="screen-reader-text">{{ data.fileLengthHumanReadable }}</span>
+					</div>
+				<# } #>
+
+				<# if ( data.mediaStates ) { #>
+					<div class="media-states"><strong>Used as:</strong> {{ data.mediaStates }}</div>
+				<# } #>
+
+				<# if ( ! data.uploading && data.can.remove ) { #>
+											<button type="button" class="button-link delete-attachment">Delete permanently</button>
+									<# } #>
+
+				<div class="compat-meta">
+					<# if ( data.compat && data.compat.meta ) { #>
+						{{{ data.compat.meta }}}
+					<# } #>
+				</div>
+			</div>
+		</div>
+		<# var maybeReadOnly = data.can.save || data.allowLocalEdits ? '' : 'readonly'; #>
+		<# if ( 'image' === data.type ) { #>
+			<span class="setting alt-text has-description" data-setting="alt">
+				<label for="attachment-details-alt-text" class="name">Alt Text</label>
+				<textarea id="attachment-details-alt-text" aria-describedby="alt-text-description" {{ maybeReadOnly }}>{{ data.alt }}</textarea>
+			</span>
+			<p class="description" id="alt-text-description"><a href="https://www.w3.org/WAI/tutorials/images/decision-tree/" target="_blank">Learn how to describe the purpose of the image<span class="screen-reader-text"> (opens in a new tab)</span><span aria-hidden="true" class="dashicons dashicons-external"></span></a>. Leave empty if the image is purely decorative.</p>
+		<# } #>
+				<span class="setting" data-setting="title">
+			<label for="attachment-details-title" class="name">Title</label>
+			<input type="text" id="attachment-details-title" value="{{ data.title }}" {{ maybeReadOnly }} />
+		</span>
+				<# if ( 'audio' === data.type ) { #>
+				<span class="setting" data-setting="artist">
+			<label for="attachment-details-artist" class="name">Artist</label>
+			<input type="text" id="attachment-details-artist" value="{{ data.artist || data.meta.artist || '' }}" />
+		</span>
+				<span class="setting" data-setting="album">
+			<label for="attachment-details-album" class="name">Album</label>
+			<input type="text" id="attachment-details-album" value="{{ data.album || data.meta.album || '' }}" />
+		</span>
+				<# } #>
+		<span class="setting" data-setting="caption">
+			<# if ( 'image' === data.type ) { #>
+			<label for="attachment-details-caption" class="name">Image Caption</label>
+			<# } else { #>
+			<label for="attachment-details-caption" class="name">Short Description</label>
+			<# } #>
+			<textarea id="attachment-details-caption" {{ maybeReadOnly }}>{{ data.caption }}</textarea>
+		</span>
+		<span class="setting" data-setting="description">
+			<label for="attachment-details-description" class="name">Description</label>
+			<textarea id="attachment-details-description" {{ maybeReadOnly }}>{{ data.description }}</textarea>
+		</span>
+		<span class="setting" data-setting="url">
+			<label for="attachment-details-copy-link" class="name">File URL:</label>
+			<input type="text" class="attachment-details-copy-link ltr" id="attachment-details-copy-link" value="{{ data.url }}" readonly />
+			<div class="copy-to-clipboard-container">
+				<button type="button" class="button button-small copy-attachment-url" data-clipboard-target="#attachment-details-copy-link">Copy URL to clipboard</button>
+				<span class="success hidden" aria-hidden="true">Copied!</span>
+			</div>
+		</span>
+	</script>
+
+		<script type="text/html" id="tmpl-media-selection">
+		<div class="selection-info">
+			<span class="count"></span>
+			<# if ( data.editable ) { #>
+				<button type="button" class="button-link edit-selection">Edit Selection</button>
+			<# } #>
+			<# if ( data.clearable ) { #>
+				<button type="button" class="button-link clear-selection">Clear</button>
+			<# } #>
+		</div>
+		<div class="selection-view"></div>
+	</script>
+
+		<script type="text/html" id="tmpl-attachment-display-settings">
+		<h2>Attachment Display Settings</h2>
+
+		<# if ( 'image' === data.type ) { #>
+			<span class="setting align">
+				<label for="attachment-display-settings-alignment" class="name">Alignment</label>
+				<select id="attachment-display-settings-alignment" class="alignment"
+					data-setting="align"
+					<# if ( data.userSettings ) { #>
+						data-user-setting="align"
+					<# } #>>
+
+					<option value="left">
+						Left					</option>
+					<option value="center">
+						Center					</option>
+					<option value="right">
+						Right					</option>
+					<option value="none" selected>
+						None					</option>
+				</select>
+			</span>
+		<# } #>
+
+		<span class="setting">
+			<label for="attachment-display-settings-link-to" class="name">
+				<# if ( data.model.canEmbed ) { #>
+					Embed or Link				<# } else { #>
+					Link To				<# } #>
+			</label>
+			<select id="attachment-display-settings-link-to" class="link-to"
+				data-setting="link"
+				<# if ( data.userSettings && ! data.model.canEmbed ) { #>
+					data-user-setting="urlbutton"
+				<# } #>>
+
+			<# if ( data.model.canEmbed ) { #>
+				<option value="embed" selected>
+					Embed Media Player				</option>
+				<option value="file">
+			<# } else { #>
+				<option value="none" selected>
+					None				</option>
+				<option value="file">
+			<# } #>
+				<# if ( data.model.canEmbed ) { #>
+					Link to Media File				<# } else { #>
+					Media File				<# } #>
+				</option>
+				<option value="post">
+				<# if ( data.model.canEmbed ) { #>
+					Link to Attachment Page				<# } else { #>
+					Attachment Page				<# } #>
+				</option>
+			<# if ( 'image' === data.type ) { #>
+				<option value="custom">
+					Custom URL				</option>
+			<# } #>
+			</select>
+		</span>
+		<span class="setting">
+			<label for="attachment-display-settings-link-to-custom" class="name">URL</label>
+			<input type="text" id="attachment-display-settings-link-to-custom" class="link-to-custom" data-setting="linkUrl" />
+		</span>
+
+		<# if ( 'undefined' !== typeof data.sizes ) { #>
+			<span class="setting">
+				<label for="attachment-display-settings-size" class="name">Size</label>
+				<select id="attachment-display-settings-size" class="size" name="size"
+					data-setting="size"
+					<# if ( data.userSettings ) { #>
+						data-user-setting="imgsize"
+					<# } #>>
+											<#
+						var size = data.sizes['thumbnail'];
+						if ( size ) { #>
+							<option value="thumbnail" >
+								Thumbnail &ndash; {{ size.width }} &times; {{ size.height }}
+							</option>
+						<# } #>
+											<#
+						var size = data.sizes['medium'];
+						if ( size ) { #>
+							<option value="medium" >
+								Medium &ndash; {{ size.width }} &times; {{ size.height }}
+							</option>
+						<# } #>
+											<#
+						var size = data.sizes['large'];
+						if ( size ) { #>
+							<option value="large" >
+								Large &ndash; {{ size.width }} &times; {{ size.height }}
+							</option>
+						<# } #>
+											<#
+						var size = data.sizes['full'];
+						if ( size ) { #>
+							<option value="full"  selected='selected'>
+								Full Size &ndash; {{ size.width }} &times; {{ size.height }}
+							</option>
+						<# } #>
+									</select>
+			</span>
+		<# } #>
+	</script>
+
+		<script type="text/html" id="tmpl-gallery-settings">
+		<h2>Gallery Settings</h2>
+
+		<span class="setting">
+			<label for="gallery-settings-link-to" class="name">Link To</label>
+			<select id="gallery-settings-link-to" class="link-to"
+				data-setting="link"
+				<# if ( data.userSettings ) { #>
+					data-user-setting="urlbutton"
+				<# } #>>
+
+				<option value="post" <# if ( ! wp.media.galleryDefaults.link || 'post' === wp.media.galleryDefaults.link ) {
+					#>selected="selected"<# }
+				#>>
+					Attachment Page				</option>
+				<option value="file" <# if ( 'file' === wp.media.galleryDefaults.link ) { #>selected="selected"<# } #>>
+					Media File				</option>
+				<option value="none" <# if ( 'none' === wp.media.galleryDefaults.link ) { #>selected="selected"<# } #>>
+					None				</option>
+			</select>
+		</span>
+
+		<span class="setting">
+			<label for="gallery-settings-columns" class="name select-label-inline">Columns</label>
+			<select id="gallery-settings-columns" class="columns" name="columns"
+				data-setting="columns">
+									<option value="1" <#
+						if ( 1 == wp.media.galleryDefaults.columns ) { #>selected="selected"<# }
+					#>>
+						1					</option>
+									<option value="2" <#
+						if ( 2 == wp.media.galleryDefaults.columns ) { #>selected="selected"<# }
+					#>>
+						2					</option>
+									<option value="3" <#
+						if ( 3 == wp.media.galleryDefaults.columns ) { #>selected="selected"<# }
+					#>>
+						3					</option>
+									<option value="4" <#
+						if ( 4 == wp.media.galleryDefaults.columns ) { #>selected="selected"<# }
+					#>>
+						4					</option>
+									<option value="5" <#
+						if ( 5 == wp.media.galleryDefaults.columns ) { #>selected="selected"<# }
+					#>>
+						5					</option>
+									<option value="6" <#
+						if ( 6 == wp.media.galleryDefaults.columns ) { #>selected="selected"<# }
+					#>>
+						6					</option>
+									<option value="7" <#
+						if ( 7 == wp.media.galleryDefaults.columns ) { #>selected="selected"<# }
+					#>>
+						7					</option>
+									<option value="8" <#
+						if ( 8 == wp.media.galleryDefaults.columns ) { #>selected="selected"<# }
+					#>>
+						8					</option>
+									<option value="9" <#
+						if ( 9 == wp.media.galleryDefaults.columns ) { #>selected="selected"<# }
+					#>>
+						9					</option>
+							</select>
+		</span>
+
+		<span class="setting">
+			<input type="checkbox" id="gallery-settings-random-order" data-setting="_orderbyRandom" />
+			<label for="gallery-settings-random-order" class="checkbox-label-inline">Random Order</label>
+		</span>
+
+		<span class="setting size">
+			<label for="gallery-settings-size" class="name">Size</label>
+			<select id="gallery-settings-size" class="size" name="size"
+				data-setting="size"
+				<# if ( data.userSettings ) { #>
+					data-user-setting="imgsize"
+				<# } #>
+				>
+									<option value="thumbnail">
+						Thumbnail					</option>
+									<option value="medium">
+						Medium					</option>
+									<option value="large">
+						Large					</option>
+									<option value="full">
+						Full Size					</option>
+							</select>
+		</span>
+	</script>
+
+		<script type="text/html" id="tmpl-playlist-settings">
+		<h2>Playlist Settings</h2>
+
+		<# var emptyModel = _.isEmpty( data.model ),
+			isVideo = 'video' === data.controller.get('library').props.get('type'); #>
+
+		<span class="setting">
+			<input type="checkbox" id="playlist-settings-show-list" data-setting="tracklist" <# if ( emptyModel ) { #>
+				checked="checked"
+			<# } #> />
+			<label for="playlist-settings-show-list" class="checkbox-label-inline">
+				<# if ( isVideo ) { #>
+				Show Video List				<# } else { #>
+				Show Tracklist				<# } #>
+			</label>
+		</span>
+
+		<# if ( ! isVideo ) { #>
+		<span class="setting">
+			<input type="checkbox" id="playlist-settings-show-artist" data-setting="artists" <# if ( emptyModel ) { #>
+				checked="checked"
+			<# } #> />
+			<label for="playlist-settings-show-artist" class="checkbox-label-inline">
+				Show Artist Name in Tracklist			</label>
+		</span>
+		<# } #>
+
+		<span class="setting">
+			<input type="checkbox" id="playlist-settings-show-images" data-setting="images" <# if ( emptyModel ) { #>
+				checked="checked"
+			<# } #> />
+			<label for="playlist-settings-show-images" class="checkbox-label-inline">
+				Show Images			</label>
+		</span>
+	</script>
+
+		<script type="text/html" id="tmpl-embed-link-settings">
+		<span class="setting link-text">
+			<label for="embed-link-settings-link-text" class="name">Link Text</label>
+			<input type="text" id="embed-link-settings-link-text" class="alignment" data-setting="linkText" />
+		</span>
+		<div class="embed-container" style="display: none;">
+			<div class="embed-preview"></div>
+		</div>
+	</script>
+
+		<script type="text/html" id="tmpl-embed-image-settings">
+		<div class="wp-clearfix">
+			<div class="thumbnail">
+				<img src="{{ data.model.url }}" draggable="false" alt="" />
+			</div>
+		</div>
+
+		<span class="setting alt-text has-description">
+			<label for="embed-image-settings-alt-text" class="name">Alternative Text</label>
+			<textarea id="embed-image-settings-alt-text" data-setting="alt" aria-describedby="alt-text-description"></textarea>
+		</span>
+		<p class="description" id="alt-text-description"><a href="https://www.w3.org/WAI/tutorials/images/decision-tree/" target="_blank">Learn how to describe the purpose of the image<span class="screen-reader-text"> (opens in a new tab)</span><span aria-hidden="true" class="dashicons dashicons-external"></span></a>. Leave empty if the image is purely decorative.</p>
+
+					<span class="setting caption">
+				<label for="embed-image-settings-caption" class="name">Caption</label>
+				<textarea id="embed-image-settings-caption" data-setting="caption"></textarea>
+			</span>
+		
+		<fieldset class="setting-group">
+			<legend class="name">Align</legend>
+			<span class="setting align">
+				<span class="button-group button-large" data-setting="align">
+					<button class="button" value="left">
+						Left					</button>
+					<button class="button" value="center">
+						Center					</button>
+					<button class="button" value="right">
+						Right					</button>
+					<button class="button active" value="none">
+						None					</button>
+				</span>
+			</span>
+		</fieldset>
+
+		<fieldset class="setting-group">
+			<legend class="name">Link To</legend>
+			<span class="setting link-to">
+				<span class="button-group button-large" data-setting="link">
+					<button class="button" value="file">
+						Image URL					</button>
+					<button class="button" value="custom">
+						Custom URL					</button>
+					<button class="button active" value="none">
+						None					</button>
+				</span>
+			</span>
+			<span class="setting">
+				<label for="embed-image-settings-link-to-custom" class="name">URL</label>
+				<input type="text" id="embed-image-settings-link-to-custom" class="link-to-custom" data-setting="linkUrl" />
+			</span>
+		</fieldset>
+	</script>
+
+		<script type="text/html" id="tmpl-image-details">
+		<div class="media-embed">
+			<div class="embed-media-settings">
+				<div class="column-settings">
+					<span class="setting alt-text has-description">
+						<label for="image-details-alt-text" class="name">Alternative Text</label>
+						<textarea id="image-details-alt-text" data-setting="alt" aria-describedby="alt-text-description">{{ data.model.alt }}</textarea>
+					</span>
+					<p class="description" id="alt-text-description"><a href="https://www.w3.org/WAI/tutorials/images/decision-tree/" target="_blank">Learn how to describe the purpose of the image<span class="screen-reader-text"> (opens in a new tab)</span><span aria-hidden="true" class="dashicons dashicons-external"></span></a>. Leave empty if the image is purely decorative.</p>
+
+											<span class="setting caption">
+							<label for="image-details-caption" class="name">Caption</label>
+							<textarea id="image-details-caption" data-setting="caption">{{ data.model.caption }}</textarea>
+						</span>
+					
+					<h2>Display Settings</h2>
+					<fieldset class="setting-group">
+						<legend class="legend-inline">Align</legend>
+						<span class="setting align">
+							<span class="button-group button-large" data-setting="align">
+								<button class="button" value="left">
+									Left								</button>
+								<button class="button" value="center">
+									Center								</button>
+								<button class="button" value="right">
+									Right								</button>
+								<button class="button active" value="none">
+									None								</button>
+							</span>
+						</span>
+					</fieldset>
+
+					<# if ( data.attachment ) { #>
+						<# if ( 'undefined' !== typeof data.attachment.sizes ) { #>
+							<span class="setting size">
+								<label for="image-details-size" class="name">Size</label>
+								<select id="image-details-size" class="size" name="size"
+									data-setting="size"
+									<# if ( data.userSettings ) { #>
+										data-user-setting="imgsize"
+									<# } #>>
+																			<#
+										var size = data.sizes['thumbnail'];
+										if ( size ) { #>
+											<option value="thumbnail">
+												Thumbnail &ndash; {{ size.width }} &times; {{ size.height }}
+											</option>
+										<# } #>
+																			<#
+										var size = data.sizes['medium'];
+										if ( size ) { #>
+											<option value="medium">
+												Medium &ndash; {{ size.width }} &times; {{ size.height }}
+											</option>
+										<# } #>
+																			<#
+										var size = data.sizes['large'];
+										if ( size ) { #>
+											<option value="large">
+												Large &ndash; {{ size.width }} &times; {{ size.height }}
+											</option>
+										<# } #>
+																			<#
+										var size = data.sizes['full'];
+										if ( size ) { #>
+											<option value="full">
+												Full Size &ndash; {{ size.width }} &times; {{ size.height }}
+											</option>
+										<# } #>
+																		<option value="custom">
+										Custom Size									</option>
+								</select>
+							</span>
+						<# } #>
+							<div class="custom-size wp-clearfix<# if ( data.model.size !== 'custom' ) { #> hidden<# } #>">
+								<span class="custom-size-setting">
+									<label for="image-details-size-width">Width</label>
+									<input type="number" id="image-details-size-width" aria-describedby="image-size-desc" data-setting="customWidth" step="1" value="{{ data.model.customWidth }}" />
+								</span>
+								<span class="sep" aria-hidden="true">&times;</span>
+								<span class="custom-size-setting">
+									<label for="image-details-size-height">Height</label>
+									<input type="number" id="image-details-size-height" aria-describedby="image-size-desc" data-setting="customHeight" step="1" value="{{ data.model.customHeight }}" />
+								</span>
+								<p id="image-size-desc" class="description">Image size in pixels</p>
+							</div>
+					<# } #>
+
+					<span class="setting link-to">
+						<label for="image-details-link-to" class="name">Link To</label>
+						<select id="image-details-link-to" data-setting="link">
+						<# if ( data.attachment ) { #>
+							<option value="file">
+								Media File							</option>
+							<option value="post">
+								Attachment Page							</option>
+						<# } else { #>
+							<option value="file">
+								Image URL							</option>
+						<# } #>
+							<option value="custom">
+								Custom URL							</option>
+							<option value="none">
+								None							</option>
+						</select>
+					</span>
+					<span class="setting">
+						<label for="image-details-link-to-custom" class="name">URL</label>
+						<input type="text" id="image-details-link-to-custom" class="link-to-custom" data-setting="linkUrl" />
+					</span>
+
+					<div class="advanced-section">
+						<h2><button type="button" class="button-link advanced-toggle">Advanced Options</button></h2>
+						<div class="advanced-settings hidden">
+							<div class="advanced-image">
+								<span class="setting title-text">
+									<label for="image-details-title-attribute" class="name">Image Title Attribute</label>
+									<input type="text" id="image-details-title-attribute" data-setting="title" value="{{ data.model.title }}" />
+								</span>
+								<span class="setting extra-classes">
+									<label for="image-details-css-class" class="name">Image CSS Class</label>
+									<input type="text" id="image-details-css-class" data-setting="extraClasses" value="{{ data.model.extraClasses }}" />
+								</span>
+							</div>
+							<div class="advanced-link">
+								<span class="setting link-target">
+									<input type="checkbox" id="image-details-link-target" data-setting="linkTargetBlank" value="_blank" <# if ( data.model.linkTargetBlank ) { #>checked="checked"<# } #>>
+									<label for="image-details-link-target" class="checkbox-label">Open link in a new tab</label>
+								</span>
+								<span class="setting link-rel">
+									<label for="image-details-link-rel" class="name">Link Rel</label>
+									<input type="text" id="image-details-link-rel" data-setting="linkRel" value="{{ data.model.linkRel }}" />
+								</span>
+								<span class="setting link-class-name">
+									<label for="image-details-link-css-class" class="name">Link CSS Class</label>
+									<input type="text" id="image-details-link-css-class" data-setting="linkClassName" value="{{ data.model.linkClassName }}" />
+								</span>
+							</div>
+						</div>
+					</div>
+				</div>
+				<div class="column-image">
+					<div class="image">
+						<img src="{{ data.model.url }}" draggable="false" alt="" />
+						<# if ( data.attachment && window.imageEdit ) { #>
+							<div class="actions">
+								<input type="button" class="edit-attachment button" value="Edit Original" />
+								<input type="button" class="replace-attachment button" value="Replace" />
+							</div>
+						<# } #>
+					</div>
+				</div>
+			</div>
+		</div>
+	</script>
+
+		<script type="text/html" id="tmpl-image-editor">
+		<div id="media-head-{{ data.id }}"></div>
+		<div id="image-editor-{{ data.id }}"></div>
+	</script>
+
+		<script type="text/html" id="tmpl-audio-details">
+		<# var ext, html5types = {
+			mp3: wp.media.view.settings.embedMimes.mp3,
+			ogg: wp.media.view.settings.embedMimes.ogg
+		}; #>
+
+				<div class="media-embed media-embed-details">
+			<div class="embed-media-settings embed-audio-settings">
+				<audio style="visibility: hidden"
+	controls
+	class="wp-audio-shortcode"
+	width="{{ _.isUndefined( data.model.width ) ? 400 : data.model.width }}"
+	preload="{{ _.isUndefined( data.model.preload ) ? 'none' : data.model.preload }}"
+	<#
+		if ( ! _.isUndefined( data.model.autoplay ) && data.model.autoplay ) {
+		#> autoplay<#
+	}
+		if ( ! _.isUndefined( data.model.loop ) && data.model.loop ) {
+		#> loop<#
+	}
+	#>
+>
+	<# if ( ! _.isEmpty( data.model.src ) ) { #>
+	<source src="{{ data.model.src }}" type="{{ wp.media.view.settings.embedMimes[ data.model.src.split('.').pop() ] }}" />
+	<# } #>
+
+		<# if ( ! _.isEmpty( data.model.mp3 ) ) { #>
+	<source src="{{ data.model.mp3 }}" type="{{ wp.media.view.settings.embedMimes[ 'mp3' ] }}" />
+	<# } #>
+			<# if ( ! _.isEmpty( data.model.ogg ) ) { #>
+	<source src="{{ data.model.ogg }}" type="{{ wp.media.view.settings.embedMimes[ 'ogg' ] }}" />
+	<# } #>
+			<# if ( ! _.isEmpty( data.model.flac ) ) { #>
+	<source src="{{ data.model.flac }}" type="{{ wp.media.view.settings.embedMimes[ 'flac' ] }}" />
+	<# } #>
+			<# if ( ! _.isEmpty( data.model.m4a ) ) { #>
+	<source src="{{ data.model.m4a }}" type="{{ wp.media.view.settings.embedMimes[ 'm4a' ] }}" />
+	<# } #>
+			<# if ( ! _.isEmpty( data.model.wav ) ) { #>
+	<source src="{{ data.model.wav }}" type="{{ wp.media.view.settings.embedMimes[ 'wav' ] }}" />
+	<# } #>
+		</audio>
+	
+				<# if ( ! _.isEmpty( data.model.src ) ) {
+					ext = data.model.src.split('.').pop();
+					if ( html5types[ ext ] ) {
+						delete html5types[ ext ];
+					}
+				#>
+				<span class="setting">
+					<label for="audio-details-source" class="name">URL</label>
+					<input type="text" id="audio-details-source" readonly data-setting="src" value="{{ data.model.src }}" />
+					<button type="button" class="button-link remove-setting">Remove audio source</button>
+				</span>
+				<# } #>
+								<# if ( ! _.isEmpty( data.model.mp3 ) ) {
+					if ( ! _.isUndefined( html5types.mp3 ) ) {
+						delete html5types.mp3;
+					}
+				#>
+				<span class="setting">
+					<label for="audio-details-mp3-source" class="name">MP3</label>
+					<input type="text" id="audio-details-mp3-source" readonly data-setting="mp3" value="{{ data.model.mp3 }}" />
+					<button type="button" class="button-link remove-setting">Remove audio source</button>
+				</span>
+				<# } #>
+								<# if ( ! _.isEmpty( data.model.ogg ) ) {
+					if ( ! _.isUndefined( html5types.ogg ) ) {
+						delete html5types.ogg;
+					}
+				#>
+				<span class="setting">
+					<label for="audio-details-ogg-source" class="name">OGG</label>
+					<input type="text" id="audio-details-ogg-source" readonly data-setting="ogg" value="{{ data.model.ogg }}" />
+					<button type="button" class="button-link remove-setting">Remove audio source</button>
+				</span>
+				<# } #>
+								<# if ( ! _.isEmpty( data.model.flac ) ) {
+					if ( ! _.isUndefined( html5types.flac ) ) {
+						delete html5types.flac;
+					}
+				#>
+				<span class="setting">
+					<label for="audio-details-flac-source" class="name">FLAC</label>
+					<input type="text" id="audio-details-flac-source" readonly data-setting="flac" value="{{ data.model.flac }}" />
+					<button type="button" class="button-link remove-setting">Remove audio source</button>
+				</span>
+				<# } #>
+								<# if ( ! _.isEmpty( data.model.m4a ) ) {
+					if ( ! _.isUndefined( html5types.m4a ) ) {
+						delete html5types.m4a;
+					}
+				#>
+				<span class="setting">
+					<label for="audio-details-m4a-source" class="name">M4A</label>
+					<input type="text" id="audio-details-m4a-source" readonly data-setting="m4a" value="{{ data.model.m4a }}" />
+					<button type="button" class="button-link remove-setting">Remove audio source</button>
+				</span>
+				<# } #>
+								<# if ( ! _.isEmpty( data.model.wav ) ) {
+					if ( ! _.isUndefined( html5types.wav ) ) {
+						delete html5types.wav;
+					}
+				#>
+				<span class="setting">
+					<label for="audio-details-wav-source" class="name">WAV</label>
+					<input type="text" id="audio-details-wav-source" readonly data-setting="wav" value="{{ data.model.wav }}" />
+					<button type="button" class="button-link remove-setting">Remove audio source</button>
+				</span>
+				<# } #>
+				
+				<# if ( ! _.isEmpty( html5types ) ) { #>
+				<fieldset class="setting-group">
+					<legend class="name">Add alternate sources for maximum HTML5 playback</legend>
+					<span class="setting">
+						<span class="button-large">
+						<# _.each( html5types, function (mime, type) { #>
+							<button class="button add-media-source" data-mime="{{ mime }}">{{ type }}</button>
+						<# } ) #>
+						</span>
+					</span>
+				</fieldset>
+				<# } #>
+
+				<fieldset class="setting-group">
+					<legend class="name">Preload</legend>
+					<span class="setting preload">
+						<span class="button-group button-large" data-setting="preload">
+							<button class="button" value="auto">Auto</button>
+							<button class="button" value="metadata">Metadata</button>
+							<button class="button active" value="none">None</button>
+						</span>
+					</span>
+				</fieldset>
+
+				<span class="setting-group">
+					<span class="setting checkbox-setting autoplay">
+						<input type="checkbox" id="audio-details-autoplay" data-setting="autoplay" />
+						<label for="audio-details-autoplay" class="checkbox-label">Autoplay</label>
+					</span>
+
+					<span class="setting checkbox-setting">
+						<input type="checkbox" id="audio-details-loop" data-setting="loop" />
+						<label for="audio-details-loop" class="checkbox-label">Loop</label>
+					</span>
+				</span>
+			</div>
+		</div>
+	</script>
+
+		<script type="text/html" id="tmpl-video-details">
+		<# var ext, html5types = {
+			mp4: wp.media.view.settings.embedMimes.mp4,
+			ogv: wp.media.view.settings.embedMimes.ogv,
+			webm: wp.media.view.settings.embedMimes.webm
+		}; #>
+
+				<div class="media-embed media-embed-details">
+			<div class="embed-media-settings embed-video-settings">
+				<div class="wp-video-holder">
+				<#
+				var w = ! data.model.width || data.model.width > 640 ? 640 : data.model.width,
+					h = ! data.model.height ? 360 : data.model.height;
+
+				if ( data.model.width && w !== data.model.width ) {
+					h = Math.ceil( ( h * w ) / data.model.width );
+				}
+				#>
+
+				<#  var w_rule = '', classes = [],
+		w, h, settings = wp.media.view.settings,
+		isYouTube = isVimeo = false;
+
+	if ( ! _.isEmpty( data.model.src ) ) {
+		isYouTube = data.model.src.match(/youtube|youtu\.be/);
+		isVimeo = -1 !== data.model.src.indexOf('vimeo');
+	}
+
+	if ( settings.contentWidth && data.model.width >= settings.contentWidth ) {
+		w = settings.contentWidth;
+	} else {
+		w = data.model.width;
+	}
+
+	if ( w !== data.model.width ) {
+		h = Math.ceil( ( data.model.height * w ) / data.model.width );
+	} else {
+		h = data.model.height;
+	}
+
+	if ( w ) {
+		w_rule = 'width: ' + w + 'px; ';
+	}
+
+	if ( isYouTube ) {
+		classes.push( 'youtube-video' );
+	}
+
+	if ( isVimeo ) {
+		classes.push( 'vimeo-video' );
+	}
+
+#>
+<div style="{{ w_rule }}" class="wp-video">
+<video controls
+	class="wp-video-shortcode {{ classes.join( ' ' ) }}"
+	<# if ( w ) { #>width="{{ w }}"<# } #>
+	<# if ( h ) { #>height="{{ h }}"<# } #>
+			<#
+		if ( ! _.isUndefined( data.model.poster ) && data.model.poster ) {
+			#> poster="{{ data.model.poster }}"<#
+		} #>
+			preload			="{{ _.isUndefined( data.model.preload ) ? 'metadata' : data.model.preload }}"
+				<#
+		if ( ! _.isUndefined( data.model.autoplay ) && data.model.autoplay ) {
+		#> autoplay<#
+	}
+		if ( ! _.isUndefined( data.model.loop ) && data.model.loop ) {
+		#> loop<#
+	}
+	#>
+>
+	<# if ( ! _.isEmpty( data.model.src ) ) {
+		if ( isYouTube ) { #>
+		<source src="{{ data.model.src }}" type="video/youtube" />
+		<# } else if ( isVimeo ) { #>
+		<source src="{{ data.model.src }}" type="video/vimeo" />
+		<# } else { #>
+		<source src="{{ data.model.src }}" type="{{ settings.embedMimes[ data.model.src.split('.').pop() ] }}" />
+		<# }
+	} #>
+
+		<# if ( data.model.mp4 ) { #>
+	<source src="{{ data.model.mp4 }}" type="{{ settings.embedMimes[ 'mp4' ] }}" />
+	<# } #>
+		<# if ( data.model.m4v ) { #>
+	<source src="{{ data.model.m4v }}" type="{{ settings.embedMimes[ 'm4v' ] }}" />
+	<# } #>
+		<# if ( data.model.webm ) { #>
+	<source src="{{ data.model.webm }}" type="{{ settings.embedMimes[ 'webm' ] }}" />
+	<# } #>
+		<# if ( data.model.ogv ) { #>
+	<source src="{{ data.model.ogv }}" type="{{ settings.embedMimes[ 'ogv' ] }}" />
+	<# } #>
+		<# if ( data.model.flv ) { #>
+	<source src="{{ data.model.flv }}" type="{{ settings.embedMimes[ 'flv' ] }}" />
+	<# } #>
+		{{{ data.model.content }}}
+</video>
+</div>
+	
+				<# if ( ! _.isEmpty( data.model.src ) ) {
+					ext = data.model.src.split('.').pop();
+					if ( html5types[ ext ] ) {
+						delete html5types[ ext ];
+					}
+				#>
+				<span class="setting">
+					<label for="video-details-source" class="name">URL</label>
+					<input type="text" id="video-details-source" readonly data-setting="src" value="{{ data.model.src }}" />
+					<button type="button" class="button-link remove-setting">Remove video source</button>
+				</span>
+				<# } #>
+								<# if ( ! _.isEmpty( data.model.mp4 ) ) {
+					if ( ! _.isUndefined( html5types.mp4 ) ) {
+						delete html5types.mp4;
+					}
+				#>
+				<span class="setting">
+					<label for="video-details-mp4-source" class="name">MP4</label>
+					<input type="text" id="video-details-mp4-source" readonly data-setting="mp4" value="{{ data.model.mp4 }}" />
+					<button type="button" class="button-link remove-setting">Remove video source</button>
+				</span>
+				<# } #>
+								<# if ( ! _.isEmpty( data.model.m4v ) ) {
+					if ( ! _.isUndefined( html5types.m4v ) ) {
+						delete html5types.m4v;
+					}
+				#>
+				<span class="setting">
+					<label for="video-details-m4v-source" class="name">M4V</label>
+					<input type="text" id="video-details-m4v-source" readonly data-setting="m4v" value="{{ data.model.m4v }}" />
+					<button type="button" class="button-link remove-setting">Remove video source</button>
+				</span>
+				<# } #>
+								<# if ( ! _.isEmpty( data.model.webm ) ) {
+					if ( ! _.isUndefined( html5types.webm ) ) {
+						delete html5types.webm;
+					}
+				#>
+				<span class="setting">
+					<label for="video-details-webm-source" class="name">WEBM</label>
+					<input type="text" id="video-details-webm-source" readonly data-setting="webm" value="{{ data.model.webm }}" />
+					<button type="button" class="button-link remove-setting">Remove video source</button>
+				</span>
+				<# } #>
+								<# if ( ! _.isEmpty( data.model.ogv ) ) {
+					if ( ! _.isUndefined( html5types.ogv ) ) {
+						delete html5types.ogv;
+					}
+				#>
+				<span class="setting">
+					<label for="video-details-ogv-source" class="name">OGV</label>
+					<input type="text" id="video-details-ogv-source" readonly data-setting="ogv" value="{{ data.model.ogv }}" />
+					<button type="button" class="button-link remove-setting">Remove video source</button>
+				</span>
+				<# } #>
+								<# if ( ! _.isEmpty( data.model.flv ) ) {
+					if ( ! _.isUndefined( html5types.flv ) ) {
+						delete html5types.flv;
+					}
+				#>
+				<span class="setting">
+					<label for="video-details-flv-source" class="name">FLV</label>
+					<input type="text" id="video-details-flv-source" readonly data-setting="flv" value="{{ data.model.flv }}" />
+					<button type="button" class="button-link remove-setting">Remove video source</button>
+				</span>
+				<# } #>
+								</div>
+
+				<# if ( ! _.isEmpty( html5types ) ) { #>
+				<fieldset class="setting-group">
+					<legend class="name">Add alternate sources for maximum HTML5 playback</legend>
+					<span class="setting">
+						<span class="button-large">
+						<# _.each( html5types, function (mime, type) { #>
+							<button class="button add-media-source" data-mime="{{ mime }}">{{ type }}</button>
+						<# } ) #>
+						</span>
+					</span>
+				</fieldset>
+				<# } #>
+
+				<# if ( ! _.isEmpty( data.model.poster ) ) { #>
+				<span class="setting">
+					<label for="video-details-poster-image" class="name">Poster Image</label>
+					<input type="text" id="video-details-poster-image" readonly data-setting="poster" value="{{ data.model.poster }}" />
+					<button type="button" class="button-link remove-setting">Remove poster image</button>
+				</span>
+				<# } #>
+
+				<fieldset class="setting-group">
+					<legend class="name">Preload</legend>
+					<span class="setting preload">
+						<span class="button-group button-large" data-setting="preload">
+							<button class="button" value="auto">Auto</button>
+							<button class="button" value="metadata">Metadata</button>
+							<button class="button active" value="none">None</button>
+						</span>
+					</span>
+				</fieldset>
+
+				<span class="setting-group">
+					<span class="setting checkbox-setting autoplay">
+						<input type="checkbox" id="video-details-autoplay" data-setting="autoplay" />
+						<label for="video-details-autoplay" class="checkbox-label">Autoplay</label>
+					</span>
+
+					<span class="setting checkbox-setting">
+						<input type="checkbox" id="video-details-loop" data-setting="loop" />
+						<label for="video-details-loop" class="checkbox-label">Loop</label>
+					</span>
+				</span>
+
+				<span class="setting" data-setting="content">
+					<#
+					var content = '';
+					if ( ! _.isEmpty( data.model.content ) ) {
+						var tracks = jQuery( data.model.content ).filter( 'track' );
+						_.each( tracks.toArray(), function( track, index ) {
+							content += track.outerHTML; #>
+						<label for="video-details-track-{{ index }}" class="name">Tracks (subtitles, captions, descriptions, chapters, or metadata)</label>
+						<input class="content-track" type="text" id="video-details-track-{{ index }}" aria-describedby="video-details-track-desc-{{ index }}" value="{{ track.outerHTML }}" />
+						<span class="description" id="video-details-track-desc-{{ index }}">
+						The srclang, label, and kind values can be edited to set the video track language and kind.						</span>
+						<button type="button" class="button-link remove-setting remove-track">Remove video track</button><br />
+						<# } ); #>
+					<# } else { #>
+					<span class="name">Tracks (subtitles, captions, descriptions, chapters, or metadata)</span><br />
+					<em>There are no associated subtitles.</em>
+					<# } #>
+					<textarea class="hidden content-setting">{{ content }}</textarea>
+				</span>
+			</div>
+		</div>
+	</script>
+
+		<script type="text/html" id="tmpl-editor-gallery">
+		<# if ( data.attachments.length ) { #>
+			<div class="gallery gallery-columns-{{ data.columns }}">
+				<# _.each( data.attachments, function( attachment, index ) { #>
+					<dl class="gallery-item">
+						<dt class="gallery-icon">
+							<# if ( attachment.thumbnail ) { #>
+								<img src="{{ attachment.thumbnail.url }}" width="{{ attachment.thumbnail.width }}" height="{{ attachment.thumbnail.height }}" alt="{{ attachment.alt }}" />
+							<# } else { #>
+								<img src="{{ attachment.url }}" alt="{{ attachment.alt }}" />
+							<# } #>
+						</dt>
+						<# if ( attachment.caption ) { #>
+							<dd class="wp-caption-text gallery-caption">
+								{{{ data.verifyHTML( attachment.caption ) }}}
+							</dd>
+						<# } #>
+					</dl>
+					<# if ( index % data.columns === data.columns - 1 ) { #>
+						<br style="clear: both;" />
+					<# } #>
+				<# } ); #>
+			</div>
+		<# } else { #>
+			<div class="wpview-error">
+				<div class="dashicons dashicons-format-gallery"></div><p>No items found.</p>
+			</div>
+		<# } #>
+	</script>
+
+		<script type="text/html" id="tmpl-crop-content">
+		<img class="crop-image" src="{{ data.url }}" alt="Image crop area preview. Requires mouse interaction." />
+		<div class="upload-errors"></div>
+	</script>
+
+		<script type="text/html" id="tmpl-site-icon-preview-crop">
+		<style>
+			:root{
+				--site-icon-url: url( "{{ data.url }}" );
+			}
+		</style>
+		<h2>Site Icon Preview</h2>
+		<p>As an app icon and a browser icon.</p>
+		<div class="site-icon-preview crop">
+			<div class="image-preview-wrap app-icon-preview">
+				<img id="preview-app-icon" src="{{ data.url }}" class="app-icon-preview" alt="Preview as an app icon" />
+			</div>
+			<div class="site-icon-preview-browser">
+				<svg role="img" aria-hidden="true" fill="none" xmlns="http://www.w3.org/2000/svg" class="browser-buttons"><path fill-rule="evenodd" clip-rule="evenodd" d="M0 20a6 6 0 1 1 12 0 6 6 0 0 1-12 0Zm18 0a6 6 0 1 1 12 0 6 6 0 0 1-12 0Zm24-6a6 6 0 1 0 0 12 6 6 0 0 0 0-12Z" /></svg>
+				<div class="site-icon-preview-tab">
+					<div class="image-preview-wrap browser">
+						<img id="preview-favicon" src="{{ data.url }}" class="browser-icon-preview" alt="Preview as a browser icon" />
+					</div>
+					<div class="site-icon-preview-site-title" aria-hidden="true"><# print( 'Reference' ) #></div>
+						<svg role="img" aria-hidden="true" fill="none" xmlns="http://www.w3.org/2000/svg" class="close-button">
+							<path d="M12 13.0607L15.7123 16.773L16.773 15.7123L13.0607 12L16.773 8.28772L15.7123 7.22706L12 10.9394L8.28771 7.22705L7.22705 8.28771L10.9394 12L7.22706 15.7123L8.28772 16.773L12 13.0607Z" />
+						</svg>
+					</div>
+				</div>
+			</div>
+		</div>
+	</script>
+"##
+
+/// Ten seconds between heartbeats, and fresh nonces for the forms around the editor.
+priv const HEARTBEAT_AFTER: str = r#"jQuery( function() {
+		wp.heartbeat.interval( 10 );
+	} );
+( function( $ ) {
+		var check, timeout;
+
+		function schedule() {
+			check = false;
+			window.clearTimeout( timeout );
+			timeout = window.setTimeout( function() { check = true; }, 300000 );
+		}
+
+		$( document ).on( 'heartbeat-send.wp-refresh-nonces', function( e, data ) {
+			var post_id, $authCheck = $( '#wp-auth-check-wrap' );
+
+			if ( check || ( $authCheck.length && ! $authCheck.hasClass( 'hidden' ) ) ) {
+				if ( ( post_id = $( '#post_ID' ).val() ) && $( '#_wpnonce' ).val() ) {
+					data['wp-refresh-metabox-loader-nonces'] = {
+						post_id: post_id
+					};
+				}
+			}
+		}).on( 'heartbeat-tick.wp-refresh-nonces', function( e, data ) {
+			var nonces = data['wp-refresh-metabox-loader-nonces'];
+
+			if ( nonces ) {
+				if ( nonces.replace ) {
+					if ( nonces.replace.metabox_loader_nonce && window._wpMetaBoxUrl && wp.url ) {
+						window._wpMetaBoxUrl= wp.url.addQueryArgs( window._wpMetaBoxUrl, { 'meta-box-loader-nonce': nonces.replace.metabox_loader_nonce } );
+					}
+
+					if ( nonces.replace._wpnonce ) {
+						$( '#_wpnonce' ).val( nonces.replace._wpnonce );
+					}
+				}
+			}
+		}).ready( function() {
+			schedule();
+		});
+	} )( jQuery );"#
+
+/// Settings of the classic block.
+priv const CLASSIC_L10N: str = r#"window.wpEditorL10n = {
+		tinymce: {
+			baseURL: "[[site]]/wp-includes/js/tinymce",
+			suffix: ".min",
+			settings: {plugins:"charmap,colorpicker,hr,lists,media,paste,tabfocus,textcolor,fullscreen,wordpress,wpautoresize,wpeditimage,wpemoji,wpgallery,wplink,wpdialogs,wptextpattern,wpview",toolbar1:"formatselect,bold,italic,bullist,numlist,blockquote,alignleft,aligncenter,alignright,link,unlink,wp_more,spellchecker,wp_add_media,wp_adv",toolbar2:"strikethrough,hr,forecolor,pastetext,removeformat,charmap,outdent,indent,undo,redo,wp_help",toolbar3:"",toolbar4:"",external_plugins:[],classic_block_editor:true},
+		}
+	}"#
+
+/// `get_allowed_mime_types()`.
+priv const MIME_TYPES: str = r#"{"jpg|jpeg|jpe":"image/jpeg","gif":"image/gif","png":"image/png","bmp":"image/bmp","tiff|tif":"image/tiff","webp":"image/webp","avif":"image/avif","ico":"image/x-icon","heic":"image/heic","heif":"image/heif","heics":"image/heic-sequence","heifs":"image/heif-sequence","asf|asx":"video/x-ms-asf","wmv":"video/x-ms-wmv","wmx":"video/x-ms-wmx","wm":"video/x-ms-wm","avi":"video/avi","divx":"video/divx","flv":"video/x-flv","mov|qt":"video/quicktime","mpeg|mpg|mpe":"video/mpeg","mp4|m4v":"video/mp4","ogv":"video/ogg","webm":"video/webm","mkv":"video/x-matroska","3gp|3gpp":"video/3gpp","3g2|3gp2":"video/3gpp2","txt|asc|c|cc|h|srt":"text/plain","csv":"text/csv","tsv":"text/tab-separated-values","ics":"text/calendar","rtx":"text/richtext","css":"text/css","htm|html":"text/html","vtt":"text/vtt","dfxp":"application/ttaf+xml","mp3|m4a|m4b":"audio/mpeg","aac":"audio/aac","ra|ram":"audio/x-realaudio","wav|x-wav":"audio/wav","ogg|oga":"audio/ogg","flac":"audio/flac","mid|midi":"audio/midi","wma":"audio/x-ms-wma","wax":"audio/x-ms-wax","mka":"audio/x-matroska","rtf":"application/rtf","js":"application/javascript","pdf":"application/pdf","class":"application/java","tar":"application/x-tar","zip":"application/zip","gz|gzip":"application/x-gzip","rar":"application/rar","7z":"application/x-7z-compressed","psd":"application/octet-stream","xcf":"application/octet-stream","doc":"application/msword","pot|pps|ppt":"application/vnd.ms-powerpoint","wri":"application/vnd.ms-write","xla|xls|xlt|xlw":"application/vnd.ms-excel","mdb":"application/vnd.ms-access","mpp":"application/vnd.ms-project","docx":"application/vnd.openxmlformats-officedocument.wordprocessingml.document","docm":"application/vnd.ms-word.document.macroEnabled.12","dotx":"application/vnd.openxmlformats-officedocument.wordprocessingml.template","dotm":"application/vnd.ms-word.template.macroEnabled.12","xlsx":"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet","xlsm":"application/vnd.ms-excel.sheet.macroEnabled.12","xlsb":"application/vnd.ms-excel.sheet.binary.macroEnabled.12","xltx":"application/vnd.openxmlformats-officedocument.spreadsheetml.template","xltm":"application/vnd.ms-excel.template.macroEnabled.12","xlam":"application/vnd.ms-excel.addin.macroEnabled.12","pptx":"application/vnd.openxmlformats-officedocument.presentationml.presentation","pptm":"application/vnd.ms-powerpoint.presentation.macroEnabled.12","ppsx":"application/vnd.openxmlformats-officedocument.presentationml.slideshow","ppsm":"application/vnd.ms-powerpoint.slideshow.macroEnabled.12","potx":"application/vnd.openxmlformats-officedocument.presentationml.template","potm":"application/vnd.ms-powerpoint.template.macroEnabled.12","ppam":"application/vnd.ms-powerpoint.addin.macroEnabled.12","sldx":"application/vnd.openxmlformats-officedocument.presentationml.slide","sldm":"application/vnd.ms-powerpoint.slide.macroEnabled.12","onetoc|onetoc2|onetmp|onepkg":"application/onenote","oxps":"application/oxps","xps":"application/vnd.ms-xpsdocument","odt":"application/vnd.oasis.opendocument.text","odp":"application/vnd.oasis.opendocument.presentation","ods":"application/vnd.oasis.opendocument.spreadsheet","odg":"application/vnd.oasis.opendocument.graphics","odc":"application/vnd.oasis.opendocument.chart","odb":"application/vnd.oasis.opendocument.database","odf":"application/vnd.oasis.opendocument.formula","wp|wpd":"application/wordperfect","key":"application/vnd.apple.keynote","numbers":"application/vnd.apple.numbers","pages":"application/vnd.apple.pages"}"#
+
+priv const PART_AREAS: str = r#"[{"area":"uncategorized","label":"General","description":"General templates often perform a specific role like displaying post content, and are not tied to any particular area.","icon":"layout","area_tag":"div"},{"area":"header","label":"Header","description":"The Header template defines a page area that typically contains a title, logo, and main navigation.","icon":"header","area_tag":"header"},{"area":"footer","label":"Footer","description":"The Footer template defines a page area that typically contains site credits, social links, or any other combination of blocks.","icon":"footer","area_tag":"footer"},{"area":"navigation-overlay","label":"Navigation Overlay","description":"The Navigation Overlay template defines an overlay area that typically contains navigation links and can be toggled open and closed.","icon":"navigation-overlay","area_tag":"div"}]"#
+
+priv const BINDINGS_ATTRIBUTES: str = r#"{"core/button":["url","text","linkTarget","rel"],"core/heading":["content"],"core/icon":["icon"],"core/image":["id","url","title","alt","caption"],"core/navigation-link":["url"],"core/navigation-submenu":["url"],"core/paragraph":["content"],"core/post-date":["datetime"],"core/list-item":["content"]}"#
+
+priv const TEMPLATE_TYPES: str = r#"[{"title":"Index","description":"Used as a fallback template for all pages when a more specific template is not defined.","slug":"index"},{"title":"Blog Home","description":"Displays the latest posts as either the site homepage or as the \"Posts page\" as defined under reading settings. If it exists, the Front Page template overrides this template when posts are shown on the homepage.","slug":"home"},{"title":"Front Page","description":"Displays your site's homepage, whether it is set to display latest posts or a static page. The Front Page template takes precedence over all templates.","slug":"front-page"},{"title":"Single Entries","description":"Displays any single entry, such as a post or a page. This template will serve as a fallback when a more specific template (e.g. Single Post, Page, or Attachment) cannot be found.","slug":"singular"},{"title":"Single Posts","description":"Displays a single post on your website unless a custom template has been applied to that post or a dedicated template exists.","slug":"single"},{"title":"Pages","description":"Displays a static page unless a custom template has been applied to that page or a dedicated template exists.","slug":"page"},{"title":"All Archives","description":"Displays any archive, including posts by a single author, category, tag, taxonomy, custom post type, and date. This template will serve as a fallback when more specific templates (e.g. Category or Tag) cannot be found.","slug":"archive"},{"title":"Author Archives","description":"Displays a single author's post archive. This template will serve as a fallback when a more specific template (e.g. Author: Admin) cannot be found.","slug":"author"},{"title":"Category Archives","description":"Displays a post category archive. This template will serve as a fallback when a more specific template (e.g. Category: Recipes) cannot be found.","slug":"category"},{"title":"Taxonomy","description":"Displays a custom taxonomy archive. Like categories and tags, taxonomies have terms which you use to classify things. For example: a taxonomy named \"Art\" can have multiple terms, such as \"Modern\" and \"18th Century.\" This template will serve as a fallback when a more specific template (e.g. Taxonomy: Art) cannot be found.","slug":"taxonomy"},{"title":"Date Archives","description":"Displays a post archive when a specific date is visited (e.g., example.com/2023/).","slug":"date"},{"title":"Tag Archives","description":"Displays a post tag archive. This template will serve as a fallback when a more specific template (e.g. Tag: Pizza) cannot be found.","slug":"tag"},{"title":"Attachment Pages","description":"Displays when a visitor views the dedicated page that exists for any media attachment.","slug":"attachment"},{"title":"Search Results","description":"Displays when a visitor performs a search on your website.","slug":"search"},{"title":"Privacy Policy","description":"Displays your site's Privacy Policy page.","slug":"privacy-policy"},{"title":"Page: 404","description":"Displays when a visitor views a non-existent page, such as a dead link or a mistyped URL.","slug":"404"},{"title":"Post Format: Standard","description":"Displays the Standard post format archive.","slug":"taxonomy-post_format-post-format-standard"},{"title":"Post Format: Aside","description":"Displays the Aside post format archive.","slug":"taxonomy-post_format-post-format-aside"},{"title":"Post Format: Chat","description":"Displays the Chat post format archive.","slug":"taxonomy-post_format-post-format-chat"},{"title":"Post Format: Gallery","description":"Displays the Gallery post format archive.","slug":"taxonomy-post_format-post-format-gallery"},{"title":"Post Format: Link","description":"Displays the Link post format archive.","slug":"taxonomy-post_format-post-format-link"},{"title":"Post Format: Image","description":"Displays the Image post format archive.","slug":"taxonomy-post_format-post-format-image"},{"title":"Post Format: Quote","description":"Displays the Quote post format archive.","slug":"taxonomy-post_format-post-format-quote"},{"title":"Post Format: Status","description":"Displays the Status post format archive.","slug":"taxonomy-post_format-post-format-status"},{"title":"Post Format: Video","description":"Displays the Video post format archive.","slug":"taxonomy-post_format-post-format-video"},{"title":"Post Format: Audio","description":"Displays the Audio post format archive.","slug":"taxonomy-post_format-post-format-audio"},{"title":"Index Sidebar","description":"Displays the latest posts beside a sidebar with categories and recent posts.","slug":"index-sidebar"},{"title":"All Archives Sidebar","description":"Displays post archives beside a sidebar with categories and recent posts.","slug":"archive-sidebar"}]"#
+
+priv const REVISION_TEMPLATES: str = r#"<script id="tmpl-revisions-frame" type="text/html">
+		<div class="revisions-control-frame"></div>
+		<div class="revisions-diff-frame"></div>
+	</script>
+
+	<script id="tmpl-revisions-buttons" type="text/html">
+		<div class="revisions-previous">
+			<input class="button button-compact" type="button" value="Previous" />
+		</div>
+
+		<div class="revisions-next">
+			<input class="button button-compact" type="button" value="Next" />
+		</div>
+	</script>
+
+	<script id="tmpl-revisions-slider-hidden-help" type="text/html">
+		<h2 class="screen-reader-text">Select a revision</h2>
+		<p id="revisions-slider-hidden-help" hidden>Change revision by using the left and right arrow keys</p>
+	</script>
+
+	<script id="tmpl-revisions-checkbox" type="text/html">
+		<div class="revision-toggle-compare-mode">
+			<label>
+				<input type="checkbox" class="compare-two-revisions"
+				<#
+				if ( 'undefined' !== typeof data && data.model.attributes.compareTwoMode ) {
+					#> checked="checked"<#
+				}
+				#>
+				/>
+				Compare any two revisions			</label>
+		</div>
+	</script>
+
+	<script id="tmpl-revisions-meta" type="text/html">
+		<# if ( ! _.isUndefined( data.attributes ) ) { #>
+			<div class="diff-title">
+				<# if ( 'from' === data.type ) { #>
+					<strong id="diff-title-from">From:</strong>
+				<# } else if ( 'to' === data.type ) { #>
+					<strong id="diff-title-to">To:</strong>
+				<# } #>
+				<div class="author-card<# if ( data.attributes.autosave ) { #> autosave<# } #>">
+					<div>
+						{{{ data.attributes.author.avatar }}}
+						<div class="author-info" id="diff-title-author">
+						<# if ( data.attributes.autosave ) { #>
+							<span class="byline">
+							Autosave by <span class="author-name">{{ data.attributes.author.name }}</span>								</span>
+						<# } else if ( data.attributes.current ) { #>
+							<span class="byline">
+							Current Revision by <span class="author-name">{{ data.attributes.author.name }}</span>								</span>
+						<# } else { #>
+							<span class="byline">
+							Revision by <span class="author-name">{{ data.attributes.author.name }}</span>								</span>
+						<# } #>
+							<span class="time-ago">{{ data.attributes.timeAgo }}</span>
+							<span class="date">({{ data.attributes.dateShort }})</span>
+						</div>
+					</div>
+				<# if ( 'to' === data.type && data.attributes.restoreUrl ) { #>
+					<input  						<# if ( data.attributes.current ) { #>
+							disabled="disabled"
+						<# } #>
+										<# if ( data.attributes.autosave ) { #>
+						type="button" class="restore-revision button button-primary button-compact" value="Restore This Autosave" />
+					<# } else { #>
+						type="button" class="restore-revision button button-primary button-compact" value="Restore This Revision" />
+					<# } #>
+				<# } #>
+			</div>
+		<# if ( 'tooltip' === data.type ) { #>
+			<div class="revisions-tooltip-arrow"><span></span></div>
+		<# } #>
+	<# } #>
+	</script>
+
+	<script id="tmpl-revisions-diff" type="text/html">
+		<div class="loading-indicator"><span class="spinner"></span></div>
+		<div class="diff-error">An error occurred while loading the comparison. Please refresh the page and try again.</div>
+		<div class="diff">
+		<# _.each( data.fields, function( field ) { #>
+			<h2>{{ field.name }}</h2>
+			{{{ field.diff }}}
+		<# }); #>
+		</div>
+	</script>
+	
+"#
+
+priv const EDITOR_DEFAULTS: str = r#"		<script>
+		window.wp = window.wp || {};
+		window.wp.editor = window.wp.editor || {};
+		window.wp.editor.getDefaultSettings = function() {
+			return {
+				tinymce: {},
+				quicktags: {
+					buttons: 'strong,em,link,ul,ol,li,code'
+				}
+			};
+		};
+
+				</script>
+"#
+
+priv const LINK_DIALOG: str = r#"				<div id="wp-link-backdrop" style="display: none"></div>
+		<div id="wp-link-wrap" class="wp-core-ui" style="display: none" role="dialog" aria-modal="true" aria-labelledby="link-modal-title">
+		<form id="wp-link" tabindex="-1">
+		<input type="hidden" id="_ajax_linking_nonce" name="_ajax_linking_nonce" value="[[nonce:internal-linking]]" />		<h1 id="link-modal-title">Insert/edit link</h1>
+		<button type="button" id="wp-link-close"><span class="screen-reader-text">
+			Close		</span></button>
+		<div id="link-selector">
+			<div id="link-options">
+				<p class="howto" id="wplink-enter-url">Enter the destination URL</p>
+				<div>
+					<label><span>URL</span>
+					<input id="wp-link-url" type="text" aria-describedby="wplink-enter-url" /></label>
+				</div>
+				<div class="wp-link-text-field">
+					<label><span>Link Text</span>
+					<input id="wp-link-text" type="text" /></label>
+				</div>
+				<div class="link-target">
+					<label><span></span>
+					<input type="checkbox" id="wp-link-target" /> Open link in a new tab</label>
+				</div>
+			</div>
+			<p class="howto" id="wplink-link-existing-content">Or link to existing content</p>
+			<div id="search-panel">
+				<div class="link-search-wrapper">
+					<label>
+						<span class="search-label">Search</span>
+						<input type="search" id="wp-link-search" class="link-search-field" autocomplete="off" aria-describedby="wplink-link-existing-content" />
+						<span class="spinner"></span>
+					</label>
+				</div>
+				<div id="search-results" class="query-results" tabindex="0">
+					<ul></ul>
+					<div class="river-waiting">
+						<span class="spinner"></span>
+					</div>
+				</div>
+				<div id="most-recent-results" class="query-results" tabindex="0">
+					<div class="query-notice" id="query-notice-message">
+						<em class="query-notice-default">No search term specified. Showing recent items.</em>
+						<em class="query-notice-hint screen-reader-text">
+							Search or use up and down arrow keys to select an item.						</em>
+					</div>
+					<ul></ul>
+					<div class="river-waiting">
+						<span class="spinner"></span>
+					</div>
+				</div>
+			</div>
+		</div>
+		<div class="submitbox">
+			<div id="wp-link-cancel">
+				<button type="button" class="button">Cancel</button>
+			</div>
+			<div id="wp-link-update">
+				<input type="submit" value="Add Link" class="button button-primary" id="wp-link-submit" name="wp-link-submit">
+			</div>
+		</div>
+		</form>
+		</div>
+		
+"#

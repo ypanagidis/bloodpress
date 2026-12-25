@@ -1,0 +1,118 @@
+namespace bp.server
+
+// Files: WordPress's own scripts and styles, themes, uploads, and the few addresses that look like
+// files but are made by the server.
+
+/// The largest file served. It is read into memory whole; larger ones belong on a web server or CDN
+/// in front of this one. Uploads through the admin screens stop at the same size.
+pub const MAX_FILE_BYTES: u64 = 67_108_864
+
+priv const TEXT_PLAIN: str = "text/plain; charset=UTF-8"
+
+/// Whether a path is for `serve_static`. No page of the site can have such an address.
+pub fn is_static_path(path: str) -> bool {
+    if path == "/favicon.ico" { return true }
+    if path == "/wp-admin/load-styles.php" || path == "/wp-admin/load-scripts.php" { return true }
+    path.starts_with("/wp-includes/") || path.starts_with("/wp-content/") || path.starts_with("/wp-admin/css/")
+        || path.starts_with("/wp-admin/js/") || path.starts_with("/wp-admin/images/")
+}
+
+/// The path a plain WordPress has for an address of a Bedrock site: `/wp/wp-admin/x` is `/wp-admin/x` and
+/// `/app/themes/x` is `/wp-content/themes/x`. Other paths, and those of other sites, stay as they are.
+pub fn plain_path(c: ContentLayout, path: str) -> str {
+    if !c.on { return path.clone() }
+    if below(path, "/app/") is .Some(rest) { return "/wp-content/$rest" }
+    if path == "/wp/wp-login.php" || path == "/wp/wp-admin" || path.starts_with("/wp/wp-admin/") || path.starts_with("/wp/wp-includes/") || path.starts_with("/wp/wp-content/") { return path[3..].clone() }
+    path.clone()
+}
+
+/// Answers a request for which `is_static_path` holds. The path is one `plain_path` gave.
+pub fn serve_static(state: AppState, req: http.Request, path: str, query: str) -> http.Response needs { SiteIo } {
+    if !(req.method() is .Get | .Head) { return http.Response.wrong_method("GET, HEAD") }
+    let root = state.config.wp_assets_dir.clone()
+    if path == "/favicon.ico" { return favicon(root, req) }
+    if path == "/wp-admin/load-styles.php" { return joined(bp.admin.handle_load_styles(state.admin.assets, root, load_list(query))) }
+    if path == "/wp-admin/load-scripts.php" { return joined(bp.admin.handle_load_scripts(state.admin.assets, root, load_list(query))) }
+    if below(path, "/wp-content/uploads/") is .Some(rest) {
+        let r = send_file(state.config.uploads_dir, rest, req, query)
+        return if r.status == 404 && !state.config.content.placeholder.is_empty() && is_picture(rest) { placeholder(state.config.content) } else { r }
+    }
+    if state.config.content.on { if site_file(state.config.content, path, req, query) is .Some(r) { return r } }
+    if below(path, "/wp-content/themes/") is .Some(rest) { return send_file("$root/wp-content/themes", rest, req, query) }
+    if path.starts_with("/wp-content/") { return missing() }
+    // The resolver knows which of a script's two builds WordPress ships.
+    let .Some(file) = bp.admin.resolve_wp_asset_path(root, path) else { return missing() }
+    let .Some(rest) = below(file, "$root/") else { return missing() }
+    send_file(root, rest, req, query)
+}
+
+/// A file of the site's own themes and plugins, `.None` when WordPress itself may have it.
+priv fn site_file(c: ContentLayout, path: str, req: http.Request, query: str) -> Option<http.Response> needs { std.sys.Fs } {
+    if below(path, "/wp-content/plugins/") is .Some(rest) { return .Some(send_file(c.plugins, rest, req, query)) }
+    if below(path, "/wp-content/mu-plugins/") is .Some(rest) { return .Some(send_file(c.mu_plugins, rest, req, query)) }
+    let r = send_file(c.themes, below(path, "/wp-content/themes/")?, req, query)
+    if r.status == 404 { .None } else { .Some(r) }
+}
+
+priv fn is_picture(path: str) -> bool {
+    let name = std.text.ascii_lower_str(path)
+    is_public_file(path) && [".jpg", ".jpeg", ".png", ".webp", ".avif", ".gif"].any({ e => name.ends_with(e) })
+}
+
+/// The copy of the site on this machine may lack its pictures. It never fetches them from elsewhere.
+priv fn placeholder(c: ContentLayout) -> http.Response {
+    http.Response.text(200, c.placeholder.clone()).with_content_type("image/svg+xml").with_header("Cache-Control", "public, max-age=60").with_header("X-BloodPress-Placeholder", "1").with_header("X-Content-Type-Options", "nosniff")
+}
+
+priv fn below(path: str, prefix: str) -> Option<str> { (try path.strip_prefix(prefix)).ok() }
+
+priv fn missing() -> http.Response { http.Response.text(404, "Not Found").with_content_type(TEXT_PLAIN).with_header("Cache-Control", "no-cache") }
+
+/// An address with `?ver=` names one build of a file for good; any other may get new content.
+priv fn cache_rule(query: str) -> str {
+    if (bp.core.query_get(query, "ver") ?? "").is_empty() { "public, max-age=3600" } else { "public, max-age=31536000, immutable" }
+}
+
+/// Whether a file below a public directory may be sent. The source of PHP files stays private,
+/// and so do hidden files, wherever in the path they are and however the name is encoded.
+priv fn is_public_file(raw: str) -> bool {
+    let path = std.text.ascii_lower_str(bp.core.url_decode_path(raw))
+    if path.contains("\0") || path.contains("\\") { return false }
+    let segments = path.split("/")
+    for s in segments { if s.starts_with(".") || s.is_empty() { return false } }
+    let endings = (segments.get_cloned(segments.len() - 1) ?? "").split(".")
+    // Apache would run `x.php.jpg` as well, so such names are never innocent.
+    for i in 1..endings.len() {
+        let ending = endings[i].clone()
+        if ending.starts_with("php") || ending == "phtml" || ending == "phar" || ending == "phps" || ending == "inc" || ending == "sql" { return false }
+    }
+    true
+}
+
+/// `raw` is the path below `dir` as it was sent.
+priv fn send_file(dir: str, raw: str, req: http.Request, query: str) -> http.Response needs { std.sys.Fs } {
+    if dir.is_empty() || !is_public_file(raw) { return missing() }
+    let options = http.FileOptions { index: .None, cache_control: .Some(cache_rule(query)), redirect_trailing_slash: false, max_buffered_bytes: MAX_FILE_BYTES }
+    let r = http.serve_file(std.path.OsPath.from_str(dir), raw, req, options)
+    if r.status == 404 { return missing() }
+    r
+}
+
+/// `load[chunk_0]=a,b&load[chunk_1]=c` and `load=a,b` as one list.
+priv fn load_list(query: str) -> str {
+    let out: Vec<str> = []
+    for q in bp.core.parse_query(query) { if q.0 == "load" || q.0.starts_with("load[") { out.push(q.1.clone()) } }
+    std.text.join(out, ",")
+}
+
+/// A bundle of several files. Its address names their versions.
+priv fn joined(r: (u16, str, Vec<u8>)) -> http.Response {
+    let rule = if r.0 == 200 { "public, max-age=31536000" } else { "no-cache" }
+    http.Response.bytes(r.0, r.2.clone()).with_content_type(r.1).with_header("Cache-Control", rule).with_header("X-Content-Type-Options", "nosniff")
+}
+
+/// Browsers ask for this by themselves, so a site without one gets an empty answer to keep.
+priv fn favicon(root: str, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let r = send_file(root, "favicon.ico", req, "")
+    if r.status == 404 { http.Response.no_content().with_header("Cache-Control", "public, max-age=86400") } else { r }
+}

@@ -1,0 +1,460 @@
+namespace bp.front
+
+// From a request's path and query to what it shows: `WP::parse_request()` and `redirect_canonical()`.
+
+/// Host services a request may need.
+pub bundle FrontIo = {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Fs,
+}
+
+/// Shared by all requests. `FrontEnv.load()` makes it once, when the server starts.
+pub struct FrontEnv {
+    pub db: bp.db.Db
+    pub cache: bp.db.BpCache
+    pub config: bp.core.SiteConfig
+    pub registry: bp.core.SiteRegistry
+    pub render_env: bp.blocks.RenderEnv
+    pub page_cache: PageCache
+    /// The theme's files, from `BlockTheme.load()`.
+    pub theme: BlockTheme
+    /// The Elasticsearch that searches ask first. Without one, or while it is away, PostgreSQL answers.
+    pub es: bp.search.EsConfig = bp.search.EsConfig {}
+}
+
+/// What a request asks for.
+pub enum RouteMatch {
+    Home { page: i64 }
+    SinglePost { post: bp.core.Post }
+    SinglePage { post: bp.core.Post }
+    CategoryArchive { term: bp.core.Term, page: i64 }
+    TagArchive { term: bp.core.Term, page: i64 }
+    TaxonomyArchive { taxonomy: str, term: bp.core.Term, page: i64 }
+    /// The archive of a whole post type, such as `/events/`.
+    PostTypeArchive { post_type: str, page: i64 }
+    AuthorArchive { user: bp.core.User, page: i64 }
+    DateArchive { year: i64, month: Option<i64>, day: Option<i64>, page: i64 }
+    Search { query: str, page: i64 }
+    /// `kind`: rss2 or atom. `scope`: site, comments, post, author, search or a taxonomy.
+    Feed { kind: str, scope: str, slug: str }
+    /// `kind`: index, news, users, posts-{type} or taxonomies-{taxonomy}.
+    Sitemap { kind: str, page: i64 }
+    RobotsTxt
+    /// Without a location the status, such as 410, is the whole answer.
+    Redirect { location: str, status: u16 }
+    NotFound
+}
+
+/// Later pages than this are never real; the limit also keeps offsets from overflowing.
+priv const MAX_PAGE: i64 = 1_000_000
+
+priv struct Ask {
+    /// Path segments as they came, still percent-encoded.
+    segments: Vec<str>
+    params: Vec<(str, str)>
+    page: i64
+}
+
+priv fn param(a: Ask, name: str) -> str {
+    for p in a.params { if p.0 == name { return p.1.clone() } }
+    ""
+}
+
+/// Finds what a path and query show. `path` has no query in it.
+pub fn resolve(env: FrontEnv, auth: bp.core.AuthContext, path: str, query: str) -> RouteMatch needs { bp.db.Io } fails { bp.core.BpError } {
+    let folder = home_path(env.config)
+    let local = if folder.len() > 0 && (path == folder || path.starts_with("$folder/")) { part(path, folder.len(), path.len()) } else { path.clone() }
+    if local.len() > 2048 || local.contains("\0") { return .NotFound }
+    let ask = Ask { segments: [], params: bp.core.parse_query(query), page: 1 }
+    for s in local.split("/") { if s.len() > 0 { ask.segments.push(s.clone()) } }
+    if ask.segments.len() == 1 && ask.segments[0] == "index.php" { return .Redirect { location: "${home_of(env.config)}/${if query.len() > 0 { "?${clean_url(query)}" } else { "" }}", status: 301 } }
+    if ask.segments.len() > 30 { return .NotFound }
+    let paged = param(ask, "paged")
+    if all_digits(paged) { ask.page = std.num.clamp(to_i64(paged), 1, MAX_PAGE) }
+    if ask.segments.len() == 1 { if file_route(ask.segments[0]) is .Some(r) { return r } }
+    let found = route(env, auth, mut ask)?
+    if found is .NotFound { return moved(env, ask)? }
+    if found is .Redirect { .. } { return found }
+    if canonical_slash(env.config, local) is .Some(right) { return .Redirect { location: "${home_of(env.config)}$right${if query.len() > 0 { "?${clean_url(query)}" } else { "" }}", status: 301 } }
+    found
+}
+
+/// The path with the slash at its end that the site's addresses have, when this one differs.
+priv fn canonical_slash(cfg: bp.core.SiteConfig, path: str) -> Option<str> {
+    if cfg.permalink_structure.len() == 0 || path.trim_matches("/").len() == 0 { return .None }
+    let clean = clean_url("/${path.trim_matches("/")}")
+    let wanted = slashed(cfg, clean)
+    if clean_url(path) == wanted { .None } else { .Some(wanted) }
+}
+
+/// robots.txt and sitemaps.
+priv fn file_route(name: str) -> Option<RouteMatch> {
+    match name {
+        "robots.txt" => return .Some(.RobotsTxt)
+        "wp-sitemap.xml" | "sitemap.xml" | "sitemap_index.xml" => return .Some(.Sitemap { kind: "index", page: 1 })
+        "news-sitemap.xml" | "sitemap-news.xml" => return .Some(.Sitemap { kind: "news", page: 1 })
+        _ => {}
+    }
+    if !name.starts_with("wp-sitemap-") || !name.ends_with(".xml") { return .None }
+    let body = part(name, 11, name.len() - 4)
+    let dash = body.rfind("-") catch { NotFound { .. } => return .None }
+    let page = part(body, dash + 1, body.len())
+    if !all_digits(page) { return .None }
+    .Some(.Sitemap { kind: part(body, 0, dash), page: std.num.clamp(to_i64(page), 1, MAX_PAGE) })
+}
+
+priv fn route(env: FrontEnv, auth: bp.core.AuthContext, mut ask: Ask) -> RouteMatch needs { bp.db.Io } fails { bp.core.BpError } {
+    // Feeds of anything: ".../feed/" and ".../feed/atom/".
+    let n = ask.segments.len()
+    if n >= 1 && ask.segments[n - 1] == "feed" {
+        ask.segments.truncate(n - 1)
+        return feed_route(env, auth, ask, "rss2")?
+    }
+    if n >= 2 && ask.segments[n - 2] == "feed" {
+        let kind = ask.segments[n - 1].clone()
+        if feed_kind(kind) is .Some(k) {
+            ask.segments.truncate(n - 2)
+            return feed_route(env, auth, ask, k)?
+        }
+    }
+    let feed = param(ask, "feed")
+    if feed.len() > 0 {
+        if feed == "comments-rss2" { return .Feed { kind: "rss2", scope: "comments", slug: "" } }
+        let .Some(k) = feed_kind(feed) else { return .NotFound }
+        ask.params.retain { p => p.0 != "feed" }
+        return feed_route(env, auth, ask, k)?
+    }
+    if n >= 2 && ask.segments[n - 2] == "page" && all_digits(ask.segments[n - 1]) {
+        ask.page = std.num.clamp(to_i64(ask.segments[n - 1]), 1, MAX_PAGE)
+        ask.segments.truncate(n - 2)
+    }
+    if ask.segments.len() == 0 { return query_route(env, auth, ask)? }
+    path_route(env, auth, ask)?
+}
+
+priv fn feed_kind(name: str) -> Option<str> {
+    match name {
+        "feed" | "rss2" | "rss" | "rdf" => .Some("rss2")
+        "atom" => .Some("atom")
+        _ => .None
+    }
+}
+
+/// The feed of whatever the rest of the address shows.
+priv fn feed_route(env: FrontEnv, auth: bp.core.AuthContext, ask: Ask, kind: str) -> RouteMatch needs { bp.db.Io } fails { bp.core.BpError } {
+    if ask.segments.len() == 0 && ask.params.all({ p => !in_list(KEY_PARAMS, p.0) || p.0 == "paged" }) { return .Feed { kind: kind.clone(), scope: "site", slug: "" } }
+    if ask.segments.len() == 1 && ask.segments[0] == "comments" { return .Feed { kind: kind.clone(), scope: "comments", slug: "" } }
+    let inner = if ask.segments.len() == 0 { query_route(env, auth, ask)? } else { path_route(env, auth, ask)? }
+    match inner {
+        .CategoryArchive { term, .. } => .Feed { kind: kind.clone(), scope: "category", slug: term.slug.clone() }
+        .TagArchive { term, .. } => .Feed { kind: kind.clone(), scope: "post_tag", slug: term.slug.clone() }
+        .TaxonomyArchive { taxonomy, term, .. } => .Feed { kind: kind.clone(), scope: taxonomy.clone(), slug: term.slug.clone() }
+        .AuthorArchive { user, .. } => .Feed { kind: kind.clone(), scope: "author", slug: user.user_nicename.clone() }
+        .Search { query, .. } => .Feed { kind: kind.clone(), scope: "search", slug: query.clone() }
+        .SinglePost { post } | .SinglePage { post } => .Feed { kind: kind.clone(), scope: "post", slug: "${post.id}" }
+        .Home { .. } => .Feed { kind: kind.clone(), scope: "site", slug: "" }
+        .Redirect { location, status } => .Redirect { location: slashed(env.config, "${if location.ends_with("/") { location.clone() } else { "$location/" }}feed"), status }
+        _ => .NotFound
+    }
+}
+
+/// Addresses without a path: "/?p=12", "/?s=word", and the home page.
+priv fn query_route(env: FrontEnv, auth: bp.core.AuthContext, ask: Ask) -> RouteMatch needs { bp.db.Io } fails { bp.core.BpError } {
+    for name in ["p", "page_id", "attachment_id"] {
+        let v = param(ask, name)
+        if !all_digits(v) { continue }
+        let .Some(p) = bp.db.get_post(env.db, to_i64(v))? else { return .NotFound }
+        return post_route(env, auth, p, param(ask, "preview").len() > 0)?
+    }
+    let words = search_words(ask)
+    if words is .Some(w) { return .Search { query: w, page: ask.page } }
+    let cat = param(ask, "cat")
+    if all_digits(cat) {
+        let .Some(t) = bp.db.get_term(env.db, to_i64(cat), "category")? else { return .NotFound }
+        return term_route(env, t, ask.page, true)?
+    }
+    let user: Option<bp.core.User> = .None
+    if all_digits(param(ask, "author")) { user = bp.db.get_user(env.db, to_i64(param(ask, "author")))? } else if param(ask, "author_name").len() > 0 { user = bp.db.get_user_by_slug(env.db, param(ask, "author_name"))? }
+    if user is .Some(u) { return if env.config.permalink_structure.len() > 0 { .Redirect { location: paged_url(author_url(u.user_nicename, u.id, env.config), ask.page, env.config), status: 301 } } else { .AuthorArchive { user: u.clone(), page: ask.page } } }
+    let m = param(ask, "m")
+    if all_digits(m) && m.len() >= 4 {
+        let segments: Vec<str> = [part(m, 0, 4)]
+        if m.len() >= 6 { segments.push(part(m, 4, 6)) }
+        if m.len() >= 8 { segments.push(part(m, 6, 8)) }
+        return date_route(segments, ask.page)
+    }
+    for t in env.registry.taxonomies {
+        if !t.public { continue }
+        let slug = param(ask, if t.slug == "post_tag" { "tag" } else if t.slug == "category" { "category_name" } else { t.slug })
+        if slug.len() == 0 { continue }
+        let .Some(term) = term_by_slug(env.db, slug, t.slug)? else { return .NotFound }
+        return term_route(env, term, ask.page, true)?
+    }
+    front_route(env, auth, ask)?
+}
+
+/// `/`: the latest posts, or the page chosen for the front.
+priv fn front_route(env: FrontEnv, auth: bp.core.AuthContext, ask: Ask) -> RouteMatch needs { bp.db.Io } fails { bp.core.BpError } {
+    if env.config.show_on_front == "page" && env.config.page_on_front > 0 {
+        if bp.db.get_post(env.db, env.config.page_on_front)? is .Some(p) { if may_read(auth, p) { return .SinglePage { post: p } } }
+    }
+    .Home { page: ask.page }
+}
+
+priv fn search_words(ask: Ask) -> Option<str> {
+    for p in ask.params { if p.0 == "s" { return .Some(part(p.1, 0, p.1.floor_char_boundary(std.num.min(p.1.len(), 400))).trim()) } }
+    .None
+}
+
+/// Whether this visitor may see a post by its status. A password is asked for on the page itself.
+priv fn may_read(auth: bp.core.AuthContext, p: bp.core.Post) -> bool {
+    if p.post_status == "publish" || (p.post_status == "inherit" && p.post_type == "attachment") { return true }
+    match auth.user {
+        .Some(u) => p.post_status != "trash" && p.post_status != "auto-draft" && bp.core.user_can_read_post(u, p)
+        .None => false
+    }
+}
+
+priv fn post_route(env: FrontEnv, auth: bp.core.AuthContext, p: bp.core.Post, preview: bool) -> RouteMatch needs { bp.db.Io } fails { bp.core.BpError } {
+    if !may_read(auth, p) { return .NotFound }
+    if p.post_type == "attachment" { return file_redirect(env, p)? }
+    if p.post_type == "page" {
+        if !preview && env.config.show_on_front == "page" && p.id == env.config.page_for_posts { return .Home { page: 1 } }
+        return .SinglePage { post: p.clone() }
+    }
+    let .Some(d) = env.registry.get_post_type(p.post_type) else { return .NotFound }
+    if !d.public || !d.viewable { return .NotFound }
+    .SinglePost { post: p.clone() }
+}
+
+/// WordPress has had no pages for attachments since 6.4; their addresses lead to the file.
+priv fn file_redirect(env: FrontEnv, p: bp.core.Post) -> RouteMatch needs { bp.db.Io } fails { bp.core.BpError } {
+    let media = with_home(load_media(env.db, [p.id])?, env.config)
+    if media.len() == 0 || media[0].url.len() == 0 { return .NotFound }
+    .Redirect { location: clean_url(media[0].url), status: 301 }
+}
+
+priv fn term_by_slug(db: bp.db.Db, segment: str, taxonomy: str) -> Option<bp.core.Term> needs { bp.db.Io } fails { bp.core.BpError } {
+    for slug in slug_forms(segment) { if bp.db.get_term_by_slug(db, slug, taxonomy)? is .Some(t) { return .Some(t) } }
+    .None
+}
+
+/// A term's archive. An address by number or query leads to the readable one.
+priv fn term_route(env: FrontEnv, t: bp.core.Term, page: i64, by_query: bool) -> RouteMatch needs { bp.db.Io } fails { bp.core.BpError } {
+    if by_query && env.config.permalink_structure.len() > 0 {
+        let up = term_ancestors(env.db, [t.parent])?
+        return .Redirect { location: paged_url(term_url(t, up, env.config, env.registry), page, env.config), status: 301 }
+    }
+    match t.taxonomy {
+        "category" => .CategoryArchive { term: t.clone(), page }
+        "post_tag" => .TagArchive { term: t.clone(), page }
+        _ => .TaxonomyArchive { taxonomy: t.taxonomy.clone(), term: t.clone(), page }
+    }
+}
+
+priv fn date_route(segments: [str], page: i64) -> RouteMatch {
+    let year = to_i64(segments[0])
+    if year < 1000 || year > 9999 { return .NotFound }
+    let month: Option<i64> = .None
+    let day: Option<i64> = .None
+    if segments.len() > 1 {
+        let m = to_i64(segments[1])
+        if m < 1 || m > 12 { return .NotFound }
+        month = .Some(m)
+    }
+    if segments.len() > 2 {
+        let d = to_i64(segments[2])
+        // The calendar knows whether the month has that day.
+        let iso = "${part(segments[0], 0, 4)}-${two(month ?? 1)}-${two(d)}"
+        let .Some(at) = bp.core.iso_to_unix("${iso}T00:00:00") else { return .NotFound }
+        if !bp.core.unix_to_iso(at).starts_with(iso) { return .NotFound }
+        day = .Some(d)
+    }
+    .DateArchive { year, month, day, page }
+}
+
+/// Whether the segments begin with those of a base such as "events" or "blog/tag".
+priv fn has_base(segments: [str], base: str) -> bool {
+    let want = base.split("/")
+    if want.len() > segments.len() || base.len() == 0 { return false }
+    for i in 0..want.len() { if want[i] != segments[i] { return false } }
+    true
+}
+
+priv fn path_route(env: FrontEnv, auth: bp.core.AuthContext, ask: Ask) -> RouteMatch needs { bp.db.Io } fails { bp.core.BpError } {
+    if search_words(ask) is .Some(w) { return .Search { query: w, page: ask.page } }
+    let first = ask.segments[0]
+    let n = ask.segments.len()
+    if first == "author" && n == 2 {
+        for slug in slug_forms(ask.segments[1]) { if bp.db.get_user_by_slug(env.db, slug)? is .Some(u) { return .AuthorArchive { user: u, page: ask.page } } }
+        return .NotFound
+    }
+    if first == "search" && n == 2 { return .Search { query: bp.core.url_decode(ask.segments[1]).trim(), page: ask.page } }
+    if taxonomy_route(env, ask)? is .Some(r) { return r }
+    if type_route(env, auth, ask)? is .Some(r) { return r }
+    if structure_match(trim_slashes(env.config.permalink_structure), ask.segments) is .Some(hit) {
+        // With "/%postname%/" a page may have the same kind of address, and it comes first.
+        if n == 1 || trim_slashes(env.config.permalink_structure).starts_with("%postname%") || trim_slashes(env.config.permalink_structure).starts_with("%category%") {
+            if root_route(env, auth, ask)? is .Some(r) { return r }
+        }
+        if named_post(env, auth, hit, "post", ask)? is .Some(r) { return r }
+    } else if root_route(env, auth, ask)? is .Some(r) {
+        return r
+    }
+    if n <= 3 && first.len() == 4 && ask.segments.all({ s => all_digits(s) }) { return date_route(ask.segments, ask.page) }
+    .NotFound
+}
+
+/// `/category/a/b/`, `/tag/x/`.
+priv fn taxonomy_route(env: FrontEnv, ask: Ask) -> Option<RouteMatch> needs { bp.db.Io } fails { bp.core.BpError } {
+    for t in env.registry.taxonomies {
+        if !t.public || at_root(t) { continue }
+        let base = if t.rewrite_slug.len() > 0 { trim_slashes(t.rewrite_slug) } else { t.slug.clone() }
+        let own = has_base(ask.segments, base)
+        if !own && !(has_base(ask.segments, t.slug) && t.slug != "post_tag") { continue }
+        let used = if own { base.split("/").len() } else { 1 }
+        let left = ask.segments.len() - used
+        if left == 0 || (left > 1 && !t.hierarchical) { continue }
+        if term_by_slug(env.db, ask.segments[ask.segments.len() - 1], t.slug)? is .Some(term) { return .Some(term_route(env, term, ask.page, false)?) }
+        return .Some(.NotFound)
+    }
+    .None
+}
+
+/// Archives and posts of registered post types: `/events/`, `/events/opening-night/`.
+priv fn type_route(env: FrontEnv, auth: bp.core.AuthContext, ask: Ask) -> Option<RouteMatch> needs { bp.db.Io } fails { bp.core.BpError } {
+    for d in env.registry.post_types {
+        if !d.public || d.slug == "post" || d.slug == "page" || d.slug == "attachment" { continue }
+        if d.has_archive && std.text.join(ask.segments, "/") == trim_slashes(d.archive_slug) { return .Some(.PostTypeArchive { post_type: d.slug.clone(), page: ask.page }) }
+        let hit = structure_match(structure_of(d.slug, env.config, env.registry), ask.segments)
+        // The block renderer links to "/{type}/{name}/".
+        if hit is .None && ask.segments.len() == 2 && ask.segments[0] == d.slug { hit = .Some(NameHit { name: ask.segments[1].clone() }) }
+        if hit is .Some(h) { if named_post(env, auth, h, d.slug, ask)? is .Some(r) { return .Some(r) } }
+    }
+    .None
+}
+
+/// Whether the terms of a taxonomy have addresses right below the home page, like pages. A taxonomy asks
+/// for that with `rewrite_slug: "/"`.
+priv fn at_root(t: bp.core.TaxonomyDef) -> bool { t.rewrite_slug == "/" }
+
+/// Pages, and terms that live at the root.
+priv fn root_route(env: FrontEnv, auth: bp.core.AuthContext, ask: Ask) -> Option<RouteMatch> needs { bp.db.Io } fails { bp.core.BpError } {
+    let last = ask.segments[ask.segments.len() - 1]
+    for t in env.registry.taxonomies {
+        if !t.public || !at_root(t) || (ask.segments.len() > 1 && !t.hierarchical) { continue }
+        let .Some(term) = term_by_slug(env.db, last, t.slug)? else { continue }
+        // Only at its own address: "/a/b" is not the term "b" of another term.
+        let own = term_path(term, term_ancestors(env.db, [term.parent])?)
+        if own.split("/").len() == ask.segments.len() { return .Some(term_route(env, term, ask.page, false)?) }
+    }
+    if page_by_path(env.db, ask.segments)? is .Some(p) {
+        if !may_read(auth, p) { return .Some(.NotFound) }
+        if env.config.show_on_front == "page" && p.id == env.config.page_for_posts { return .Some(.Home { page: ask.page }) }
+        if env.config.show_on_front == "page" && p.id == env.config.page_on_front { return .Some(.Redirect { location: "${home_of(env.config)}/", status: 301 }) }
+        return .Some(.SinglePage { post: p })
+    }
+    .None
+}
+
+/// What an address says about the post it is for.
+priv struct NameHit {
+    name: str = ""
+    id: i64 = 0
+}
+
+/// Matches segments against a structure such as "%year%/%monthnum%/%category%/%postname%".
+priv fn structure_match(structure: str, segments: [str]) -> Option<NameHit> {
+    if structure.len() == 0 { return .None }
+    let want = structure.split("/")
+    if segments.len() < want.len() { return .None }
+    let extra = segments.len() - want.len()
+    if extra > 0 && !structure.contains("%category%") { return .None }
+    let hit = NameHit {}
+    let at: u64 = 0
+    for w in want {
+        // A category may have the ones above it in front.
+        if w == "%category%" {
+            at += 1 + extra
+            continue
+        }
+        if !segment_match(w, segments[at], mut hit) { return .None }
+        at += 1
+    }
+    if hit.name.len() == 0 && hit.id == 0 { .None } else { .Some(hit) }
+}
+
+/// One segment against text with at most one tag in it, such as "%postname%.html".
+priv fn segment_match(want: str, got: str, mut hit: NameHit) -> bool {
+    let from = want.find("%") catch { NotFound { .. } => return want == got }
+    let to = want.find_from("%", from + 1) catch { NotFound { .. } => return want == got }
+    let before = part(want, 0, from)
+    let after = part(want, to + 1, want.len())
+    if !got.starts_with(before) || !got.ends_with(after) || got.len() <= before.len() + after.len() { return false }
+    let value = part(got, before.len(), got.len() - after.len())
+    match part(want, from + 1, to) {
+        "year" => all_digits(value) && value.len() == 4
+        "monthnum" | "day" | "hour" | "minute" | "second" => all_digits(value) && value.len() <= 2
+        "post_id" => {
+            if !all_digits(value) { return false }
+            hit.id = to_i64(value)
+            true
+        }
+        "postname" | "pagename" => {
+            hit.name = value
+            true
+        }
+        _ => value.len() > 0
+    }
+}
+
+/// The post an address names, or a redirect when the rest of the address is not its own.
+priv fn named_post(env: FrontEnv, auth: bp.core.AuthContext, hit: NameHit, post_type: str, ask: Ask) -> Option<RouteMatch> needs { bp.db.Io } fails { bp.core.BpError } {
+    let post = if hit.id > 0 { bp.db.get_post(env.db, hit.id)? } else { post_by_slug(env.db, hit.name, [post_type.clone()])? }
+    let .Some(p) = post else { return .None }
+    if p.post_type != post_type || !may_read(auth, p) { return .None }
+    if p.post_status == "publish" {
+        let facts = load_facts(env.db, env.registry, [p.clone()], false)?
+        let url = post_url(p, facts, env.config, env.registry)
+        let own = bp.core.url_decode_path(url_path(url, env.config)).trim_matches("/")
+        let asked = bp.core.url_decode_path("${home_path(env.config)}/${std.text.join(ask.segments, "/")}").trim_matches("/")
+        let alias = ask.segments.len() == 2 && ask.segments[0] == p.post_type
+        if own != asked && !own.contains("?") && !alias { return .Some(.Redirect { location: clean_url(url), status: 301 }) }
+    }
+    .Some(.SinglePost { post: p })
+}
+
+// Addresses that are gone.
+
+/// Looks for where a post went: another date or section, or a slug it had before.
+priv fn moved(env: FrontEnv, ask: Ask) -> RouteMatch needs { bp.db.Io } fails { bp.core.BpError } {
+    let n = ask.segments.len()
+    if n == 0 || env.config.permalink_structure.len() == 0 { return .NotFound }
+    let last = ask.segments[n - 1]
+    let post = post_by_slug(env.db, last, public_types(env.registry))?
+    let ok = match post {
+        .Some(p) => p.post_status == "publish"
+        .None => false
+    }
+    if !ok {
+        post = .None
+        for slug in slug_forms(last) {
+            if bp.db.find_post_by_old_slug(env.db, slug)? is .Some(id) {
+                post = bp.db.get_post(env.db, id)?
+                break
+            }
+        }
+    }
+    let .Some(p) = post else { return .NotFound }
+    if p.post_status != "publish" { return .NotFound }
+    let facts = load_facts(env.db, env.registry, [p.clone()], false)?
+    let url = post_url(p, facts, env.config, env.registry)
+    // Never back to the address that was not found.
+    if bp.core.url_decode_path(url_path(url, env.config)).trim_matches("/") == bp.core.url_decode_path("${home_path(env.config)}/${std.text.join(ask.segments, "/")}").trim_matches("/") { return .NotFound }
+    .Redirect { location: clean_url(url), status: 301 }
+}

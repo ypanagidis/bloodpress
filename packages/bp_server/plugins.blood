@@ -1,0 +1,101 @@
+namespace bp.server
+
+// How a site adds its own code: it writes layers for the plugin services, and a `main` that runs the
+// server with them. Nothing in BloodPress changes for it.
+//
+//     pub fn main() -> u8 {
+//         provide { std.sys.Host, std.tasks.PoolTasks } {
+//             provide { bp.server.NoPlugins } {
+//                 provide { MySite, MyAdmin, MyFront } { bp.server.run_with_plugins(std.os.args()) }
+//             }
+//         }
+//     }
+//
+// The admin side has its hooks in `bp.admin.AdminPlugins`, the public pages in `bp.front.FrontPlugins`
+// and `bp.front.BlockPlugins`. Those that belong to neither are here.
+
+/// The tables, post types, REST routes and background work of a site.
+pub shareable service SitePlugins default SitePlugins.None {
+    /// SQL that creates the tables of the plugins, in order. It runs in one transaction in `init-db` and
+    /// at every start, after BloodPress's own, so write `CREATE TABLE IF NOT EXISTS` and the like.
+    fn extra_schemas() -> Vec<str> { [] }
+
+    /// Adds post types, taxonomies, statuses and capabilities of roles. Called whenever the site is loaded:
+    /// at the start and after a change of settings.
+    fn register_types(mut _reg: bp.core.SiteRegistry) {}
+
+    /// Answers a REST route, `/acme/v1/things`, before BloodPress's own. `method` is the one that is meant,
+    /// also when a POST stands for it. Ask `bp.rest.authenticate()` who is asking. `.None` when the route is
+    /// not this plugin's. See `with_change()` for what an answer makes stale.
+    fn handle_rest(_env: AppState, _method: str, _path: str, _query: str, _headers: [(str, str)], _body: [u8]) -> Option<http.Response> { .None }
+
+    /// Called after a post was created, changed, trashed or deleted through the REST API or the admin
+    /// screens, with the post as it was and as it is. The change is saved already, so a failure is only
+    /// logged.
+    fn on_post_write(_db: bp.db.Db, _before: Option<bp.core.Post>, _after: Option<bp.core.Post>) fails { bp.core.BpError } {}
+
+    /// Called every ten seconds by one thread, and once more when the server stops. A failure is logged.
+    fn on_tick(_db: bp.db.Db, _site: bp.core.SiteConfig) fails { bp.core.BpError } {}
+}
+
+/// Nothing beside WordPress.
+pub layer SitePlugins.None: SitePlugins {}
+
+/// Every service a site may write a layer for.
+pub bundle Plugins = { SitePlugins, bp.admin.AdminPlugins, bp.front.FrontPlugins, bp.front.BlockPlugins }
+
+/// Plain WordPress: the default of every hook.
+pub bundle NoPlugins = { SitePlugins.None, bp.admin.AdminPlugins.None, bp.front.FrontPlugins.None, bp.front.BlockPlugins.None }
+
+/// What an answer of a plugin changed on the site.
+pub enum Change {
+    /// Nothing that visitors see.
+    Nothing
+    /// The discussion below one post.
+    Comments { post: i64 }
+    /// These posts: they are indexed for the search again, and every page is made anew.
+    Posts { ids: Vec<i64> }
+    /// Anything.
+    Everything
+}
+
+/// Between a plugin and the server; it never reaches a client.
+priv const CHANGE_HEADER: str = "X-BP-Change"
+
+/// Says what an answer changed, for `SitePlugins.handle_rest()` and `AdminPlugins.handle_ajax()`. Without it
+/// a successful write counts as a change of everything, and reading as none.
+pub fn with_change(move r: http.Response, change: Change) -> http.Response {
+    let text = match change {
+        .Nothing => "nothing"
+        .Comments { post } => "comments $post"
+        .Posts { ids } => "posts ${std.text.join(["$i" for i in ids], ",")}"
+        .Everything => "everything"
+    }
+    let out = move r
+    out.with_header(CHANGE_HEADER, text)
+}
+
+/// Takes what `with_change()` wrote out of an answer.
+priv fn take_change(mut r: http.Response) -> Option<Change> {
+    let said = r.header(CHANGE_HEADER)?
+    r.headers = r.headers.replace("$CHANGE_HEADER: $said\r\n", "")
+    let words = said.split(" ")
+    let rest = words.get_cloned(1) ?? ""
+    match words[0] {
+        "nothing" => .Some(.Nothing)
+        "comments" => .Some(.Comments { post: std.num.parse_i64(rest) ?? 0 })
+        "posts" => {
+            let ids: Vec<i64> = []
+            for one in rest.split(",") { add_id(mut ids, std.num.parse_i64(one) ?? 0) }
+            .Some(.Posts { ids })
+        }
+        _ => .Some(.Everything)
+    }
+}
+
+/// Whether the visitor came over HTTPS, as the proxy in front of this server says. `bp.rest.authenticate()`
+/// asks for it.
+pub fn is_secure(headers: [(str, str)]) -> bool {
+    let first = header_of(headers, "x-forwarded-proto").split(",").get_cloned(0) ?? ""
+    std.text.eq_ignore_ascii_case(first.trim(), "https")
+}

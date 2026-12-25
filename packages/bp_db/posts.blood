@@ -1,0 +1,576 @@
+namespace bp.db
+
+// Posts: reads by id and slug, writes with their counters, revisions, autosaves and edit locks.
+// Listing queries are in post_query.blood and post meta is in meta.blood.
+//
+// Rows are locked in one order everywhere, so concurrent editors cannot deadlock:
+//   bp_posts -> bp_term_relationships / bp_term_feed -> bp_term_taxonomy -> status, author, month
+//   counters. The counters are shared by the whole newsroom, so they come last and stay locked
+//   for the shortest time.
+
+priv const TS_FMT: str = "'YYYY-MM-DD\"T\"HH24:MI:SS'"
+
+/// Reads a timestamp column as `2026-12-24T22:00:00`.
+priv fn ts_col(col: str) -> str {
+    "to_char($col AT TIME ZONE 'UTC', $TS_FMT)"
+}
+
+/// The SELECT list `post_from_row` decodes, for `bp_posts` under the alias `p`.
+priv fn post_cols() -> str {
+    "p.id, p.post_author, ${ts_col("p.post_date")}, ${ts_col("p.post_date_gmt")}, p.post_content, p.post_title, p.post_excerpt, p.post_status, p.comment_status, p.ping_status, p.post_password, p.post_name, p.to_ping, p.pinged, ${ts_col("p.post_modified")}, ${ts_col("p.post_modified_gmt")}, p.post_content_filtered, p.post_parent, p.guid, p.menu_order, p.post_type, p.post_mime_type, p.comment_count, p.featured_media, p.is_sticky, p.post_format, p.page_template, p.primary_category_id, p.meta::text"
+}
+
+/// `post_cols` without what only an article's own page needs: its text, which is stored out of line,
+/// and its meta, which has to be turned into text.
+priv fn card_cols() -> str {
+    "p.id, p.post_author, ${ts_col("p.post_date")}, ${ts_col("p.post_date_gmt")}, '', p.post_title, p.post_excerpt, p.post_status, p.comment_status, p.ping_status, p.post_password, p.post_name, '', '', ${ts_col("p.post_modified")}, ${ts_col("p.post_modified_gmt")}, '', p.post_parent, p.guid, p.menu_order, p.post_type, p.post_mime_type, p.comment_count, p.featured_media, p.is_sticky, p.post_format, p.page_template, p.primary_category_id, '{}'"
+}
+
+/// How many columns `post_cols` and `card_cols` have.
+priv const POST_COL_COUNT: u64 = 29
+
+priv fn post_from_row(r: [Option<Vec<u8>>]) -> bp.core.Post {
+    bp.core.Post {
+        id: col_i64(r, 0),
+        post_author: col_i64(r, 1),
+        post_date: col_str(r, 2),
+        post_date_gmt: col_str(r, 3),
+        post_content: col_str(r, 4),
+        post_title: col_str(r, 5),
+        post_excerpt: col_str(r, 6),
+        post_status: col_str(r, 7),
+        comment_status: col_str(r, 8),
+        ping_status: col_str(r, 9),
+        post_password: col_str(r, 10),
+        post_name: col_str(r, 11),
+        to_ping: col_str(r, 12),
+        pinged: col_str(r, 13),
+        post_modified: col_str(r, 14),
+        post_modified_gmt: col_str(r, 15),
+        post_content_filtered: col_str(r, 16),
+        post_parent: col_i64(r, 17),
+        guid: col_str(r, 18),
+        menu_order: col_i64(r, 19),
+        post_type: col_str(r, 20),
+        post_mime_type: col_str(r, 21),
+        comment_count: col_i64(r, 22),
+        featured_media: col_i64(r, 23),
+        is_sticky: col_bool(r, 24),
+        post_format: col_str(r, 25),
+        page_template: col_str(r, 26),
+        primary_category_id: col_i64(r, 27),
+        meta_json: col_str(r, 28),
+    }
+}
+
+priv fn posts_from(res: pg.QueryResult) -> Vec<bp.core.Post> {
+    [post_from_row(r) for r in res.rows]
+}
+
+priv fn first_post(res: pg.QueryResult) -> Option<bp.core.Post> {
+    if res.rows.len() == 0 { .None } else { .Some(post_from_row(res.rows[0])) }
+}
+
+priv fn one_post(res: pg.QueryResult, id: i64) -> bp.core.Post fails { bp.core.BpError } {
+    if res.rows.len() == 0 { fail .NotFound("no such post: $id") }
+    post_from_row(res.rows[0])
+}
+
+// ---------------------------------------------------------------------------
+// Reads
+// ---------------------------------------------------------------------------
+
+pub fn get_post(db: Db, id: i64) -> Option<bp.core.Post> needs { Io } fails { bp.core.BpError } {
+    cached(db, POSTS, "id:$id", POSTS_TTL, put_opt_post, take_opt_post, { => first_post(db.query("SELECT ${post_cols()} FROM bp_posts p WHERE p.id = $1", [p_i64(id)], 0)?) })?
+}
+
+/// Finds a post by slug. When several share it, the published one wins, then the newest.
+pub fn get_post_by_slug(db: Db, slug: str, post_type: str) -> Option<bp.core.Post> needs { Io } fails { bp.core.BpError } {
+    let sql = "SELECT ${post_cols()} FROM bp_posts p WHERE p.post_name = $1 AND p.post_type = $2 ORDER BY (p.post_status = 'publish') DESC, p.id DESC LIMIT 1"
+    cached(db, POSTS, key_of_two("slug", post_type, slug), POSTS_TTL, put_opt_post, take_opt_post, { => first_post(db.query(sql, [p_str(slug), p_str(post_type)], 0)?) })?
+}
+
+/// Fetches many posts in one query, in the order of `ids`. Unknown ids are left out.
+pub fn get_posts_by_ids(db: Db, ids: [i64]) -> Vec<bp.core.Post> needs { Io } fails { bp.core.BpError } {
+    if ids.len() == 0 { return [] }
+    let sql = "SELECT ${post_cols()} FROM bp_posts p WHERE p.id = ANY($1::bigint[]) ORDER BY array_position($1::bigint[], p.id)"
+    posts_from(db.query(sql, [p_ids(ids)], 0)?)
+}
+
+/// `get_posts_by_ids` for cards and lists: `post_content`, `post_content_filtered`, `to_ping` and
+/// `pinged` are empty and `meta_json` is `{}`. Never save what this returns.
+pub fn get_post_cards_by_ids(db: Db, ids: [i64]) -> Vec<bp.core.Post> needs { Io } fails { bp.core.BpError } {
+    if ids.len() == 0 { return [] }
+    let sql = "SELECT ${card_cols()} FROM bp_posts p WHERE p.id = ANY($1::bigint[]) ORDER BY array_position($1::bigint[], p.id)"
+    posts_from(db.query(sql, [p_ids(ids)], 0)?)
+}
+
+// ---------------------------------------------------------------------------
+// Dates
+// ---------------------------------------------------------------------------
+
+/// `z(tz, off)`: the site's zone from its options, so that a date given only in local time or only
+/// in UTC can be completed.
+priv fn sql_zone() -> str {
+    "z AS (SELECT COALESCE((SELECT option_value FROM bp_options WHERE option_name = 'timezone_string'), '') AS tz, COALESCE((SELECT option_value::float8 FROM bp_options WHERE option_name = 'gmt_offset' AND option_value ~ '^-?[0-9]{1,2}([.][0-9]+)?$'), 0) * interval '1 hour' AS off)"
+}
+
+/// UTC instant to site wall-clock time, both held as `timestamp`.
+priv fn sql_to_local(x: str) -> str {
+    "(CASE WHEN z.tz <> '' THEN ($x AT TIME ZONE 'UTC') AT TIME ZONE z.tz ELSE $x + z.off END)"
+}
+
+priv fn sql_to_gmt(x: str) -> str {
+    "(CASE WHEN z.tz <> '' THEN ($x AT TIME ZONE z.tz) AT TIME ZONE 'UTC' ELSE $x - z.off END)"
+}
+
+/// An optional ISO date parameter as `timestamp`, NULL when empty.
+priv fn sql_ts(n: u64) -> str {
+    "NULLIF($$${n}::text, '')::timestamp"
+}
+
+/// A date to store, or an empty parameter for "no date", which WordPress also writes as
+/// `0000-00-00 00:00:00`. PostgreSQL would accept words such as `infinity` or `tomorrow`; those are
+/// refused here, and any other malformed date by the server.
+priv fn p_date(s: str) -> pg.Param fails { bp.core.BpError } {
+    if s.len() == 0 || s.starts_with("0000-") { return pg.Param.text("") }
+    let first = s.byte(0)
+    if first < '0' || first > '9' { fail .BadRequest("invalid date: $s") }
+    p_str(s)
+}
+
+/// `v(dl, dg, ml, mg)`: post date and modified date, local and UTC. Four parameters from `$n` on
+/// hold what the caller gave; missing halves come from the other half, a missing post date is now,
+/// and a missing modified date is `modified`.
+priv fn sql_dates(n: u64, modified: str) -> str {
+    let dl = sql_ts(n)
+    let dg = sql_ts(n + 1)
+    let ml = sql_ts(n + 2)
+    let mg = sql_ts(n + 3)
+    let now = "date_trunc('second', now() AT TIME ZONE 'UTC')"
+    "WITH ${sql_zone()}, d AS (SELECT z.*, COALESCE($dl, ${sql_to_local("COALESCE($dg, $now)")}) AS dl, COALESCE($dg, ${sql_to_gmt(dl)}, $now) AS dg, $ml AS ml, $mg AS mg, $now AS n FROM z), v AS (SELECT z.dl, z.dg, COALESCE(z.ml, ${sql_to_local("z.mg")}, $modified) AS ml, COALESCE(z.mg, ${sql_to_gmt("z.ml")}, ${if modified == "z.dl" { "z.dg" } else { "z.n" }}) AS mg FROM d AS z)"
+}
+
+// ---------------------------------------------------------------------------
+// Counters
+// ---------------------------------------------------------------------------
+
+/// The columns of a post that the counters and the term feed depend on.
+priv struct PostKey {
+    id: i64
+    post_type: str
+    status: str
+    author: i64
+    date: str
+    name: str
+    parent: i64
+}
+
+priv fn key_of(p: bp.core.Post) -> PostKey {
+    PostKey { id: p.id, post_type: p.post_type.clone(), status: p.post_status.clone(), author: p.post_author, date: p.post_date.clone(), name: p.post_name.clone(), parent: p.post_parent }
+}
+
+/// Reads a post's key columns and holds its row until the transaction ends.
+priv fn lock_post(mut c: pg.Conn, id: i64) -> PostKey needs { std.sys.Net, std.sys.Poll } fails { bp.core.BpError } {
+    let sql = "SELECT p.id, p.post_type, p.post_status, p.post_author, ${ts_col("p.post_date")}, p.post_name, p.post_parent FROM bp_posts p WHERE p.id = $1 FOR UPDATE"
+    let res = conn_query(mut c, sql, [p_i64(id)], 0)?
+    if res.rows.len() == 0 { fail .NotFound("no such post: $id") }
+    let r = res.rows[0].view_of()
+    PostKey { id, post_type: col_str(r, 1), status: col_str(r, 2), author: col_i64(r, 3), date: col_str(r, 4), name: col_str(r, 5), parent: col_i64(r, 6) }
+}
+
+/// Months count what the admin's date filter lists: everything but auto-drafts and the trash.
+priv fn in_month_counts(status: str) -> bool {
+    status != "trash" && status != "auto-draft"
+}
+
+/// Term counts cover published posts, plus media, which is never "published".
+priv fn in_term_counts(k: PostKey) -> bool {
+    k.status == "publish" || (k.post_type == "attachment" && k.status == "inherit")
+}
+
+priv fn month_of(date: str) -> str {
+    let b = std.bytes.of_str(date)
+    if b.len() < 7 { "" } else { std.text.from_utf8_lossy(b.view_of()[0..7]) }
+}
+
+/// Moves one post from `old` to `new` in the status, author and month counters.
+/// `.None` stands for "did not exist" or "no longer exists".
+priv fn move_counts(mut c: pg.Conn, old: Option<PostKey>, new: Option<PostKey>) needs { std.sys.Net, std.sys.Poll } fails { bp.core.BpError } {
+    let types: Vec<str> = []
+    let statuses: Vec<str> = []
+    let authors: Vec<i64> = []
+    let deltas: Vec<i64> = []
+    let m_types: Vec<str> = []
+    let m_dates: Vec<str> = []
+    let m_deltas: Vec<i64> = []
+    if old is .Some(k) {
+        types.push(k.post_type.clone())
+        statuses.push(k.status.clone())
+        authors.push(k.author)
+        deltas.push(-1)
+        if in_month_counts(k.status) {
+            m_types.push(k.post_type.clone())
+            m_dates.push(k.date.clone())
+            m_deltas.push(-1)
+        }
+    }
+    if new is .Some(k) {
+        types.push(k.post_type.clone())
+        statuses.push(k.status.clone())
+        authors.push(k.author)
+        deltas.push(1)
+        if in_month_counts(k.status) {
+            m_types.push(k.post_type.clone())
+            m_dates.push(k.date.clone())
+            m_deltas.push(1)
+        }
+    }
+    let same_status = types.len() == 2 && types[0] == types[1] && statuses[0] == statuses[1]
+    if !same_status {
+        // ORDER BY fixes the order in which concurrent transactions lock these rows.
+        let sql = "INSERT INTO bp_post_status_counts AS t (post_type, post_status, total) SELECT v.t, v.s, sum(v.d) FROM unnest($1::text[], $2::text[], $3::bigint[]) AS v(t, s, d) GROUP BY v.t, v.s HAVING sum(v.d) <> 0 ORDER BY v.t, v.s ON CONFLICT (post_type, post_status) DO UPDATE SET total = GREATEST(0, t.total + EXCLUDED.total)"
+        let _ = conn_exec(mut c, sql, [p_strs(types), p_strs(statuses), p_ids(deltas)], 0)?
+    }
+    if !(same_status && authors[0] == authors[1]) {
+        let sql = "INSERT INTO bp_post_author_counts AS t (post_type, post_status, post_author, total) SELECT v.t, v.s, v.a, sum(v.d) FROM unnest($1::text[], $2::text[], $3::bigint[], $4::bigint[]) AS v(t, s, a, d) GROUP BY v.t, v.s, v.a HAVING sum(v.d) <> 0 ORDER BY v.t, v.s, v.a ON CONFLICT (post_type, post_status, post_author) DO UPDATE SET total = GREATEST(0, t.total + EXCLUDED.total)"
+        let _ = conn_exec(mut c, sql, [p_strs(types), p_strs(statuses), p_ids(authors), p_ids(deltas)], 0)?
+    }
+    let same_month = m_types.len() == 2 && m_types[0] == m_types[1] && month_of(m_dates[0]) == month_of(m_dates[1])
+    if m_types.len() > 0 && !same_month {
+        let sql = "INSERT INTO bp_post_month_counts AS t (post_type, year, month, total) SELECT v.t, EXTRACT(YEAR FROM v.m), EXTRACT(MONTH FROM v.m), sum(v.d) FROM unnest($1::text[], $2::text[]::timestamp[], $3::bigint[]) AS v(t, m, d) GROUP BY 1, 2, 3 HAVING sum(v.d) <> 0 ORDER BY 1, 2, 3 ON CONFLICT (post_type, year, month) DO UPDATE SET total = GREATEST(0, t.total + EXCLUDED.total)"
+        let _ = conn_exec(mut c, sql, [p_strs(m_types), p_strs(m_dates), p_ids(m_deltas)], 0)?
+    }
+}
+
+/// Adds one to the count of every term in `plus` and subtracts one from every term in `minus`.
+///
+/// Locking and updating are two statements on purpose. In one statement, the UPDATE would look for
+/// the row versions from before it got the locks, and deadlock with whoever waits on those.
+priv fn bump_term_counts(mut c: pg.Conn, plus: [i64], minus: [i64]) needs { std.sys.Net, std.sys.Poll } fails { bp.core.BpError } {
+    if plus.len() + minus.len() == 0 { return }
+    let params = [p_ids(plus), p_ids(minus)]
+    let _ = conn_query(mut c, "SELECT 1 FROM bp_term_taxonomy WHERE term_taxonomy_id = ANY($1::bigint[] || $2::bigint[]) ORDER BY term_taxonomy_id FOR NO KEY UPDATE", params, 0)?
+    let _ = conn_exec(mut c, "UPDATE bp_term_taxonomy SET count = GREATEST(0, count + CASE WHEN term_taxonomy_id = ANY($1::bigint[]) THEN 1 ELSE -1 END) WHERE term_taxonomy_id = ANY($1::bigint[] || $2::bigint[])", params, 0)?
+}
+
+priv fn post_ttids(mut c: pg.Conn, id: i64) -> Vec<i64> needs { std.sys.Net, std.sys.Poll } fails { bp.core.BpError } {
+    let res = conn_query(mut c, "SELECT term_taxonomy_id FROM bp_term_relationships WHERE object_id = $1", [p_i64(id)], 0)?
+    [col_i64(r, 0) for r in res.rows]
+}
+
+/// Carries a change of status, type, author or date over to the term feed and all counters.
+priv fn apply_transition(mut c: pg.Conn, old: PostKey, new: PostKey) needs { std.sys.Net, std.sys.Poll } fails { bp.core.BpError } {
+    if old.status != new.status || old.post_type != new.post_type || old.date != new.date {
+        let sql = "UPDATE bp_term_feed f SET post_type = p.post_type, post_status = p.post_status, post_date = p.post_date FROM bp_posts p WHERE p.id = $1 AND f.post_id = p.id"
+        let _ = conn_exec(mut c, sql, [p_i64(old.id)], 0)?
+    }
+    if in_term_counts(old) != in_term_counts(new) {
+        let ttids = post_ttids(mut c, old.id)?
+        if in_term_counts(new) { bump_term_counts(mut c, ttids, [])? } else { bump_term_counts(mut c, [], ttids)? }
+    }
+    move_counts(mut c, .Some(old.clone()), .Some(new.clone()))?
+}
+
+/// Posts per status of one type, from the maintained counters.
+pub fn get_status_counts(db: Db, post_type: str) -> Vec<bp.core.StatusCount> needs { Io } fails { bp.core.BpError } {
+    cached(db, COUNTS, "status:$post_type", COUNTS_TTL, put_statuses, take_statuses, { => read_status_counts(db, post_type)? })?
+}
+
+priv fn read_status_counts(db: Db, post_type: str) -> Vec<bp.core.StatusCount> needs { Io } fails { bp.core.BpError } {
+    let res = db.query("SELECT post_status, total FROM bp_post_status_counts WHERE post_type = $1 AND total > 0 ORDER BY post_status", [p_str(post_type)], 0)?
+    [bp.core.StatusCount { status: col_str(r, 0), total: col_i64(r, 1) } for r in res.rows]
+}
+
+/// Posts per month of one type, newest first. Counts every status but `auto-draft` and `trash`, as
+/// the admin's date filter does; the table does not tell published posts apart.
+pub fn get_month_counts(db: Db, post_type: str) -> Vec<bp.core.MonthCount> needs { Io } fails { bp.core.BpError } {
+    cached(db, COUNTS, "month:$post_type", COUNTS_TTL, put_months, take_months, { => read_month_counts(db, post_type)? })?
+}
+
+priv fn read_month_counts(db: Db, post_type: str) -> Vec<bp.core.MonthCount> needs { Io } fails { bp.core.BpError } {
+    let res = db.query("SELECT year, month, total FROM bp_post_month_counts WHERE post_type = $1 AND total > 0 ORDER BY year DESC, month DESC", [p_str(post_type)], 0)?
+    [bp.core.MonthCount { year: col_i64(r, 0), month: col_i64(r, 1), total: col_i64(r, 2) } for r in res.rows]
+}
+
+// ---------------------------------------------------------------------------
+// Writes
+// ---------------------------------------------------------------------------
+
+/// Parameters `$1`..`$23` shared by INSERT and UPDATE, everything but the dates.
+priv fn post_params(p: bp.core.Post) -> Vec<pg.Param> {
+    [
+        p_i64(p.post_author), p_str(p.post_content), p_str(p.post_title), p_str(p.post_excerpt), p_str(p.post_status),
+        p_str(p.comment_status), p_str(p.ping_status), p_str(p.post_password), p_str(p.post_name), p_str(p.to_ping),
+        p_str(p.pinged), p_str(p.post_content_filtered), p_i64(p.post_parent), p_str(p.guid), p_i64(p.menu_order),
+        p_str(p.post_type), p_str(p.post_mime_type), p_i64(p.featured_media), p_bool(p.is_sticky), p_str(p.post_format),
+        p_str(p.page_template), p_i64(p.primary_category_id), p_str(p.meta_json),
+    ]
+}
+
+priv const POST_WRITE_COLS: str = "post_author, post_content, post_title, post_excerpt, post_status, comment_status, ping_status, post_password, post_name, to_ping, pinged, post_content_filtered, post_parent, guid, menu_order, post_type, post_mime_type, featured_media, is_sticky, post_format, page_template, primary_category_id, meta"
+priv const POST_WRITE_VALS: str = "$1::bigint, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::bigint, $14, $15::int, $16, $17, $18::bigint, $19::boolean, $20, $21, $22::bigint, COALESCE(NULLIF($23::text, ''), '{}')::jsonb"
+priv const DATE_COLS: str = "post_date, post_date_gmt, post_modified, post_modified_gmt"
+priv const DATE_VALS: str = "v.dl AT TIME ZONE 'UTC', v.dg AT TIME ZONE 'UTC', v.ml AT TIME ZONE 'UTC', v.mg AT TIME ZONE 'UTC'"
+
+/// Inserts a post and counts it. The id is assigned here (`post.id` is ignored) and empty dates
+/// default to now in the site's time zone. Attach terms afterwards with `set_post_terms`.
+pub fn create_post(db: Db, post: bp.core.Post) -> bp.core.Post needs { Io } fails { bp.core.BpError } {
+    tx_on(db, new_post_groups(), { c => conn_create_post(mut c, post)? })?
+}
+
+priv fn conn_create_post(mut c: pg.Conn, post: bp.core.Post) -> bp.core.Post needs { std.sys.Net, std.sys.Poll } fails { bp.core.BpError } {
+    let sql = "${sql_dates(24, "z.dl")} INSERT INTO bp_posts AS p ($POST_WRITE_COLS, comment_count, $DATE_COLS) SELECT $POST_WRITE_VALS, 0, $DATE_VALS FROM v RETURNING ${post_cols()}"
+    let params = post_params(post)
+    params.push(p_date(post.post_date)?)
+    params.push(p_date(post.post_date_gmt)?)
+    params.push(p_date(post.post_modified)?)
+    params.push(p_date(post.post_modified_gmt)?)
+    let created = one_post(conn_query(mut c, sql, params, 0)?, 0)?
+    move_counts(mut c, .None, .Some(key_of(created)))?
+    created
+}
+
+/// When the caller changed one half of a local/UTC pair and left the other as it was, the
+/// untouched half is stale: drop it so that it is derived again. No date at all keeps the old one.
+priv fn date_pair(old_l: str, old_g: str, new_l: str, new_g: str) -> (pg.Param, pg.Param) fails { bp.core.BpError } {
+    if new_l.len() == 0 && new_g.len() == 0 { return (p_date(old_l)?, p_date(old_g)?) }
+    let l_changed = new_l != old_l
+    let g_changed = new_g != old_g
+    if l_changed && !g_changed && new_l.len() > 0 { return (p_date(new_l)?, pg.Param.text("")) }
+    if g_changed && !l_changed && new_g.len() > 0 { return (pg.Param.text(""), p_date(new_g)?) }
+    (p_date(new_l)?, p_date(new_g)?)
+}
+
+/// Saves `updated` over the post `old.id`, in one transaction with everything derived from it.
+///
+/// Counters move from what the row says at that moment, not from `old`, so a stale `old` cannot
+/// corrupt them. `post_modified` becomes now unless `updated` carries a different one than `old`.
+/// `comment_count` belongs to the comments API and is not written.
+pub fn update_post(db: Db, old: bp.core.Post, updated: bp.core.Post, save_revision: bool, editor_id: i64) -> bp.core.Post needs { Io } fails { bp.core.BpError } {
+    tx_on(db, post_groups(), { c => conn_update_post(mut c, old, updated, save_revision, editor_id)? })?
+}
+
+priv fn conn_update_post(mut c: pg.Conn, old: bp.core.Post, updated: bp.core.Post, save_revision: bool, editor_id: i64) -> bp.core.Post needs { std.sys.Net, std.sys.Poll } fails { bp.core.BpError } {
+    let before = lock_post(mut c, old.id)?
+    let after = write_post(mut c, old, updated)?
+    let after_key = key_of(after)
+    if before.name != after.post_name && before.name.len() > 0 && (before.status == "publish" || in_term_counts(after_key)) {
+        record_old_slug(mut c, after.id, before.name, after.post_name)?
+    }
+    if save_revision { insert_revision(mut c, after, editor_id)? }
+    apply_transition(mut c, before, after_key)?
+    after
+}
+
+priv fn write_post(mut c: pg.Conn, old: bp.core.Post, updated: bp.core.Post) -> bp.core.Post needs { std.sys.Net, std.sys.Poll } fails { bp.core.BpError } {
+    let params = post_params(updated)
+    let (dl, dg) = date_pair(old.post_date, old.post_date_gmt, updated.post_date, updated.post_date_gmt)?
+    params.push(dl)
+    params.push(dg)
+    let same_modified = updated.post_modified == old.post_modified && updated.post_modified_gmt == old.post_modified_gmt
+    if same_modified || (updated.post_modified.len() == 0 && updated.post_modified_gmt.len() == 0) {
+        params.push(pg.Param.text(""))
+        params.push(pg.Param.text(""))
+    } else {
+        let (ml, mg) = date_pair(old.post_modified, old.post_modified_gmt, updated.post_modified, updated.post_modified_gmt)?
+        params.push(ml)
+        params.push(mg)
+    }
+    params.push(p_i64(old.id))
+    let sql = "${sql_dates(24, sql_to_local("z.n"))} UPDATE bp_posts AS p SET ($POST_WRITE_COLS, $DATE_COLS) = ROW($POST_WRITE_VALS, $DATE_VALS) FROM v WHERE p.id = $28::bigint RETURNING ${post_cols()}"
+    one_post(conn_query(mut c, sql, params, 0)?, old.id)?
+}
+
+/// Remembers `old_slug` for redirects, and forgets it for a slug that is in use again.
+priv fn record_old_slug(mut c: pg.Conn, id: i64, old_slug: str, new_slug: str) needs { std.sys.Net, std.sys.Poll } fails { bp.core.BpError } {
+    let _ = conn_exec(mut c, "DELETE FROM bp_postmeta WHERE post_id = $1 AND meta_key = '_wp_old_slug' AND meta_value = ANY($2::text[])", [p_i64(id), p_strs([old_slug.clone(), new_slug.clone()])], 0)?
+    let _ = conn_exec(mut c, "INSERT INTO bp_postmeta (post_id, meta_key, meta_value) VALUES ($1, '_wp_old_slug', $2)", [p_i64(id), p_str(old_slug)], 0)?
+}
+
+priv const TRASH_SUFFIX: str = "__trashed"
+
+/// Moves a post to the trash. As in WordPress, the previous status and slug are kept in post meta
+/// and the slug gets a `__trashed` suffix, so that it can be used again.
+pub fn trash_post(db: Db, id: i64, editor_id: i64) -> bp.core.Post needs { Io } fails { bp.core.BpError } {
+    tx_on(db, post_groups(), { c => conn_trash_post(mut c, id, editor_id)? })?
+}
+
+priv fn conn_trash_post(mut c: pg.Conn, id: i64, editor_id: i64) -> bp.core.Post needs { std.sys.Net, std.sys.Poll } fails { bp.core.BpError } {
+    let before = lock_post(mut c, id)?
+    if before.status == "trash" {
+        return one_post(conn_query(mut c, "SELECT ${post_cols()} FROM bp_posts p WHERE p.id = $1", [p_i64(id)], 0)?, id)?
+    }
+    conn_meta_set(mut c, .Post, id, "_wp_trash_meta_status", before.status)?
+    let now = first_i64(conn_query(mut c, "SELECT EXTRACT(EPOCH FROM now())::bigint", [], 0)?)
+    conn_meta_set(mut c, .Post, id, "_wp_trash_meta_time", "$now")?
+    if editor_id > 0 { conn_meta_set(mut c, .Post, id, "_edit_last", "$editor_id")? }
+    let slug = before.name.clone()
+    if slug.len() > 0 && !slug.ends_with(TRASH_SUFFIX) {
+        conn_meta_set(mut c, .Post, id, "_wp_desired_post_slug", slug)?
+        slug.push(TRASH_SUFFIX)
+    }
+    set_status(mut c, before, "trash", slug)?
+}
+
+/// Takes a post out of the trash as a draft, with its old slug unless that has been taken since.
+pub fn untrash_post(db: Db, id: i64) -> bp.core.Post needs { Io } fails { bp.core.BpError } {
+    tx_on(db, post_groups(), { c => conn_untrash_post(mut c, id)? })?
+}
+
+priv fn conn_untrash_post(mut c: pg.Conn, id: i64) -> bp.core.Post needs { std.sys.Net, std.sys.Poll } fails { bp.core.BpError } {
+    let before = lock_post(mut c, id)?
+    if before.status != "trash" { fail .BadRequest("post $id is not in the trash") }
+    let sql = "SELECT m.meta_value FROM bp_postmeta m WHERE m.post_id = $1 AND m.meta_key = '_wp_desired_post_slug' AND NOT EXISTS (SELECT 1 FROM bp_posts o WHERE o.post_name = m.meta_value AND o.post_type = $2 AND o.id <> $1) LIMIT 1"
+    let want = conn_query(mut c, sql, [p_i64(id), p_str(before.post_type)], 0)?
+    let slug = if want.rows.len() > 0 { col_str(want.rows[0], 0) } else { before.name.clone() }
+    // An attachment has no draft state.
+    let status = if before.post_type == "attachment" { "inherit" } else { "draft" }
+    let _ = conn_exec(mut c, "DELETE FROM bp_postmeta WHERE post_id = $1 AND meta_key IN ('_wp_trash_meta_status', '_wp_trash_meta_time', '_wp_desired_post_slug')", [p_i64(id)], 0)?
+    set_status(mut c, before, status, slug)?
+}
+
+priv fn set_status(mut c: pg.Conn, before: PostKey, status: str, slug: str) -> bp.core.Post needs { std.sys.Net, std.sys.Poll } fails { bp.core.BpError } {
+    let sql = "WITH ${sql_zone()}, n AS (SELECT date_trunc('second', now() AT TIME ZONE 'UTC') AS n) UPDATE bp_posts AS p SET post_status = $2, post_name = $3, post_modified = ${sql_to_local("n.n")} AT TIME ZONE 'UTC', post_modified_gmt = n.n AT TIME ZONE 'UTC' FROM z, n WHERE p.id = $1 RETURNING ${post_cols()}"
+    let after = one_post(conn_query(mut c, sql, [p_i64(before.id), p_str(status), p_str(slug)], 0)?, before.id)?
+    apply_transition(mut c, before, key_of(after))?
+    after
+}
+
+/// Deletes a post for good, with its revisions, lock, meta, comments and term links. Its children
+/// move up to its parent.
+pub fn delete_post(db: Db, id: i64) needs { Io } fails { bp.core.BpError } {
+    tx_on(db, post_groups(), { c => conn_delete_post(mut c, id)? })?
+}
+
+priv fn conn_delete_post(mut c: pg.Conn, id: i64) needs { std.sys.Net, std.sys.Poll } fails { bp.core.BpError } {
+    let before = lock_post(mut c, id)?
+    // `post_parent > 0` lets the partial index on it be used.
+    let _ = conn_exec(mut c, "UPDATE bp_posts SET post_parent = $2 WHERE post_parent = $1 AND post_parent > 0", [p_i64(id), p_i64(before.parent)], 0)?
+    let ttids = post_ttids(mut c, id)?
+    // Every other table refers to the post with ON DELETE CASCADE.
+    let _ = conn_exec(mut c, "DELETE FROM bp_posts WHERE id = $1", [p_i64(id)], 0)?
+    if in_term_counts(before) { bump_term_counts(mut c, [], ttids)? }
+    move_counts(mut c, .Some(before), .None)?
+}
+
+// ---------------------------------------------------------------------------
+// Revisions and autosaves
+// ---------------------------------------------------------------------------
+
+priv fn rev_cols() -> str {
+    "r.id, r.post_id, r.author_id, r.is_autosave, r.post_title, r.post_content, r.post_excerpt, r.post_name, r.meta::text, ${ts_col("r.created_at")}"
+}
+
+priv fn rev_from_row(r: [Option<Vec<u8>>]) -> bp.core.Revision {
+    bp.core.Revision {
+        id: col_i64(r, 0),
+        post_id: col_i64(r, 1),
+        author_id: col_i64(r, 2),
+        is_autosave: col_bool(r, 3),
+        post_title: col_str(r, 4),
+        post_content: col_str(r, 5),
+        post_excerpt: col_str(r, 6),
+        post_name: col_str(r, 7),
+        meta_json: col_str(r, 8),
+        created_at: col_str(r, 9),
+    }
+}
+
+priv fn insert_revision(mut c: pg.Conn, p: bp.core.Post, editor_id: i64) needs { std.sys.Net, std.sys.Poll } fails { bp.core.BpError } {
+    let sql = "INSERT INTO bp_post_revisions (post_id, author_id, post_title, post_content, post_excerpt, post_name, meta) VALUES ($1, $2, $3, $4, $5, $6, $7::text::jsonb)"
+    let author = if editor_id > 0 { editor_id } else { p.post_author }
+    let _ = conn_exec(mut c, sql, [p_i64(p.id), p_i64(author), p_str(p.post_title), p_str(p.post_content), p_str(p.post_excerpt), p_str(p.post_name), p_str(p.meta_json)], 0)?
+}
+
+/// Saved revisions of a post, newest first, without autosaves.
+pub fn list_revisions(db: Db, post_id: i64) -> Vec<bp.core.Revision> needs { Io } fails { bp.core.BpError } {
+    let sql = "SELECT ${rev_cols()} FROM bp_post_revisions r WHERE r.post_id = $1 AND r.is_autosave = false ORDER BY r.created_at DESC, r.id DESC"
+    let res = db.query(sql, [p_i64(post_id)], 0)?
+    [rev_from_row(r) for r in res.rows]
+}
+
+/// Autosaves of a post, one per user at most, newest first.
+pub fn list_autosaves(db: Db, post_id: i64) -> Vec<bp.core.Revision> needs { Io } fails { bp.core.BpError } {
+    let sql = "SELECT ${rev_cols()} FROM bp_post_revisions r WHERE r.post_id = $1 AND r.is_autosave = true ORDER BY r.created_at DESC, r.id DESC"
+    let res = db.query(sql, [p_i64(post_id)], 0)?
+    [rev_from_row(r) for r in res.rows]
+}
+
+/// A revision or autosave by its own id.
+pub fn get_revision(db: Db, rev_id: i64) -> Option<bp.core.Revision> needs { Io } fails { bp.core.BpError } {
+    let res = db.query("SELECT ${rev_cols()} FROM bp_post_revisions r WHERE r.id = $1", [p_i64(rev_id)], 0)?
+    if res.rows.len() == 0 { .None } else { .Some(rev_from_row(res.rows[0])) }
+}
+
+/// Returns whether there was such a revision.
+pub fn delete_revision(db: Db, rev_id: i64) -> bool needs { Io } fails { bp.core.BpError } {
+    db.exec("DELETE FROM bp_post_revisions WHERE id = $1", [p_i64(rev_id)], 0)? > 0
+}
+
+/// Number of saved revisions, without autosaves.
+pub fn count_revisions(db: Db, post_id: i64) -> i64 needs { Io } fails { bp.core.BpError } {
+    first_i64(db.query("SELECT count(*) FROM bp_post_revisions WHERE post_id = $1 AND is_autosave = false", [p_i64(post_id)], 0)?)
+}
+
+/// Stores the one autosave `author_id` has for this post, replacing their previous one.
+pub fn upsert_autosave(db: Db, post_id: i64, author_id: i64, title: str, content: str, excerpt: str, meta_json: str) -> bp.core.Revision needs { Io } fails { bp.core.BpError } {
+    let sql = "INSERT INTO bp_post_revisions AS r (post_id, author_id, is_autosave, post_title, post_content, post_excerpt, post_name, meta) VALUES ($1::bigint, $2, true, $3, $4, $5, $1::bigint::text || '-autosave-v1', COALESCE(NULLIF($6::text, ''), '{}')::jsonb) ON CONFLICT (post_id, author_id) WHERE is_autosave = true DO UPDATE SET post_title = EXCLUDED.post_title, post_content = EXCLUDED.post_content, post_excerpt = EXCLUDED.post_excerpt, meta = EXCLUDED.meta, created_at = now() RETURNING ${rev_cols()}"
+    let res = db.query(sql, [p_i64(post_id), p_i64(author_id), p_str(title), p_str(content), p_str(excerpt), p_str(meta_json)], 0)?
+    if res.rows.len() == 0 { fail .Db("autosave returned no row") }
+    rev_from_row(res.rows[0])
+}
+
+// ---------------------------------------------------------------------------
+// Edit locks
+// ---------------------------------------------------------------------------
+
+/// A lock not refreshed for this long is up for grabs (WordPress's `wp_check_post_lock_window`).
+pub const LOCK_WINDOW_SEC: i64 = 150
+
+priv const LOCK_COLS: str = "l.post_id, l.user_id, l.locked_at, l.last_user_id"
+
+priv fn lock_from_row(r: [Option<Vec<u8>>]) -> bp.core.PostLock {
+    bp.core.PostLock { post_id: col_i64(r, 0), user_id: col_i64(r, 1), locked_at: col_i64(r, 2), last_user_id: col_i64(r, 3) }
+}
+
+/// Takes or refreshes the edit lock, unless another user holds a live one. Returns the lock as it
+/// stands: the caller got it exactly when `user_id` in the result is theirs. To take a live lock
+/// from someone, use `take_over_lock`.
+pub fn acquire_lock(db: Db, post_id: i64, user_id: i64, now_sec: i64) -> bp.core.PostLock needs { Io } fails { bp.core.BpError } {
+    let expired = std.i64.saturating_sub(now_sec, LOCK_WINDOW_SEC)
+    if write_lock(db, post_id, user_id, now_sec, expired)? is .Some(l) { return l }
+    if get_lock(db, post_id)? is .Some(l) { return l }
+    // The holder let go in between.
+    write_lock(db, post_id, user_id, now_sec, now_sec)? ?? fail .Conflict("post $post_id is locked by another user")
+}
+
+/// Takes the edit lock whoever holds it; `last_user_id` of the result is the previous holder.
+pub fn take_over_lock(db: Db, post_id: i64, user_id: i64, now_sec: i64) -> bp.core.PostLock needs { Io } fails { bp.core.BpError } {
+    write_lock(db, post_id, user_id, now_sec, std.i64.MAX)? ?? fail .Db("lock returned no row")
+}
+
+/// Writes the lock if it is free, ours, or was last refreshed at `expired` or before.
+priv fn write_lock(db: Db, post_id: i64, user_id: i64, now_sec: i64, expired: i64) -> Option<bp.core.PostLock> needs { Io } fails { bp.core.BpError } {
+    let sql = "INSERT INTO bp_post_locks AS l (post_id, user_id, locked_at) VALUES ($1, $2, $3) ON CONFLICT (post_id) DO UPDATE SET user_id = EXCLUDED.user_id, locked_at = EXCLUDED.locked_at, last_user_id = CASE WHEN l.user_id <> EXCLUDED.user_id THEN l.user_id ELSE l.last_user_id END WHERE l.user_id = EXCLUDED.user_id OR l.locked_at <= $4::bigint RETURNING $LOCK_COLS"
+    let res = db.query(sql, [p_i64(post_id), p_i64(user_id), p_i64(now_sec), p_i64(expired)], 0)?
+    if res.rows.len() == 0 { .None } else { .Some(lock_from_row(res.rows[0])) }
+}
+
+/// The stored lock, live or expired (see `LOCK_WINDOW_SEC`).
+pub fn get_lock(db: Db, post_id: i64) -> Option<bp.core.PostLock> needs { Io } fails { bp.core.BpError } {
+    let res = db.query("SELECT $LOCK_COLS FROM bp_post_locks l WHERE l.post_id = $1", [p_i64(post_id)], 0)?
+    if res.rows.len() == 0 { .None } else { .Some(lock_from_row(res.rows[0])) }
+}
+
+/// Lets go of the lock if `user_id` holds it. Returns whether they did.
+pub fn release_lock(db: Db, post_id: i64, user_id: i64) -> bool needs { Io } fails { bp.core.BpError } {
+    db.exec("DELETE FROM bp_post_locks WHERE post_id = $1 AND user_id = $2", [p_i64(post_id), p_i64(user_id)], 0)? > 0
+}
+
+/// Locks of many posts in one query, for list screens.
+pub fn get_locks_batch(db: Db, post_ids: [i64]) -> Vec<bp.core.PostLock> needs { Io } fails { bp.core.BpError } {
+    if post_ids.len() == 0 { return [] }
+    let res = db.query("SELECT $LOCK_COLS FROM bp_post_locks l WHERE l.post_id = ANY($1::bigint[])", [p_ids(post_ids)], 0)?
+    [lock_from_row(r) for r in res.rows]
+}

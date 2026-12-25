@@ -1,0 +1,871 @@
+namespace bp.blocks
+
+// The renderers of dynamic blocks, each giving the HTML of the `render_block_core_*()` it is named
+// after. A dynamic block without one here gives its saved HTML; other packages can supply theirs in
+// `RenderContext.custom_rendered`.
+
+priv fn render_dynamic(b: Block, d: BlockTypeDef, a: J, sc: Scope, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
+    if d.name.starts_with("core/post-") || d.name == "core/read-more" || d.name == "core/comments" { return render_post_block(b, d, a, sc, ctx, env, mut st) }
+    if d.name.starts_with("core/navigation") { return render_navigation_block(b, d, a, sc, ctx, env, mut st) }
+    match d.name {
+        "core/heading" => add_classes_to_first(inner_html(b, sc, ctx, env, mut st), ["h1", "h2", "h3", "h4", "h5", "h6"], ["wp-block-heading"])
+        "core/list" => add_classes_to_first(inner_html(b, sc, ctx, env, mut st), ["ol", "ul"], ["wp-block-list"])
+        "core/image" => image_block(inner_html(b, sc, ctx, env, mut st), a)
+        "core/button" => button_block(inner_html(b, sc, ctx, env, mut st), a)
+        "core/latest-posts" => latest_posts_block(d, a, ctx, env, mut st)
+        "core/site-title" => site_title_block(d, a, ctx, env)
+        "core/site-tagline" => {
+            let tag = if a.i64_or("level", 0) != 0 { "h${a.i64_or("level", 0)}" } else { "p" }
+            if ctx.site.blog_description.len() == 0 { return "" }
+            "<$tag ${wrapper(d, a, align_class(a), [], env)}>${esc(texturize(ctx.site.blog_description))}</$tag>"
+        }
+        "core/site-logo" => site_logo_block(d, a, ctx, env)
+        "core/query" => query_block(inner_html(b, sc, ctx, env, mut st), a, mut st)
+        "core/query-no-results" => {
+            if query_posts(sc, ctx).len() > 0 { return "" }
+            let html = inner_html(b, sc, ctx, env, mut st)
+            if html.trim_view().len() == 0 { "" } else { "<div ${wrapper(d, a, link_class(a), [], env)}>$html</div>" }
+        }
+        "core/template-part" => template_part_block(d, a, sc, ctx, env, mut st)
+        "core/pattern" => pattern_block(a, sc, ctx, env, mut st)
+        "core/shortcode" => shortcode_block(inner_html(b, sc, ctx, env, mut st), sc, ctx, env, mut st)
+        "core/categories" => categories_block(d, a, sc, ctx, env, mut st)
+        "core/search" => search_block(d, a, ctx, env, mut st)
+        "core/breadcrumbs" => breadcrumbs_block(d, a, sc, ctx, env)
+        _ => inner_html(b, sc, ctx, env, mut st)
+    }
+}
+
+priv fn render_post_block(b: Block, d: BlockTypeDef, a: J, sc: Scope, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
+    if d.name == "core/post-template" { return post_template_block(b, d, a, sc, ctx, env, mut st) }
+    let .Some(p) = sc.post else { return "" }
+    match d.name {
+        "core/post-title" => post_title_block(d, a, p, ctx, env)
+        "core/post-content" => post_content_block(d, a, p, sc, ctx, env, mut st)
+        "core/post-excerpt" => post_excerpt_block(d, a, p, sc, ctx, env)
+        "core/post-date" => post_date_block(d, a, p, ctx, env)
+        "core/post-author" => post_author_block(d, a, p, ctx, env)
+        "core/post-author-name" => {
+            let author = author_of(p, ctx)
+            let name = no_markup(author.name)
+            if a.truthy("isLink") { name = "<a href=\"${esc_url(author_link(author, p, ctx))}\" target=\"${esc(a.s("linkTarget"))}\" class=\"wp-block-post-author-name__link\">$name</a>" }
+            "<div ${wrapper(d, a, text_classes(a), [], env)}>$name</div>"
+        }
+        "core/post-terms" => post_terms_block(d, a, p, ctx, env)
+        "core/post-featured-image" => featured_image_block(d, a, p, ctx, env)
+        "core/read-more" => {
+            let title = title_of(p)
+            if title.len() == 0 { title = "untitled post ${p.id}" }
+            let justify = a.s("justifyContent")
+            let more = if a.truthy("content") { kses(a.s("content")) } else { "Read more" }
+            "<a ${wrapper(d, a, if justify.len() > 0 { "is-justified-$justify" } else { "" }, [], env)} href=\"${esc_url(post_permalink(p, ctx))}\" target=\"${esc(a.s("linkTarget"))}\">$more<span class=\"screen-reader-text\">: $title</span></a>"
+        }
+        "core/comments" => {
+            if p.comment_status != "open" && p.comment_count == 0 { return "" }
+            if !a.truthy("legacy") { return inner_html(b, sc, ctx, env, mut st) }
+            "<div ${wrapper(d, a, "wp-block-post-comments ${align_class(a)}", [], env)}>${ctx.comments_html}</div>"
+        }
+        _ => inner_html(b, sc, ctx, env, mut st)
+    }
+}
+
+/// A name as it is, as WordPress shows it, unless it has markup that should never have been stored.
+priv fn no_markup(s: str) -> str { if s.contains("<") { esc(s) } else { s.clone() } }
+
+/// The class for the old `textAlign` attribute.
+priv fn align_class(a: J) -> str { if a.truthy("textAlign") { "has-text-align-${a.s("textAlign")}" } else { "" } }
+
+priv fn link_class(a: J) -> str { if a.at(["style", "elements", "link", "color", "text"]) is .Some(_) { "has-link-color" } else { "" } }
+
+priv fn text_classes(a: J) -> str { "${align_class(a)} ${link_class(a)}" }
+
+/// The tag for a `level`: 0 is a paragraph.
+priv fn level_tag(a: J, fallback: i64) -> str {
+    let n = a.i64_or("level", fallback)
+    if n >= 1 && n <= 6 { "h$n" } else { "p" }
+}
+
+priv fn image_block(move html: str, a: J) -> str {
+    let .Some(img) = find_tag(html, 0, ["img"]) else { return "" }
+    if (img.attr(html, "src") ?? "").len() == 0 { return "" }
+    if a.get("data-id") is .Some(id) { html = set_attrs(html, img, [("data-id", id.scalar())]) }
+    // An empty caption goes.
+    if find_tag(html, 0, ["figcaption"]) is .Some(open) {
+        if next_tag(html, open.end) is .Some(close) {
+            if close.closer && close.name == "figcaption" && close.start == open.end && !a.truthy("caption") { return "${sub(html, 0, open.start)}${sub(html, close.end, html.len())}" }
+        }
+    }
+    html
+}
+
+priv fn button_block(move html: str, a: J) -> str {
+    let .Some(link) = find_tag(html, 0, ["a", "button"]) else { return html }
+    if next_tag(html, link.end) is .Some(t) { if t.closer && t.name == link.name && t.start == link.end { return "" } }
+    let width = a.str_at(["style", "dimensions", "width"])
+    if width.len() == 0 { return html }
+    let .Some(box) = find_tag(html, 0, []) else { return html }
+    let own = box.attr(html, "style") ?? ""
+    let classes: Vec<str> = ["has-custom-width"]
+    let css = "width: ${preset_var(width, "dimension")};"
+    if width.ends_with("%") {
+        classes.push("wp-block-button__width")
+        if width == "25%" || width == "50%" || width == "75%" || width == "100%" { classes.push("wp-block-button__width-${sub(width, 0, width.len() - 1)}") }
+        css = "--wp--block-button--width: ${php_float(std.num.parse_f64(sub(width, 0, width.len() - 1)) ?? 0.0)};"
+    }
+    html = add_classes(html, box, classes)
+    let .Some(again) = find_tag(html, 0, []) else { return html }
+    // The style is written first, as WordPress does for an attribute it adds.
+    if own.len() > 0 { set_attrs(html, again, [("style", "$css $own")]) } else { set_attrs(html, again, [("style", css)]) }
+}
+
+/// `get_the_excerpt()`: the post's own excerpt, or the first `words` of its content.
+priv fn excerpt_of(p: bp.core.Post, words: i64, ctx: RenderContext, env: RenderEnv) -> str {
+    if p.post_password.len() > 0 { return "There is no excerpt because this is a protected post." }
+    if p.post_excerpt.trim_view().len() > 0 { return p.post_excerpt.clone() }
+    let html = ""
+    if has_blocks(p.post_content) {
+        // Generated CSS and ids of a text that is not shown as such must not reach the page.
+        let aside = RenderState {}
+        let sc = Scope { post: .Some(p) }
+        for b in parse_blocks(p.post_content) { html.push(excerpt_block(b, sc, ctx, env, mut aside)) }
+    } else {
+        html = autop(p.post_content)
+    }
+    trim_words(texturize(without_shortcodes(html)), words, " [&hellip;]")
+}
+
+priv fn without_shortcodes(s: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while next_shortcode(s, at, BUILTIN_SHORTCODES) is .Some(c) {
+        out.push(s[at..c.start])
+        if c.escaped { out.push(s[c.start + 1..c.end - 1]) }
+        at = c.end
+    }
+    out.push(s[at..])
+    out
+}
+
+/// `excerpt_remove_blocks()`: only text blocks count, alone or in columns, groups and lists.
+priv fn excerpt_block(b: Block, sc: Scope, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
+    match b.name {
+        "core/columns" | "core/column" | "core/group" | "core/list" if b.inner_blocks.len() > 0 => {
+            if st.depth > MAX_RENDER_DEPTH { return "" }
+            st.depth += 1
+            let out = ""
+            for x in b.inner_blocks { out.push(excerpt_block(x, sc, ctx, env, mut st)) }
+            st.depth -= 1
+            out
+        }
+        "" | "core/freeform" | "core/heading" | "core/html" | "core/list" | "core/list-item" | "core/media-text" | "core/paragraph" | "core/preformatted" | "core/pullquote" | "core/quote" | "core/table" | "core/verse" => {
+            for x in b.inner_blocks { if x.inner_blocks.len() > 0 { return "" } }
+            render_one(b, sc, ctx, env, mut st)
+        }
+        _ => ""
+    }
+}
+
+/// `get_the_post_thumbnail()`.
+priv fn thumbnail(p: bp.core.Post, size: str, style: str, alt: str, ctx: RenderContext) -> str {
+    if p.featured_media == 0 { return "" }
+    for m in ctx.media {
+        if m.id != p.featured_media { continue }
+        let shown = m.clone()
+        if alt.len() > 0 { shown.alt = alt.clone() }
+        return media_img(shown, size, "attachment-$size size-$size wp-post-image", if style.len() > 0 { " style=\"${esc(style)}\"" } else { "" })
+    }
+    ""
+}
+
+priv fn latest_posts_block(d: BlockTypeDef, a: J, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
+    let wanted: Vec<i64> = []
+    for c in a.copy_at(["categories"]).items { wanted.push(c.i64_or("id", 0)) }
+    let author = a.i64_or("selectedAuthor", 0)
+    let picked: Vec<u64> = []
+    for i in 0..ctx.latest_posts.len() {
+        let p = ctx.latest_posts[i]
+        if author != 0 && p.post_author != author { continue }
+        if wanted.len() > 0 && !terms_of(p, "category", ctx).any({ t => wanted.contains(t.term_id) }) { continue }
+        picked.push(i)
+    }
+    if a.s("orderBy") == "title" { picked.sort_by { x, y => std.text.cmp(ctx.latest_posts[y].post_title, ctx.latest_posts[x].post_title) } }
+    if std.text.ascii_lower_str(a.s("order")) == "asc" { picked.reverse() }
+    let items = ""
+    let limit = std.num.max(0, a.i64_or("postsToShow", 5)).to_u64()
+    for n in 0..std.num.min(limit, picked.len()) { items.push(latest_post(ctx.latest_posts[picked[n]], a, ctx, env, mut st)) }
+
+    let layout = a.copy_at(["layout"])
+    let kind = layout.str_at(["type"])
+    if kind.len() == 0 { kind = a.s("postLayout") }
+    let columns = if layout.has("columnCount") { layout.i64_or("columnCount", 0) } else { a.i64_or("columns", 0) }
+    let classes = "wp-block-latest-posts__list"
+    if kind == "grid" {
+        classes.push(" is-grid")
+        if columns > 0 { classes.push(" columns-$columns") }
+        if columns > 0 && layout.truthy("minimumColumnWidth") { classes.push(" has-native-responsive-grid") }
+    }
+    if a.truthy("displayPostDate") { classes.push(" has-dates") }
+    if a.truthy("displayAuthor") { classes.push(" has-author") }
+    "<ul ${wrapper(d, a, "$classes ${link_class(a)}", [], env)}>$items</ul>"
+}
+
+priv fn latest_post(p: bp.core.Post, a: J, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
+    let link = esc_url(post_permalink(p, ctx))
+    let title = title_of(p)
+    if title.len() == 0 { title = "(no title)" }
+    let out = "<li>"
+    if a.truthy("displayFeaturedImage") {
+        let style = ""
+        if a.truthy("featuredImageSizeWidth") { style.push("max-width:${a.s("featuredImageSizeWidth")}px;") }
+        if a.truthy("featuredImageSizeHeight") { style.push("max-height:${a.s("featuredImageSizeHeight")}px;") }
+        let image = thumbnail(p, a.s("featuredImageSizeSlug"), style, "", ctx)
+        if image.len() > 0 {
+            if a.truthy("addLinkToFeaturedImage") { image = "<a href=\"$link\" aria-label=\"${esc(title)}\">$image</a>" }
+            let align = a.s("featuredImageAlign")
+            out.push("<div class=\"wp-block-latest-posts__featured-image${if align.len() > 0 { " align${esc(align)}" } else { "" }}\">$image</div>")
+        }
+    }
+    out.push("<a class=\"wp-block-latest-posts__post-title\" href=\"$link\">$title</a>")
+    if a.truthy("displayAuthor") {
+        let name = author_of(p, ctx).name
+        if name.len() > 0 { out.push("<div class=\"wp-block-latest-posts__post-author\">by ${no_markup(name)}</div>") }
+    }
+    if a.truthy("displayPostDate") {
+        if post_moment(p.post_date, p.post_date_gmt) is .Some(m) { out.push("<time datetime=\"${php_date("c", m)}\" class=\"wp-block-latest-posts__post-date\">${php_date(ctx.site.date_format, m)}</time>") }
+    }
+    if a.truthy("displayPostContent") {
+        if a.s("displayPostContentRadio") == "full_post" {
+            let html = if p.post_password.len() > 0 { "This content is password protected." } else { nested_content(p, false, ctx, env, mut st) }
+            out.push("<div class=\"wp-block-latest-posts__post-full-content\">${html.replace("]]>", "]]&gt;")}</div>")
+        } else {
+            let text = excerpt_of(p, a.i64_or("excerptLength", 55), ctx, env)
+            if text.ends_with(" [&hellip;]") { text = "${sub(text, 0, text.len() - 11)}… <a class=\"wp-block-latest-posts__read-more\" href=\"$link\" rel=\"noopener\">Read more<span class=\"screen-reader-text\">: ${esc(title)}</span></a>" }
+            if p.post_password.len() > 0 { text = "This content is password protected." }
+            out.push("<div class=\"wp-block-latest-posts__post-excerpt\">$text</div>")
+        }
+    }
+    out.push("</li>\n")
+    out
+}
+
+/// A post's content inside another block, "" when that post is already being shown around it.
+priv fn nested_content(p: bp.core.Post, paragraphs: bool, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
+    let key = "post ${p.id}"
+    if st.open.contains(key) { return "" }
+    st.open.push(key)
+    let html = content_html(p.post_content, paragraphs, Scope { post: .Some(p) }, ctx, env, mut st)
+    let _ = try st.open.pop()
+    html
+}
+
+priv fn post_title_block(d: BlockTypeDef, a: J, p: bp.core.Post, ctx: RenderContext, env: RenderEnv) -> str {
+    let title = title_of(p)
+    if title.len() == 0 { return "" }
+    if a.truthy("isLink") {
+        let rel = if a.truthy("rel") { "rel=\"${esc(a.s("rel"))}\"" } else { "" }
+        title = "<a href=\"${esc_url(post_permalink(p, ctx))}\" target=\"${esc(a.s("linkTarget"))}\" $rel>$title</a>"
+    }
+    let tag = level_tag(a, 2)
+    "<$tag ${wrapper(d, a, text_classes(a), [], env)}>$title</$tag>"
+}
+
+priv fn post_content_block(d: BlockTypeDef, a: J, p: bp.core.Post, sc: Scope, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
+    let html = if p.post_password.len() > 0 { "<p>This content is password protected.</p>" } else { nested_content(p, true, ctx, env, mut st) }
+    if html.len() == 0 { return "" }
+    let tag = match std.text.ascii_lower_str(a.s("tagName")) {
+        "main" => "main"
+        "section" => "section"
+        "article" => "article"
+        _ => "div"
+    }
+    "<$tag ${wrapper(d, a, "entry-content", [], env)}>${html.replace("]]>", "]]&gt;")}</$tag>"
+}
+
+priv fn post_excerpt_block(d: BlockTypeDef, a: J, p: bp.core.Post, sc: Scope, ctx: RenderContext, env: RenderEnv) -> str {
+    let more = if a.truthy("moreText") { "<a class=\"wp-block-post-excerpt__more-link\" href=\"${esc_url(post_permalink(p, ctx))}\">${kses(a.s("moreText"))}</a>" } else { "" }
+    let text = excerpt_of(p, 101, ctx, env)
+    if more.len() > 0 && text.ends_with(" [&hellip;]") { text = sub(text, 0, text.len() - 11) }
+    text = trim_words(text, a.i64_or("excerptLength", 55), "&hellip;")
+    let own_line = a.get("showMoreOnNewLine") is .None || a.truthy("showMoreOnNewLine")
+    let out = "<p class=\"wp-block-post-excerpt__excerpt\">$text"
+    if more.len() == 0 {
+        out.push("</p>")
+    } else if own_line {
+        out.push("</p><p class=\"wp-block-post-excerpt__more-text\">$more</p>")
+    } else {
+        out.push("${if text.len() > 0 { " " } else { "" }}$more</p>")
+    }
+    "<div ${wrapper(d, a, text_classes(a), [], env)}>$out</div>"
+}
+
+priv fn post_date_block(d: BlockTypeDef, a: J, p: bp.core.Post, ctx: RenderContext, env: RenderEnv) -> str {
+    let given = a.str_at(["datetime"])
+    let modified = a.s("displayType") == "modified" || a.str_at(["metadata", "bindings", "datetime", "args", "field"]) == "modified"
+    let class = ""
+    let moment: Option<Moment> = .None
+    if given.len() > 0 {
+        moment = site_moment(given, ctx.site)
+    } else if modified {
+        class = "wp-block-post-date__modified-date "
+        moment = post_moment(p.post_modified, p.post_modified_gmt)
+        // A post that was never changed has no modified date to show.
+        if p.post_modified <= p.post_date { return "" }
+    } else {
+        moment = post_moment(p.post_date, p.post_date_gmt)
+    }
+    let .Some(m) = moment else { return "" }
+    let raw = if given.len() > 0 { given } else { php_date("c", m) }
+    let format = a.s("format")
+    let shown = if format == "human-diff" {
+        let at = m.local - m.offset
+        "${time_diff(at, ctx.now)} ${if at > ctx.now { "from now" } else { "ago" }}"
+    } else {
+        php_date(if format.len() > 0 { format.clone() } else { ctx.site.date_format.clone() }, m)
+    }
+    let time = "<time datetime=\"${esc(raw)}\">${esc(shown)}</time>"
+    if a.truthy("isLink") { time = "<a href=\"${esc_url(post_permalink(p, ctx))}\">$time</a>" }
+    "<div ${wrapper(d, a, "$class${text_classes(a)}", [], env)}>$time</div>"
+}
+
+priv fn post_author_block(d: BlockTypeDef, a: J, p: bp.core.Post, ctx: RenderContext, env: RenderEnv) -> str {
+    let author = author_of(p, ctx)
+    let name = no_markup(author.name)
+    if a.truthy("isLink") && a.truthy("linkTarget") { name = "<a href=\"${esc_url(author_link(author, p, ctx))}\" target=\"${esc(a.s("linkTarget"))}\">$name</a>" }
+    let justify = a.s("itemsJustification")
+    let classes = "${if justify.len() > 0 { "items-justified-$justify " } else { "" }}${text_classes(a)}"
+    let out = "<div ${wrapper(d, a, classes, [], env)}>"
+    if a.truthy("showAvatar") {
+        let size = a.i64_or("avatarSize", 48)
+        let image = if author.avatar_url.len() > 0 { "<img alt='' src='${esc_url(author.avatar_url)}' class='avatar avatar-$size photo' height='$size' width='$size' decoding='async'/>" } else { "" }
+        out.push("<div class=\"wp-block-post-author__avatar\">$image</div>")
+    }
+    out.push("<div class=\"wp-block-post-author__content\">")
+    if a.truthy("byline") { out.push("<p class=\"wp-block-post-author__byline\">${kses(a.s("byline"))}</p>") }
+    out.push("<p class=\"wp-block-post-author__name\">$name</p>")
+    if a.truthy("showBio") { out.push("<p class=\"wp-block-post-author__bio\">${kses(author.bio)}</p>") }
+    out.push("</div></div>")
+    out
+}
+
+priv fn post_terms_block(d: BlockTypeDef, a: J, p: bp.core.Post, ctx: RenderContext, env: RenderEnv) -> str {
+    let taxonomy = a.s("term")
+    let links: Vec<str> = []
+    for t in terms_of(p, taxonomy, ctx) { links.push("<a href=\"${esc_url(term_link(t, ctx))}\" rel=\"tag\">${no_markup(t.name)}</a>") }
+    if taxonomy.len() == 0 || links.len() == 0 { return "" }
+    let between = a.s("separator")
+    if between.len() == 0 { between = " " }
+    let out = "<div ${wrapper(d, a, "taxonomy-$taxonomy ${text_classes(a)}", [], env)}>"
+    if a.truthy("prefix") { out.push("<span class=\"wp-block-post-terms__prefix\">${kses(a.s("prefix"))}</span>") }
+    out.push(std.text.join(links, "<span class=\"wp-block-post-terms__separator\">${esc(between)}</span>"))
+    if a.truthy("suffix") { out.push("<span class=\"wp-block-post-terms__suffix\">${kses(a.s("suffix"))}</span>") }
+    out.push("</div>")
+    out
+}
+
+priv fn featured_image_block(d: BlockTypeDef, a: J, p: bp.core.Post, ctx: RenderContext, env: RenderEnv) -> str {
+    let border = J.obj()
+    border.set("border", border_value(d, a, true))
+    let b = style_engine(border, false)
+    let style = css_text(b.decls)
+    let size = if a.truthy("sizeSlug") { a.s("sizeSlug") } else { "post-thumbnail" }
+    let ratio = a.s("aspectRatio")
+    if ratio.len() > 0 {
+        if ratio != "auto" { style.push("${safe_css("aspect-ratio:$ratio")};") }
+        style.push("width:100%;")
+    }
+    if a.s("height").len() > 0 { style.push("${safe_css("height:${a.s("height")}")};") } else if a.s("width").len() > 0 { style.push("height:auto;") }
+    if a.s("width").len() > 0 { style.push("${safe_css("width:${a.s("width")}")};") }
+    if a.s("scale").len() > 0 { style.push("${safe_css("object-fit:${a.s("scale")}")};") }
+    let link = a.truthy("isLink")
+    let title = strip_tags(title_of(p))
+    let image = thumbnail(p, size, style, if !link { "" } else if title.len() > 0 { title } else { "Untitled post ${p.id}" }, ctx)
+    if image.len() == 0 && a.truthy("useFirstImageFromPost") {
+        if find_tag(p.post_content, 0, ["img"]) is .Some(t) { image = sub(p.post_content, t.start, t.end) }
+    }
+    if image.len() == 0 { return "" }
+    image.push(featured_image_overlay(a, b))
+    if link {
+        let rel = if a.truthy("rel") { "rel=\"${esc(a.s("rel"))}\"" } else { "" }
+        image = "<a href=\"${esc_url(post_permalink(p, ctx))}\" target=\"${esc(a.s("linkTarget"))}\" $rel>$image</a>"
+    }
+    "<figure ${wrapper(d, a, "", [], env)}>$image</figure>"
+}
+
+priv fn featured_image_overlay(a: J, border: StyleOut) -> str {
+    if !a.truthy("dimRatio") { return "" }
+    let classes = "wp-block-post-featured-image__overlay"
+    for c in border.classes { classes.push(" $c") }
+    classes.push(" has-background-dim has-background-dim-${a.s("dimRatio")}")
+    if a.truthy("overlayColor") { classes.push(" has-${a.s("overlayColor")}-background-color") }
+    if a.truthy("gradient") || a.truthy("customGradient") { classes.push(" has-background-gradient") }
+    if a.truthy("gradient") { classes.push(" has-${a.s("gradient")}-gradient-background") }
+    let css = css_text(border.decls)
+    if a.truthy("customGradient") { css.push("background-image: ${a.s("customGradient")};") }
+    if a.truthy("customOverlayColor") { css.push("background-color: ${a.s("customOverlayColor")};") }
+    "<span class=\"${esc(classes)}\" style=\"${esc(safe_css(css))}\" aria-hidden=\"true\"></span>"
+}
+
+priv fn site_title_block(d: BlockTypeDef, a: J, ctx: RenderContext, env: RenderEnv) -> str {
+    let title = esc(texturize(ctx.site.blog_name))
+    if title.trim_view().len() == 0 { return "" }
+    if a.truthy("isLink") {
+        let target = a.s("linkTarget")
+        let current = if ctx.is_front_page { " aria-current=\"page\"" } else { "" }
+        title = "<a href=\"${esc_url(home(ctx.site))}\" target=\"${if target.len() > 0 { esc(target) } else { "_self" }}\" rel=\"home\"$current>$title</a>"
+    }
+    let tag = level_tag(a, 1)
+    "<$tag ${wrapper(d, a, text_classes(a), [], env)}>$title</$tag>"
+}
+
+priv fn site_logo_block(d: BlockTypeDef, a: J, ctx: RenderContext, env: RenderEnv) -> str {
+    for m in ctx.media {
+        if m.id != ctx.site_logo || m.id == 0 { continue }
+        let logo = m.clone()
+        let width = a.i64_or("width", 0)
+        if width > 0 && m.width > 0 && m.height > 0 {
+            logo.height = width * m.height / m.width
+            logo.width = width
+            logo.sizes = []
+        }
+        if logo.alt.len() == 0 { logo.alt = ctx.site.blog_name.clone() }
+        let html = media_img(logo, "full", "custom-logo", "")
+        if a.truthy("isLink") {
+            let blank = if a.s("linkTarget") == "_blank" { " target=\"_blank\" aria-label=\"(Home link, opens in a new tab)\"" } else { "" }
+            html = "<a href=\"${esc_url("${home(ctx.site)}/")}\"$blank class=\"custom-logo-link\" rel=\"home\"${if ctx.is_front_page { " aria-current=\"page\"" } else { "" }}>$html</a>"
+        }
+        return "<div ${wrapper(d, a, if width > 0 { "" } else { "is-default-size" }, [], env)}>$html</div>"
+    }
+    ""
+}
+
+// Query loops.
+
+/// The posts of the query block around a block.
+priv fn query_posts(sc: Scope, ctx: RenderContext) -> Vec<bp.core.Post> {
+    let q = sc.context.copy_at(["query"])
+    if ctx.query_results.get_view(sc.context.i64_or("queryId", -1)) is .Some(found) { return found.to_owned() }
+    if q.truthy("inherit") {
+        if ctx.main_query is .Some(own) { return own.clone() }
+        return ctx.latest_posts.clone()
+    }
+    let kind = q.str_at(["postType"])
+    let skip = q.i64_or("offset", 0)
+    let limit = q.i64_or("perPage", ctx.site.posts_per_page)
+    let out: Vec<bp.core.Post> = []
+    for p in ctx.latest_posts {
+        if kind.len() > 0 && kind != "any" && p.post_type != kind { continue }
+        if q.copy_at(["exclude"]).items.any({ x => x.text == "${p.id}" }) { continue }
+        out.push(p.clone())
+    }
+    if q.str_at(["orderBy"]) == "title" { out.sort_by { x, y => std.text.cmp(y.post_title, x.post_title) } }
+    if q.str_at(["order"]) == "asc" { out.reverse() }
+    let shown: Vec<bp.core.Post> = []
+    for i in 0..out.len() { if i.to_i64() >= skip && (limit < 0 || i.to_i64() < skip + limit) { shown.push(out[i].clone()) } }
+    shown
+}
+
+priv fn query_block(move html: str, a: J, mut st: RenderState) -> str {
+    let id = a.s("queryId")
+    if !a.truthy("enhancedPagination") || id.len() == 0 { return html }
+    need_module(mut st, "@wordpress/block-library/query/view")
+    let .Some(t) = find_tag(html, 0, []) else { return html }
+    set_attrs(html, t, [("data-wp-interactive", "core/query"), ("data-wp-router-region", "query-$id"), ("data-wp-context", "{}"), ("data-wp-key", id.clone())])
+}
+
+/// `get_post_class()`.
+priv fn post_classes(p: bp.core.Post, ctx: RenderContext) -> str {
+    let out = "wp-block-post post-${p.id} ${p.post_type} type-${p.post_type} status-${p.post_status}"
+    if p.post_type == "post" { out.push(" format-${html_class(p.post_format)}") }
+    if p.post_password.len() > 0 { out.push(" post-password-required") } else if p.featured_media > 0 { out.push(" has-post-thumbnail") }
+    if p.is_sticky && ctx.is_front_page { out.push(" sticky") }
+    out.push(" hentry")
+    if ctx.post_terms.get_view(p.id) is .Some(all) {
+        for i in 0..all.len() {
+            let t = all[i]
+            if t.taxonomy == "post_format" { continue }
+            let slug = html_class(t.slug)
+            // A slug with nothing usable in a class name, such as an encoded one, gives way to the id.
+            if slug.len() == 0 || t.slug.contains("%") { slug = "${t.term_id}" }
+            out.push(" ${if t.taxonomy == "post_tag" { "tag" } else if t.taxonomy.len() == 0 { "category" } else { t.taxonomy.clone() }}-$slug")
+        }
+    }
+    out
+}
+
+priv fn post_template_block(b: Block, d: BlockTypeDef, a: J, sc: Scope, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
+    let posts = query_posts(sc, ctx)
+    if posts.len() == 0 { return "" }
+    let classes = ""
+    let display = sc.context.copy_at(["displayLayout"])
+    if display.str_at(["type"]) == "flex" { classes = "is-flex-container columns-${display.s("columns")} " }
+    classes.push(link_class(a))
+    if a.str_at(["layout", "type"]) == "grid" && a.copy_at(["layout"]).truthy("columnCount") {
+        classes.push(" columns-${a.copy_at(["layout"]).s("columnCount")}")
+        if a.copy_at(["layout"]).truthy("minimumColumnWidth") { classes.push(" has-native-responsive-grid") }
+    }
+    let keyed = sc.context.truthy("enhancedPagination")
+    let items = ""
+    for p in posts {
+        let one = Scope { post: .Some(p), context: sc.context.clone(), parent_layout: sc.parent_layout.clone() }
+        let html = inner_html(b, one, ctx, env, mut st)
+        items.push("<li${if keyed { " data-wp-key=\"post-template-item-${p.id}\"" } else { "" }} class=\"${esc(post_classes(p, ctx))}\">$html</li>")
+    }
+    "<ul ${wrapper(d, a, classes, [], env)}>$items</ul>"
+}
+
+// Template parts, patterns and shortcodes.
+
+/// `_wp_apply_block_content_filters()` for markup from a theme, "" when it is inside itself.
+priv fn part_html(key: str, markup: str, sc: Scope, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
+    if st.open.contains(key) { return "" }
+    st.open.push(key.clone())
+    let html = content_html(markup, false, Scope { post: sc.post, context: sc.context.clone() }, ctx, env, mut st)
+    let _ = try st.open.pop()
+    html
+}
+
+priv fn template_part_block(d: BlockTypeDef, a: J, sc: Scope, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
+    let slug = a.s("slug")
+    if a.has("theme") && a.s("theme") != ctx.site.active_theme && a.s("theme").len() > 0 { return "" }
+    let .Some(markup) = ctx.template_parts.lookup(slug) else { return "" }
+    let html = part_html("part $slug", markup, sc, ctx, env, mut st)
+    let area = a.s("area")
+    for p in env.theme.data.copy_at(["templateParts"]).items { if p.str_at(["name"]) == slug { area = p.str_at(["area"]) } }
+    let tag = a.s("tagName")
+    if tag.len() == 0 || !is_plain_tag(tag) { tag = if area == "header" || area == "footer" { area } else { "div" } }
+    "<$tag ${wrapper(d, a, "", [], env)}>${html.replace("]]>", "]]&gt;")}</$tag>"
+}
+
+/// `tag_escape()` leaves only these alone.
+priv fn is_plain_tag(s: str) -> bool {
+    for i in 0..s.len() { if !(std.text.is_ascii_lower(s.byte(i)) || std.text.is_ascii_digit(s.byte(i)) || s.byte(i) == '-' || s.byte(i) == '_') { return false } }
+    s != "script" && s != "style"
+}
+
+priv fn pattern_block(a: J, sc: Scope, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
+    let slug = a.s("slug")
+    let .Some(markup) = ctx.patterns.lookup(slug) else { return "" }
+    let key = "pattern $slug"
+    if st.open.contains(key) { return "" }
+    st.open.push(key)
+    let html = render_list(parse_blocks(markup), sc, ctx, env, mut st)
+    let _ = try st.open.pop()
+    html
+}
+
+priv fn shortcode_block(html: str, sc: Scope, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
+    let out = autop(html)
+    if env.expand { do_shortcodes(unwrap_shortcodes(out), post_id(sc), ctx.media, mut st.shortcodes) } else { out }
+}
+
+// Categories.
+
+priv fn categories_block(d: BlockTypeDef, a: J, sc: Scope, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
+    st.lists += 1
+    let taxonomy = if a.truthy("taxonomy") { html_class(a.s("taxonomy")) } else { "category" }
+    let nested = a.truthy("showHierarchy")
+    let terms: Vec<bp.core.Term> = []
+    for t in ctx.categories {
+        if (if t.taxonomy.len() == 0 { "category" } else { t.taxonomy.clone() }) != taxonomy { continue }
+        if a.truthy("showOnlyTopLevel") && t.parent != 0 { continue }
+        let filled = t.count > 0 || (nested && ctx.categories.any({ c => c.parent == t.term_id && c.count > 0 }))
+        if a.truthy("showEmpty") || filled { terms.push(t.clone()) }
+    }
+    terms.sort_by { x, y => std.text.cmp(std.text.lower(x.name), std.text.lower(y.name)) }
+    let kind = if a.truthy("displayAsDropdown") { "dropdown" } else { "list" }
+    let wrap = wrapper(d, a, "wp-block-categories-$kind wp-block-categories-taxonomy-$taxonomy", [], env)
+    let counts = a.truthy("showPostCounts")
+    if kind == "list" {
+        let items = if nested { term_tree(terms, 0, counts, 0, ctx) } else { "" }
+        if !nested { for t in terms { items.push("${term_item(t, counts, ctx)}\n</li>\n") } }
+        if terms.len() == 0 { items = "<li class=\"cat-item-none\">${if taxonomy == "category" { "No categories" } else { "No tags" }}</li>" }
+        return "<ul $wrap>$items</ul>"
+    }
+    let id = "wp-block-categories-${st.lists}"
+    let (name, one, many) = match taxonomy {
+        "category" => ("category_name", "Category", "Categories")
+        "post_tag" => ("tag", "Tag", "Tags")
+        _ => (taxonomy.clone(), "Term", "Terms")
+    }
+    let options = ""
+    for t in terms { options.push("\t<option class=\"level-0\" value=\"${esc(t.slug)}\">${escape(t.name, false, "&#038;")}${if counts { "&nbsp;&nbsp;(${t.count})" } else { "" }}</option>\n") }
+    let hidden = if a.truthy("showLabel") { "" } else { " screen-reader-text" }
+    let label = if a.truthy("label") { kses(a.s("label")) } else { many }
+    let args = J.list()
+    args.items = [J.str(id), J.str(home(ctx.site))]
+    let script = DROPDOWN_SCRIPT.replace("ARGS", script_safe(args.encode()))
+    "<div $wrap><label class=\"wp-block-categories__label$hidden\" for=\"$id\">$label</label><select  name='$name' id='$id' class='postform'>\n\t<option value='-1'>Select $one</option>\n$options</select><script>\n$script\n//# sourceURL=build_dropdown_script_block_core_categories\n</script>\n\n</div>"
+}
+
+priv fn term_item(t: bp.core.Term, counts: bool, ctx: RenderContext) -> str {
+    "\t<li class=\"cat-item cat-item-${t.term_id}\"><a href=\"${esc_url(term_link(t, ctx))}\">${esc(t.name)}</a>${if counts { " (${t.count})" } else { "" }}"
+}
+
+priv fn term_tree(terms: [bp.core.Term], parent: i64, counts: bool, depth: u64, ctx: RenderContext) -> str {
+    if depth > 20 { return "" }
+    let out = ""
+    for t in terms {
+        // A term whose parent is not in the list stands at the top.
+        let top = parent == 0 && !terms.any({ x => x.term_id == t.parent })
+        if !(if parent == 0 { top } else { t.parent == parent }) { continue }
+        out.push(term_item(t, counts, ctx))
+        let below = term_tree(terms, t.term_id, counts, depth + 1, ctx)
+        out.push(if below.len() > 0 { "\n<ul class='children'>\n$below</ul>\n</li>\n" } else { "\n</li>\n" })
+    }
+    out
+}
+
+const DROPDOWN_SCRIPT: str = r#"( ( [ dropdownId, homeUrl ] ) => {
+		const dropdown = document.getElementById( dropdownId );
+		function onSelectChange() {
+			setTimeout( () => {
+				if ( 'escape' === dropdown.dataset.lastkey ) {
+					return;
+				}
+				// Only navigate if a valid term is selected (not the default "Select [taxonomy]" option)
+				if ( dropdown.value && dropdown.value !== '-1' && dropdown instanceof HTMLSelectElement ) {
+					const url = new URL( homeUrl );
+					url.searchParams.set( dropdown.name, dropdown.value );
+					location.href = url.href;
+				}
+			}, 250 );
+		}
+		function onKeyUp( event ) {
+			if ( 'Escape' === event.key ) {
+				dropdown.dataset.lastkey = 'escape';
+			} else {
+				delete dropdown.dataset.lastkey;
+			}
+		}
+		function onClick() {
+			delete dropdown.dataset.lastkey;
+		}
+		dropdown.addEventListener( 'keyup', onKeyUp );
+		dropdown.addEventListener( 'click', onClick );
+		dropdown.addEventListener( 'change', onSelectChange );
+	} )( ARGS );"#
+
+// Search.
+
+const SEARCH_ICON: str = r#"<svg class="search-icon" viewBox="0 0 24 24" width="24" height="24">
+					<path d="M13 5c-3.3 0-6 2.7-6 6 0 1.4.5 2.7 1.3 3.7l-3.8 3.8 1.1 1.1 3.8-3.8c1 .8 2.3 1.3 3.7 1.3 3.3 0 6-2.7 6-6S16.3 5 13 5zm0 10.5c-2.5 0-4.5-2-4.5-4.5s2-4.5 4.5-4.5 4.5 2 4.5 4.5-2 4.5-4.5 4.5z"></path>
+				</svg>"#
+
+/// Styles for the parts of the search form.
+struct SearchStyles {
+    wrapper: str = ""
+    button: str = ""
+    input: str = ""
+    label: str = ""
+}
+
+priv fn search_border(a: J, prop: str, side: str, inside: bool, mut s: SearchStyles) {
+    let path: Vec<str> = ["style", "border"]
+    if side.len() > 0 { path.push(side.clone()) }
+    path.push(prop.clone())
+    let value = a.copy_at(path).scalar()
+    if value.len() == 0 || value == "0" { return }
+    if prop == "color" && side.len() > 0 { value = preset_var(value, "color") }
+    let css = "border-${if side.len() > 0 { "$side-" } else { "" }}$prop: ${esc(value)}; "
+    if inside { s.wrapper.push(css) } else {
+        s.button.push(css)
+        s.input.push(css)
+    }
+}
+
+priv fn search_radius(a: J, inside: bool, mut s: SearchStyles) {
+    let r = a.copy_at(["style", "border", "radius"])
+    if r.is_empty() { return }
+    let corners: Vec<(str, str)> = []
+    if r.kind == .Obj {
+        for i in 0..r.keys.len() { corners.push(("border-${kebab(r.keys[i])}-radius", preset_var(r.items[i].scalar(), "border-radius"))) }
+    } else {
+        corners.push(("border-radius", preset_var(with_px(r).scalar(), "border-radius")))
+    }
+    for c in corners {
+        if c.1.len() == 0 { continue }
+        let css = "${c.0}: ${esc(c.1)}; "
+        s.input.push(css)
+        s.button.push(css)
+        if inside && !c.1.starts_with("0") { s.wrapper.push("${c.0}: calc(${esc(c.1)} + 4px); ") }
+    }
+}
+
+priv fn search_styles(a: J, inside: bool, bare: bool, env: RenderEnv) -> SearchStyles {
+    let s = SearchStyles {}
+    if a.truthy("width") && a.truthy("widthUnit") { s.wrapper.push("width: ${a.i64_or("width", 0)}${esc(a.s("widthUnit"))}; ") }
+    let size = J.obj()
+    let own = J.obj()
+    for k in ["minWidth", "minHeight"] { own.set(k, a.copy_at(["style", "dimensions", k.clone()])) }
+    size.set("dimensions", own)
+    s.wrapper.push(css_text(style_engine(size, false).decls))
+    for prop in ["width", "color", "style"] {
+        for side in ["", "top", "right", "bottom", "left"] { search_border(a, prop, side, inside, mut s) }
+    }
+    search_radius(a, inside, mut s)
+    let shadow = a.str_at(["style", "shadow"])
+    if shadow.len() > 0 {
+        let css = "box-shadow:${preset_var(shadow, "shadow")}; "
+        if inside { s.wrapper.push(css) } else {
+            s.button.push(css)
+            s.input.push(css)
+        }
+    }
+    let colors = ""
+    for c in [("text", "color"), ("background", "background-color"), ("gradient", "background")] {
+        let v = a.str_at(["style", "color", c.0.clone()])
+        if v.len() > 0 { colors.push("${c.1}: $v; ") }
+    }
+    let gradient = a.str_at(["style", "background", "gradient"])
+    if gradient.len() > 0 { colors.push("background-image:${preset_var(gradient, "gradient")}; ") }
+    if bare { s.input.push(colors) } else { s.button.push(colors) }
+    let text = ""
+    for t in [("fontSize", "font-size"), ("fontFamily", "font-family"), ("letterSpacing", "letter-spacing"), ("fontWeight", "font-weight"), ("fontStyle", "font-style"), ("lineHeight", "line-height"), ("textTransform", "text-transform")] {
+        let v = a.copy_at(["style", "typography", t.0.clone()]).scalar()
+        if v.len() > 0 { text.push("${t.1}: ${if t.0 == "fontSize" { theme_font_size(env.theme, v) } else { v }}; ") }
+    }
+    s.label.push(text)
+    s.button.push(text)
+    s.input.push(text)
+    s
+}
+
+priv fn style_attr(css: str) -> str {
+    let clean = safe_css(css)
+    if clean.len() == 0 { "" } else { " style=\"${esc(clean)}\"" }
+}
+
+/// Removes an attribute, leaving the spaces around it as WordPress does.
+priv fn drop_attr(html: str, name: str) -> str {
+    let .Some(t) = find_tag(html, 0, []) else { return html.clone() }
+    for x in t.attrs { if x.name == name { return "${sub(html, 0, x.start)}${sub(html, x.end, html.len())}" } }
+    html.clone()
+}
+
+priv fn edit_first(html: str, values: [(str, str)]) -> str {
+    match find_tag(html, 0, []) {
+        .Some(t) => set_attrs(html, t, values)
+        .None => html.clone()
+    }
+}
+
+priv fn search_block(d: BlockTypeDef, a: J, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
+    st.unique += 1
+    let id = "wp-block-search__input-${st.unique}"
+    let position = a.s("buttonPosition")
+    let inside = position == "button-inside"
+    let has_button = position != "no-button"
+    let expands = position == "button-only"
+    let css = search_styles(a, inside, !has_button, env)
+    let icon = a.truthy("buttonUseIcon")
+
+    let colors = J.obj()
+    colors.set("text", preset_or(a, "textColor", "color", ["style", "color", "text"]))
+    colors.set("background", preset_or(a, "backgroundColor", "color", ["style", "color", "background"]))
+    colors.set("gradient", preset_or(a, "gradient", "gradient", ["style", "color", "gradient"]))
+    let wrapped = J.obj()
+    wrapped.set("color", colors)
+    let color_classes = std.text.join(style_engine(wrapped, true).classes, " ")
+    let type_classes = ""
+    if a.truthy("fontSize") { type_classes.push("has-${a.s("fontSize")}-font-size ") }
+    if a.truthy("fontFamily") { type_classes.push("has-${a.s("fontFamily")}-font-family") }
+    let border = a.s("borderColor")
+    let border_classes = if border.len() > 0 { "has-border-color has-$border-border-color" } else if a.str_at(["style", "border", "color"]).len() > 0 { "has-border-color" } else { "" }
+
+    let text = if a.truthy("label") { kses(a.s("label")) } else { "Search" }
+    let shown = a.truthy("showLabel") && a.truthy("label")
+    let label = edit_first("<label ${style_attr(css.label)}>$text</label>", [("for", id.clone()), ("class", "wp-block-search__label ${if shown { type_classes.clone() } else { "screen-reader-text" }}".trim())])
+
+    let input_classes = words("wp-block-search__input ${if inside { "" } else { border_classes.clone() }} $type_classes ${if has_button { "" } else { color_classes.clone() }}")
+    let input_attrs: Vec<(str, str)> = [("class", input_classes), ("id", id.clone()), ("value", ctx.search_query.clone()), ("placeholder", a.s("placeholder"))]
+    if expands { input_attrs.append_move([("data-wp-bind--aria-hidden", "!context.isSearchInputVisible"), ("data-wp-bind--tabindex", "state.tabindex"), ("aria-hidden", "true"), ("tabindex", "-1")]) }
+    let input = edit_first("<input type=\"search\" name=\"s\" required ${style_attr(css.input)}/>", input_attrs)
+    let query = a.copy_at(["query"])
+    let button = ""
+    if has_button {
+        let classes = words("wp-block-search__button $color_classes $type_classes ${if inside { "" } else { border_classes.clone() }} ${if icon { "has-icon" } else { "" }} wp-element-button")
+        let body = if icon { SEARCH_ICON.clone() } else { kses(if a.has("buttonText") { a.s("buttonText") } else { "Search" }) }
+        let attrs: Vec<(str, str)> = [("class", classes)]
+        if expands {
+            attrs.append_move([("data-wp-bind--aria-label", "state.ariaLabel"), ("data-wp-bind--aria-controls", "state.ariaControls"), ("data-wp-bind--aria-expanded", "context.isSearchInputVisible"), ("data-wp-bind--type", "state.type"), ("data-wp-on--click", "actions.openSearchInput"), ("aria-label", "-"), ("aria-controls", "-"), ("aria-expanded", "false")])
+        } else {
+            attrs.push(("aria-label", strip_tags(if a.has("buttonText") { a.s("buttonText") } else { "Search" })))
+        }
+        button = edit_first("<button type=\"submit\" ${style_attr(css.button)}>$body</button>", attrs)
+        if expands {
+            // The server fills in these bindings before the browser does, and they are empty then.
+            for gone in ["aria-label", "aria-controls", "type"] { button = drop_attr(button, gone) }
+            input = drop_attr(input, "tabindex")
+        }
+    }
+    let hidden = ""
+    for i in 0..query.keys.len() { hidden.push("<input type=\"hidden\" name=\"${esc(query.keys[i])}\" value=\"${esc(query.items[i].scalar())}\" />") }
+    let field = "<div class=\"${words("wp-block-search__inside-wrapper ${if inside { border_classes } else { "" }}")}\" ${style_attr(css.wrapper)}>$input$hidden$button</div>"
+
+    let classes = match position {
+        "button-inside" | "button-outside" | "no-button" => "wp-block-search__$position"
+        "button-only" => "wp-block-search__button-only wp-block-search__searchfield-hidden"
+        _ => ""
+    }
+    if has_button && a.has("buttonUseIcon") && position.len() > 0 { classes.push(if icon { " wp-block-search__icon-button" } else { " wp-block-search__text-button" }) }
+    let directives = ""
+    if expands {
+        need_module(mut st, "@wordpress/block-library/search/view")
+        directives = "\n\t\t data-wp-interactive=\"core/search\"\n\t\t data-wp-context='{\"isSearchInputVisible\":false,\"inputId\":\"$id\",\"ariaLabelExpanded\":\"Submit Search\",\"ariaLabelCollapsed\":\"Expand search field\"}'\n\t\t data-wp-class--wp-block-search__searchfield-hidden=\"!context.isSearchInputVisible\"\n\t\t data-wp-on--keydown=\"actions.handleSearchKeydown\"\n\t\t data-wp-on--focusout=\"actions.handleSearchFocusout\"\n\t\t"
+    }
+    let wrap = wrapper(d, a, classes, [], env)
+    let action = esc_url("${home(ctx.site)}/")
+    if a.s("tagName") == "search" { return "<search $wrap $directives><form method=\"get\" action=\"$action\">$label$field</form></search>" }
+    "<form role=\"search\" method=\"get\" action=\"$action\" $wrap $directives>$label$field</form>"
+}
+
+/// Words with one space between them.
+priv fn words(s: str) -> str {
+    let out: Vec<str> = []
+    for w in s.split(" ") { if w.len() > 0 { out.push(w.clone()) } }
+    std.text.join(out, " ")
+}
+
+// Breadcrumbs.
+
+priv fn breadcrumbs_block(d: BlockTypeDef, a: J, sc: Scope, ctx: RenderContext, env: RenderEnv) -> str {
+    if ctx.is_front_page && !a.truthy("showOnHomePage") { return "" }
+    let items: Vec<str> = []
+    if a.truthy("showHomeItem") { items.push(crumb("Home", if ctx.is_front_page { "" } else { "${home(ctx.site)}/" })) }
+    if ctx.breadcrumbs.len() > 0 {
+        for i in 0..ctx.breadcrumbs.len() { items.push(crumb(esc(ctx.breadcrumbs[i].0), if i + 1 == ctx.breadcrumbs.len() { "" } else { ctx.breadcrumbs[i].1.clone() })) }
+    } else if !ctx.is_front_page {
+        let .Some(p) = sc.post else { return "" }
+        let terms = terms_of(p, "category", ctx)
+        if p.post_type == "post" && terms.len() > 0 {
+            let t = terms[0]
+            let trail: Vec<str> = [crumb(esc(t.name), term_link(t, ctx))]
+            let parent = t.parent
+            let steps: u64 = 0
+            while parent != 0 && steps < 20 {
+                let next: i64 = 0
+                for c in ctx.categories {
+                    if c.term_id == parent {
+                        trail.push(crumb(esc(c.name), term_link(c, ctx)))
+                        next = c.parent
+                        break
+                    }
+                }
+                parent = next
+                steps += 1
+            }
+            trail.reverse()
+            items.append_move(trail)
+        }
+        let title = title_of(p)
+        items.push(crumb(kses(if title.len() > 0 { title } else { "(no title)" }), ""))
+    }
+    if !a.truthy("showCurrentItem") { let _ = try items.pop() }
+    if items.len() == 0 { return "" }
+    let separator = a.s("separator").replace("\\", "\\\\").replace("\"", "\\\"")
+    "<nav ${wrapper(d, a, "", [("style", "--separator: \"$separator\";"), ("aria-label", "Breadcrumbs")], env)}><ol>${std.text.join(items, "")}</ol></nav>"
+}
+
+priv fn crumb(label: str, url: str) -> str {
+    if url.len() > 0 { "<li><a href=\"${esc_url(url)}\">$label</a></li>" } else { "<li><span aria-current=\"page\">$label</span></li>" }
+}

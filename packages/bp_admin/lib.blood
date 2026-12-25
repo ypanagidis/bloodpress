@@ -1,0 +1,119 @@
+namespace bp.admin
+
+// The way in: `handle_admin` answers `/wp-login.php` and everything below `/wp-admin/`.
+// Static files are not its business; see `resolve_wp_asset_path`.
+
+pub const ADMIN_BASE: str = "/wp-admin"
+
+/// Whether a path is for `handle_admin`.
+pub fn is_admin_path(path: str) -> bool {
+    path == "/wp-login.php" || path == ADMIN_BASE || path.starts_with("/wp-admin/")
+}
+
+/// Answers a request for the login page, an admin screen or an admin action. Failures become
+/// pages too, so this always has an answer.
+pub fn handle_admin(env: AdminEnv, method: str, path: str, query: str, headers: [(str, str)], body: [u8], is_secure: bool) -> http.Response needs { bp.rest.RestIo, AdminPlugins } {
+    let r = make_request(method, path, query, headers, body, is_secure)
+    let ajax = r.script == "admin-ajax.php"
+    let answer = try route(env, move r)
+    match move answer {
+        .Ok(x) => x
+        .Err(e) => if ajax { ajax_error(e) } else { error_page(e) }
+    }
+}
+
+/// A failure inside an Ajax action: `0`, with a status that says whose fault it is.
+priv fn ajax_error(e: bp.core.BpError) -> http.Response { ajax_respond(e.status_code(), TEXT, if e is .Forbidden(_) { "-1" } else { "0" }) }
+
+priv fn route(env: AdminEnv, move r: AdminRequest) -> http.Response needs { bp.rest.RestIo, AdminPlugins } fails { bp.core.BpError } {
+    if r.method != "GET" && r.method != "HEAD" && r.method != "POST" {
+        let refused = die_page(405, "WordPress › Error", "<p>This method is not allowed here.</p>")
+        refused.headers.push("Allow: GET, HEAD, POST\r\n")
+        return refused
+    }
+    if r.path == ADMIN_BASE { return redirect(admin_url(env, "")) }
+    match r.script {
+        "" => return die_page(404, "WordPress › Error", "<p>There is no such page.</p>")
+        "wp-login.php" => return handle_login(env, guest_ctx(env, move r)?)?
+        "admin-ajax.php" => {
+            let ctx = user_ctx(env, r.clone(), true)?
+            return handle_ajax(env, r, ctx)?
+        }
+        _ => {}
+    }
+    let .Some(c) = user_ctx(env, r.clone(), r.script == "async-upload.php")? else {
+        return if r.script == "async-upload.php" { respond(403, "text/plain; charset=UTF-8", "-1") } else { login_redirect(env, r) }
+    }
+    if !can(c, "read") { return redirect("${home_url(env)}/") }
+    c.menu_items = AdminPlugins.admin_menu_items(env, c)
+    if plugin_screen(env, c)? is .Some(x) { return x }
+    if is_post(c) && has_field(c.req.post, "screenoptionnonce") { return save_screen_options(env, c)? }
+    if content_screen(env, c)? is .Some(x) { return x }
+    if site_screen(env, c)? is .Some(x) { return x }
+    if settings_screen(env, c)? is .Some(x) { return x }
+    other_screen(env, c)
+}
+
+priv fn content_screen(env: AdminEnv, c: AdminCtx) -> Option<http.Response> needs { bp.rest.RestIo, AdminPlugins } fails { bp.core.BpError } {
+    match c.req.script {
+        "index.php" => .Some(handle_index(env, c)?)
+        "edit.php" => .Some(handle_edit(env, c)?)
+        "post-new.php" => .Some(handle_post_new(env, c)?)
+        "post.php" => .Some(handle_post(env, c)?)
+        "revision.php" => .Some(handle_revision(env, c)?)
+        "upload.php" => .Some(handle_upload(env, c)?)
+        "media-new.php" => .Some(handle_media_new(env, c)?)
+        "async-upload.php" => .Some(handle_async_upload(env, c)?)
+        "edit-tags.php" => .Some(handle_edit_tags(env, c)?)
+        "term.php" => .Some(handle_term(env, c)?)
+        "edit-comments.php" => .Some(handle_edit_comments(env, c)?)
+        "comment.php" => .Some(handle_comment(env, c)?)
+        _ => .None
+    }
+}
+
+priv fn site_screen(env: AdminEnv, c: AdminCtx) -> Option<http.Response> needs { bp.rest.RestIo, AdminPlugins } fails { bp.core.BpError } {
+    match c.req.script {
+        "site-editor.php" => .Some(handle_site_editor(env, c)?)
+        "themes.php" => .Some(handle_themes(env, c)?)
+        "widgets.php" => .Some(handle_widgets(env, c))
+        "nav-menus.php" => .Some(handle_nav_menus(env, c))
+        "plugins.php" => .Some(handle_plugins(env, c)?)
+        "users.php" => .Some(handle_users(env, c)?)
+        "user-new.php" => .Some(handle_user_new(env, c)?)
+        "profile.php" | "user-edit.php" => .Some(handle_profile(env, c)?)
+        "tools.php" => .Some(handle_tools(env, c)?)
+        "import.php" => .Some(handle_import(env, c)?)
+        "export.php" => .Some(handle_export(env, c)?)
+        "site-health.php" => .Some(handle_site_health(env, c)?)
+        _ => .None
+    }
+}
+
+priv fn settings_screen(env: AdminEnv, c: AdminCtx) -> Option<http.Response> needs { bp.rest.RestIo } fails { bp.core.BpError } {
+    match c.req.script {
+        "options-general.php" => .Some(handle_general(env, c)?)
+        "options-writing.php" => .Some(handle_writing(env, c)?)
+        "options-reading.php" => .Some(handle_reading(env, c)?)
+        "options-discussion.php" => .Some(handle_discussion(env, c)?)
+        "options-media.php" => .Some(handle_media_settings(env, c)?)
+        "options-permalink.php" => .Some(handle_permalink(env, c)?)
+        "options-privacy.php" => .Some(handle_privacy(env, c)?)
+        "options.php" => .Some(if get_arg(c, "adminhash").is_empty() { handle_options(env, c)? } else { confirm_admin_email(env, c)? })
+        _ => .None
+    }
+}
+
+/// Screens of WordPress that have no counterpart here. Those the menus lead to say why.
+priv fn other_screen(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestIo } {
+    let (title, parent, text) = match c.req.script {
+        "customize.php" => return redirect(admin_url(env, "site-editor.php"))
+        "update-core.php" => ("WordPress Updates", "index.php", "BloodPress is one program, so it is updated by installing a new version of the server.")
+        "plugin-install.php" => ("Add Plugins", "plugins.php", "WordPress plugins are PHP and cannot run here. The plugins of BloodPress are part of the server; switch them on and off on the Plugins screen.")
+        "theme-install.php" => ("Add Themes", "themes.php", "Copy a block theme into the themes directory of the server and it will appear on the Themes screen.")
+        "font-library.php" => ("Fonts", "themes.php", "Fonts are managed under Styles in the site editor.")
+        "about.php" | "contribute.php" | "credits.php" => ("About", "index.php", "BloodPress serves the interface of WordPress ${env.assets.version.version}, which is free software under the GPL. Read about it on wordpress.org.")
+        _ => return die_page(404, "WordPress › Error", "<p>Sorry, this screen does not exist.</p><p><a href=\"${admin_url(env, "")}\">Go to the Dashboard</a></p>")
+    }
+    render_admin_page(env, c, AdminPage { title: title.clone(), screen_id: c.req.script[..c.req.script.len() - 4].clone(), hook: c.req.script.clone(), parent_file: parent.clone(), submenu_file: c.req.script.clone(), content: "\n<div class=\"wrap\">\n<h1>$title</h1>\n<div class=\"notice notice-info inline\"><p>${esc(text)}</p></div>\n</div>\n" })
+}

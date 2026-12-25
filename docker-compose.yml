@@ -1,0 +1,187 @@
+# BloodPress with PostgreSQL 18, Redis 7, Elasticsearch 8 and Caddy.
+#
+#   cp .env.example .env    # then edit it
+#   docker compose up -d --build
+#
+# Only Caddy is reachable from outside. docs/DEPLOY.md explains the rest.
+
+name: bloodpress
+
+x-service: &service
+  restart: unless-stopped
+  security_opt: ["no-new-privileges:true"]
+  logging:
+    driver: json-file
+    options: { max-size: 10m, max-file: "3" }
+
+services:
+  postgres:
+    <<: *service
+    image: postgres:18-alpine
+    command: ["postgres", "-c", "config_file=/etc/postgresql/postgresql.conf"]
+    environment:
+      POSTGRES_USER: ${DB_USER:-bloodpress}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-bloodpress}
+      POSTGRES_DB: ${DB_NAME:-bloodpress}
+    # Parallel index builds share memory through /dev/shm, where Docker's default is 64 MB.
+    shm_size: 1gb
+    volumes:
+      - ./deploy/postgres.conf:/etc/postgresql/postgresql.conf:ro
+      # The images of PostgreSQL 18 and later keep their data in a directory below this one.
+      - pg_data:/var/lib/postgresql
+    healthcheck:
+      # Over TCP: the temporary server of the first start listens on a socket only.
+      test: ["CMD-SHELL", "pg_isready -q -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 60s
+    stop_grace_period: 60s
+
+  redis:
+    <<: *service
+    image: redis:7-alpine
+    # A cache only: nothing is written to disk, and the least used entries make room for new ones.
+    command:
+      - sh
+      - -c
+      - >-
+        exec redis-server --save "" --appendonly no
+        --maxmemory "$$REDIS_MAXMEMORY" --maxmemory-policy allkeys-lru
+        $${REDIS_PASSWORD:+--requirepass "$$REDIS_PASSWORD"}
+    environment:
+      REDIS_MAXMEMORY: ${REDIS_MAXMEMORY:-512mb}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+    healthcheck:
+      test: ["CMD-SHELL", "[ -z \"$$REDIS_PASSWORD\" ] || export REDISCLI_AUTH=\"$$REDIS_PASSWORD\"; redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  elasticsearch:
+    <<: *service
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.17.4
+    environment:
+      discovery.type: single-node
+      # No port is published, so only this stack can reach it.
+      xpack.security.enabled: "false"
+      xpack.ml.enabled: "false"
+      ingest.geoip.downloader.enabled: "false"
+      ES_JAVA_OPTS: ${ES_JAVA_OPTS:--Xms1g -Xmx1g}
+    ulimits:
+      nofile: { soft: 65536, hard: 65536 }
+    volumes:
+      - es_data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS 'http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=3s' >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 180s
+    stop_grace_period: 60s
+
+  bloodpress:
+    <<: *service
+    image: ${BLOODPRESS_IMAGE:-bloodpress:latest}
+    build:
+      context: .
+      dockerfile: Dockerfile.bloodpress
+      args:
+        WORDPRESS_VERSION: ${WORDPRESS_VERSION:-latest}
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      elasticsearch: { condition: service_healthy }
+    environment:
+      HOST: 0.0.0.0
+      PORT: "8080"
+      WORKERS: ${WORKERS:-16}
+
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_USER: ${DB_USER:-bloodpress}
+      DB_PASSWORD: ${DB_PASSWORD:-bloodpress}
+      DB_NAME: ${DB_NAME:-bloodpress}
+      DB_MAX_CONNS: ${DB_MAX_CONNS:-32}
+      DB_SCHEMA: ${DB_SCHEMA:-}
+
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+      REDIS_DB: ${REDIS_DB:-0}
+      REDIS_FRESH_MS: ${REDIS_FRESH_MS:-1000}
+
+      ELASTICSEARCH_URL: ${ELASTICSEARCH_URL-http://elasticsearch:9200}
+      ELASTICSEARCH_INDEX: ${ELASTICSEARCH_INDEX:-bloodpress_posts}
+      ELASTICSEARCH_USER: ${ELASTICSEARCH_USER:-}
+      ELASTICSEARCH_PASSWORD: ${ELASTICSEARCH_PASSWORD:-}
+      ELASTICSEARCH_API_KEY: ${ELASTICSEARCH_API_KEY:-}
+
+      SITE_URL: ${SITE_URL:-http://localhost}
+      HOME_URL: ${HOME_URL:-}
+      ACTIVE_THEME: ${ACTIVE_THEME:-}
+      PERMALINK_STRUCTURE: ${PERMALINK_STRUCTURE:-}
+      PLACEHOLDER_IMAGES: ${PLACEHOLDER_IMAGES:-0}
+      SEARCH_PRIVATE_BLOCKS: ${SEARCH_PRIVATE_BLOCKS:-}
+
+      ADMIN_USER: ${ADMIN_USER:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@example.com}
+      AUTO_SEED_ARTICLES: ${AUTO_SEED_ARTICLES:-0}
+      AUTO_ES_REINDEX: ${AUTO_ES_REINDEX:-1}
+
+      # Those left empty are made at random once and kept in the database.
+      AUTH_KEY: ${AUTH_KEY:-}
+      SECURE_AUTH_KEY: ${SECURE_AUTH_KEY:-}
+      LOGGED_IN_KEY: ${LOGGED_IN_KEY:-}
+      NONCE_KEY: ${NONCE_KEY:-}
+      AUTH_SALT: ${AUTH_SALT:-}
+      SECURE_AUTH_SALT: ${SECURE_AUTH_SALT:-}
+      LOGGED_IN_SALT: ${LOGGED_IN_SALT:-}
+      NONCE_SALT: ${NONCE_SALT:-}
+      JWT_SECRET: ${JWT_SECRET:-}
+    ports:
+      # On this machine only, for benchmarks and an SSH tunnel.
+      - "127.0.0.1:${LOCAL_PORT:-8486}:8080"
+    volumes:
+      - uploads_data:/data/uploads
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      # The first start may add hundreds of thousands of sample articles before it serves.
+      start_period: 1800s
+    stop_grace_period: 20s
+
+  caddy:
+    <<: *service
+    image: caddy:2-alpine
+    depends_on:
+      bloodpress: { condition: service_healthy }
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:-:80}
+      ROBOTS_TAG: ${ROBOTS_TAG:-all}
+      # A headless frontend of your own takes the public pages: docs/DEPLOY.md.
+      FRONTEND_UPSTREAM: ${FRONTEND_UPSTREAM:-bloodpress:8080}
+    ports:
+      - "${HTTP_PORT:-80}:80"
+      - "${HTTPS_PORT:-443}:443"
+      # HTTP/3
+      - "${HTTPS_PORT:-443}:443/udp"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1:2019/config/"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+
+volumes:
+  pg_data:
+  es_data:
+  uploads_data:
+  caddy_data:
+  caddy_config:

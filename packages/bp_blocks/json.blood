@@ -1,0 +1,271 @@
+namespace bp.blocks
+
+/// Kind of a `J` node. `List` has no keys, `Obj` has one key per item.
+@derive(Copy, Eq)
+pub enum JKind { Null, Bool, Num, Str, List, Obj }
+
+/// A JSON tree that keeps key order and can be edited in place. `null`, `true` and numbers keep
+/// their source text, so a number is written back exactly as it was read.
+pub struct J {
+    pub kind: JKind = .Null
+    pub text: str = ""
+    pub keys: Vec<str> = []
+    pub items: Vec<J> = []
+}
+
+pub fn J.null() -> J { J { kind: .Null } }
+pub fn J.str(s: str) -> J { J { kind: .Str, text: s.clone() } }
+pub fn J.num(s: str) -> J { J { kind: .Num, text: s.clone() } }
+pub fn J.int(n: i64) -> J { J { kind: .Num, text: "$n" } }
+pub fn J.bool(b: bool) -> J { J { kind: .Bool, text: if b { "true" } else { "false" } } }
+pub fn J.obj() -> J { J { kind: .Obj } }
+pub fn J.list() -> J { J { kind: .List } }
+
+/// Nesting past this is refused, so hostile input cannot exhaust the stack.
+const J_MAX_DEPTH: u64 = 128
+
+/// Parses JSON text, `.None` when it is malformed.
+pub fn J.parse(text: str) -> Option<J> {
+    try {
+        let doc = std.json.Doc.parse_with(text, std.json.ParseOptions { max_depth: J_MAX_DEPTH })?
+        .Some(j_from_node(doc.root()))
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv fn j_from_node(n: std.json.DocNode) -> J {
+    match n.kind() {
+        .Null => J.null()
+        .Bool => J.bool(n.as_bool() ?? false)
+        .Number => J.num(std.text.from_utf8_lossy(n.raw_bytes()))
+        .Str => J { kind: .Str, text: n.as_str() ?? "" }
+        .Array => {
+            let out = J.list()
+            let it = n.elems()
+            while it.next(n) is .Some(e) { out.items.push(j_from_node(e)) }
+            out
+        }
+        .Object => {
+            let out = J.obj()
+            let it = n.fields()
+            while it.next(n) is .Some(f) { out.set(f.key_str(), j_from_node(f.value)) }
+            out
+        }
+    }
+}
+
+pub fn J.is_null(j: J) -> bool { j.kind == .Null }
+pub fn J.is_str(j: J) -> bool { j.kind == .Str }
+/// A PHP array: either a list or an object.
+pub fn J.is_arr(j: J) -> bool { j.kind == .List || j.kind == .Obj }
+pub fn J.is_true(j: J) -> bool { j.kind == .Bool && j.text == "true" }
+
+/// PHP `empty()`.
+pub fn J.is_empty(j: J) -> bool {
+    match j.kind {
+        .Null => true
+        .Bool => j.text == "false"
+        .Num => (std.num.parse_f64(j.text) ?? 0.0) == 0.0
+        .Str => j.text.len() == 0 || j.text == "0"
+        .List | .Obj => j.items.len() == 0
+    }
+}
+
+pub fn J.index_of(j: J, key: str) -> Option<u64> {
+    for i in 0..j.keys.len() {
+        if j.keys[i] == key { return .Some(i) }
+    }
+    .None
+}
+
+pub fn J.has(j: J, key: str) -> bool { j.index_of(key).is_some() }
+
+/// PHP `$j[$key] ?? null`: a stored `null` counts as missing.
+pub fn J.get(j: J, key: str) -> Option<view J> {
+    let .Some(i) = j.index_of(key) else { return .None }
+    if j.items[i].kind == .Null { return .None }
+    .Some(j.items[i])
+}
+
+pub fn J.set(mut j: J, key: str, move value: J) {
+    if j.kind != .Obj {
+        j.kind = .Obj
+        j.keys = []
+        j.items = []
+    }
+    match j.index_of(key) {
+        .Some(i) => { j.items[i] = value }
+        .None => {
+            j.keys.push(key.clone())
+            j.items.push(value)
+        }
+    }
+}
+
+pub fn J.remove(mut j: J, key: str) {
+    if j.index_of(key) is .Some(i) {
+        let _ = try j.keys.remove(i)
+        let _ = try j.items.remove(i)
+    }
+}
+
+/// The value at a dotted-free path, `.None` when a step is missing or `null`.
+pub fn J.at(j: J, path: [str]) -> Option<view J> {
+    if path.len() == 0 { return .Some(j) }
+    let .Some(i) = j.index_of(path[0]) else { return .None }
+    if j.items[i].kind == .Null { return .None }
+    j.items[i].at(path[1..])
+}
+
+/// A copy of the value at a path, `null` when it is missing.
+pub fn J.copy_at(j: J, path: [str]) -> J {
+    match j.at(path) {
+        .Some(v) => v.to_owned()
+        .None => J.null()
+    }
+}
+
+pub fn J.set_at(mut j: J, path: [str], move value: J) {
+    if path.len() == 0 { return }
+    if path.len() == 1 {
+        j.set(path[0], move value)
+        return
+    }
+    if !j.has(path[0]) || !j.items[j.index_of(path[0]) ?? 0].is_arr() { j.set(path[0], J.obj()) }
+    if j.index_of(path[0]) is .Some(i) { j.items[i].set_at(path[1..], move value) }
+}
+
+/// The text of a string at `path`, "" when it is missing or not a string.
+pub fn J.str_at(j: J, path: [str]) -> str {
+    if j.at(path) is .Some(v) {
+        if v.kind == .Str { return v.text.clone() }
+    }
+    ""
+}
+
+/// PHP string conversion of a scalar; "" for arrays, `null` and `false`.
+pub fn J.scalar(j: J) -> str {
+    match j.kind {
+        .Str | .Num => j.text.clone()
+        .Bool => if j.text == "true" { "1" } else { "" }
+        _ => ""
+    }
+}
+
+/// The number at a key, held between -10^12 and 10^12 so that sums and products of numbers from a
+/// post cannot overflow.
+pub fn J.i64_or(j: J, key: str, fallback: i64) -> i64 {
+    let .Some(v) = j.get(key) else { return fallback }
+    if v.kind == .Num || v.kind == .Str { small_int(v.text, fallback) } else { fallback }
+}
+
+priv fn small_int(s: str, fallback: i64) -> i64 {
+    let n = std.num.parse_i64(s) ?? (std.num.parse_f64(s) ?? fallback.to_f64()).to_i64()
+    std.num.clamp(n, -1_000_000_000_000, 1_000_000_000_000)
+}
+
+/// PHP truthiness of a key, false when it is missing.
+pub fn J.truthy(j: J, key: str) -> bool {
+    let .Some(v) = j.get(key) else { return false }
+    !v.is_empty()
+}
+
+/// PHP `array_replace_recursive`.
+pub fn J.merge(mut j: J, other: J) {
+    if other.kind == .List && j.kind == .List {
+        for i in 0..other.items.len() {
+            if i >= j.items.len() {
+                j.items.push(other.items[i].clone())
+            } else if j.items[i].is_arr() && other.items[i].is_arr() {
+                j.items[i].merge(other.items[i])
+            } else {
+                j.items[i] = other.items[i].clone()
+            }
+        }
+        return
+    }
+    if other.items.len() == 0 { return }
+    if other.kind == .List || (j.kind == .List && j.items.len() > 0) {
+        j.kind = other.kind
+        j.keys = other.keys.clone()
+        j.items = other.items.clone()
+        return
+    }
+    for i in 0..other.keys.len() {
+        match j.index_of(other.keys[i]) {
+            .Some(at) if j.items[at].is_arr() && other.items[i].is_arr() => j.items[at].merge(other.items[i])
+            _ => j.set(other.keys[i], other.items[i].clone())
+        }
+    }
+}
+
+pub fn J.write(j: J, mut w: std.json.Writer) {
+    match j.kind {
+        .Null => w.null()
+        .Bool => w.bool(j.text == "true")
+        .Num => w.raw(j.text) catch { std.json.Bad { .. } => w.null() }
+        .Str => w.str(j.text)
+        .List => {
+            w.begin_array()
+            for x in j.items { x.write(mut w) }
+            w.end_array()
+        }
+        .Obj => {
+            w.begin_object()
+            for i in 0..j.keys.len() {
+                w.key(j.keys[i])
+                j.items[i].write(mut w)
+            }
+            w.end_object()
+        }
+    }
+}
+
+pub fn J.encode(j: J) -> str {
+    let w = std.json.Writer.new()
+    j.write(mut w)
+    w.finish()
+}
+
+/// The text of PHP's `json_encode()` with its default flags, which WordPress hashes to name the
+/// classes of layouts.
+pub fn J.php_json(j: J, mut out: std.bytes.Bytes) {
+    match j.kind {
+        .Null => out.push_str("null")
+        .Bool => out.push_str(j.text)
+        .Num => out.push_str(if php_is_int(j.text) { j.text.clone() } else { php_float(std.num.parse_f64(j.text) ?? 0.0) })
+        .Str => push_php_str(mut out, j.text)
+        .List | .Obj => {
+            let list = j.kind == .List || j.items.len() == 0
+            out.push_str(if list { "[" } else { "{" })
+            for i in 0..j.items.len() {
+                if i > 0 { out.push_str(",") }
+                if !list {
+                    push_php_str(mut out, j.keys[i])
+                    out.push_str(":")
+                }
+                j.items[i].php_json(mut out)
+            }
+            out.push_str(if list { "]" } else { "}" })
+        }
+    }
+}
+
+priv fn push_php_str(mut out: std.bytes.Bytes, s: str) {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str_with(mut b, s, std.json.PutStrOptions { escape_non_ascii: true })
+    out.push_str((b.to_str() ?? "").replace("/", "\\/"))
+}
+
+priv fn php_is_int(s: str) -> bool {
+    let n = std.num.parse_i64(s) catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+    "$n" == s
+}
+
+/// PHP's text for a float: 0.5, 24, 1.0E+25.
+priv fn php_float(x: f64) -> str {
+    let s = ""
+    std.text.push_f64_shortest_compact(mut s, x)
+    if s.ends_with(".0") { sub(s, 0, s.len() - 2) } else { s }
+}

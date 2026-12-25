@@ -1,0 +1,411 @@
+namespace bp.rest
+
+// Writing posts of any type, with the rules of `wp_insert_post()`: slugs, dates, statuses, terms
+// and revisions.
+
+// Permissions.
+
+/// Whether the user may assign the terms the request names. Taxonomies decide, not single terms.
+priv fn can_assign_terms(x: Cx, r: Req, pt: bp.core.PostTypeDef) -> bool {
+    for t in rest_taxonomies(x.env, pt) {
+        if p_ints(r, rest_base(t.slug, t.rest_base)).len() > 0 && !can(x, term_caps(t).0) { return false }
+    }
+    true
+}
+
+priv fn permit_create(x: Cx, r: Req, pt: bp.core.PostTypeDef) fails { RestErr } {
+    let caps = caps_of(pt)
+    if p_int(r, "id") != 0 { fail err("rest_post_exists", "Cannot create existing post.", 400) }
+    let author = p_int(r, "author")
+    if author != 0 && author != uid(x) && !can(x, caps.edit_others) { fail refuse(x, "rest_cannot_edit_others", "Sorry, you are not allowed to create posts as this user.") }
+    if p_flag(r, "sticky") && (!can(x, caps.edit_others) || !can(x, caps.publish)) { fail refuse(x, "rest_cannot_assign_sticky", "Sorry, you are not allowed to make posts sticky.") }
+    if !can(x, caps.create) { fail refuse(x, "rest_cannot_create", "Sorry, you are not allowed to create posts as this user.") }
+    if !can_assign_terms(x, r, pt) { fail refuse(x, "rest_cannot_assign_term", "Sorry, you are not allowed to assign the provided terms.") }
+}
+
+priv fn permit_update(x: Cx, r: Req, p: bp.core.Post) fails { RestErr } {
+    let pt = post_type(r.route)
+    let caps = caps_of(pt)
+    if !can_edit(x, p) { fail refuse(x, "rest_cannot_edit", "Sorry, you are not allowed to edit this post.") }
+    let author = p_int(r, "author")
+    if author != 0 && author != uid(x) && !can(x, caps.edit_others) { fail refuse(x, "rest_cannot_edit_others", "Sorry, you are not allowed to update posts as this user.") }
+    if given(r, "sticky") && p_flag(r, "sticky") != p.is_sticky && (!can(x, caps.edit_others) || !can(x, caps.publish)) { fail refuse(x, "rest_cannot_assign_sticky", "Sorry, you are not allowed to make posts sticky.") }
+    if !can_assign_terms(x, r, pt) { fail refuse(x, "rest_cannot_assign_term", "Sorry, you are not allowed to assign the provided terms.") }
+}
+
+// Cleaning.
+
+/// `filter_block_content()`: cleans the strings in the attributes of every block.
+priv fn clean_blocks(content: str) -> str {
+    let blocks = bp.blocks.parse_blocks(content)
+    for b in mut blocks { clean_block(mut b, 0) }
+    bp.blocks.serialize_blocks(blocks)
+}
+
+priv fn clean_block(mut b: bp.blocks.Block, depth: u64) {
+    if b.attrs_json.contains("<") || b.attrs_json.contains("\\u003c") || b.attrs_json.contains("\\u003C") {
+        if bp.blocks.J.parse(b.attrs_json) is .Some(j) {
+            let clean = j
+            clean_strings(mut clean)
+            b.attrs_json = clean.encode()
+        }
+    }
+    for inner in mut b.inner_blocks { if depth < bp.blocks.MAX_BLOCK_DEPTH { clean_block(mut inner, depth + 1) } }
+}
+
+priv fn clean_strings(mut j: bp.blocks.J) {
+    if j.kind == .Str { j.text = bp.core.kses_post(j.text) }
+    for one in mut j.items { clean_strings(mut one) }
+}
+
+/// Post content as this user may store it.
+priv fn clean_content(x: Cx, s: str) -> str {
+    if can(x, "unfiltered_html") { return s.clone() }
+    bp.core.kses_post(if bp.blocks.has_blocks(s) { clean_blocks(s) } else { s.clone() })
+}
+
+priv fn clean_line(x: Cx, s: str) -> str { if can(x, "unfiltered_html") { s.trim() } else { bp.core.kses_post(s).trim() } }
+
+/// A text parameter given as a string or as `{"raw": ..}`.
+priv fn raw_param(r: Req, name: str) -> Option<str> {
+    let .Some(v) = r.p.get(name) else { return .None }
+    if v.kind == .Str || v.kind == .Num { return .Some(v.text.clone()) }
+    if v.kind == .Obj { if v.get("raw") is .Some(raw) { return .Some(raw.scalar()) } }
+    .None
+}
+
+// From the request to the post.
+
+/// Set in a draft's metadata when someone chose its date. Other drafts take the time of each save
+/// and of their publication, which WordPress marks with an empty GMT date.
+priv const DATE_SET: str = "_bp_date_set"
+
+priv fn invalid_param(name: str, code: str, message: str) -> RestErr {
+    let e = err("rest_invalid_param", "Invalid parameter(s): $name", 400)
+    e.data.set_at(["params", name.clone()], bp.blocks.J.str(message))
+    e.data.set_at(["details", name.clone()], err_json(bad(code, message)))
+    e
+}
+
+/// `handle_status_param()`
+priv fn new_status(x: Cx, pt: bp.core.PostTypeDef, status: str) -> str fails { RestErr } {
+    let publish = can(x, caps_of(pt).publish)
+    match status {
+        "draft" | "pending" => status.clone()
+        "private" => {
+            if !publish { fail refuse(x, "rest_cannot_publish", "Sorry, you are not allowed to create private posts in this post type.") }
+            status.clone()
+        }
+        "publish" | "future" => {
+            if !publish { fail refuse(x, "rest_cannot_publish", "Sorry, you are not allowed to publish posts in this post type.") }
+            status.clone()
+        }
+        _ => {
+            let .Some(s) = x.env.registry.get_status(status) else { return "draft" }
+            // A status of the site's own that shows the post is as good as publishing it.
+            if (s.public || s.private) && !publish { fail refuse(x, "rest_cannot_publish", "Sorry, you are not allowed to publish posts in this post type.") }
+            status.clone()
+        }
+    }
+}
+
+/// `prepare_item_for_database()`: the old post, or an empty one, with the request's changes.
+priv fn apply_request(x: Cx, r: Req, pt: bp.core.PostTypeDef, old: bp.core.Post) -> bp.core.Post needs { RestIo } fails { RestErr, bp.core.BpError } {
+    let p = old.clone()
+    let feature = pt.supports.clone()
+    if feature.contains("title") { if raw_param(r, "title") is .Some(t) { p.post_title = clean_line(x, t) } }
+    if feature.contains("editor") { if raw_param(r, "content") is .Some(t) { p.post_content = clean_content(x, t) } }
+    if feature.contains("excerpt") { if raw_param(r, "excerpt") is .Some(t) { p.post_excerpt = clean_content(x, t) } }
+    if given(r, "status") && p_text(r, "status") != old.post_status {
+        check_known_status(x, r, p_text(r, "status"))?
+        p.post_status = new_status(x, pt, p_text(r, "status"))?
+    }
+    if given(r, "slug") { p.post_name = p_text(r, "slug") }
+    apply_author(x, r, pt, old, mut p)?
+    if given(r, "password") {
+        p.post_password = p_text(r, "password")
+        if p.post_password.len() > 0 && p_flag(r, "sticky") { fail err("rest_invalid_field", "A post can not be sticky and have a password.", 400) }
+        if p.post_password.len() > 0 && old.is_sticky { fail err("rest_invalid_field", "A sticky post can not be password protected.", 400) }
+    }
+    if pt.slug == "post" && given(r, "sticky") {
+        if p_flag(r, "sticky") && p.post_password.len() > 0 { fail err("rest_invalid_field", "A password protected post can not be set to sticky.", 400) }
+        p.is_sticky = p_flag(r, "sticky")
+    }
+    if given(r, "parent") && (pt.hierarchical || pt.slug == "attachment") { p.post_parent = checked_parent(x, old, p_int(r, "parent"))? }
+    if given(r, "menu_order") && feature.contains("page-attributes") { p.menu_order = std.num.clamp(p_int(r, "menu_order"), -2_000_000_000, 2_000_000_000) }
+    if feature.contains("comments") {
+        if p_text(r, "comment_status").len() > 0 { p.comment_status = p_text(r, "comment_status") }
+        if p_text(r, "ping_status").len() > 0 { p.ping_status = p_text(r, "ping_status") }
+    }
+    if feature.contains("post-formats") && p_text(r, "format").len() > 0 { p.post_format = p_text(r, "format") }
+    if given(r, "template") { p.page_template = checked_template(x, pt, old, p_text(r, "template"))? }
+    if feature.contains("thumbnail") && given(r, "featured_media") { p.featured_media = checked_thumbnail(x, old, p_int(r, "featured_media"))? }
+    apply_meta(x, r, pt, mut p)?
+    if pt.slug == "attachment" { apply_media(x, r, mut p)? }
+    p
+}
+
+priv fn check_known_status(x: Cx, r: Req, status: str) fails { RestErr } {
+    let usual = ["publish", "future", "draft", "pending", "private"]
+    for u in usual { if u == status { return } }
+    let own = x.env.registry.get_status(status)
+    let internal = " trash auto-draft inherit ".contains(" $status ")
+    if own.is_none() || internal { fail invalid_param("status", "rest_not_in_enum", "status is not one of publish, future, draft, pending, and private.") }
+}
+
+priv fn apply_author(x: Cx, r: Req, pt: bp.core.PostTypeDef, old: bp.core.Post, mut p: bp.core.Post) needs { RestIo } fails { RestErr, bp.core.BpError } {
+    let author = p_int(r, "author")
+    if author == 0 || !pt.supports.contains("author") { return }
+    if author != uid(x) && author != old.post_author {
+        if bp.db.get_user(x.env.db, author)? is .None { fail err("rest_invalid_author", "Invalid author ID.", 400) }
+    }
+    p.post_author = author
+}
+
+/// The parent, 0 when it would make the post its own ancestor.
+priv fn checked_parent(x: Cx, old: bp.core.Post, parent: i64) -> i64 needs { RestIo } fails { RestErr, bp.core.BpError } {
+    if parent == 0 { return 0 }
+    if bp.db.get_post(x.env.db, parent)? is .None { fail err("rest_post_invalid_id", "Invalid post parent ID.", 400) }
+    if old.id == 0 { return parent }
+    let sql = "WITH RECURSIVE up AS (SELECT id, post_parent FROM bp_posts WHERE id = $1 UNION SELECT p.id, p.post_parent FROM bp_posts p JOIN up ON p.id = up.post_parent) SELECT 1 FROM up WHERE id = $2"
+    let loops = x.env.db.query(sql, [bp.db.p_i64(parent), bp.db.p_i64(old.id)], 0)?
+    if loops.rows.len() > 0 { 0 } else { parent }
+}
+
+priv fn checked_template(x: Cx, pt: bp.core.PostTypeDef, old: bp.core.Post, template: str) -> str needs { RestIo } fails { RestErr, bp.core.BpError } {
+    if template.len() == 0 || template == old.page_template { return template.clone() }
+    let names = page_templates(x, pt.slug)?
+    if names.contains(template) { return template.clone() }
+    fail invalid_param("template", "rest_invalid_param", "template is not one of ${std.text.join(names, ", ")}.")
+}
+
+/// `set_post_thumbnail()`: an unknown id changes nothing, and a file that is no image removes it.
+priv fn checked_thumbnail(x: Cx, old: bp.core.Post, id: i64) -> i64 needs { RestIo } fails { bp.core.BpError } {
+    if id <= 0 { return 0 }
+    let .Some(m) = bp.db.get_post(x.env.db, id)? else { return old.featured_media }
+    if m.post_type == "attachment" && m.post_mime_type.starts_with("image/") { id } else { 0 }
+}
+
+/// `WP_REST_Meta_Fields::update_value()` for the metadata WordPress registers on posts.
+priv fn apply_meta(x: Cx, r: Req, pt: bp.core.PostTypeDef, mut p: bp.core.Post) fails { RestErr } {
+    let .Some(meta) = r.p.get("meta") else { return }
+    if !meta.is_arr() { fail invalid_param("meta", "rest_invalid_type", "meta is not of type object.") }
+    let j = bp.blocks.J.parse(p.meta_json) ?? bp.blocks.J.obj()
+    for name in meta_names(pt) {
+        if !meta.has(name) { continue }
+        let v = meta.copy_at([name.clone()])
+        if v.is_null() {
+            j.remove(name)
+            continue
+        }
+        if v.kind != .Str { fail err("rest_invalid_type", "meta.$name is not of type string.", 400) }
+        if name == "wp_pattern_sync_status" && v.text != "partial" && v.text != "unsynced" { fail err("rest_not_in_enum", "meta.$name is not one of partial and unsynced.", 400) }
+        j.set(name, if name == "footnotes" { bp.blocks.J.str(clean_footnotes(x, v.text)) } else { v })
+    }
+    p.meta_json = j.encode()
+}
+
+/// Footnotes are JSON holding HTML.
+priv fn clean_footnotes(x: Cx, s: str) -> str {
+    if can(x, "unfiltered_html") || s.len() == 0 { return s.clone() }
+    let .Some(j) = bp.blocks.J.parse(s) else { return "" }
+    let clean = j
+    clean_strings(mut clean)
+    clean.encode()
+}
+
+/// `get_default_comment_status()`
+priv fn default_reply_status(x: Cx, pt: bp.core.PostTypeDef, feature: str, option: str) -> str needs { RestIo } fails { bp.core.BpError } {
+    if pt.slug == "page" || !pt.supports.contains(feature) { return "closed" }
+    bp.db.get_option(x.env.db, option)? ?? "open"
+}
+
+priv fn is_floating(status: str) -> bool { status == "draft" || status == "pending" || status == "auto-draft" }
+
+priv fn meta_flag(p: bp.core.Post, name: str) -> bool { p.meta_json.contains("\"$name\"") }
+
+priv fn set_flag(mut p: bp.core.Post, name: str, on: bool) {
+    if on == meta_flag(p, name) { return }
+    let j = bp.blocks.J.parse(p.meta_json) ?? bp.blocks.J.obj()
+    if on { j.set(name, bp.blocks.J.str("1")) } else { j.remove(name) }
+    p.meta_json = j.encode()
+}
+
+/// The post's date after this request, and with it whether "published" means now or later.
+priv fn apply_dates(x: Cx, r: Req, old: bp.core.Post, mut p: bp.core.Post) needs { RestIo } fails { bp.core.BpError } {
+    let now = bp.core.unix_to_iso(x.now)
+    let chosen: Option<(str, str)> = if p_text(r, "date").len() > 0 { date_halves(p_text(r, "date"), false) } else if p_text(r, "date_gmt").len() > 0 { date_halves(p_text(r, "date_gmt"), true) } else { .None }
+    let cleared = (r.p.has("date") && !given(r, "date")) || (r.p.has("date_gmt") && !given(r, "date_gmt"))
+    if chosen is .Some(d) {
+        // The editor sends the date it got; that is no choice.
+        let same = (d.0.len() > 0 && d.0 == old.post_date) || (d.1.len() > 0 && d.1 == old.post_date_gmt)
+        if !same {
+            p.post_date = d.0.clone()
+            p.post_date_gmt = d.1.clone()
+            set_flag(mut p, DATE_SET, true)
+        }
+    } else if cleared || old.id == 0 {
+        p.post_date = ""
+        p.post_date_gmt = now.clone()
+        set_flag(mut p, DATE_SET, false)
+    }
+    if old.id > 0 && is_floating(old.post_status) && !meta_flag(p, DATE_SET) {
+        p.post_date = ""
+        p.post_date_gmt = now.clone()
+    }
+    if p.post_status != "publish" && p.post_status != "future" { return }
+    let gmt = if p.post_date_gmt.len() > 0 { p.post_date_gmt.clone() } else { to_utc(x, p.post_date)? }
+    let at = bp.core.iso_to_unix(gmt) ?? x.now
+    // WordPress gives a clock that runs a little ahead a minute's grace.
+    if p.post_status == "publish" && at > x.now + 59 { p.post_status = "future" }
+    if p.post_status == "future" && at <= x.now { p.post_status = "publish" }
+}
+
+/// A time of the site's clock as UTC.
+priv fn to_utc(x: Cx, local: str) -> str needs { RestIo } fails { bp.core.BpError } {
+    let zone = x.env.config.timezone_string
+    let at = bp.core.iso_to_unix(local) ?? x.now
+    if zone.len() == 0 || zone == "UTC" { return bp.core.unix_to_iso(at - ((std.num.parse_f64(x.env.config.gmt_offset) ?? 0.0) * 3600.0).to_i64()) }
+    let res = x.env.db.query("SELECT to_char(($1::text::timestamp AT TIME ZONE $2) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS')", [bp.db.p_str(local), bp.db.p_str(zone)], 0)?
+    if res.rows.len() == 0 { local.clone() } else { bp.db.col_str(res.rows[0], 0) }
+}
+
+/// The slug a post gets with this status; drafts keep an empty one until they are published.
+priv fn apply_slug(x: Cx, r: Req, pt: bp.core.PostTypeDef, mut p: bp.core.Post) needs { RestIo } fails { bp.core.BpError } {
+    if p.post_status == "pending" && !can(x, caps_of(pt).publish) { p.post_name = "" }
+    if p.post_name.len() == 0 && !is_floating(p.post_status) { p.post_name = bp.core.sanitize_title(p.post_title) }
+    if p.post_name.len() == 0 { return }
+    if !is_floating(p.post_status) || given(r, "slug") { p.post_name = unique_slug(x, p.post_name, p)? }
+}
+
+priv fn is_blank(pt: bp.core.PostTypeDef, p: bp.core.Post) -> bool {
+    if !pt.supports.contains("title") && !pt.supports.contains("editor") && !pt.supports.contains("excerpt") { return false }
+    p.post_title.len() == 0 && p.post_content.len() == 0 && p.post_excerpt.len() == 0
+}
+
+// Saving.
+
+/// Drops cached answers and pages that show posts.
+priv fn posts_changed(x: Cx) needs { RestIo } { for g in ["posts", "terms", "pages"] { x.env.cache.flush_group(g) } }
+
+/// `handle_terms()`: the terms of each taxonomy the request names.
+priv fn save_terms(x: Cx, r: Req, pt: bp.core.PostTypeDef, p: bp.core.Post) needs { RestIo } fails { bp.core.BpError } {
+    for t in rest_taxonomies(x.env, pt) {
+        let base = rest_base(t.slug, t.rest_base)
+        if given(r, base) { bp.db.set_post_terms(x.env.db, p, t.slug, p_ints(r, base))? }
+    }
+}
+
+/// Has the scheduler publish the post when its time comes, or forgets about it.
+priv fn schedule_publish(x: Cx, p: bp.core.Post, was: str) needs { RestIo } fails { bp.core.BpError } {
+    if p.post_status != "future" && was != "future" { return }
+    let _ = x.env.db.exec("DELETE FROM bp_cron_jobs WHERE hook = 'publish_future_post' AND args = jsonb_build_array($1::bigint)", [bp.db.p_i64(p.id)], 0)?
+    if p.post_status == "future" {
+        let _ = x.env.db.exec("INSERT INTO bp_cron_jobs (hook, args, run_at) VALUES ('publish_future_post', jsonb_build_array($1::bigint), $2::text::timestamp AT TIME ZONE 'UTC')", [bp.db.p_i64(p.id), bp.db.p_str(p.post_date_gmt)], 0)?
+    }
+}
+
+/// Published without a usable title, a post is named after its id. Its guid holds the id too.
+priv fn settle_identity(x: Cx, mut p: bp.core.Post) needs { RestIo } fails { bp.core.BpError } {
+    if p.post_name.len() == 0 && !is_floating(p.post_status) { p.post_name = unique_slug(x, "${p.id}", p)? }
+    if p.guid.len() == 0 {
+        p.guid = match p.post_type {
+            "post" => "${home_url(x)}/?p=${p.id}"
+            "page" => "${home_url(x)}/?page_id=${p.id}"
+            t => "${home_url(x)}/?post_type=$t&#038;p=${p.id}"
+        }
+    }
+    let _ = x.env.db.exec("UPDATE bp_posts SET post_name = $2, guid = $3 WHERE id = $1", [bp.db.p_i64(p.id), bp.db.p_str(p.post_name), bp.db.p_str(p.guid)], 0)?
+}
+
+priv fn created(x: Cx, r: Req, p: bp.core.Post) -> Out needs { RestIo } fails { bp.core.BpError } {
+    Out { status: 201, body: post_json(x, r, p)?, headers: [("Location", "${x.root}${type_base(post_type(r.route))}/${p.id}")] }
+}
+
+priv fn create_post(x: Cx, mut r: Req) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+    let pt = post_type(r.route)
+    let blank = bp.core.Post { post_author: uid(x), post_type: pt.slug.clone(), post_status: "draft" }
+    blank.comment_status = default_reply_status(x, pt, "comments", "default_comment_status")?
+    blank.ping_status = default_reply_status(x, pt, "trackbacks", "default_ping_status")?
+    let p = apply_request(x, r, pt, blank)?
+    if is_blank(pt, p) { fail err("empty_content", "Content, title, and excerpt are empty.", 400) }
+    apply_dates(x, r, blank, mut p)?
+    apply_slug(x, r, pt, mut p)?
+    let made = bp.db.create_post(x.env.db, p)?
+    settle_identity(x, mut made)?
+    if pt.slug == "post" && !given(r, "categories") {
+        let fallback = to_int(bp.db.get_option(x.env.db, "default_category")? ?? "0")
+        if fallback > 0 { bp.db.set_post_terms(x.env.db, made, "category", [fallback])? }
+    }
+    save_terms(x, r, pt, made)?
+    schedule_publish(x, made, "")?
+    posts_changed(x)
+    set_context(x, mut r, "edit")
+    created(x, r, made)?
+}
+
+/// `wp_save_post_revision()`: a post gets a revision when it differs from the latest one.
+priv fn needs_revision(x: Cx, pt: bp.core.PostTypeDef, p: bp.core.Post) -> bool needs { RestIo } fails { bp.core.BpError } {
+    if !pt.supports.contains("revisions") || p.post_status == "auto-draft" { return false }
+    let res = x.env.db.query("SELECT post_title, post_content, post_excerpt, meta ->> 'footnotes' FROM bp_post_revisions WHERE post_id = $1 AND is_autosave = false ORDER BY created_at DESC, id DESC LIMIT 1", [bp.db.p_i64(p.id)], 0)?
+    if res.rows.len() == 0 { return true }
+    let last = res.rows[0].view_of()
+    let notes = (bp.blocks.J.parse(p.meta_json) ?? bp.blocks.J.obj()).str_at(["footnotes"])
+    bp.db.col_str(last, 0) != p.post_title || bp.db.col_str(last, 1) != p.post_content || bp.db.col_str(last, 2) != p.post_excerpt || bp.db.col_str(last, 3) != notes
+}
+
+/// Applies the request to a stored post and returns the result.
+priv fn save_post(x: Cx, r: Req, pt: bp.core.PostTypeDef, old: bp.core.Post, revise: bool) -> bp.core.Post needs { RestIo } fails { RestErr, bp.core.BpError } {
+    let p = apply_request(x, r, pt, old)?
+    if is_blank(pt, p) && old.post_status != "auto-draft" { fail err("empty_content", "Content, title, and excerpt are empty.", 400) }
+    apply_dates(x, r, old, mut p)?
+    apply_slug(x, r, pt, mut p)?
+    if given(r, "categories") && !p_ints(r, "categories").contains(p.primary_category_id) { p.primary_category_id = 0 }
+    let saved = bp.db.update_post(x.env.db, old, p, revise && needs_revision(x, pt, p)?, uid(x))?
+    if saved.post_name.len() == 0 || saved.guid.len() == 0 { settle_identity(x, mut saved)? }
+    // An auto-draft becomes a post only now, and gets the category a new post would have.
+    if pt.slug == "post" && old.post_status == "auto-draft" && saved.post_status != "auto-draft" && !given(r, "categories") {
+        let fallback = to_int(bp.db.get_option(x.env.db, "default_category")? ?? "0")
+        if fallback > 0 && bp.db.get_post_terms(x.env.db, saved.id, "category")?.len() == 0 { bp.db.set_post_terms(x.env.db, saved, "category", [fallback])? }
+    }
+    save_terms(x, r, pt, saved)?
+    if pt.slug == "attachment" { save_alt(x, r, saved.id)? }
+    schedule_publish(x, saved, old.post_status)?
+    posts_changed(x)
+    saved
+}
+
+priv fn update_post(x: Cx, mut r: Req, old: bp.core.Post) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+    let saved = save_post(x, r, post_type(r.route), old, true)?
+    set_context(x, mut r, "edit")
+    Out { body: post_json(x, r, saved)? }
+}
+
+/// `{"deleted": true, "previous": ..}`
+priv fn deleted(previous: str) -> Out {
+    let w = std.json.Writer.with_capacity(previous.len() + 64)
+    w.begin_object()
+    w.field_bool("deleted", true)
+    w.field_raw("previous", previous) catch { std.json.Bad { .. } => w.field_null("previous") }
+    w.end_object()
+    Out { body: w.finish(), gone: true }
+}
+
+priv fn delete_post(x: Cx, mut r: Req, p: bp.core.Post) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+    set_context(x, mut r, "edit")
+    if p_flag(r, "force") {
+        r.f.links = false
+        let previous = post_json(x, r, p)?
+        if p.post_type == "attachment" { remove_files(x, p)? }
+        bp.db.delete_post(x.env.db, p.id)?
+        posts_changed(x)
+        return deleted(previous)
+    }
+    if p.post_type == "nav_menu_item" { fail err("rest_trash_not_supported", "Menu items do not support trashing. Set 'force=true' to delete.", 501) }
+    if p.post_type == "attachment" { fail err("rest_trash_not_supported", "The post does not support trashing. Set 'force=true' to delete.", 501) }
+    if p.post_status == "trash" { fail err("rest_already_trashed", "The post has already been deleted.", 410) }
+    let gone = bp.db.trash_post(x.env.db, p.id, uid(x))?
+    schedule_publish(x, gone, p.post_status)?
+    posts_changed(x)
+    Out { body: post_json(x, r, gone)? }
+}

@@ -1,0 +1,327 @@
+namespace bp.rest
+
+// Blocks that need more than a post to be drawn: archives, calendars, comments, feeds and avatars.
+// Their finished HTML goes into the rendering context by the block's own markup.
+
+priv const DRAWN_HERE: [str; 8] = ["core/archives", "core/calendar", "core/latest-comments", "core/rss", "core/avatar", "core/loginout", "core/home-link", "core/post-time-to-read"]
+
+priv fn is_drawn_here(name: str) -> bool {
+    for n in DRAWN_HERE { if n == name { return true } }
+    false
+}
+
+/// Draws the blocks of a text that `bp.blocks` leaves to its caller.
+priv fn draw_blocks(x: Cx, mut ctx: bp.blocks.RenderContext, all: str) needs { RestIo } fails { bp.core.BpError } {
+    let any = false
+    for n in DRAWN_HERE { if all.contains("<!-- wp:${after(n, "/")} ") { any = true } }
+    if any { for b in bp.blocks.parse_blocks(all) { draw_block(x, mut ctx, b, 0)? } }
+}
+
+priv fn draw_block(x: Cx, mut ctx: bp.blocks.RenderContext, b: bp.blocks.Block, depth: u64) needs { RestIo } fails { bp.core.BpError } {
+    if depth > bp.blocks.MAX_BLOCK_DEPTH { return }
+    if is_drawn_here(b.name) {
+        let key = bp.blocks.serialize_block(b)
+        if !ctx.custom_rendered.contains(key) { ctx.custom_rendered.insert(key, drawn(x, ctx, b.name, with_defaults(x, b.name, bp.blocks.J.parse(b.attrs_json) ?? bp.blocks.J.obj()))?) }
+    }
+    for one in b.inner_blocks { draw_block(x, mut ctx, one, depth + 1)? }
+}
+
+/// The attributes with the defaults of the block's type.
+priv fn with_defaults(x: Cx, name: str, sent: bp.blocks.J) -> bp.blocks.J {
+    let out = if sent.kind == .Obj { sent.clone() } else { bp.blocks.J.obj() }
+    if x.env.render_env.registry.find(name) is .Some(d) {
+        for i in 0..d.attributes.keys.len() { if d.attributes.items[i].get("default") is .Some(v) { if !out.has(d.attributes.keys[i]) { out.set(d.attributes.keys[i], v.to_owned()) } } }
+    }
+    out
+}
+
+/// `get_block_wrapper_attributes()` with the classes every block can have.
+priv fn wrapper_class(name: str, a: bp.blocks.J, own: str) -> str {
+    let out = own.clone()
+    for one in [if a.str_at(["align"]).len() > 0 { "align${a.str_at(["align"])}" } else { "" }, "wp-block-${after(name, "/")}", a.str_at(["className"])] { if one.len() > 0 { out.push("${if out.len() > 0 { " " } else { "" }}$one") } }
+    esc_html(out)
+}
+
+priv fn drawn(x: Cx, ctx: bp.blocks.RenderContext, name: str, a: bp.blocks.J) -> str needs { RestIo } fails { bp.core.BpError } {
+    match name {
+        "core/archives" => archives_html(x, a)?
+        "core/calendar" => calendar_html(x, a)?
+        "core/latest-comments" => latest_comments_html(x, a)?
+        "core/rss" => rss_html(x, a)
+        "core/avatar" => avatar_html(x, ctx, a)?
+        "core/loginout" => loginout_html(x, a)
+        "core/home-link" => {
+            let label = if a.str_at(["label"]).len() > 0 { a.str_at(["label"]) } else { "Home" }
+            "<li class=\"wp-block-navigation-item ${wrapper_class(name, a, "")}\"><a class=\"wp-block-home-link__content wp-block-navigation-item__content\" href=\"${esc_html(home_url(x))}\" rel=\"home\" >${bp.core.kses_post(label)}</a></li>"
+        }
+        _ => reading_html(ctx, a)
+    }
+}
+
+/// A date in the site's own format, which the block for dates knows how to write.
+priv fn date_text(x: Cx, iso: str) -> str {
+    let p = bp.core.Post { id: 1, post_type: "post", post_status: "publish", post_date: iso.clone(), post_date_gmt: iso.clone(), post_modified: iso.clone(), post_modified_gmt: iso.clone() }
+    let ctx = bp.blocks.RenderContext { site: x.env.config.clone(), now: x.now, post: .Some(p) }
+    let st = bp.blocks.RenderState.new()
+    bp.core.strip_tags(bp.blocks.render_blocks_with([bp.blocks.Block { name: "core/post-date", attrs_json: "{}" }], ctx, x.env.render_env, mut st)).trim()
+}
+
+priv const MONTH_NAMES: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+priv const DAY_NAMES: [str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+
+priv fn month_name(m: i64) -> str { MONTH_NAMES[std.num.clamp(m - 1, 0, 11).to_u64()].clone() }
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+// Archives.
+
+/// `wp_get_archives()`: address, text and number of posts.
+priv fn archive_links(x: Cx, kind: str) -> Vec<(str, str, i64)> needs { RestIo } fails { bp.core.BpError } {
+    let home = home_url(x)
+    let part = match kind { "yearly" => "year", "daily" => "day", "weekly" => "week", _ => "month" }
+    let out: Vec<(str, str, i64)> = []
+    let res = x.env.db.query("SELECT to_char(date_trunc('$part', post_date AT TIME ZONE 'UTC'), 'YYYY-MM-DD'), count(*) FROM bp_posts WHERE post_type = 'post' AND post_status = 'publish' GROUP BY 1 ORDER BY 1 DESC LIMIT 1000", [], 0)?
+    for row in res.rows {
+        let day = bp.db.col_str(row, 0)
+        let y = cut(day, 0, 4)
+        let m = cut(day, 5, 7)
+        let d = cut(day, 8, 10)
+        out.push(match kind {
+            "yearly" => ("$home/$y/", y.clone(), bp.db.col_i64(row, 1))
+            "daily" => ("$home/$y/$m/$d/", date_text(x, "${day}T00:00:00"), bp.db.col_i64(row, 1))
+            "weekly" => {
+                let to = cut(bp.core.unix_to_iso((bp.core.iso_to_unix("${day}T00:00:00") ?? 0) + 6 * 86_400), 0, 19)
+                ("$home/?m=$y$m$d", "${date_text(x, "${day}T00:00:00")}&#8211;${date_text(x, to)}", bp.db.col_i64(row, 1))
+            }
+            _ => ("$home/$y/$m/", "${month_name(to_int(m))} $y", bp.db.col_i64(row, 1))
+        })
+    }
+    out
+}
+
+priv fn archives_html(x: Cx, a: bp.blocks.J) -> str needs { RestIo } fails { bp.core.BpError } {
+    let counts = a.truthy("showPostCounts")
+    let kind = a.str_at(["type"])
+    let links = archive_links(x, kind)?
+    if a.truthy("displayAsDropdown") {
+        let label = match kind { "yearly" => "Select Year", "daily" => "Select Day", "weekly" => "Select Week", _ => "Select Month" }
+        let options = ""
+        for l in links { options.push("\t<option value='${esc_html(l.0)}'> ${l.1} ${if counts { "&nbsp;(${l.2})" } else { "" }}</option>\n") }
+        let hidden = if a.has("showLabel") && !a.truthy("showLabel") { " screen-reader-text" } else { "" }
+        return "<div class=\"${wrapper_class("core/archives", a, "wp-block-archives-dropdown")}\"><label for=\"wp-block-archives-1\" class=\"wp-block-archives__label$hidden\">Archives</label>\n\t\t<select id=\"wp-block-archives-1\" name=\"archive-dropdown\" onchange=\"if ( this.value ) location.href = this.value;\">\n\t\t<option value=\"\">$label</option>$options</select></div>"
+    }
+    if links.len() == 0 { return "<div class=\"${wrapper_class("core/archives", a, "")}\">No archives to show.</div>" }
+    let items = ""
+    for l in links { items.push("\t<li><a href='${esc_html(l.0)}'>${l.1}</a>${if counts { "&nbsp;(${l.2})" } else { "" }}</li>\n") }
+    "<ul class=\"${wrapper_class("core/archives", a, "wp-block-archives-list")}\">$items</ul>"
+}
+
+// Calendar.
+
+priv fn calendar_html(x: Cx, a: bp.blocks.J) -> str needs { RestIo } fails { bp.core.BpError } {
+    let today = site_time(x, "${bp.core.unix_to_iso(x.now)}Z")?
+    let year = a.i64_or("year", 0)
+    let month = a.i64_or("month", 0)
+    if year < 1000 || year > 9999 || month < 1 || month > 12 {
+        year = to_int(cut(today, 0, 4))
+        month = to_int(cut(today, 5, 7))
+    }
+    let first = "$year-${two(month)}-01"
+    let begins = to_int(bp.db.get_option(x.env.db, "start_of_week")? ?? "1") % 7
+    let live = "post_type = 'post' AND post_status = 'publish'"
+    let start = bp.core.iso_to_unix("${first}T00:00:00") ?? 0
+    let after_month = bp.core.iso_to_unix("${if month == 12 { year + 1 } else { year }}-${two(if month == 12 { 1 } else { month + 1 })}-01T00:00:00") ?? start
+    let days = (after_month - start) / 86_400
+    let had = [bp.db.p_i64(start), bp.db.p_i64(after_month)]
+    let with_posts: Vec<i64> = [bp.db.col_i64(row, 0) for row in x.env.db.query("SELECT DISTINCT extract(day FROM post_date AT TIME ZONE 'UTC')::bigint FROM bp_posts WHERE $live AND post_date >= to_timestamp($1::bigint) AND post_date < to_timestamp($2::bigint)", had, 0)?.rows]
+    let near = x.env.db.query("SELECT to_char(max(post_date) FILTER (WHERE post_date < to_timestamp($1::bigint)) AT TIME ZONE 'UTC', 'YYYY-MM'), to_char(min(post_date) FILTER (WHERE post_date >= to_timestamp($2::bigint)) AT TIME ZONE 'UTC', 'YYYY-MM') FROM bp_posts WHERE $live", had, 0)?
+    let head = ""
+    for i in 0..7 {
+        let name = DAY_NAMES[((begins + i.to_i64()) % 7).to_u64()]
+        head.push("\n\t\t<th scope=\"col\" aria-label=\"$name\">${cut(name, 0, 1)}</th>")
+    }
+    // The first day of 1970 was a Thursday.
+    let pad = (((start / 86_400 + 4) % 7 + 7) % 7 - begins + 7) % 7
+    let body = "\n\t<tr>\n\t\t"
+    if pad > 0 { body.push("<td colspan=\"$pad\" class=\"pad\">&nbsp;</td>") }
+    let at = pad
+    for d in 1..days + 1 {
+        if at == 7 {
+            body.push("\n\t</tr>\n\t<tr>\n\t\t")
+            at = 0
+        }
+        let day = "$year-${two(month)}-${two(d)}"
+        body.push(if day == cut(today, 0, 10) { "<td id=\"today\">" } else { "<td>" })
+        body.push(if with_posts.contains(d) { "<a href=\"${home_url(x)}/$year/${two(month)}/${two(d)}/\" aria-label=\"Posts published on ${date_text(x, "${day}T00:00:00")}\">$d</a>" } else { "$d" })
+        body.push("</td>")
+        at += 1
+    }
+    if at < 7 { body.push("\n\t\t<td class=\"pad\" colspan=\"${7 - at}\">&nbsp;</td>") }
+    let before_link = if near.rows.len() > 0 { nav_month(x, bp.db.col_str(near.rows[0], 0), true) } else { "&nbsp;" }
+    let next_link = if near.rows.len() > 0 { nav_month(x, bp.db.col_str(near.rows[0], 1), false) } else { "&nbsp;" }
+    "<div class=\"${wrapper_class("core/calendar", a, "")}\"><table id=\"wp-calendar\" class=\"wp-calendar-table\">\n\t<caption>${month_name(month)} $year</caption>\n\t<thead>\n\t<tr>$head\n\t</tr>\n\t</thead>\n\t<tbody>$body\n\t</tr>\n\t</tbody>\n\t</table><nav aria-label=\"Previous and next months\" class=\"wp-calendar-nav\">\n\t\t<span class=\"wp-calendar-nav-prev\">$before_link</span>\n\t\t<span class=\"pad\">&nbsp;</span>\n\t\t<span class=\"wp-calendar-nav-next\">$next_link</span>\n\t</nav></div>"
+}
+
+/// A link to the month `2026-12`, a space when there is none.
+priv fn nav_month(x: Cx, month: str, back: bool) -> str {
+    if month.len() < 7 { return "&nbsp;" }
+    let name = cut(month_name(to_int(cut(month, 5, 7))), 0, 3)
+    "<a href=\"${home_url(x)}/${cut(month, 0, 4)}/${cut(month, 5, 7)}/\">${if back { "&laquo; $name" } else { "$name &raquo;" }}</a>"
+}
+
+// Comments and avatars.
+
+/// `get_avatar()`
+priv fn avatar_img(email: str, size: i64, alt: str, class: str) -> str {
+    let base = "https://secure.gravatar.com/avatar/${bp.core.sha256_hex(std.bytes.of_str(std.text.lower(email.trim())))}"
+    "<img alt='${esc_html(alt)}' src='$base?s=$size&#038;d=mm&#038;r=g' srcset='$base?s=${size * 2}&#038;d=mm&#038;r=g 2x' class='avatar avatar-$size photo${if class.len() > 0 { " $class" } else { "" }}' height='$size' width='$size' loading='lazy' decoding='async'/>"
+}
+
+priv fn avatar_html(x: Cx, ctx: bp.blocks.RenderContext, a: bp.blocks.J) -> str needs { RestIo } fails { bp.core.BpError } {
+    let id = a.i64_or("userId", 0)
+    if id == 0 { if ctx.post is .Some(p) { id = p.post_author } }
+    let .Some(u) = bp.db.get_user(x.env.db, id)? else { return "" }
+    let img = avatar_img(u.user_email, std.num.clamp(a.i64_or("size", 96), 1, 1024), "${u.display_name} Avatar", "wp-block-avatar__image")
+    let target = a.str_at(["linkTarget"])
+    "<div class=\"${wrapper_class("core/avatar", a, "")}\">${if a.truthy("isLink") { "<a href=\"${esc_html(home_url(x))}/author/${u.user_nicename}/\" target=\"${esc_html(if target.len() > 0 { target } else { "_self" })}\" class=\"wp-block-avatar__link\">$img</a>" } else { img }}</div>"
+}
+
+priv fn latest_comments_html(x: Cx, a: bp.blocks.J) -> str needs { RestIo } fails { bp.core.BpError } {
+    let shown = if a.has("displayExcerpt") { if a.truthy("displayExcerpt") { "excerpt" } else { "none" } } else if a.str_at(["displayContent"]).len() > 0 { a.str_at(["displayContent"]) } else { "excerpt" }
+    let res = x.env.db.query("SELECT c.comment_id, c.comment_post_id, c.comment_author, c.comment_author_email, c.comment_author_url, to_char(c.comment_date AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS'), c.comment_content, c.user_id FROM bp_comments c JOIN bp_posts p ON p.id = c.comment_post_id WHERE c.comment_approved = '1' AND c.comment_type IN ('comment', '', 'pingback', 'trackback') AND p.post_status = 'publish' ORDER BY c.comment_date_gmt DESC, c.comment_id DESC LIMIT ${std.num.clamp(a.i64_or("commentsToShow", 5), 1, 100)}", [], 0)?
+    let class = "${if a.truthy("displayAvatar") { "has-avatars " } else { "" }}${if a.truthy("displayDate") { "has-dates " } else { "" }}${if shown != "none" { "has-excerpts " } else { "" }}"
+    if res.rows.len() == 0 { return "<div class=\"${wrapper_class("core/latest-comments", a, "${class}no-comments")}\">No comments to show.</div>" }
+    let items = ""
+    for row in res.rows {
+        let .Some(p) = bp.db.get_post(x.env.db, bp.db.col_i64(row, 1))? else { continue }
+        items.push("<li class=\"wp-block-latest-comments__comment\">")
+        if a.truthy("displayAvatar") { items.push(avatar_img(bp.db.col_str(row, 3), 48, "", "wp-block-latest-comments__comment-avatar")) }
+        let name = if bp.db.col_str(row, 2).len() > 0 { esc_html(bp.db.col_str(row, 2)) } else { "Anonymous" }
+        let url = clean_url(bp.db.col_str(row, 4))
+        if url.len() == 0 && bp.db.col_i64(row, 7) > 0 { if bp.db.get_user(x.env.db, bp.db.col_i64(row, 7))? is .Some(u) { url = "${home_url(x)}/author/${u.user_nicename}/" } }
+        let who = if url.len() > 0 { "<a class=\"wp-block-latest-comments__comment-author\" href=\"${esc_html(url)}\">$name</a>" } else { "<span class=\"wp-block-latest-comments__comment-author\">$name</span>" }
+        let title = if p.post_title.len() > 0 { shown_title(p) } else { "(no title)" }
+        items.push("<article><footer class=\"wp-block-latest-comments__comment-meta\">$who on <a class=\"wp-block-latest-comments__comment-link\" href=\"${esc_html(post_link(x, p)?)}#comment-${bp.db.col_i64(row, 0)}\">$title</a>")
+        let when = bp.db.col_str(row, 5)
+        if a.truthy("displayDate") { items.push("<time datetime=\"$when+00:00\" class=\"wp-block-latest-comments__comment-date\">${date_text(x, when)}</time>") }
+        items.push("</footer>")
+        // The comments of a post with a password are as secret as the post.
+        let text = if p.post_password.len() > 0 { "Password protected" } else { bp.db.col_str(row, 6) }
+        if shown == "full" { items.push("<div class=\"wp-block-latest-comments__comment-excerpt\">${bp.core.wpautop(bp.core.kses_post(text))}</div>") }
+        if shown == "excerpt" { items.push("<div class=\"wp-block-latest-comments__comment-excerpt\">${bp.core.wpautop(first_words(text, 20, "&hellip;"))}</div>") }
+        items.push("</article></li>")
+    }
+    "<ol class=\"${wrapper_class("core/latest-comments", a, class.trim())}\">$items</ol>"
+}
+
+/// `wp_trim_words()`
+priv fn first_words(html: str, n: u64, more: str) -> str {
+    let words = std.text.split_whitespace(bp.core.strip_tags(html))
+    let long = words.len() > n
+    words.truncate(n)
+    "${esc_html(std.text.join(words, " "))}${if long { more } else { "" }}"
+}
+
+priv fn loginout_html(x: Cx, a: bp.blocks.J) -> str {
+    let login = "${x.env.config.site_url}/wp-login.php"
+    let back = if a.has("redirectToCurrent") && !a.truthy("redirectToCurrent") { "" } else { "redirect_to=${bp.core.url_encode("${home_url(x)}/")}" }
+    let link_to = if uid(x) > 0 { "<a href=\"$login?action=logout${if back.len() > 0 { "&#038;$back" } else { "" }}\">Log out</a>" } else { "<a href=\"$login${if back.len() > 0 { "?$back" } else { "" }}\">Log in</a>" }
+    "<div class=\"${wrapper_class("core/loginout", a, if uid(x) > 0 { "logged-in" } else { "logged-out" })}\">$link_to</div>"
+}
+
+priv fn reading_html(ctx: bp.blocks.RenderContext, a: bp.blocks.J) -> str {
+    let .Some(p) = ctx.post else { return "" }
+    let words = std.text.split_whitespace(bp.core.strip_tags(p.post_content)).len().to_i64()
+    let rate = words.to_f64() / std.num.max(a.i64_or("averageReadingSpeed", 189), 1).to_f64()
+    let text = if a.str_at(["displayMode"]) == "words" { "$words word${if words == 1 { "" } else { "s" }}" } else if a.truthy("displayAsRange") {
+        let low = std.num.max(1, rounded(rate * 0.8))
+        let high = std.num.max(1, rounded(rate * 1.2))
+        "$low–${if high == low { low + 1 } else { high }} minutes"
+    } else {
+        let n = std.num.max(1, rounded(rate))
+        "$n minute${if n == 1 { "" } else { "s" }}"
+    }
+    "<div class=\"${wrapper_class("core/post-time-to-read", a, "")}\">$text</div>"
+}
+
+// Feeds.
+
+priv struct FeedItem { title: str, url: str, when: str, author: str, text: str }
+
+/// The text of the first `<name>` in a piece of XML.
+priv fn xml_text(xml: str, name: str) -> str {
+    let at: u64 = 0
+    while true {
+        let open = xml.find_from("<$name", at) catch { NotFound { .. } => return "" }
+        let from = xml.find_from(">", open) catch { NotFound { .. } => return "" }
+        let next = cut(xml, open + 1 + name.len(), open + 2 + name.len())
+        if next == ">" || next == " " {
+            let end = xml.find_from("</$name>", from) catch { NotFound { .. } => return "" }
+            let raw = cut(xml, from + 1, end).trim()
+            if raw.starts_with("<![CDATA[") { return before(cut(raw, 9, raw.len()), "]]>") }
+            return bp.core.decode_entities(raw)
+        }
+        at = from
+    }
+    ""
+}
+
+priv fn feed_items(xml: str) -> Vec<FeedItem> {
+    let atom = !xml.contains("<item")
+    let parts = xml.split(if atom { "<entry" } else { "<item" })
+    let out: Vec<FeedItem> = []
+    for i in 1..parts.len() {
+        if out.len() >= 50 { break }
+        let one = before(parts[i], if atom { "</entry>" } else { "</item>" })
+        let url = xml_text(one, "link")
+        if atom && url.len() == 0 { if bp.blocks.find_tag(one, 0, ["link"]) is .Some(t) { url = bp.core.decode_entities(t.attr(one, "href") ?? "") } }
+        let author = if atom { xml_text(one, "name") } else { xml_text(one, "dc:creator") }
+        let text = if atom { xml_text(one, "summary") } else { xml_text(one, "description") }
+        out.push(FeedItem { title: bp.core.decode_entities(bp.core.strip_tags(xml_text(one, "title"))).trim(), url: clean_url(url), when: if atom { xml_text(one, "updated") } else { feed_date(xml_text(one, "pubDate")) }, author, text })
+    }
+    out
+}
+
+/// `Thu, 24 Dec 2026 10:00:00 +0000` as `2026-12-24T10:00:00`.
+priv fn feed_date(s: str) -> str {
+    let p = std.text.split_whitespace(after(s, ","))
+    if p.len() < 4 { return "" }
+    for i in 0..12 { if cut(MONTH_NAMES[i], 0, 3) == p[1] { return "${p[2]}-${two(i.to_i64() + 1)}-${two(to_int(p[0]))}T${p[3]}" } }
+    ""
+}
+
+priv fn feed_notice(text: str) -> str { "<div class=\"components-placeholder\"><div class=\"notice notice-error\">$text</div></div>" }
+
+/// The feed, kept for twelve hours; one that cannot be read is tried again after five minutes.
+priv fn read_feed(x: Cx, url: str) -> Option<str> needs { RestIo } {
+    let now = std.sys.Clock.now()
+    if x.env.cache.get("rest_feed", url, now) is .Some(text) { return if text.len() > 0 { .Some(text) } else { .None } }
+    let text = ""
+    if remote_get(x, url, 5_000_000) is .Some(got) { if got.status == 200 { text = std.text.from_utf8_lossy(got.body) } }
+    x.env.cache.set("rest_feed", url, text, if text.len() > 0 { 43_200_000_000_000 } else { 300_000_000_000 }, now)
+    if text.len() > 0 { .Some(text) } else { .None }
+}
+
+priv fn rss_html(x: Cx, a: bp.blocks.J) -> str needs { RestIo } {
+    let url = a.str_at(["feedURL"]).trim()
+    let bare = url.trim_matches("/")
+    if url.len() > 0 && (bare == home_url(x) || bare == x.env.config.site_url) { return feed_notice("Adding an RSS feed to this site’s homepage is not supported, as it could lead to a loop that slows down your site. Try using another block, like the <strong>Latest Posts</strong> block, to list posts from the site.") }
+    let down = feed_notice("An error has occurred, which probably means the feed is down. Try again later.")
+    if url.len() == 0 { return down }
+    let .Some(xml) = read_feed(x, url) else { return feed_notice("<strong>RSS Error:</strong> A feed could not be found at <code>${esc_html(url)}</code>.") }
+    let items = feed_items(xml)
+    if items.len() == 0 { return down }
+    items.truncate(std.num.clamp(a.i64_or("itemsToShow", 5), 1, 50).to_u64())
+    let more = "${if a.truthy("openInNewTab") { " target=\"_blank\"" } else { "" }}${if a.str_at(["rel"]).trim().len() > 0 { " rel=\"${esc_html(a.str_at(["rel"]).trim())}\"" } else { "" }}"
+    let list = ""
+    for i in items {
+        let title = if i.title.len() > 0 { esc_html(i.title) } else { "(no title)" }
+        list.push("<li class='wp-block-rss__item'><div class='wp-block-rss__item-title'>${if i.url.len() > 0 { "<a href='${esc_html(i.url)}'$more>$title</a>" } else { title }}</div>")
+        if a.truthy("displayDate") && i.when.len() >= 19 { list.push("<time datetime=\"${esc_html(cut(i.when, 0, 19))}+00:00\" class=\"wp-block-rss__item-publish-date\">${date_text(x, cut(i.when, 0, 19))}</time> ") }
+        if a.truthy("displayAuthor") && i.author.len() > 0 { list.push("<span class=\"wp-block-rss__item-author\">by ${esc_html(bp.core.strip_tags(i.author))}</span>") }
+        if a.truthy("displayExcerpt") && i.text.len() > 0 { list.push("<div class=\"wp-block-rss__item-excerpt\">${first_words(bp.core.decode_entities(i.text), std.num.clamp(a.i64_or("excerptLength", 55), 1, 1000).to_u64(), " [&hellip;]")}</div>") }
+        list.push("</li>")
+    }
+    let class = "${if a.str_at(["blockLayout"]) == "grid" { "is-grid columns-${a.i64_or("columns", 2)} " } else { "" }}${if a.truthy("displayDate") { "has-dates " } else { "" }}${if a.truthy("displayAuthor") { "has-authors " } else { "" }}${if a.truthy("displayExcerpt") { "has-excerpts" } else { "" }}"
+    "<ul class=\"${wrapper_class("core/rss", a, class.trim())}\">$list</ul>"
+}

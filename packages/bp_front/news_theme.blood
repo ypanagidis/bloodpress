@@ -1,0 +1,578 @@
+namespace bp.front
+
+// The news theme: home page, articles, archives and search for a news site, written out directly instead
+// of from templates, with a small stylesheet built in. It renders the theme `bloodpress-news`, which needs
+// no files, and any theme that has no block templates; the stylesheet of such a theme is added after it.
+//
+// Texts around the articles are in Greek when the site is, and otherwise in English. These meta values of
+// a post show: `is_live`, `is_breaking`, `subtitle`, `reading_time`, and `image_credits` of a picture.
+
+struct Section {
+    title: str = ""
+    url: str = ""
+    posts: Vec<bp.core.Post> = []
+}
+
+/// What the cards and articles of a page need.
+struct News {
+    facts: PostFacts = PostFacts {}
+    /// The few meta values that show, by post.
+    meta: Map<i64, Map<str, str>> = Map.new()
+    greek: bool = false
+    now: i64 = 0
+}
+
+const NEWS_META: [str; 5] = ["is_live", "is_breaking", "subtitle", "reading_time", "image_credits"]
+
+/// The two languages of the texts around the articles.
+priv fn say(n: News, greek: str, english: str) -> str { if n.greek { greek.clone() } else { english.clone() } }
+
+priv fn load_news(env: FrontEnv, info: PageInfo, posts: [bp.core.Post]) -> News needs { bp.db.Io } fails { bp.core.BpError } {
+    let n = News { greek: language(info.options).starts_with("el"), now: info.now }
+    n.facts = load_facts(env.db, env.registry, posts, true)?
+    n.facts.media = with_home(n.facts.media, env.config)
+    let ids: Vec<i64> = []
+    for p in posts { ids.push(p.id) }
+    let keys: Vec<str> = []
+    for k in NEWS_META { keys.push(k.clone()) }
+    let files: Vec<i64> = []
+    for m in n.facts.media { files.push(m.id) }
+    let res = env.db.query("SELECT post_id, meta_key, meta_value FROM bp_postmeta WHERE post_id = ANY($1::bigint[] || $2::bigint[]) AND meta_key = ANY($3::text[])", [bp.db.p_ids(ids), bp.db.p_ids(files), bp.db.p_strs(keys)], 0)?
+    for r in res.rows {
+        let id = bp.db.col_i64(r, 0)
+        let own = n.meta.lookup(id) ?? Map.new()
+        own.insert(bp.db.col_str(r, 1), bp.db.col_str(r, 2))
+        n.meta.insert(id, own)
+    }
+    n
+}
+
+priv fn news_meta(n: News, id: i64, key: str) -> str {
+    if n.meta.get_view(id) is .Some(m) { m.lookup(key) ?? "" } else { "" }
+}
+
+/// Whether a switch in the meta of a post is on.
+priv fn news_flag(n: News, id: i64, key: str) -> bool { in_list(["1", "true", "yes", "on"], std.text.ascii_lower_str(news_meta(n, id, key).trim())) }
+
+// The home page.
+
+const SECTION_POSTS: i64 = 4
+const HERO_POSTS: i64 = 5
+
+/// The opening section and the section grids, `most` in all, no article twice. Editors choose the
+/// opening one by making posts sticky. The sections are the categories named in the option
+/// `bp_front_home_sections`, a JSON list of slugs, or else the largest top-level ones.
+priv fn home_sections(env: FrontEnv, options: SiteOptions, most: u64) -> Vec<Section> needs { bp.db.Io } fails { bp.core.BpError } {
+    let hero = Section {}
+    let shown: Vec<i64> = []
+    let sticky = list_posts(env.db, bp.core.PostQuery { sticky: .Some(true), per_page: HERO_POSTS, no_found_rows: true })?.posts
+    for p in list_posts(env.db, bp.core.PostQuery { per_page: HERO_POSTS * 2, no_found_rows: true })?.posts { if !sticky.any({ x => x.id == p.id }) { sticky.push(p.clone()) } }
+    for p in sticky {
+        if hero.posts.len().to_i64() >= HERO_POSTS { break }
+        shown.push(p.id)
+        hero.posts.push(p.clone())
+    }
+    let out: Vec<Section> = [hero]
+    for t in home_terms(env, options)? {
+        if out.len() >= most { break }
+        let posts = list_posts(env.db, bp.core.PostQuery { term_taxonomy_ids: term_tree(env, t)?, exclude: shown.clone(), per_page: SECTION_POSTS, no_found_rows: true })?.posts
+        if posts.len() == 0 { continue }
+        for p in posts { shown.push(p.id) }
+        out.push(Section { title: t.name.clone(), url: term_url(t, Map.new(), env.config, env.registry), posts })
+    }
+    out
+}
+
+priv fn home_terms(env: FrontEnv, options: SiteOptions) -> Vec<bp.core.Term> needs { bp.db.Io } fails { bp.core.BpError } {
+    let out: Vec<bp.core.Term> = []
+    for s in (bp.blocks.J.parse(opt(options, "bp_front_home_sections", "")) ?? bp.blocks.J.list()).items {
+        if out.len() >= 20 { break }
+        if bp.db.get_term_by_slug(env.db, s.scalar(), "category")? is .Some(t) { out.push(t) }
+    }
+    if out.len() > 0 { return out }
+    let all = bp.db.list_terms(env.db, "category", .None, .None, false, "name", "asc", 1, 1000)?.items
+    let sizes: Vec<(i64, u64)> = []
+    for i in 0..all.len() {
+        if all[i].parent != 0 || all[i].slug == "uncategorized" { continue }
+        // Articles are often only in the sections below.
+        let total = all[i].count
+        for t in all { if t.parent == all[i].term_id { total += t.count } }
+        if total > 0 { sizes.push((total, i)) }
+    }
+    sizes.sort_by { x, y => y.0.cmp(x.0) }
+    for x in sizes { if out.len() < 8 { out.push(all[x.1].clone()) } }
+    out
+}
+
+// Cards.
+
+priv fn media_by_id(n: News, id: i64) -> Option<bp.blocks.Media> {
+    if id == 0 { return .None }
+    for m in n.facts.media { if m.id == id { return .Some(m.clone()) } }
+    .None
+}
+
+/// An image with every size the browser may choose from.
+priv fn news_image(m: bp.blocks.Media, alt: str, sizes: str, eager: bool) -> str {
+    let set: Vec<str> = []
+    let src = m.url.clone()
+    for s in m.sizes {
+        // Cropped squares would show another part of the picture.
+        if s.name == "thumbnail" || s.width <= 0 { continue }
+        set.push("${esc_url(s.url)} ${s.width}w")
+        if s.name == "large" { src = s.url.clone() }
+    }
+    if set.len() > 0 && m.width > 0 { set.push("${esc_url(m.url)} ${m.width}w") }
+    let dims = if m.width > 0 && m.height > 0 { " width=\"${m.width}\" height=\"${m.height}\"" } else { "" }
+    "<img src=\"${esc_url(src)}\"${if set.len() > 0 { " srcset=\"${std.text.join(set, ", ")}\" sizes=\"$sizes\"" } else { "" }}$dims alt=\"${esc(if m.alt.trim_view().len() > 0 { m.alt.clone() } else { alt.clone() })}\"${if eager { " fetchpriority=\"high\"" } else { " loading=\"lazy\"" }} decoding=\"async\">"
+}
+
+/// "5 λεπτά πριν" for the last day, then the date.
+priv fn news_ago(n: News, p: bp.core.Post) -> str {
+    let d = n.now - (bp.core.iso_to_unix(p.post_date_gmt) ?? 0)
+    let day = "${part(p.post_date, 8, 10)}.${part(p.post_date, 5, 7)}.${part(p.post_date, 0, 4)}"
+    if d < -60 || d >= 86400 { return day }
+    if d <= 60 { return say(n, "μόλις τώρα", "just now") }
+    if d < 3600 {
+        let m = d / 60
+        return if n.greek { if m == 1 { "1 λεπτό πριν" } else { "$m λεπτά πριν" } } else { "$m min ago" }
+    }
+    let h = d / 3600
+    if n.greek { if h == 1 { "1 ώρα πριν" } else { "$h ώρες πριν" } } else { "$h h ago" }
+}
+
+/// The summary an editor wrote.
+priv fn news_subtitle(n: News, p: bp.core.Post) -> str {
+    let own = plain(p.post_excerpt)
+    if own.len() > 0 { own } else { plain(news_meta(n, p.id, "subtitle")) }
+}
+
+priv fn news_excerpt(n: News, p: bp.core.Post) -> str {
+    if locked(p) { return "" }
+    let own = news_subtitle(n, p)
+    if own.len() > 0 { return own }
+    bp.core.decode_entities(bp.core.wp_trim_words(without_comments(without_shortcodes(p.post_content)), 22, "..."))
+}
+
+/// Minutes to read a post, as an editor says or at 200 words a minute.
+priv fn news_minutes(n: News, p: bp.core.Post) -> i64 {
+    let own = news_meta(n, p.id, "reading_time")
+    if all_digits(own) && to_i64(own) > 0 { return to_i64(own) }
+    if locked(p) { 1 } else { std.num.max(1, (word_count(p.post_content) + 199) / 200) }
+}
+
+/// The section a card is labelled with: the primary category, or the first.
+priv fn news_section(p: bp.core.Post, f: PostFacts) -> Option<bp.core.Term> {
+    let out: Option<bp.core.Term> = .None
+    if f.terms.get_view(p.id) is .Some(list) {
+        for i in 0..list.len() { if list[i].taxonomy == "category" && (out.is_none() || list[i].term_id == p.primary_category_id) { out = .Some(list[i].clone()) } }
+    }
+    out
+}
+
+/// Who signs an article, as (name, address).
+priv fn writers(p: bp.core.Post, f: PostFacts, env: FrontEnv) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if f.authors.get_view(p.post_author) is .Some(a) { out.push((a.name.clone(), author_url(a.slug, a.id, env.config))) }
+    out
+}
+
+struct Card {
+    variant: str = ""
+    image: bool = true
+    excerpt: bool = false
+    meta: bool = false
+    eager: bool = false
+    sizes: str = "(max-width: 767px) 100vw, 300px"
+}
+
+priv fn badges(n: News, p: bp.core.Post) -> str {
+    let out = ""
+    if news_flag(n, p.id, "is_live") { out.push("<div class=\"bp-badge bp-badge--live\">LIVE</div>") }
+    if news_flag(n, p.id, "is_breaking") { out.push("<div class=\"bp-badge bp-badge--breaking\">${say(n, "Έκτακτο", "Breaking")}</div>") }
+    out
+}
+
+priv fn card(env: FrontEnv, n: News, p: bp.core.Post, c: Card) -> str {
+    let url = esc_url(post_url(p, n.facts, env.config, env.registry))
+    let title = esc(plain_title(p))
+    let out = "<article class=\"bp-card${if c.variant.len() > 0 { " ${c.variant}" } else { "" }}\">"
+    if c.image {
+        out.push(match media_by_id(n, p.featured_media) {
+            .Some(m) => "<figure><a href=\"$url\" aria-label=\"$title\">${news_image(m, plain_title(p), c.sizes, c.eager)}</a></figure>"
+            .None => "<figure><a href=\"$url\" aria-label=\"$title\" class=\"bp-card__empty\"></a></figure>"
+        })
+    }
+    out.push("<div>${badges(n, p)}<time datetime=\"${date_text("c", p.post_date, gap_of(p.post_date, p.post_date_gmt))}\">${esc(news_ago(n, p))}</time>")
+    if news_section(p, n.facts) is .Some(t) { out.push("<div class=\"bp-kicker\"><a class=\"label\" href=\"${esc_url(term_url(t, n.facts.ancestors, env.config, env.registry))}\">${esc(t.name)}</a></div>") }
+    out.push("<h2><a href=\"$url\">$title</a></h2>")
+    if c.excerpt {
+        let text = news_excerpt(n, p)
+        if text.len() > 0 { out.push("<p>${esc(text)}</p>") }
+    }
+    if c.meta {
+        out.push("<footer><ul aria-label=\"${say(n, "Στοιχεία άρθρου", "About the article")}\"><li>${news_minutes(n, p)}' ${say(n, "Ανάγνωσης", "read")}</li>")
+        if p.comment_count > 1 { out.push("<li><a href=\"$url#comments-section\">${p.comment_count} ${say(n, "Σχόλια", "Comments")}</a></li>") }
+        out.push("</ul></footer>")
+    }
+    out.push("</div></article>")
+    out
+}
+
+const STACK_LINE: str = "<span class=\"bp-rule\" aria-hidden=\"true\"></span>"
+
+priv fn hero_html(env: FrontEnv, n: News, posts: [bp.core.Post]) -> str {
+    if posts.len() == 0 { return "" }
+    let lead = card(env, n, posts[0], Card { variant: "bp-card--lead", excerpt: true, meta: true, eager: true, sizes: "(max-width: 767px) 100vw, 640px" })
+    let sides: Vec<str> = ["", ""]
+    for i in 1..posts.len() {
+        let side = (i - 1) % 2
+        if sides[side].len() > 0 { sides[side].push(STACK_LINE) }
+        sides[side].push(card(env, n, posts[i], Card { variant: if i <= 2 { "bp-card--stack" } else { "bp-card--text" }, image: i <= 2 }))
+    }
+    "<section class=\"bp-band\"><div class=\"bp-hero\"><div class=\"bp-hero__side\">${sides[0]}</div>$lead<div class=\"bp-hero__side\">${sides[1]}</div></div></section>"
+}
+
+priv fn section_html(env: FrontEnv, n: News, s: Section) -> str {
+    let cards = ""
+    for i in 0..s.posts.len() { cards.push(card(env, n, s.posts[i], Card { variant: if i == 0 { "bp-card--lead" } else { "bp-card--stack" }, excerpt: i == 0 })) }
+    "<section class=\"bp-band\">${section_header(s)}<div class=\"bp-grid\">$cards</div></section>"
+}
+
+priv fn section_header(s: Section) -> str { "<header class=\"bp-section-head\"><h2 class=\"bp-title\"><a href=\"${esc_url(s.url)}\">${esc(s.title)}</a></h2></header>" }
+
+// Pages.
+
+priv fn render_news_page(env: FrontEnv, info: PageInfo) -> Page needs { bp.db.Io, std.sys.Fs, BlockPlugins } fails { bp.core.BpError } {
+    match info.kind {
+        "single" | "page" => news_article(env, info)?
+        "home" if info.listing.page <= 1 => news_home(env, info)?
+        "404" => news_missing(env, info)?
+        _ => news_archive(env, info)?
+    }
+}
+
+priv fn news_page(env: FrontEnv, info: PageInfo, n: News, main: str, head: str, posts: [bp.core.Post]) -> Page needs { bp.db.Io } fails { bp.core.BpError } {
+    let html = news_document(env, info, n, main, head)?
+    Page { html, status: if info.kind == "404" { 404 } else { 200 }, tags: page_tags(info, posts, n.facts) }
+}
+
+priv fn news_home(env: FrontEnv, info: PageInfo) -> Page needs { bp.db.Io } fails { bp.core.BpError } {
+    let sections = home_sections(env, info.options, 9)?
+    let all: Vec<bp.core.Post> = []
+    for s in sections { for p in s.posts { all.push(p.clone()) } }
+    let n = load_news(env, info, all)?
+    let main = "<main class=\"homepage site-main\"><h1 class=\"screen-reader-text\">${esc(env.config.blog_name)}</h1>"
+    for i in 0..sections.len() { main.push(if i == 0 { hero_html(env, n, sections[0].posts) } else { section_html(env, n, sections[i]) }) }
+    main.push("</main>")
+    news_page(env, info, n, main, "", all)?
+}
+
+priv fn news_missing(env: FrontEnv, info: PageInfo) -> Page needs { bp.db.Io } fails { bp.core.BpError } {
+    let posts = list_posts(env.db, bp.core.PostQuery { per_page: 4, no_found_rows: true })?.posts
+    let n = load_news(env, info, posts)?
+    let main = "<main class=\"site-main\"><section class=\"bp-band\"><div class=\"bp-missing\"><p>${say(n, "Λυπούμαστε. Δεν μπορούμε να βρούμε τη σελίδα που αναζητάτε.", "Sorry, we cannot find the page you are looking for.")}</p><h1>404</h1></div></section>"
+    if posts.len() > 0 { main.push(section_html(env, n, Section { title: say(n, "Τελευταία Νέα", "Latest news"), url: "${home_of(env.config)}/", posts: posts.clone() })) }
+    main.push("</main>")
+    news_page(env, info, n, main, "", posts)?
+}
+
+/// Archives of terms, authors, dates and post types, and search.
+priv fn news_archive(env: FrontEnv, info: PageInfo) -> Page needs { bp.db.Io } fails { bp.core.BpError } {
+    let posts = info.listing.posts
+    let n = load_news(env, info, posts)?
+    let main = "<main class=\"site-main\"><section class=\"bp-band\"><div class=\"bp-band__main\"><section class=\"bp-list\">${archive_head(env, info, n)}"
+    let leads = info.listing.page <= 1 && info.kind != "search" && info.kind != "date"
+    main.push("<div class=\"bp-list__items\">")
+    for i in 0..posts.len() {
+        if i > 0 { main.push(STACK_LINE) }
+        main.push(card(env, n, posts[i], if i == 0 && leads { Card { variant: "bp-card--wide", excerpt: true, meta: true, eager: true, sizes: "(max-width: 767px) 100vw, 640px" } } else { Card { variant: "bp-card--row", excerpt: true } }))
+    }
+    let pages = LoopInfo { inherit: true, page: info.listing.page, pages: info.listing.pages }
+    if info.listing.page < info.listing.pages { main.push("<a class=\"bp-more\" rel=\"next\" href=\"${esc_url(paged_url(info.url, info.listing.page + 1, env.config))}\">${say(n, "Περισσότερα άρθρα", "More articles")}</a>") }
+    main.push("</div>")
+    let numbers = number_links(env, info, pages, 2)
+    if numbers.len() > 0 { main.push("<nav class=\"pagination\" aria-label=\"${say(n, "Σελίδες", "Pages")}\">$numbers</nav>") }
+    main.push("</section></div></section></main>")
+    news_page(env, info, n, main, "", posts)?
+}
+
+priv fn archive_head(env: FrontEnv, info: PageInfo, n: News) -> str {
+    if info.kind == "search" {
+        let found = info.listing.total
+        let count = if found == 0 { say(n, "Δεν βρέθηκαν αποτελέσματα", "No results") } else if n.greek { "${thousands(found).replace(",", ".")} αποτελέσματα" } else { "${thousands(found)} results" }
+        return "<header class=\"bp-section-head bp-archive-head\"><h1 class=\"bp-title\">${say(n, "Αναζήτηση", "Search")}</h1><form class=\"bp-search\" role=\"search\" method=\"get\" action=\"${esc_url("${home_of(env.config)}/")}\"><input type=\"search\" name=\"s\" value=\"${esc(info.search)}\" aria-label=\"${say(n, "Αναζήτηση", "Search")}\"><button type=\"submit\">${say(n, "Αναζήτηση", "Search")}</button></form><span>$count</span></header>"
+    }
+    let title = if info.kind == "home" { say(n, "Τελευταία Νέα", "Latest news") } else { info.name.clone() }
+    let about = ""
+    if info.term is .Some(t) { about = bp.core.kses_post(t.description) }
+    if info.author is .Some(u) { about = bp.core.kses_post(u.description) }
+    "<header class=\"bp-section-head bp-archive-head\"><h1 class=\"bp-title\">$title</h1>${if about.trim_view().len() > 0 { "<div class=\"bp-archive-about\">${bp.core.wpautop(about)}</div>" } else { "" }}</header>"
+}
+
+// Articles.
+
+/// Articles like this one: of the same tags first, then of the same section, newest first.
+pub fn related_posts(env: FrontEnv, p: bp.core.Post, f: PostFacts, most: i64) -> Vec<bp.core.Post> needs { bp.db.Io } fails { bp.core.BpError } {
+    let tags: Vec<i64> = []
+    if f.terms.get_view(p.id) is .Some(list) { for i in 0..list.len() { if list[i].taxonomy == "post_tag" { tags.push(list[i].term_id) } } }
+    let out: Vec<bp.core.Post> = []
+    if tags.len() > 0 { out = bp.db.query_post_cards(env.db, bp.core.PostQuery { tags: tags, exclude: [p.id], per_page: most, no_found_rows: true })?.items }
+    if out.len().to_i64() < most {
+        if news_section(p, f) is .Some(t) {
+            let skip: Vec<i64> = [p.id]
+            for x in out { skip.push(x.id) }
+            for x in bp.db.query_post_cards(env.db, bp.core.PostQuery { term_taxonomy_ids: term_tree(env, t)?, exclude: skip, per_page: most - out.len().to_i64(), no_found_rows: true })?.items { out.push(x.clone()) }
+        }
+    }
+    out
+}
+
+priv fn news_article(env: FrontEnv, info: PageInfo) -> Page needs { bp.db.Io, BlockPlugins } fails { bp.core.BpError } {
+    let .Some(p) = info.post else { return news_missing(env, info)? }
+    let own = load_facts(env.db, env.registry, [p.clone()], false)?
+    let article = p.post_type != "page"
+    let related = if article { related_posts(env, p, own, SECTION_POSTS)? } else { [] }
+    let all: Vec<bp.core.Post> = [p.clone()]
+    for r in related { all.push(r.clone()) }
+    let next = if article { neighbour(env.db, p, false)? } else { Option<bp.core.Post>.None }
+    if next is .Some(x) { all.push(x.clone()) }
+    let n = load_news(env, info, all)?
+    let b = Build {}
+    let (body, css) = article_body(env, info, mut b, p)?
+    body = "${info.slots.before_content}$body${info.slots.after_content}"
+
+    let main = "<main class=\"post site-main\"><div class=\"bp-post__layout\"><article class=\"bp-post__article\" aria-labelledby=\"post-title\">"
+    if article { main.push(kickers(env, n, p)) }
+    main.push("<div class=\"bp-post__intro\">${badges(n, p)}<h1 id=\"post-title\" class=\"bp-post__title\">${title_of(p)}</h1>")
+    let summary = if article && !locked(p) { news_subtitle(n, p) } else { "" }
+    if summary.len() > 0 { main.push("<p class=\"bp-post__summary\">${esc(summary)}</p>") }
+    main.push("${lead_media(n, p)}</div>")
+    if article { main.push(article_meta(env, n, p)) }
+    main.push("<div class=\"bp-post__body\">$body")
+    main.push("</div></article>")
+    main.push(tag_list(env, n, p))
+    if next is .Some(x) { main.push("<section class=\"bp-post__next\" aria-labelledby=\"post-next-title\"><h2 id=\"post-next-title\">${say(n, "Επόμενο άρθρο", "Next article")}</h2>${card(env, n, x, Card { variant: "bp-card--wide" })}</section>") }
+    if related.len() > 0 {
+        main.push("<section class=\"bp-post__related\" aria-labelledby=\"post-related-title\"><h2 id=\"post-related-title\" class=\"bp-title\">${say(n, "Σχετικά Άρθρα", "Related articles")}</h2><div class=\"bp-grid\">")
+        for r in related { main.push(card(env, n, r, Card { variant: "bp-card--stack" })) }
+        main.push("</div></section>")
+    }
+    main.push(info.slots.comments ?? news_comments(env, info, mut b, p, n)?)
+    main.push("</div></main>")
+    let head = "${if info.seo.len() > 0 { "" } else { article_head(env, info, n, p, summary) }}${if css.len() > 0 { "<style id=\"post-content-css\">\n$css\n</style>\n" } else { "" }}"
+    let page = news_page(env, info, n, main, head, all)?
+    if b.comment_script { page.html = page.html.replace("</body>", "<script async src=\"${site_of(env.config)}/wp-includes/js/comment-reply.min.js?ver=${esc(env.config.wp_version)}\"></script>\n</body>") }
+    page
+}
+
+/// The article's content, and the styles its blocks need.
+priv fn article_body(env: FrontEnv, info: PageInfo, mut b: Build, p: bp.core.Post) -> (str, str) needs { bp.db.Io, BlockPlugins } fails { bp.core.BpError } {
+    if locked(p) { return ("<p>This content is password protected.</p>", "") }
+    let loaded = page_context(env, info, mut b, [])?
+    let content = if loaded.render.post is .Some(one) { one.post_content.clone() } else { "" }
+    let st = bp.blocks.RenderState.new()
+    let html = settle_classes(fill_slots(env, info, b, bp.blocks.render_content(content, loaded.render, env.render_env, mut st), loaded.posts, loaded.links, loaded.facts))
+    if !bp.blocks.has_blocks(p.post_content) { return (html, "") }
+    let css = env.theme.common_css.clone()
+    for name in b.used { let own = block_styles(env.theme, block_handle(name)); if own.len() > 0 { css.push("\n$own") } }
+    css.push("\n${st.stylesheet()}")
+    (html, css)
+}
+
+/// The section above the title, and the terms of taxonomies the site has besides its sections and tags.
+priv fn kickers(env: FrontEnv, n: News, p: bp.core.Post) -> str {
+    let out = ""
+    if news_section(p, n.facts) is .Some(t) { out.push("<a class=\"label\" href=\"${esc_url(term_url(t, n.facts.ancestors, env.config, env.registry))}\">${esc(t.name)}</a>") }
+    if n.facts.terms.get_view(p.id) is .Some(list) { for i in 0..list.len() { if list[i].taxonomy != "category" && list[i].taxonomy != "post_tag" && list[i].taxonomy != "post_format" { out.push("<a href=\"${esc_url(term_url(list[i], n.facts.ancestors, env.config, env.registry))}\">${esc(list[i].name)}</a>") } } }
+    if out.len() == 0 { "" } else { "<nav class=\"bp-kicker\" aria-label=\"${say(n, "Ενότητα", "Section")}\">$out</nav>" }
+}
+
+priv fn lead_media(n: News, p: bp.core.Post) -> str {
+    let .Some(m) = media_by_id(n, p.featured_media) else { return "" }
+    let credits = std.text.join(news_meta(n, m.id, "image_credits").split_whitespace(), " ")
+    let caption = plain(m.caption)
+    let line = if caption.len() > 0 && credits.len() > 0 { "$caption, $credits" } else { "$caption$credits" }
+    "<figure class=\"bp-post__lead-media\">${news_image(m, plain_title(p), "(max-width: 1023px) 100vw, 960px", true)}${if line.len() > 0 { "<figcaption id=\"post-caption\" class=\"bp-post__caption\">${esc(line)}</figcaption>" } else { "" }}</figure>"
+}
+
+/// Date, byline, reading time and sharing.
+priv fn article_meta(env: FrontEnv, n: News, p: bp.core.Post) -> str {
+    let gap = gap_of(p.post_date, p.post_date_gmt)
+    let out = "<div class=\"bp-post__bar\"><div class=\"bp-post__meta\" aria-label=\"${say(n, "Στοιχεία άρθρου", "About the article")}\"><div class=\"bp-post__date\"><time datetime=\"${date_text("c", p.post_date, gap)}\">${date_text("d/m/Y, H:i", p.post_date, gap)}</time>"
+    let published = bp.core.iso_to_unix(p.post_date_gmt) ?? 0
+    if (bp.core.iso_to_unix(p.post_modified_gmt) ?? 0) > published + 60 { out.push("<strong>${say(n, "Ανανεώθηκε", "Updated")} <time datetime=\"${date_text("c", p.post_modified, gap)}\">${date_text("d/m/Y, H:i", p.post_modified, gap)}</time></strong>") }
+    out.push("</div><section class=\"bp-post__authors\" aria-label=\"${say(n, "Συντάκτες", "Written by")}\">")
+    for w in writers(p, n.facts, env) { out.push("<a rel=\"author\" href=\"${esc_url(w.1)}\">${esc(w.0)}</a>") }
+    let minutes = news_minutes(n, p)
+    let url = bp.core.url_encode(post_url(p, n.facts, env.config, env.registry))
+    out.push("</section></div><div class=\"bp-post__tools\"><span class=\"bp-post__reading-time\">$minutes ${if n.greek { if minutes == 1 { "λεπτό" } else { "λεπτά" } } else if minutes == 1 { "minute" } else { "minutes" }}</span><ul class=\"bp-post__share\" aria-label=\"${say(n, "Κοινοποίηση", "Share")}\"><li><a rel=\"noopener noreferrer\" target=\"_blank\" href=\"https://www.facebook.com/sharer/sharer.php?u=$url\">Facebook</a></li><li><a rel=\"noopener noreferrer\" target=\"_blank\" href=\"https://x.com/intent/tweet?url=$url\">X</a></li></ul></div></div>")
+    out
+}
+
+/// Tags.
+priv fn tag_list(env: FrontEnv, n: News, p: bp.core.Post) -> str {
+    let links = ""
+    if n.facts.terms.get_view(p.id) is .Some(list) { for i in 0..list.len() { if list[i].taxonomy == "post_tag" { links.push("<a rel=\"tag\" href=\"${esc_url(term_url(list[i], n.facts.ancestors, env.config, env.registry))}\">${esc(list[i].name)}</a>") } } }
+    if links.len() == 0 { "" } else { "<section class=\"bp-post__tags\"><h2 class=\"bp-title\">${say(n, "Ετικέτες", "Tags")}</h2><div>$links</div></section>" }
+}
+
+priv fn news_comments(env: FrontEnv, info: PageInfo, mut b: Build, p: bp.core.Post, n: News) -> str needs { bp.db.Io } fails { bp.core.BpError } {
+    let open = p.comment_status == "open"
+    if locked(p) || (!open && p.comment_count == 0) { return "" }
+    let out = "<section id=\"comments-section\" class=\"bp-post__comments\"><h2 class=\"bp-title\">${say(n, "Σχόλια", "Comments")} (${p.comment_count})</h2>"
+    let all = load_comments(env, mut b, p.id)?
+    if all.len() > 0 {
+        out.push("<ol class=\"comment-list\">")
+        for c in all { out.push("<li id=\"comment-${c.comment_id}\" class=\"comment${if c.comment_parent > 0 { " is-reply" } else { "" }}\"><cite>${commenter_name(c)}</cite> <time datetime=\"${date_text("c", c.comment_date, gap_of(c.comment_date, c.comment_date_gmt))}\">${date_text("d/m/Y, H:i", c.comment_date, 0)}</time><div>${comment_text(c)}</div></li>") }
+        out.push("</ol>")
+    }
+    if open {
+        b.comment_script = true
+        out.push(comment_form(env, info, bp.blocks.J.obj(), Place { post: .Some(p) }))
+    }
+    out.push("</section>")
+    out
+}
+
+/// What search engines and social networks read.
+priv fn article_head(env: FrontEnv, info: PageInfo, n: News, p: bp.core.Post, summary: str) -> str {
+    let title = plain_title(p)
+    let image = if media_by_id(n, p.featured_media) is .Some(m) { m.url.clone() } else { "" }
+    let out = "<meta property=\"og:type\" content=\"article\">\n<meta property=\"og:title\" content=\"${esc(title)}\">\n<meta property=\"og:url\" content=\"${esc_url(info.url)}\">\n<meta property=\"og:site_name\" content=\"${esc(env.config.blog_name)}\">\n"
+    if summary.len() > 0 { out.push("<meta name=\"description\" content=\"${esc(summary)}\">\n<meta property=\"og:description\" content=\"${esc(summary)}\">\n") }
+    if image.len() > 0 { out.push("<meta property=\"og:image\" content=\"${esc_url(image)}\">\n<meta name=\"twitter:card\" content=\"summary_large_image\">\n") }
+    if p.post_type == "page" { return out }
+    let gap = gap_of(p.post_date, p.post_date_gmt)
+    let data = bp.blocks.J.obj()
+    data.set("@context", bp.blocks.J.str("https://schema.org"))
+    data.set("@type", bp.blocks.J.str("NewsArticle"))
+    data.set("headline", bp.blocks.J.str(title))
+    data.set("datePublished", bp.blocks.J.str(date_text("c", p.post_date, gap)))
+    data.set("dateModified", bp.blocks.J.str(date_text("c", p.post_modified, gap)))
+    data.set("mainEntityOfPage", bp.blocks.J.str(info.url))
+    if image.len() > 0 { data.set("image", bp.blocks.J.str(image)) }
+    let people = bp.blocks.J.list()
+    for w in writers(p, n.facts, env) {
+        let one = bp.blocks.J.obj()
+        one.set("@type", bp.blocks.J.str("Person"))
+        one.set("name", bp.blocks.J.str(w.0))
+        one.set("url", bp.blocks.J.str(w.1))
+        people.items.push(one)
+    }
+    data.set("author", people)
+    let house = bp.blocks.J.obj()
+    house.set("@type", bp.blocks.J.str("NewsMediaOrganization"))
+    house.set("name", bp.blocks.J.str(env.config.blog_name))
+    data.set("publisher", house)
+    out.push("<script type=\"application/ld+json\">${script_safe(data.encode())}</script>\n")
+    out
+}
+
+// The document.
+
+/// Posts marked as breaking in the last day, for the strip under the header.
+priv fn breaking_strip(env: FrontEnv, info: PageInfo, n: News) -> str needs { bp.db.Io } fails { bp.core.BpError } {
+    let since = bp.core.unix_to_iso(info.now + site_offset(env.config) - 86400)
+    let res = env.db.query("SELECT p.id FROM bp_posts p JOIN bp_postmeta m ON m.post_id = p.id AND m.meta_key = 'is_breaking' AND m.meta_value IN ('1', 'true', 'yes', 'on') WHERE p.post_type = 'post' AND p.post_status = 'publish' AND p.post_date > ($1::text::timestamp AT TIME ZONE 'UTC') ORDER BY p.post_date DESC, p.id DESC LIMIT 3", [bp.db.p_str(part(since, 0, 19))], 0)?
+    if res.rows.len() == 0 { return "" }
+    let posts = bp.db.get_posts_by_ids(env.db, [bp.db.col_i64(r, 0) for r in res.rows])?
+    let facts = load_facts(env.db, env.registry, posts, false)?
+    let items = ""
+    for p in posts { items.push("<li><a href=\"${esc_url(post_url(p, facts, env.config, env.registry))}\">${esc(plain_title(p))}</a></li>") }
+    "<div id=\"bp-breaking\"><strong>${say(n, "Έκτακτο", "Breaking")}</strong><ul>$items</ul></div>"
+}
+
+priv fn news_header(env: FrontEnv, info: PageInfo, n: News) -> str needs { bp.db.Io } fails { bp.core.BpError } {
+    let home = "${home_of(env.config)}/"
+    let logo = to_i64(opt(info.options, "site_logo", "0"))
+    let name = esc(env.config.blog_name)
+    if logo > 0 { for m in with_home(load_media(env.db, [logo])?, env.config) { name = news_image(m, env.config.blog_name, "186px", true) } }
+    let tag = if info.kind == "home" { "strong" } else { "span" }
+    let links = ""
+    for t in home_terms(env, info.options)? {
+        let here = if info.term is .Some(x) { x.term_id == t.term_id } else { false }
+        links.push("<li><a href=\"${esc_url(term_url(t, Map.new(), env.config, env.registry))}\"${if here { " aria-current=\"page\"" } else { "" }}>${esc(t.name)}</a></li>")
+    }
+    let search = say(n, "Αναζήτηση", "Search")
+    "<header class=\"site-header\"><nav aria-label=\"${say(n, "Κύρια πλοήγηση", "Main")}\" class=\"bp-top\"><div><$tag class=\"bp-logo\"><a href=\"${esc_url(home)}\" rel=\"home\">$name</a></$tag><form class=\"bp-search\" role=\"search\" action=\"${esc_url(home)}\" method=\"get\"><input type=\"search\" name=\"s\" aria-label=\"$search\" placeholder=\"$search\"><button type=\"submit\">$search</button></form></div></nav><nav aria-label=\"${say(n, "Ενότητες", "Sections")}\" class=\"bp-sections\"><ul>$links</ul></nav>${breaking_strip(env, info, n)?}</header>"
+}
+
+priv fn news_footer(env: FrontEnv, info: PageInfo, n: News) -> str {
+    "<footer class=\"site-footer\"><div class=\"bp-footer__row\"><a href=\"${esc_url("${home_of(env.config)}/")}\" rel=\"home\">${esc(env.config.blog_name)}</a><a href=\"${esc_url(feed_url("${home_of(env.config)}/", "", env.config))}\">RSS</a></div><p>© ${part(bp.core.unix_to_iso(info.now), 0, 4)} ${esc(env.config.blog_name)}. ${say(n, "Με επιφύλαξη κάθε νομίμου δικαιώματος.", "All rights reserved.")}</p></footer>"
+}
+
+priv fn news_document(env: FrontEnv, info: PageInfo, n: News, main: str, head: str) -> str needs { bp.db.Io } fails { bp.core.BpError } {
+    let top = news_header(env, info, n)?
+    let out = std.bytes.Bytes.with_capacity(main.len() + 40_000)
+    out.push_str("<!DOCTYPE html>\n<html lang=\"${esc(language(info.options))}\">\n<head>\n<meta charset=\"UTF-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n")
+    out.push_str(head_start(info, env.config))
+    out.push_str(head_links(info, env))
+    if shows_admin_bar(info) { out.push_str(admin_bar_styles(env)) }
+    out.push_str("<style id=\"news-theme-css\">\n$NEWS_CSS</style>\n")
+    out.push_str(style("${env.config.active_theme}-style", env.theme.theme_css.replace("</", "<\\/"), "${site_of(env.config)}${env.theme.path}/${env.theme.theme_file}"))
+    out.push_str(head)
+    out.push_str(late_links(info, env))
+    out.push_str(info.slots.head)
+    out.push_str("</head>\n<body class=\"${body_classes(info, env)}\">\n")
+    if shows_admin_bar(info) { out.push_str(admin_bar(env, info, "")) }
+    out.push_str(top)
+    out.push_str(info.slots.after_header)
+    out.push_str(main)
+    out.push_str(info.slots.before_footer)
+    out.push_str(news_footer(env, info, n))
+    if shows_admin_bar(info) { out.push_str("\n<script src=\"${site_of(env.config)}/wp-includes/js/hoverintent-js.min.js?ver=2.2.1\"></script>\n<script src=\"${site_of(env.config)}/wp-includes/js/admin-bar.min.js?ver=${esc(env.config.wp_version)}\"></script>") }
+    out.push_str("\n</body>\n</html>\n")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+const NEWS_CSS: str = r#":root{--ink:#111;--soft:#5b5b5b;--line:#d9d9d9;--accent:#0a4ea2;--alert:#c4121a}
+*,*::before,*::after{box-sizing:border-box}
+body{margin:0;color:var(--ink);background:#fff;font:400 1rem/1.5 system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans",sans-serif}
+img,video,iframe{max-width:100%}img{height:auto;display:block}a{color:inherit;text-decoration:none}a:hover,a:focus-visible{text-decoration:underline}
+h1,h2,h3{font-family:Georgia,"Noto Serif",serif;line-height:1.2;margin:0;text-wrap:balance;overflow-wrap:anywhere}
+ul,ol{margin:0;padding:0;list-style:none}figure{margin:0}
+.screen-reader-text{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.site-header{border-bottom:1px solid var(--line)}
+.bp-top>div,.bp-sections ul,.site-main,.site-footer,#bp-breaking{max-width:1200px;margin:0 auto;padding:12px 16px}
+.bp-top>div{display:flex;flex-wrap:wrap;gap:12px 24px;align-items:center}
+.bp-logo{font:700 1.75rem/1 Georgia,serif;margin-right:auto}
+.bp-search{display:flex;gap:8px}
+input[type=search]{min-width:0;padding:8px 10px;border:1px solid var(--soft);font:inherit}
+button{padding:8px 14px;border:0;background:var(--ink);color:#fff;font:inherit;cursor:pointer}
+.bp-sections{border-top:1px solid var(--line)}
+.bp-sections ul{display:flex;gap:20px;overflow-x:auto;white-space:nowrap;font-weight:600}
+[aria-current=page]{color:var(--accent)}
+#bp-breaking{display:flex;gap:16px;background:var(--alert);color:#fff;max-width:none}
+#bp-breaking ul{display:flex;flex-wrap:wrap;gap:4px 24px}
+.bp-band{padding:24px 0;border-bottom:1px solid var(--line)}
+.bp-title{font-size:1.5rem;color:var(--accent);margin-bottom:16px}
+.bp-hero{display:grid;gap:24px}.bp-grid{display:grid;gap:24px}
+@media (min-width:640px){.bp-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media (min-width:1024px){.bp-hero{grid-template-columns:minmax(0,1fr) minmax(0,2fr) minmax(0,1fr)}.bp-grid{grid-template-columns:repeat(4,minmax(0,1fr))}}
+@media (max-width:1023px){.bp-hero .bp-card--lead{order:-1}}
+.bp-grid .bp-card--lead h2{font-size:1.375rem}
+.bp-rule{display:block;height:1px;margin:16px 0;background:var(--line)}
+.bp-card h2{font-size:1.125rem}.bp-card--lead h2,.bp-card--wide h2{font-size:clamp(1.5rem,1.1rem + 1.6vw,2.25rem)}
+.bp-card figure{margin-bottom:10px;background:#eee}.bp-card figure img{width:100%;aspect-ratio:3/2;object-fit:cover}
+.bp-card figure a{display:block}.bp-card__empty{aspect-ratio:3/2}
+.bp-card p{margin:8px 0 0;color:var(--soft)}.bp-card footer ul{display:flex;gap:16px;margin-top:8px}
+.bp-card time,.bp-card footer,.bp-post__meta,.bp-post__caption,.comment time{font-size:.875rem;color:var(--soft)}
+@media (min-width:640px){.bp-card--row{display:grid;grid-template-columns:240px minmax(0,1fr);gap:20px}.bp-card--row figure{margin:0}}
+.bp-kicker{display:flex;flex-wrap:wrap;gap:4px 12px;font-weight:600;font-size:.875rem;color:var(--accent)}
+.bp-badge{display:inline-block;margin:0 8px 6px 0;padding:2px 8px;background:var(--alert);color:#fff;font-size:.8125rem;font-weight:700}
+.bp-post__layout{max-width:760px;margin:0 auto}.bp-post__title{font-size:clamp(1.75rem,1.2rem + 2.4vw,2.75rem);margin:8px 0}
+.bp-post__summary{font-size:1.25rem;color:var(--soft);margin:0 0 16px}
+.bp-post__bar{display:flex;flex-wrap:wrap;gap:12px 24px;justify-content:space-between;padding:16px 0;border-bottom:1px solid var(--line)}
+.bp-post__authors a{font-weight:600;margin-right:12px;color:var(--ink)}.bp-post__authors h2{font:inherit;display:inline;margin-right:8px}
+.bp-post__tools,.bp-post__tools ul{display:flex;flex-wrap:wrap;gap:12px}
+.bp-post__body{font-size:1.125rem;line-height:1.65;padding:16px 0}.bp-post__body a{color:var(--accent);text-decoration:underline}
+.bp-post__tags div{display:flex;flex-wrap:wrap;gap:8px}.bp-post__tags a{padding:4px 12px;border:1px solid var(--line)}
+.bp-post__tags,.bp-post__next,.bp-post__related,.bp-post__comments{padding:24px 0;border-top:1px solid var(--line)}
+.comment{padding:16px 0;border-top:1px solid var(--line)}.comment.is-reply{margin-left:24px}
+.comment-form textarea,.comment-form input:not([type=submit]):not([type=checkbox]){display:block;width:100%;padding:8px;border:1px solid var(--soft);font:inherit}
+.bp-more{display:block;margin:24px 0;padding:12px;text-align:center;border:1px solid var(--ink);font-weight:600}
+.pagination{display:flex;flex-wrap:wrap;gap:12px}.current{font-weight:700}
+.bp-missing{padding:48px 0;text-align:center}.bp-missing h1{font-size:4rem}
+.site-footer{color:var(--soft)}.bp-footer__row{display:flex;gap:24px;font-weight:600}
+"#

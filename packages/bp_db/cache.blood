@@ -1,0 +1,439 @@
+namespace bp.db
+
+// Two-level object cache: a sharded TinyLFU cache in process, and optionally Redis behind it.
+//
+// Every key carries its group's generation, so `flush_group` just changes one number and all
+// entries of that group become unreachable (they age out through TinyLFU or their TTL).
+//
+// Redis is best effort. When it is slow, down or full, lookups miss and writes are skipped; no
+// call fails. No lock is held while talking to it.
+//
+// There are two ways in. `get`, `set` and `delete` are for callers that manage single entries.
+// `slot_of`, `slot_fetch` and `slot_fill` are for copies of database rows (see query_cache.blood): the slot fixes
+// the generation before the database is read, so a row read just before someone else's commit can
+// never be filed under the generation that follows it.
+
+pub struct CacheConfig {
+    pub max_entries: u64 = 200_000
+    pub max_bytes: u64 = 268_435_456
+    pub shards: u64 = 64
+    pub redis_host: str = ""
+    pub redis_port: u16 = 6379
+    /// Prefix of every Redis key, so that several sites can share one server.
+    pub redis_prefix: str = "bp"
+    pub redis_password: str = ""
+    /// The numbered database to `SELECT`.
+    pub redis_db: u32 = 0
+    /// For how long a group's generation is trusted before Redis is asked again. `0` asks on every
+    /// lookup, so that a flush by another server is seen at once.
+    pub redis_fresh_ms: u64 = 1_000
+}
+
+pub fn CacheConfig.from_db(cfg: DbConfig) -> CacheConfig {
+    let site = if cfg.schema.len() > 0 { "${cfg.database}.${cfg.schema}" } else { cfg.database.clone() }
+    CacheConfig {
+        redis_host: cfg.redis_host.clone(),
+        redis_port: cfg.redis_port,
+        redis_prefix: "bp:$site",
+        redis_password: cfg.redis_password.clone(),
+        redis_db: cfg.redis_db,
+    }
+}
+
+/// Generation counters. Groups hash onto slots; two groups sharing a slot are flushed together,
+/// which costs a few extra misses and never serves stale data.
+priv const GEN_SLOTS: u64 = 1024
+/// With Redis on, other servers set and delete too. A local copy that no generation vouches for is
+/// trusted for at most this long.
+priv const SHARED_FRESH_NS: u64 = 1_000_000_000
+/// How long to leave Redis alone after it failed to answer.
+priv const REDIS_BACKOFF_NS: u64 = 2_000_000_000
+priv const REDIS_MAX_IDLE: u64 = 32
+priv const REDIS_TIMEOUT_MS: u64 = 250
+/// Entries stored without a TTL still leave Redis eventually, so flushed generations do not pile up.
+priv const REDIS_MAX_TTL_MS: u64 = 604_800_000
+/// How long a row found in Redis is kept here, where its remaining lifetime is not known.
+priv const COPY_TTL_NS: u64 = 30_000_000_000
+/// Longer keys and values are not worth their room, and are read from the database every time.
+priv const MAX_SLOT_KEY: u64 = 4_096
+priv const MAX_SLOT_VALUE: u64 = 2_097_152
+
+pub struct BpCache {
+    priv local: cache.ShardedCache<str, str>
+    /// Current generation of each slot.
+    priv gen: Vec<Atomic<u64>>
+    /// Clock reading of the last time each generation was read from Redis.
+    priv synced_at: Vec<Atomic<u64>>
+    /// How many flushes each slot was asked for, and how many of them Redis is known to have. While
+    /// they differ, nothing in Redis can be trusted for that slot.
+    priv wanted: Vec<Atomic<u64>>
+    priv sent: Vec<Atomic<u64>>
+    priv fresh_ns: u64
+    priv redis_on: bool
+    priv redis_cfg: redis.Config
+    priv prefix: str
+    // One element each. As plain fields they would stop `let db = env.db` from naming a `Db` that
+    // sits inside another value, which code all over the other packages does.
+    priv idle: Vec<Mutex<Vec<redis.Client>>>
+    priv retry_at: Vec<Atomic<u64>>
+    /// Rows found in Redis by `slot_fetch`.
+    priv redis_hits: Vec<Atomic<u64>>
+}
+
+pub fn BpCache.open(cfg: CacheConfig) -> BpCache fails { bp.core.BpError } {
+    let local_cfg = cache.Config { max_entries: cfg.max_entries, max_weight: cfg.max_bytes, policy: .TinyLfu }
+    let local = try { cache.ShardedCache.new<str, str>(local_cfg, cfg.shards)? } catch {
+        _ => fail .BadRequest("invalid cache configuration")
+    }
+    let idle: Vec<Mutex<Vec<redis.Client>>> = Vec.new_linear<Mutex<Vec<redis.Client>>>()
+    idle.push_linear(Mutex.new<Vec<redis.Client>>(Vec.new_linear<redis.Client>()))
+    BpCache {
+        local: move local,
+        gen: std.Vec.zeroed_atomic_u64(GEN_SLOTS),
+        synced_at: std.Vec.zeroed_atomic_u64(GEN_SLOTS),
+        wanted: std.Vec.zeroed_atomic_u64(GEN_SLOTS),
+        sent: std.Vec.zeroed_atomic_u64(GEN_SLOTS),
+        fresh_ns: std.u64.saturating_mul(cfg.redis_fresh_ms, 1_000_000),
+        redis_on: cfg.redis_host.len() > 0,
+        redis_cfg: redis.Config {
+            host: cfg.redis_host.clone(),
+            port: cfg.redis_port,
+            password: cfg.redis_password.clone(),
+            db: cfg.redis_db,
+            client_name: "bloodpress",
+            connect_timeout_ms: REDIS_TIMEOUT_MS,
+            read_timeout_ms: REDIS_TIMEOUT_MS,
+            write_timeout_ms: REDIS_TIMEOUT_MS,
+        },
+        prefix: cfg.redis_prefix.clone(),
+        idle: move idle,
+        retry_at: std.Vec.zeroed_atomic_u64(1),
+        redis_hits: std.Vec.zeroed_atomic_u64(1),
+    }
+}
+
+pub fn BpCache.close(move c: BpCache) needs { std.sys.Net, std.sys.Poll } {
+    let BpCache { local, idle, .. } = move c
+    cache.ShardedCache.close(move local)
+    for m in move idle {
+        let clients = Mutex.into_inner(move m)
+        for r in move clients { r.close() }
+    }
+}
+
+/// Counters of the in-process level. What it misses may still be found in Redis, see `redis_hits`.
+pub fn BpCache.stats(c: BpCache) -> cache.Stats {
+    c.local.stats()
+}
+
+/// How many database rows and lists were found in Redis after a miss in process.
+pub fn BpCache.redis_hits(c: BpCache) -> u64 {
+    slot_load(c.redis_hits, 0)
+}
+
+/// Whether a Redis server is configured. It may still be out of reach, see `redis_ping`.
+pub fn BpCache.redis_enabled(c: BpCache) -> bool {
+    c.redis_on
+}
+
+/// Whether Redis answers. For a moment after a failure this is `false` without asking, as every
+/// other operation leaves Redis alone then too.
+pub fn BpCache.redis_ping(c: BpCache) -> bool needs { Io } {
+    if !c.redis_on { return false }
+    let pong = with_redis(c) { mut r => try r.ping() }
+    pong is .Some(_)
+}
+
+// ---------------------------------------------------------------------------
+// Public operations
+// ---------------------------------------------------------------------------
+
+/// Looks up `key` in `group`. `now_ns` is a reading of `std.sys.Clock.now()`.
+pub fn BpCache.get(c: BpCache, group: str, key: str, now_ns: u64) -> Option<str> needs { Io } {
+    let gen = group_gen(c, group, now_ns)
+    let k = local_key(group, key, gen)
+    let hit = Mutex.with(c.local.shard_for(k), { mut s => s.get_at(k, now_ns) })
+    if hit is .Some(_) { return hit }
+    if !c.redis_on { return .None }
+    let found = redis_get(c, k)
+    if found is .Some(v) { local_put(c, k, v, SHARED_FRESH_NS, now_ns) }
+    found
+}
+
+/// Stores `val`. A `ttl_ns` of `0` keeps it until it is evicted, deleted or its group is flushed.
+pub fn BpCache.set(c: BpCache, group: str, key: str, val: str, ttl_ns: u64, now_ns: u64) needs { Io } {
+    let gen = group_gen(c, group, now_ns)
+    let k = local_key(group, key, gen)
+    if !c.redis_on {
+        local_put(c, k, val, ttl_ns, now_ns)
+        return
+    }
+    let fresh = if ttl_ns == 0 { SHARED_FRESH_NS } else { std.num.min(ttl_ns, SHARED_FRESH_NS) }
+    local_put(c, k, val, fresh, now_ns)
+    if !redis_set(c, k, val, ttl_ns) { mark_unsent(c, group) }
+}
+
+/// Removes one entry.
+pub fn BpCache.delete(c: BpCache, group: str, key: str) needs { Io } {
+    let now_ns = std.sys.Clock.now()
+    let k = local_key(group, key, group_gen(c, group, now_ns))
+    let _ = Mutex.with(c.local.shard_for(k), { mut s => s.remove(k) })
+    if c.redis_on && !redis_del(c, k) { mark_unsent(c, group) }
+}
+
+/// Drops every entry of `group` at once, in constant time.
+pub fn BpCache.flush_group(c: BpCache, group: str) needs { Io } {
+    c.flush_groups([group.clone()])
+}
+
+/// Drops every entry of several groups, with one message to Redis.
+pub fn BpCache.flush_groups(c: BpCache, groups: [str]) needs { Io } {
+    if groups.len() == 0 { return }
+    let slots: Vec<u64> = [gen_slot(g) for g in groups]
+    if !c.redis_on {
+        for i in slots { slot_bump(c.gen, i) }
+        return
+    }
+    for i in slots { slot_bump(c.wanted, i) }
+    // With Redis unreachable the flush still holds here, and is sent once Redis is back.
+    if push_gens(c, slots, std.sys.Clock.now()) { return }
+    for i in slots { slot_store(c.gen, i, random_gen()) }
+}
+
+// ---------------------------------------------------------------------------
+// Copies of database rows
+// ---------------------------------------------------------------------------
+
+/// Where a value about to be read from the database belongs.
+priv struct CacheSlot {
+    key: str
+    /// Whether to keep the value at all.
+    on: bool
+    now_ns: u64
+}
+
+/// Takes the slot of `key`. Call this before the database is read. While Redis is configured but does
+/// not answer, nothing is kept: another server may flush without this one hearing of it, and a page
+/// made from an old row can outlive the row by far.
+priv fn slot_of(c: BpCache, group: str, key: str) -> CacheSlot needs { Io } {
+    let now_ns = std.sys.Clock.now()
+    if key.len() > MAX_SLOT_KEY { return CacheSlot { key: "", on: false, now_ns } }
+    let i = gen_slot(group)
+    if !c.redis_on { return CacheSlot { key: local_key(group, key, slot_load(c.gen, i)), on: true, now_ns } }
+    match current_gen(c, i, now_ns) {
+        .Some(gen) => CacheSlot { key: local_key(group, key, gen), on: true, now_ns }
+        .None => CacheSlot { key: "", on: false, now_ns }
+    }
+}
+
+priv fn slot_fetch(c: BpCache, s: CacheSlot) -> Option<str> needs { Io } {
+    if !s.on { return .None }
+    let hit = Mutex.with(c.local.shard_for(s.key), { mut m => m.get_at(s.key, s.now_ns) })
+    if hit is .Some(_) || !c.redis_on { return hit }
+    let found = redis_get(c, s.key)
+    if found is .Some(v) {
+        slot_bump(c.redis_hits, 0)
+        local_put(c, s.key, v, COPY_TTL_NS, s.now_ns)
+    }
+    found
+}
+
+priv fn slot_fill(c: BpCache, s: CacheSlot, val: str, ttl_ns: u64) needs { Io } {
+    if !s.on || val.len() > MAX_SLOT_VALUE { return }
+    local_put(c, s.key, val, ttl_ns, s.now_ns)
+    // Nothing older can be under this key, so a write that Redis does not take is only a miss.
+    if c.redis_on { let _ = redis_set(c, s.key, val, ttl_ns) }
+}
+
+// ---------------------------------------------------------------------------
+// Generations
+// ---------------------------------------------------------------------------
+
+priv fn gen_slot(group: str) -> u64 {
+    std.hash.xxh64(group, 0) % GEN_SLOTS
+}
+
+priv fn slot_load(slots: [Atomic<u64>], i: u64) -> u64 {
+    slots[i].load(.Acquire)
+}
+
+priv fn slot_store(slots: [Atomic<u64>], i: u64, v: u64) {
+    slots[i].store(v, .Release)
+}
+
+priv fn slot_bump(slots: [Atomic<u64>], i: u64) {
+    let _ = slots[i].fetch_add(1, .AcqRel)
+}
+
+priv fn slot_claim(slots: [Atomic<u64>], i: u64, seen: u64, next: u64) -> bool {
+    let (_, won) = slots[i].compare_exchange(seen, next, .AcqRel, .Acquire)
+    won
+}
+
+/// Raises a counter to `v`, unless it is there already.
+priv fn slot_raise(slots: [Atomic<u64>], i: u64, v: u64) {
+    while true {
+        let seen = slot_load(slots, i)
+        if seen >= v || slot_claim(slots, i, seen, v) { return }
+    }
+}
+
+priv fn local_key(group: str, key: str, gen: u64) -> str {
+    // The length prefix keeps ("a", "b:c") and ("a:b", "c") apart.
+    "${group.len()}:$group:$gen:$key"
+}
+
+priv fn local_put(c: BpCache, k: str, val: str, ttl_ns: u64, now_ns: u64) {
+    let weight = k.len() + val.len() + 64
+    let _ = Mutex.with(c.local.shard_for(k), { mut s =>
+        if ttl_ns == 0 {
+            s.put_weighted_at(k.clone(), val.clone(), weight, now_ns)
+        } else {
+            s.put_weighted_with_ttl(k.clone(), val.clone(), weight, ttl_ns, now_ns)
+        }
+    })
+}
+
+/// A write that Redis did not take may have left an older value there, so the whole group moves to
+/// a new generation as soon as Redis answers again.
+priv fn mark_unsent(c: BpCache, group: str) {
+    slot_bump(c.wanted, gen_slot(group))
+}
+
+priv fn random_gen() -> u64 needs { std.sys.Random, std.sys.Clock } {
+    let bytes = try { std.sys.Random.bytes(8)? } catch { _ => return std.hash.mix64(std.sys.Clock.now()) }
+    // Kept within 62 bits so the value survives a signed decimal round trip through Redis.
+    std.hash.wyhash(bytes, 0) >> 2
+}
+
+/// The generation of `group`, or the last one known when Redis does not answer.
+priv fn group_gen(c: BpCache, group: str, now_ns: u64) -> u64 needs { Io } {
+    let i = gen_slot(group)
+    if c.redis_on { if current_gen(c, i, now_ns) is .Some(gen) { return gen } }
+    slot_load(c.gen, i)
+}
+
+/// The generation all servers agree on, at most `fresh_ns` old. `.None` when Redis does not answer.
+priv fn current_gen(c: BpCache, i: u64, now_ns: u64) -> Option<u64> needs { Io } {
+    if slot_load(c.sent, i) < slot_load(c.wanted, i) {
+        return if push_gens(c, [i], now_ns) { .Some(slot_load(c.gen, i)) } else { .None }
+    }
+    let synced = slot_load(c.synced_at, i)
+    if c.fresh_ns > 0 && synced > 0 && now_ns < std.u64.saturating_add(synced, c.fresh_ns) { return .Some(slot_load(c.gen, i)) }
+    pull_gen(c, i, now_ns)
+}
+
+/// Gives every slot a new random generation in Redis and then here, or changes nothing when Redis
+/// does not answer. Random rather than counted: if Redis evicts the counter, a restarted count
+/// would bring old entries back.
+priv fn push_gens(c: BpCache, slots: [u64], now_ns: u64) -> bool needs { Io } {
+    // Counted before sending: a flush asked for from here on needs a message of its own.
+    let asked: Vec<u64> = [slot_load(c.wanted, i) for i in slots]
+    let gens: Vec<u64> = [random_gen() for _ in slots]
+    let pairs: Vec<(str, str)> = []
+    for n in 0..slots.len() { pairs.push((gen_key(c, slots[n]), "${gens[n]}")) }
+    let done = with_redis(c) { mut r => try r.mset(pairs) }
+    if done is .None { return false }
+    for n in 0..slots.len() {
+        slot_store(c.gen, slots[n], gens[n])
+        slot_store(c.synced_at, slots[n], now_ns)
+        slot_raise(c.sent, slots[n], asked[n])
+    }
+    true
+}
+
+priv fn pull_gen(c: BpCache, i: u64, now_ns: u64) -> Option<u64> needs { Io } {
+    let before = slot_load(c.gen, i)
+    let key = gen_key(c, i)
+    let fresh = random_gen()
+    let got = with_redis(c) { mut r => try read_or_init_gen(mut r, key, fresh) }
+    let .Some(.Some(text)) = got else { return .None }
+    let gen = try { std.num.parse_u64(text)? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    // A flush made here in the meantime is newer than this answer and stays.
+    if slot_claim(c.gen, i, before, gen) { slot_store(c.synced_at, i, now_ns) }
+    .Some(gen)
+}
+
+priv fn read_or_init_gen(mut r: redis.Client, key: str, fresh: u64) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { redis.Error } {
+    let cur = r.get_str(key)?
+    if cur is .Some(_) { return cur }
+    let _ = r.set_nx(key, "$fresh")?
+    r.get_str(key)?
+}
+
+priv fn gen_key(c: BpCache, i: u64) -> str {
+    "${c.prefix}:gen:$i"
+}
+
+// ---------------------------------------------------------------------------
+// Redis
+// ---------------------------------------------------------------------------
+
+priv fn redis_get(c: BpCache, k: str) -> Option<str> needs { Io } {
+    let key = "${c.prefix}:$k"
+    let got = with_redis(c) { mut r => try r.get_str(key) }
+    match got {
+        .Some(v) => v.clone()
+        .None => .None
+    }
+}
+
+priv fn redis_set(c: BpCache, k: str, val: str, ttl_ns: u64) -> bool needs { Io } {
+    let key = "${c.prefix}:$k"
+    let ms = if ttl_ns == 0 { REDIS_MAX_TTL_MS } else { std.num.clamp(ttl_ns / 1_000_000, 1, REDIS_MAX_TTL_MS) }
+    let done = with_redis(c) { mut r => try r.cmd_strs(["SET", key.clone(), val.clone(), "PX", "$ms"]) }
+    done is .Some(_)
+}
+
+priv fn redis_del(c: BpCache, k: str) -> bool needs { Io } {
+    let key = "${c.prefix}:$k"
+    let done = with_redis(c) { mut r => try r.del(key) }
+    done is .Some(_)
+}
+
+/// A failed connection is not reported: the caller backs off and the cache works without Redis.
+priv fn dial(c: BpCache) -> Option<redis.Client> needs { Io } {
+    try { .Some(redis.Client.connect(c.redis_cfg)?) } catch { _ => .None }
+}
+
+priv fn give_client(c: BpCache, move r: redis.Client) needs { std.sys.Net, std.sys.Poll } {
+    if r.is_closed() {
+        r.close()
+        return
+    }
+    let extra = Mutex.with(c.idle[0], { mut v =>
+        if v.len() < REDIS_MAX_IDLE {
+            v.push_linear(move r)
+            Option<redis.Client>.None
+        } else {
+            Option<redis.Client>.Some(move r)
+        }
+    })
+    if move extra is .Some(x) { x.close() }
+}
+
+/// Runs `f` on a pooled connection. `.None` means Redis could not answer. A pooled connection may
+/// have been dropped by the server while idle, so that failure gets one retry on a new one; when
+/// a new connection fails as well, Redis is left alone for `REDIS_BACKOFF_NS`.
+priv fn with_redis<T>(c: BpCache, f: (mut redis.Client) -> Result<T, redis.Error> from { f }) -> Option<T> needs { Io } {
+    if std.sys.Clock.now() < slot_load(c.retry_at, 0) { return .None }
+    let pooled = Mutex.with(c.idle[0], { mut v => v.try_pop() })
+    if move pooled is .Some(r) {
+        let out = f(mut r)
+        let broken = r.is_closed()
+        give_client(c, move r)
+        if !broken { return Result.ok(move out) }
+    }
+    let dialled = dial(c)
+    if move dialled is .Some(r) {
+        let out = f(mut r)
+        let broken = r.is_closed()
+        give_client(c, move r)
+        if !broken { return Result.ok(move out) }
+    }
+    slot_store(c.retry_at, 0, std.u64.saturating_add(std.sys.Clock.now(), REDIS_BACKOFF_NS))
+    // Another server's flush may have been lost in this outage as well, and that server may be idle
+    // by the time Redis is back. So every group starts over then.
+    for i in 0..GEN_SLOTS { slot_bump(c.wanted, i) }
+    .None
+}

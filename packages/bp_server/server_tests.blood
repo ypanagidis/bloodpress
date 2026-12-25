@@ -1,0 +1,919 @@
+namespace bp.server
+
+// The tests that need a site run against PostgreSQL 18 on 127.0.0.1:8473, each in a schema of its
+// own, with the files of WordPress 7.2.
+
+priv const WP: str = "data/test/wp-7.2"
+priv const PASSWORD: str = "s3cret-Pass"
+
+priv fn env_of(pairs: [(str, str)]) -> std.sys.EnvMap fails { std.Malformed } { std.sys.EnvMap.from(pairs)? }
+
+/// What is wrong with these settings, or "".
+priv fn refused(pairs: [(str, str)]) -> str fails { std.Malformed } {
+    match move (try ServerConfig.from_env(env_of(pairs)?)) {
+        .Ok(_) => ""
+        .Err(e) => e.message.clone()
+    }
+}
+
+/// A request as the server gets it, from the text a client sends.
+priv fn request(raw: str) -> http.Request {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str(raw)
+    let end = std.bytes.find(rx.view_of(), 0, rx.len(), b"\r\n\r\n") + 4
+    // No test asks for this path, so a request that does not parse fails its test.
+    let head = http.parse_head(rx.view_of(), end) catch { http.Rejected { .. } => return request("GET /unparsable HTTP/1.1\r\nHost: a\r\n\r\n") }
+    let body = std.bytes.Span { off: end.to_u32(), len: (rx.len() - end).to_u32() }
+    http.Request.from_wire(http.WireRequest { head, body }, move rx)
+}
+
+/// `headers` are whole lines, each with its line break.
+priv fn ask(method: str, target: str, headers: str, body: str) -> http.Request {
+    request("$method $target HTTP/1.1\r\nHost: site.test\r\n${headers}Content-Length: ${body.len()}\r\n\r\n$body")
+}
+
+priv fn body_of(r: http.Response) -> str { std.text.from_utf8_lossy(r.body.as_bytes()) }
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+
+test "settings have defaults for local development" {
+    let c = ServerConfig.from_env(env_of([("HOME", "/home/me")])?)?
+    assert c.host == "127.0.0.1" && c.port == 8080 && c.workers == 16
+    assert c.db.host == "127.0.0.1" && c.db.port == 5432 && c.db.user == "bloodpress" && c.db.password == "bloodpress"
+    assert c.db.database == "bloodpress_native" && c.db.max_conns == 32 && c.db.schema == ""
+    assert c.db.redis_host == "" && c.db.redis_port == 6379
+    assert c.wp_assets_dir == "/home/me/.cache/bloodpress/ref/wp-7.2"
+    assert c.uploads_dir == "/home/me/.cache/bloodpress/ref/wp-7.2/wp-content/uploads"
+    assert c.site_url == "" && c.active_theme == "" && c.permalinks == "" && c.plugin_secrets.len() == 0 && !c.placeholders
+}
+
+test "settings come from the environment" {
+    let c = ServerConfig.from_env(env_of([
+        ("HOST", "0.0.0.0"), ("PORT", "9000"), ("WORKERS", "4"), ("DB_HOST", "db"), ("DB_PORT", "5433"), ("DB_USER", "u"), ("DB_PASSWORD", " p "),
+        ("DB_NAME", "n"), ("DB_MAX_CONNS", "8"), ("DB_SCHEMA", "s"), ("REDIS_HOST", "r"), ("REDIS_PORT", "6380"), ("WP_ASSETS_DIR", "/wp/"),
+        ("UPLOADS_DIR", "/up//"), ("SITE_URL", "https://a.gr/"), ("ACTIVE_THEME", "daily"), ("PLUGIN_SECRET_WIRE_KEY", "x y"), ("PLUGIN_SECRET_", "z"), ("PERMALINK_STRUCTURE", "/%postname%/"), ("PLACEHOLDER_IMAGES", "1"), ("SEARCH_PRIVATE_BLOCKS", " acme/notes, ,other/ "),
+        ("JWT_SECRET", "j"), ("AUTH_KEY", "k"), ("AUTH_SALT", "t"),
+    ])?)?
+    assert c.host == "0.0.0.0" && c.port == 9000 && c.workers == 4
+    assert c.db.host == "db" && c.db.port == 5433 && c.db.user == "u" && c.db.password == " p " && c.db.database == "n"
+    assert c.db.max_conns == 8 && c.db.schema == "s" && c.db.redis_host == "r" && c.db.redis_port == 6380
+    assert c.wp_assets_dir == "/wp" && c.uploads_dir == "/up" && c.active_theme == "daily" && c.permalinks == "/%postname%/" && c.placeholders
+    assert c.site_url == "https://a.gr" && c.home_url == "https://a.gr"
+    assert c.plugin_secrets.len() == 1 && c.plugin_secrets.lookup("wire_key") == .Some("x y") && c.es.private_blocks == ["acme/notes", "other/"]
+    assert c.secrets.jwt_secret == "j" && c.secrets.auth_key == "k" && c.secrets.auth_salt == "t"
+}
+
+test "settings that make no sense are refused by name" {
+    assert refused([("PORT", "http")])?.contains("PORT")
+    assert refused([("PORT", "0")])?.contains("PORT")
+    assert refused([("PORT", "65536")])?.contains("PORT")
+    assert refused([("WORKERS", "99999999999999999999999")])?.contains("WORKERS")
+    assert refused([("DB_MAX_CONNS", "1")])?.contains("DB_MAX_CONNS")
+    assert refused([("HOST", "example.com")])?.contains("HOST")
+    assert refused([("SITE_URL", "example.com")])?.contains("SITE_URL")
+    assert refused([("ACTIVE_THEME", "../../etc")])?.contains("ACTIVE_THEME")
+    for bad in ["%postname%", "/posts/", "x"] { assert refused([("PERMALINK_STRUCTURE", bad.clone())])?.contains("PERMALINK_STRUCTURE") }
+    assert refused([])? == ""
+}
+
+test "settings of Redis and Elasticsearch" {
+    let none = ServerConfig.from_env(env_of([])?)?
+    assert none.db.redis_password == "" && none.db.redis_db == 0 && none.db.redis_fresh_ms == 0
+    assert !none.es.is_enabled() && none.es.url == "" && none.es.index == "bloodpress_posts" && none.es.username == "" && none.es.password == "" && none.es.api_key == "" && none.es.timeout_ms == 3_000
+    let c = ServerConfig.from_env(env_of([
+        ("REDIS_HOST", "r"), ("REDIS_PASSWORD", " p w "), ("REDIS_DB", "15"), ("REDIS_FRESH_MS", "60000"), ("ELASTICSEARCH_URL", "https://es:9200/"), ("EP_HOST", "http://other:9200"),
+        ("ELASTICSEARCH_INDEX", "daily"), ("ELASTICSEARCH_USER", "elastic"), ("ELASTICSEARCH_PASSWORD", " s w "), ("ELASTICSEARCH_API_KEY", "a2V5"), ("ELASTICSEARCH_TIMEOUT_MS", "100"),
+    ])?)?
+    assert c.db.redis_password == " p w " && c.db.redis_db == 15 && c.db.redis_fresh_ms == 60_000
+    assert c.es.is_enabled() && c.es.url == "https://es:9200" && c.es.index == "daily" && c.es.username == "elastic" && c.es.password == " s w " && c.es.api_key == "a2V5" && c.es.timeout_ms == 100
+    // The caches beside the pool use the same Redis.
+    let beside = bp.db.CacheConfig.from_db(c.db)
+    assert beside.redis_host == "r" && beside.redis_password == " p w " && beside.redis_db == 15
+    // ElasticPress's name for the address counts when the other is missing or empty.
+    for pairs in [[("HOST", ""), ("EP_HOST", "http://ep:9200/")], [("ELASTICSEARCH_URL", " "), ("EP_HOST", "http://ep:9200")]] { assert ServerConfig.from_env(env_of(pairs)?)?.es.url == "http://ep:9200" }
+
+    for bad in [("REDIS_DB", "16"), ("REDIS_DB", "-1"), ("REDIS_FRESH_MS", "60001"), ("ELASTICSEARCH_URL", "es:9200"), ("ELASTICSEARCH_URL", "ftp://es"), ("EP_HOST", "es:9200"), ("ELASTICSEARCH_TIMEOUT_MS", "99"), ("ELASTICSEARCH_TIMEOUT_MS", "60001")] { assert "${bad.1} ${refused([bad.clone()])?.contains(bad.0)}" == "${bad.1} true" }
+    // A password in the address is refused without being repeated.
+    for name in ["ELASTICSEARCH_URL", "EP_HOST"] {
+        let why = refused([(name.clone(), "elastic:SECRET@es:9200")])?
+        assert why.contains(name) && why.contains("ELASTICSEARCH_PASSWORD") && !why.contains("SECRET")
+    }
+}
+
+test "the banner names Redis and the search without their passwords" {
+    let c = ServerConfig { db: bp.db.DbConfig { redis_host: "r", redis_db: 3, redis_password: "SECRET" }, es: bp.search.EsConfig { url: "http://es:9200", index: "i", username: "elastic", password: "SECRET", api_key: "SECRET" } }
+    assert redis_line(c) == "r:6379 (db 3)" && search_line(c) == "Elasticsearch (http://es:9200 / i)"
+    assert redis_line(ServerConfig {}) == "off" && search_line(ServerConfig {}) == "PostgreSQL full-text search"
+}
+
+/// What `es-reindex` reads from its flags, or why it refuses them.
+priv fn reindex_flags(flags: [str]) -> str {
+    let args: Vec<str> = ["es-reindex"]
+    for f in flags { args.push(f.clone()) }
+    try {
+        let a = reindex_ask(args)?
+        "${a.batch} ${a.limit} ${a.recreate}"
+    } catch { Stop { message } => message }
+}
+
+test "es-reindex reads its flags in any order and refuses the rest" {
+    assert reindex_flags([]) == "2000 0 false" && reindex_flags(["--recreate", "--limit=50000000", "--batch=1"]) == "1 50000000 true" && reindex_flags(["--batch=10000", "--limit=0"]) == "10000 0 false"
+    for bad in ["--batch=0", "--batch=10001", "--batch=", "--batch=x", "--batch=-5", "--batch=99999999999999999999999"] { assert reindex_flags([bad.clone()]) == "--batch must be a number from 1 to 10000" }
+    for bad in ["--limit=-1", "--limit=50000001", "--limit=all"] { assert reindex_flags([bad.clone()]) == "--limit must be a number from 0 to 50000000" }
+    for bad in ["--batch", "--recreate=1", "500", "--other"] { assert reindex_flags([bad.clone()]).contains("not \"$bad\"") }
+}
+
+test "es-reindex needs an Elasticsearch, and says so before it opens the database" {
+    provide { std.sys.Host, NoPlugins } {
+        let nowhere = ServerConfig { db: bp.db.DbConfig { port: 1 } }
+        match try es_reindex(nowhere, ["es-reindex"]) {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.message.contains("set ELASTICSEARCH_URL or EP_HOST first") }
+        }
+    }
+}
+
+test "bind_address reads IPv4 addresses only" {
+    assert bind_address("127.0.0.1")? == http.LOOPBACK && bind_address("localhost")? == http.LOOPBACK
+    assert bind_address("0.0.0.0")? == 0 && bind_address("10.1.2.3")? == 167838211
+    for bad in ["", "1.2.3", "1.2.3.4.5", "1.2.3.256", "1.2.3.x", "::1", "1..2.3"] { assert (try bind_address(bad)).is_err() }
+}
+
+test "the site comes from options, and set variables win" {
+    let options: Map<str, str> = Map.new()
+    for o in [("siteurl", "https://o.gr/"), ("home", "https://o.gr"), ("blogname", "Νέα"), ("blogdescription", "d"), ("permalink_structure", ""), ("posts_per_page", "7"), ("show_on_front", "page"), ("page_on_front", "3"), ("page_for_posts", "x"), ("gmt_offset", "2"), ("stylesheet", "ipsum"), ("template", "other"), ("date_format", "")] { options.insert(o.0.clone(), o.1.clone()) }
+    let c = ServerConfig { wp_assets_dir: "/wp", secrets: Secrets { auth_key: "k", jwt_secret: "j" } }
+    let s = site_config(c, c.secrets, "7.2", options)
+    assert s.site_url == "https://o.gr" && s.home_url == "https://o.gr" && s.blog_name == "Νέα" && s.blog_description == "d"
+    assert s.permalink_structure == "" && s.posts_per_page == 7 && s.show_on_front == "page" && s.page_on_front == 3 && s.page_for_posts == 0
+    assert s.gmt_offset == "2" && s.date_format == "F j, Y" && s.active_theme == "ipsum" && s.theme_dir == "/wp/wp-content/themes/ipsum"
+    assert s.auth_key == "k" && s.jwt_secret == "j"
+    let own = ServerConfig { site_url: "https://e.gr", home_url: "https://h.gr", active_theme: "daily", permalinks: "/%postname%/", ..c.clone() }
+    let t = site_config(own, own.secrets, "7.2", options)
+    assert t.site_url == "https://e.gr" && t.home_url == "https://h.gr" && t.active_theme == "daily" && t.permalink_structure == "/%postname%/"
+    // A theme name is a path, and an option can hold anything.
+    options.insert("stylesheet", "../../../etc")
+    assert site_config(c, c.secrets, "7.2", options).active_theme == "ipsum"
+    let none: Map<str, str> = Map.new()
+    assert site_config(ServerConfig { port: 8123 }, Secrets {}, "7.2", none).home_url == "http://127.0.0.1:8123"
+}
+
+test "the fingerprint follows the options" {
+    let a = bp.core.SiteConfig {}
+    assert site_fingerprint(a) == site_fingerprint(bp.core.SiteConfig {})
+    assert site_fingerprint(a) != site_fingerprint(bp.core.SiteConfig { blog_name: "x" })
+    assert site_fingerprint(a) != site_fingerprint(bp.core.SiteConfig { active_theme: "x" })
+    assert site_fingerprint(a) != site_fingerprint(bp.core.SiteConfig { posts_per_page: 11 })
+}
+
+// ---------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------
+
+test "headers keep their order and repetitions" {
+    let r = ask("GET", "/a%20b?c=d&e", "Cookie: a=1\r\nX-Empty:\r\nCookie:  b=2 \r\nX-Forwarded-Proto: https, http\r\n", "")
+    let h = headers_of(r)
+    assert h.len() == 6 && h[1] == ("Cookie", "a=1") && h[2] == ("X-Empty", "") && h[3] == ("Cookie", "b=2")
+    let i = incoming(r)
+    assert i.method == "GET" && i.path == "/a%20b" && i.query == "c=d&e" && i.secure
+    assert !incoming(ask("GET", "/", "X-Forwarded-Proto: http\r\n", "")).secure && !incoming(ask("GET", "/", "", "")).secure
+}
+
+test "REST routes are found under both spellings" {
+    assert rest_route("/wp-json", "") == .Some("/") && rest_route("/wp-json/", "") == .Some("/")
+    assert rest_route("/wp-json/wp/v2/posts", "") == .Some("/wp/v2/posts")
+    assert rest_route("/", "rest_route=/wp/v2/posts&x=1") == .Some("/wp/v2/posts")
+    assert rest_route("/index.php", "x=1&rest_route=wp%2Fv2") == .Some("/wp/v2")
+    assert rest_route("/", "rest_route=") is .None && rest_route("/", "s=rest_route") is .None
+    assert rest_route("/wp-jsonp", "") is .None && rest_route("/about", "rest_route=/") is .None
+}
+
+test "a POST may stand for another method" {
+    assert meant_method(incoming(ask("POST", "/x", "X-HTTP-Method-Override: put\r\n", ""))) == "PUT"
+    assert meant_method(incoming(ask("POST", "/x?_method=DELETE", "", ""))) == "DELETE"
+    assert meant_method(incoming(ask("POST", "/x", "X-HTTP-Method-Override: CONNECT\r\n", ""))) == "POST"
+    assert meant_method(incoming(ask("GET", "/x", "X-HTTP-Method-Override: DELETE\r\n", ""))) == "GET"
+}
+
+priv fn target_name(method: str, route: str) -> str {
+    match rest_target(bp.core.SiteRegistry.wp_default("7.2"), method, route) {
+        .Nothing => "nothing"
+        .Site => "site"
+        .Comment => "comment"
+        .Post { id } => "post $id"
+    }
+}
+
+test "a REST write is known by what it can change" {
+    assert target_name("POST", "/wp/v2/posts") == "post 0" && target_name("PUT", "/wp/v2/posts/12") == "post 12" && target_name("DELETE", "/wp/v2/pages/3") == "post 3"
+    // Editors send these all the time, and no visitor sees them.
+    for quiet in ["/wp/v2/posts/12/autosaves", "/wp/v2/users/me", "/wp/v2/media", "/wp/v2/tags", "/wp/v2/block-renderer/core/archives", "/jwt-auth/v1/token"] { assert target_name("POST", quiet) == "nothing" }
+    for wide in ["/wp/v2/settings", "/wp/v2/templates/ipsum//home", "/wp/v2/global-styles/5", "/wp/v2/tags/4", "/wp/v2/blocks/9", "/wp/v2/navigation/9", "/wp/v2/users/3", "/batch/v1"] { assert target_name("POST", wide) == "site" }
+    assert target_name("POST", "/wp/v2/comments") == "comment"
+}
+
+test "ids are read from JSON or the address" {
+    assert id_in("", b"{\"a\":1,\"post_id\":7}", "post_id") == 7 && id_in("", b"{\"post_id\":\"8\"}", "post_id") == 8
+    assert id_in("post_id=9", b"", "post_id") == 9 && id_in("post_id=-9", b"[]", "post_id") == 0 && id_in("", b"{\"post_id\":{}}", "post_id") == 0
+    assert id_in("post_id=99999999999999999999999", b"\xff\x00", "post_id") == 0
+}
+
+test "form fields are read from both kinds of form" {
+    assert form_fields("application/x-www-form-urlencoded; charset=UTF-8", b"action=a&x%5Bb%5D=%CE%B1") == [("action", "a"), ("x[b]", "α")]
+    let body = "--B1\r\nContent-Disposition: form-data; name=\"action\"\r\n\r\nacme_x\r\n--B1\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\nfile\r\n--B1\r\nContent-Disposition: form-data; name=\"two\"\r\n\r\na\r\nb\r\n--B1--\r\n"
+    assert form_fields("multipart/form-data; boundary=\"B1\"", std.bytes.of_str(body)) == [("action", "acme_x"), ("two", "a\r\nb")]
+    // However a body is cut short, it is only read, never trusted.
+    let bytes = std.bytes.of_str(body)
+    for n in 0..bytes.len() { assert form_fields("multipart/form-data; boundary=B1", bytes.view_of()[..n]).len() <= 2 }
+    for kind in ["", "text/plain", "multipart/form-data", "multipart/form-data; boundary=", "application/json"] { assert form_fields(kind, bytes).len() == 0 }
+}
+
+test "only what changes pages empties the cache" {
+    assert ajax_writes("inline-save") && ajax_writes("delete-comment") && ajax_writes("something-new")
+    assert !ajax_writes("heartbeat") && !ajax_writes("query-attachments") && !ajax_writes("")
+    assert is_refusal(http.Response.text(200, "0")) && is_refusal(http.Response.text(200, "-1\n")) && !is_refusal(http.Response.text(200, "{\"success\":true}"))
+    let save = incoming(ask("POST", "/wp-admin/post.php", "", "x=1"))
+    assert screen_wrote(save, http.Response.empty(302).with_header("Location", "/wp-admin/post.php?post=1"))
+    assert !screen_wrote(save, http.Response.empty(302).with_header("Location", "http://a/wp-login.php?reauth=1")) && !screen_wrote(save, http.Response.text(403, "no"))
+    let link = incoming(ask("GET", "/wp-admin/post.php?action=trash&_wpnonce=1", "", ""))
+    assert screen_wrote(link, http.Response.empty(302).with_header("Location", "/wp-admin/edit.php")) && !screen_wrote(link, http.Response.text(200, "a page"))
+    assert !screen_wrote(incoming(ask("GET", "/wp-admin", "", "")), http.Response.empty(302).with_header("Location", "/wp-admin/"))
+}
+
+// ---------------------------------------------------------------------------
+// Files
+// ---------------------------------------------------------------------------
+
+test "static addresses" {
+    for p in ["/wp-includes/js/a.js", "/wp-admin/css/a.css", "/wp-admin/js/a.js", "/wp-admin/images/a.png", "/wp-content/themes/a/b.css", "/wp-content/uploads/a.jpg", "/wp-admin/load-styles.php", "/wp-admin/load-scripts.php", "/favicon.ico"] { assert is_static_path(p) }
+    for p in ["/", "/wp-admin/", "/wp-admin/post.php", "/wp-login.php", "/wp-json/", "/ads.txt", "/sitemap.xml", "/2026/12/24/a/", "/wp-includes"] { assert !is_static_path(p) }
+    assert cache_rule("ver=7.2") == "public, max-age=31536000, immutable" && cache_rule("") == "public, max-age=3600" && cache_rule("ver=") == cache_rule("") && cache_rule("over=1") == cache_rule("")
+    assert load_list("c=1&load%5Bchunk_0%5D=a,b&load%5Bchunk_1%5D=c&ver=1") == "a,b,c" && load_list("load=a,b") == "a,b" && load_list("") == ""
+}
+
+test "source files, hidden files and other directories stay private" {
+    for p in ["ipsum/style.css", "2026/12/a.b.jpg", "a/php-logo.png", "α.jpg", "a%20b.jpg"] { assert is_public_file(p) }
+    for p in ["", "a/", "a//b.css", "ipsum/functions.php", "a.PHP", "a.php7", "a.phtml", "a.php.jpg", "a%2Ephp", "%2e%2e/a.css", "../a.css", "a/../../b.css", "a/.git/config", ".htaccess", "a%5C..%5Cb.css", "a%00.css", "dump.sql"] { assert !is_public_file(p) }
+}
+
+// ---------------------------------------------------------------------------
+// A whole site
+// ---------------------------------------------------------------------------
+
+priv struct Fixture { live: Live, config: ServerConfig }
+
+priv fn admin_db(schema: str) -> bp.db.DbConfig {
+    bp.db.DbConfig { host: "127.0.0.1", port: 8473, user: "bloodpress", password: "bloodpress", database: "bloodpress_native", max_conns: 8, min_idle: 1, schema: schema.clone() }
+}
+
+priv fn drop_schema(name: str) needs { SiteIo } {
+    let db = bp.db.Db.open(admin_db("")) catch { _ => return }
+    let _ = try db.simple_query("SET client_min_messages = warning; DROP SCHEMA IF EXISTS $name CASCADE")
+    db.close()
+}
+
+priv fn fill_schema(name: str) needs { SiteIo } fails { bp.core.BpError, std.sys.IoError, std.Malformed, std.os.Errno } {
+    let root = bp.db.Db.open(admin_db(""))?
+    let made = try root.simple_query("CREATE SCHEMA $name")
+    root.close()
+    let _ = made?
+    let db = bp.db.Db.open(admin_db(name))?
+    defer db.close()
+    bp.db.apply_schema(db, std.sys.Fs.read_text("schema/001_core.sql")?, [])?
+    bp.db.seed_default_site(db, "http://site.test", "Test Site", "admin", bp.core.hash_wp_password(PASSWORD)?, "admin@example.com")?
+}
+
+priv fn open_fixture() -> Fixture needs { SiteIo, SitePlugins } fails { bp.core.BpError, std.sys.IoError, std.Malformed, std.os.Errno } { open_fixture_with(bp.search.EsConfig {})? }
+
+priv fn open_fixture_with(es: bp.search.EsConfig) -> Fixture needs { SiteIo, SitePlugins } fails { bp.core.BpError, std.sys.IoError, std.Malformed, std.os.Errno } {
+    let schema = "bpsrvt_${bp.core.random_hex(6)?}"
+    errdefer drop_schema(schema)
+    fill_schema(schema)?
+    let uploads = "/tmp/$schema"
+    std.sys.Fs.make_dir_all("$uploads/2026")?
+    std.sys.write_text("$uploads/2026/note.txt", "uploaded")?
+    std.sys.write_text("$uploads/evil.php", "<?php secret();")?
+    let config = ServerConfig { db: admin_db(schema), wp_assets_dir: WP, uploads_dir: uploads, workers: 4, es: es.clone() }
+    Fixture { live: Live.open(config)?, config }
+}
+
+priv fn close_fixture(move f: Fixture) needs { SiteIo, std.sys.Stdio, SitePlugins } {
+    let Fixture { live, config } = move f
+    live.close()
+    drop_schema(config.db.schema)
+    let _ = try std.sys.Fs.remove_tree(config.uploads_dir)
+}
+
+priv fn get(live: Live, target: str) -> http.Response needs { SiteIo, std.sys.Stdio, Plugins } { live.handle(ask("GET", target, "", "")) }
+
+priv fn run_sql(live: Live, sql: str) needs { SiteIo } {
+    let s = live.state()
+    let ok = Shared.with(s, { state => (try state.admin.rest.db.simple_query(sql)).is_ok() })
+    drop_state(move s)
+    assert ok
+}
+
+priv fn cookies(r: http.Response) -> str {
+    let out: Vec<str> = []
+    for line in r.headers.split("\r\n") { if line.starts_with("Set-Cookie: ") { out.push(line[12..line.find(";") ?? line.len()].clone()) } }
+    std.text.join(out, "; ")
+}
+
+/// Logs in and returns the cookies as the browser would send them.
+priv fn log_in(live: Live) -> str needs { SiteIo, std.sys.Stdio, Plugins } {
+    let form = "log=admin&pwd=$PASSWORD&testcookie=1&wp-submit=1"
+    let r = live.handle(ask("POST", "/wp-login.php", "Cookie: wordpress_test_cookie=WP%20Cookie%20check\r\nContent-Type: application/x-www-form-urlencoded\r\n", form))
+    assert r.status == 302
+    cookies(r)
+}
+
+/// The text between two others, or "".
+priv fn between(s: str, from: str, to: str) -> str {
+    let a = s.find(from) ?? return ""
+    let rest = s[a + from.len()..].clone()
+    rest[..rest.find(to) ?? 0].clone()
+}
+
+test "every kind of address reaches its handler" {
+    provide { std.sys.Host, NoPlugins } {
+        let f = open_fixture()?
+        defer close_fixture(move f)
+        let live: view Live = f.live
+        let health = get(live, "/healthz")
+        assert health.status == 200 && body_of(health) == "{\"status\":\"ok\",\"version\":\"${bp.core.VERSION}\"}"
+
+        let js = get(live, "/wp-includes/js/jquery/jquery.min.js?ver=3.7.1")
+        assert js.status == 200 && js.header("Cache-Control") == .Some("public, max-age=31536000, immutable") && js.content_type.contains("javascript")
+        assert get(live, "/wp-admin/css/common.min.css").header("Cache-Control") == .Some("public, max-age=3600")
+        assert get(live, "/wp-content/themes/ipsum/style.css").status == 200 && body_of(get(live, "/wp-content/uploads/2026/note.txt")) == "uploaded"
+        for hidden in ["/wp-content/uploads/evil.php", "/wp-content/uploads/evil%2Ephp", "/wp-content/themes/ipsum/functions.php", "/wp-content/themes/%2e%2e/index.php", "/wp-includes/version.php", "/wp-content/debug.log"] {
+            let r = get(live, hidden)
+            assert r.status == 404 && !body_of(r).contains("php")
+        }
+        assert get(live, "/wp-admin/load-styles.php?load=dashicons").status == 410 && get(live, "/favicon.ico").status == 204
+        assert live.handle(ask("POST", "/wp-includes/js/jquery/jquery.min.js", "", "")).status == 405
+        let etag = js.header("ETag") ?? ""
+        assert live.handle(ask("GET", "/wp-includes/js/jquery/jquery.min.js?ver=3.7.1", "If-None-Match: $etag\r\n", "")).status == 304
+
+        let index = get(live, "/wp-json/")
+        assert index.content_type.starts_with("application/json")
+        assert get(live, "/wp-json/acme/v1/things").status == 404 && get(live, "/?rest_route=/acme/v1/things").status == 404
+
+        assert (get(live, "/wp-admin/").header("Location") ?? "").contains("/wp-login.php") && get(live, "/wp-login.php").status == 200
+        assert get(live, "/wp-admin/admin-ajax.php?action=nothing").status == 400
+
+        let home = get(live, "/")
+        assert home.status == 200 && body_of(home).contains("Hello world!") && body_of(home).contains("</html>")
+        assert get(live, "/no/such/page/").status == 404 && live.handle(ask("POST", "/", "", "a=b")).status == 405
+        assert body_of(get(live, "/sitemap.xml")).contains("<sitemapindex") && get(live, "/wp-sitemap.xml").status == 200
+    }
+}
+
+test "a cached page needs no worker, and a write makes it stale" {
+    provide { std.sys.Host, NoPlugins } {
+        let f = open_fixture()?
+        defer close_fixture(move f)
+        let live: view Live = f.live
+        let plain = ask("GET", "/", "", "")
+        assert live.quick(plain) is .None
+        assert live.quick(ask("GET", "/healthz", "", "")) is .Some(_)
+        let first = body_of(live.handle(plain))
+        assert (live.quick(plain) ?? http.Response.status(500)).status == 200
+        // Someone who may be logged in never gets the common copy, nor do files and the API.
+        assert live.quick(ask("GET", "/", "Cookie: wordpress_logged_in_x=1\r\n", "")) is .None
+        assert live.quick(ask("GET", "/?rest_route=/", "", "")) is .None && live.quick(ask("GET", "/wp-admin/", "", "")) is .None && live.quick(ask("POST", "/", "", "")) is .None
+        run_sql(live, "UPDATE bp_posts SET post_title = 'Changed title' WHERE post_name = 'hello-world'")
+        // Requests by strangers leave the cache alone.
+        let _ = live.handle(ask("POST", "/wp-admin/admin-ajax.php", "Content-Type: application/x-www-form-urlencoded\r\n", "action=inline-save"))
+        let _ = live.handle(ask("POST", "/wp-admin/post.php", "Cookie: wordpress_logged_in_x=1\r\nContent-Type: application/x-www-form-urlencoded\r\n", "action=editpost"))
+        let _ = live.handle(ask("POST", "/wp-json/wp/v2/posts", "", "{}"))
+        assert body_of(live.quick(plain) ?? http.Response.status(500)) == first
+        let s = live.state()
+        Shared.with(s, { state =>
+            let facts = post_facts(state, 1)
+            assert facts.post.is_some() && facts.terms.len() == 1
+            // A draft that stays one changes nothing.
+            let draft = PostFacts { post: .Some(bp.core.Post { id: 999, post_status: "draft" }) }
+            let _ = after_rest_write(state, .Post { id: 999 }, draft, "{\"id\":999}")
+            assert state.front.page_cache.get(bp.front.page_key("GET", "/", "", []) ?? "", bp.front.PageRequest {}, std.sys.Clock.now()).is_some()
+            let _ = after_rest_write(state, .Post { id: 1 }, facts, "{\"id\":1}")
+        })
+        drop_state(move s)
+        assert live.quick(plain) is .None && body_of(live.handle(plain)).contains("Changed title")
+    }
+}
+
+test "logging in, saving settings and seeing them at once" {
+    provide { std.sys.Host, NoPlugins } {
+        let f = open_fixture()?
+        defer close_fixture(move f)
+        let live: view Live = f.live
+        let cookie = log_in(live)
+        // One for the admin screens, one for plugins and one for the site: none may get lost.
+        assert cookie.split("; ").len() >= 3 && cookie.contains("wordpress_logged_in_")
+        let lines = "Cookie: $cookie\r\nContent-Type: application/x-www-form-urlencoded\r\n"
+        let screen = live.handle(ask("GET", "/wp-admin/options-general.php", lines, ""))
+        assert screen.status == 200
+        let nonce = between(body_of(screen), "name=\"_wpnonce\" value=\"", "\"")
+        assert !nonce.is_empty() && body_of(get(live, "/")).contains("Test Site")
+        let saved = live.handle(ask("POST", "/wp-admin/options.php", lines, "option_page=general&action=update&_wpnonce=$nonce&blogname=Renamed+Site&siteurl=http%3A%2F%2Fsite.test&home=http%3A%2F%2Fsite.test&admin_email=admin%40example.com"))
+        assert saved.status == 302
+        assert body_of(get(live, "/")).contains("Renamed Site")
+        assert !live.refresh()?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The plugins
+// ---------------------------------------------------------------------------
+
+/// The first column of the first row, as text.
+priv fn sql_text(live: Live, sql: str) -> str needs { SiteIo } {
+    let s = live.state()
+    let res = Shared.with(s, { state => (try state.admin.rest.db.query(sql, [], 0)).ok() })
+    drop_state(move s)
+    match res {
+        .Some(r) => if r.rows.len() > 0 { bp.db.col_str(r.rows[0], 0) } else { "" }
+        .None => "the query failed"
+    }
+}
+
+test "secrets are made once and kept, and a missing schema is no site" {
+    provide { std.sys.Host, NoPlugins } {
+        let f = open_fixture()?
+        defer close_fixture(move f)
+        let db = bp.db.Db.open(f.config.db)?
+        defer db.close()
+        let a = fill_secrets(db, Secrets { nonce_key: "given" })?
+        let b = fill_secrets(db, Secrets {})?
+        assert a.nonce_key == "given" && a.auth_key.len() == 64 && a.auth_key == b.auth_key && a.jwt_secret == b.jwt_secret
+        assert a.auth_key != a.auth_salt && b.nonce_key != "given"
+        let s = f.live.state()
+        assert Shared.with(s, { state => state.site().jwt_secret.clone() }) == b.jwt_secret
+        drop_state(move s)
+        // PostgreSQL would fall back to the tables in `public`.
+        let nowhere = f.config.clone()
+        nowhere.db.schema = "bpsrvt_no_such_schema"
+        match move (try Live.open(nowhere)) {
+            .Ok(live) => {
+                live.close()
+                assert false
+            }
+            .Err(e) => { assert e.message() == NO_SCHEMA }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Over sockets
+// ---------------------------------------------------------------------------
+
+/// Reads one response with a `Content-Length`; `rest` keeps what came after it.
+priv fn read_response(fd: std.os.Fd, mut rest: std.bytes.Bytes) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    loop {
+        let n = rest.len()
+        let end = std.bytes.find(rest.view_of(), 0, n, b"\r\n\r\n")
+        if end < n {
+            let head = std.text.from_utf8_lossy(rest.view_of()[..end])
+            let size = std.num.parse_u64(between("$head\r\n", "Content-Length: ", "\r\n")) ?? 0
+            if n >= end + 4 + size {
+                let whole = std.text.from_utf8_lossy(rest.view_of()[..end + 4 + size])
+                let after = std.bytes.Bytes.new()
+                after.push_bytes(rest.view_of()[end + 4 + size..])
+                rest = move after
+                return whole
+            }
+        }
+        if std.sys.Net.recv_upto(fd, mut rest, 65536)? == 0 { return "" }
+    }
+}
+
+/// Sends every request over one connection and returns how many were answered as expected.
+priv fn client(port: u16, asks: [(str, str)]) -> u64 needs { std.sys.Net } {
+    let good: u64 = 0
+    let _ = try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        let rest = std.bytes.Bytes.new()
+        for a in asks {
+            std.sys.Net.send(fd, "GET ${a.0} HTTP/1.1\r\nHost: site.test\r\n\r\n")?
+            let answer = read_response(fd, mut rest)?
+            if answer.starts_with("HTTP/1.1 ${a.1}") && !answer.contains("Connection: close") { good += 1 }
+        }
+    }
+    good
+}
+
+/// Runs all clients at once and stops the server when they are done.
+priv fn all_clients(clients: [u64], port: u16, asks: [(str, str)], server: http.ServerHandle) -> u64 needs { std.sys.Net, std.tasks.Tasks } {
+    let counts = std.tasks.par_map(clients, { _i => client(port, asks) })
+    server.shutdown()
+    let n: u64 = 0
+    for c in counts { n += c }
+    n
+}
+
+test "many keep-alive clients are served at once by few workers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, NoPlugins } {
+        let f = open_fixture()?
+        defer close_fixture(move f)
+        let signals = std.sys.Signals.open([.Usr1])?
+        defer { let _ = try std.sys.Signals.close(move signals) }
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 2000 })?
+        defer handle.release()
+        let port = server.port()
+        // Pages of every cost, several of them not cached, on each of 48 connections.
+        let asks: Vec<(str, str)> = [("/healthz", "200"), ("/", "200"), ("/wp-login.php", "200"), ("/no/such/", "404"), ("/?s=hello", "200"), ("/wp-includes/js/jquery/jquery.min.js?ver=1", "200"), ("/", "200"), ("/healthz", "200")]
+        let clients: Vec<u64> = []
+        for i in 0..48u64 { clients.push(i) }
+        let good = scope {
+            let asking = fork { all_clients(clients, port, asks, handle) }
+            let fault = serve_live(f.live, move server, 4, signals)
+            assert fault == ""
+            asking.join_ok()
+        }
+        assert good == 48 * asks.len()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A site in the folders of Bedrock
+// ---------------------------------------------------------------------------
+
+/// Writes the folders of a Bedrock site: `wp` is WordPress, `app` belongs to the site.
+priv fn make_bedrock(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<(str, str)> = [
+        ("app/themes/daily/style.css", "/* Theme Name: Daily */ body{color:red}"), ("app/themes/daily/functions.php", "<?php wp_enqueue_style( 'daily', get_stylesheet_uri() );"), ("app/themes/daily/assets/app.js", "1"),
+        ("app/plugins/clock/clock.php", "<?php secret();"), ("app/plugins/clock/build/clock.js", "2"), ("app/mu-plugins/base/base.css", "b{}"), (".env", "DB_PASSWORD=secret"),
+    ]
+    for (name, text) in files {
+        std.sys.Fs.make_dir_all("$root/${name[..name.rfind("/") ?? 0]}")?
+        std.sys.write_text("$root/$name", text)?
+    }
+    std.sys.Fs.make_dir_all("$root/uploads")?
+}
+
+test "Bedrock: where themes and plugins are found" {
+    provide { std.sys.Host } {
+        let root = "/tmp/bpsrvt_${bp.core.random_hex(6)?}"
+        make_bedrock(root)?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let c = ServerConfig { wp_assets_dir: "$root/wp" }
+        let found = find_content(c, "daily")
+        assert found.on && found.themes == "$root/app/themes" && found.plugins == "$root/app/plugins" && found.mu_plugins == "$root/app/mu-plugins" && found.placeholder == ""
+        assert find_content(ServerConfig { placeholders: true, ..c.clone() }, "daily").placeholder.starts_with("<svg ")
+        // A theme that is not there, and a WordPress that is not in Bedrock's folder, stay as they are.
+        assert !find_content(c, "ipsum").on && !find_content(ServerConfig { wp_assets_dir: WP }, "daily").on && !find_content(ServerConfig { wp_assets_dir: "$root/web" }, "daily").on
+        assert site_config(ServerConfig { wp_assets_dir: "$root/wp", active_theme: "ipsum" }, Secrets {}, "7.2", Map.new()).theme_dir == "$root/wp/wp-content/themes/ipsum"
+        // Named folders count for any theme, and the folder of one theme leads to all of them.
+        let named = find_content(ServerConfig { wp_assets_dir: WP, themes_dir: "$root/app/themes/daily", plugins_dir: "/srv/plugins" }, "ipsum")
+        assert named.on && named.themes == "$root/app/themes" && named.plugins == "/srv/plugins" && named.mu_plugins == "/srv/mu-plugins"
+        let env = ServerConfig.from_env(env_of([("THEME_DIR", "/t/"), ("PLUGINS_DIR", "/p/")])?)?
+        assert env.themes_dir == "/t" && env.plugins_dir == "/p"
+    }
+}
+
+test "Bedrock: its addresses are WordPress's own by another name" {
+    let on = ContentLayout { on: true }
+    for x in [("/app/themes/daily/style.css", "/wp-content/themes/daily/style.css"), ("/app/plugins/a/b.js", "/wp-content/plugins/a/b.js"), ("/wp/wp-admin/", "/wp-admin/"), ("/wp/wp-admin", "/wp-admin"), ("/wp/wp-admin/post.php", "/wp-admin/post.php"), ("/wp/wp-includes/js/a.js", "/wp-includes/js/a.js"), ("/wp/wp-login.php", "/wp-login.php")] {
+        assert plain_path(on, x.0) == x.1
+        assert plain_path(ContentLayout {}, x.0) == x.0
+    }
+    for same in ["/", "/wp", "/wp/", "/wp/foo", "/wp/wp-config.php", "/wp-admin/", "/application/", "/app", "/2026/12/24/app/x/"] { assert plain_path(on, same) == same }
+}
+
+test "Bedrock: files of the site, and the admin side below /wp" {
+    provide { std.sys.Host, NoPlugins } {
+        let schema = "bpsrvt_${bp.core.random_hex(6)?}"
+        let root = "/tmp/$schema"
+        make_bedrock(root)?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        fill_schema(schema)?
+        defer drop_schema(schema)
+        let config = ServerConfig { db: admin_db(schema), wp_assets_dir: WP, themes_dir: "$root/app/themes", plugins_dir: "$root/app/plugins", uploads_dir: "$root/uploads", workers: 4, active_theme: "daily", placeholders: true, permalinks: "/%category%/%postname%/" }
+        let live = Live.open(config)?
+        defer live.close()
+        for both in ["app", "wp-content"] {
+            let css = get(live, "/$both/themes/daily/style.css?ver=1")
+            assert css.status == 200 && css.content_type.starts_with("text/css") && css.header("Cache-Control") == .Some("public, max-age=31536000, immutable")
+            for file in ["themes/daily/assets/app.js", "plugins/clock/build/clock.js", "mu-plugins/base/base.css", "themes/ipsum/style.css"] { assert "$file ${get(live, "/$both/$file").status}" == "$file 200" }
+            for hidden in ["themes/daily/functions.php", "plugins/clock/clock.php", "themes/%2e%2e/%2e%2e/index.php", "plugins/../../.env", "plugins/..%2f..%2f.env", "debug.log", "plugins/", "themes/daily/", "nothing/x.js"] { assert "$hidden ${get(live, "/$both/$hidden").status}" == "$hidden 404" }
+        }
+        assert get(live, "/wp/wp-admin/css/common.min.css").status == 200 && get(live, "/wp/wp-includes/js/jquery/jquery.min.js").status == 200
+        assert get(live, "/wp/wp-login.php").status == 200 && body_of(get(live, "/wp/wp-login.php")).contains("id=\"loginform\"")
+        assert get(live, "/wp/wp-admin/").status == 302 && get(live, "/wp/wp-config.php").status == 404
+        // A picture that is not here gets a grey one; other files stay missing.
+        let picture = get(live, "/app/uploads/2020/01/not-here.jpg")
+        assert picture.status == 200 && picture.content_type == "image/svg+xml" && picture.header("X-BloodPress-Placeholder").is_some()
+        assert get(live, "/app/uploads/2020/01/not-here.pdf").status == 404 && get(live, "/app/uploads/.hidden.jpg").status == 404
+        // A theme without block templates gets the pages of the news theme, with its own stylesheet.
+        assert body_of(get(live, "/")).contains("daily/style.css") && body_of(get(live, "/")).contains("bp-hero")
+        // Addresses that the site sets in code, for an option that is empty.
+        run_sql(live, "UPDATE bp_options SET option_value = '' WHERE option_name = 'permalink_structure'")
+        live.tick(false)
+        assert get(live, "/uncategorized/hello-world/").status == 200
+    }
+}
+
+test "the folders of Bedrock are not there for a plain WordPress" {
+    provide { std.sys.Host, NoPlugins } {
+        let f = open_fixture()?
+        defer close_fixture(move f)
+        for p in ["/app/themes/ipsum/style.css", "/wp/wp-login.php", "/wp-content/plugins/clock/clock.js", "/wp-content/uploads/nothing.jpg"] { assert "$p ${get(f.live, p).status}" == "$p 404" }
+    }
+}
+
+/// The JSON of `/wp-json/bp/v1/route` for a page.
+priv fn route_target(path: str, query: str) -> str { "/wp-json/bp/v1/route?path=${bp.core.url_encode(path)}&query=${bp.core.url_encode(query)}" }
+
+/// "kind status" of an answer that is JSON.
+priv fn route_kind(r: http.Response) -> str fails { std.json.Bad } {
+    let text = r.body.as_bytes()
+    let all = std.json.Value.parse_bytes(text)?
+    assert all.get_view("seo").is_some() && all.get_view("chrome").is_some()
+    "${std.json.Cursor.new(text).field("kind")?.as_str()?} ${std.json.Cursor.new(text).field("status")?.as_i64()?}"
+}
+
+/// Where a redirect in an answer leads.
+priv fn route_goal(r: http.Response) -> str fails { std.json.Bad } { std.json.Cursor.new(r.body.as_bytes()).field("redirect")?.field("location")?.as_str()? }
+
+priv fn epoch_of(r: http.Response) -> u64 { std.num.parse_u64(r.header("X-BP-Cache-Epoch") ?? "") ?? 0 }
+
+test "route API: any page as JSON, kept without a worker" {
+    provide { std.sys.Host, NoPlugins } {
+        let f = open_fixture()?
+        defer close_fixture(move f)
+        let live: view Live = f.live
+        let hello = body_of(get(live, "/")).split("href=\"http://site.test")
+        let article = ""
+        for x in hello { if article.is_empty() && x[..x.find("\"") ?? 0].contains("/hello-world/") { article = x[..x.find("\"") ?? 0].clone() } }
+        assert !article.is_empty()
+        for c in [("/", "", "home 200"), (article.clone(), "", "single 200"), ("/category/uncategorized/", "", "category 200"), ("/", "s=hello", "search 200"), ("/category/uncategorized", "", "redirect 301"), ("/no/such/page/", "", "not_found 404")] {
+            let r = get(live, route_target(c.0, c.1))
+            assert "${c.0} ${r.status} ${route_kind(r)?}" == "${c.0} 200 ${c.2}" && r.content_type == "application/json; charset=UTF-8" && epoch_of(r) > 1_700_000_000_000 && r.header("Cache-Control") == .Some("public, max-age=30, stale-while-revalidate=60")
+        }
+        assert route_goal(get(live, route_target("/category/uncategorized", "")))? == "/category/uncategorized/"
+        // Without a path it is the home page, also by the other spelling of REST addresses.
+        assert route_kind(get(live, "/wp-json/bp/v1/route"))? == "home 200" && route_kind(get(live, "/?rest_route=/bp/v1/route&path=%2Fgone%2F"))? == "not_found 404"
+
+        // Kept answers come at once, for whoever does not ask to go around them.
+        let plain = ask("GET", route_target("/", ""), "", "")
+        let first = live.handle(plain)
+        let kept = live.quick(plain) ?? http.Response.status(500)
+        assert kept.status == 200 && body_of(kept) == body_of(first) && epoch_of(kept) == epoch_of(first)
+        for line in ["X-BP-Bypass-Cache: 1\r\n", "Cookie: wordpress_logged_in_x=1\r\n"] {
+            let around = ask("GET", route_target("/", ""), line, "")
+            assert live.quick(around) is .None && live.handle(around).status == 200
+        }
+        assert live.quick(ask("GET", route_target("/category/uncategorized", ""), "", "")) is .None
+        // A HEAD request gets the same headers and no body.
+        for r in [live.handle(ask("HEAD", route_target("/", ""), "", "")), live.quick(ask("HEAD", route_target("/", ""), "", "")) ?? http.Response.status(500)] { assert r.status == 200 && r.body.as_bytes().len() == 0 && r.body.len() == first.body.len() && epoch_of(r) == epoch_of(first) }
+        // Other methods and routes beside it are what they were.
+        assert live.handle(ask("POST", route_target("/", ""), "", "")).status == 404 && get(live, "/wp-json/bp/v1/routes").status == 404 && live.quick(ask("GET", "/wp-json/", "", "")) is .None
+    }
+}
+
+test "route API: the epoch only goes up, also when the site is loaded again" {
+    provide { std.sys.Host, NoPlugins } {
+        let f = open_fixture()?
+        defer close_fixture(move f)
+        let live: view Live = f.live
+        let at = route_target("/", "")
+        let one = epoch_of(get(live, at))
+        assert body_of(get(live, at)).contains("Hello world!") && epoch_of(get(live, at)) == one
+        let s = live.state()
+        Shared.with(s, { state =>
+            let facts = post_facts(state, 1)
+            let changed = (try state.admin.rest.db.simple_query("UPDATE bp_posts SET post_title = 'Changed title' WHERE id = 1")).is_ok()
+            assert changed
+            let _ = after_rest_write(state, .Post { id: 1 }, facts, "{\"id\":1}")
+        })
+        drop_state(move s)
+        let two = get(live, at)
+        assert epoch_of(two) > one && body_of(two).contains("Changed title")
+        // Changed settings bring a new page cache, whose count would begin at one.
+        run_sql(live, "UPDATE bp_options SET option_value = 'Renamed' WHERE option_name = 'blogname'")
+        assert live.refresh()?
+        let three = get(live, at)
+        assert epoch_of(three) > epoch_of(two) && body_of(three).contains("\"site_name\":\"Renamed\"")
+        // Without the plugins the table of redirects is not asked first, as for pages.
+        assert route_kind(get(live, route_target("/no/such/", "")))? == "not_found 404" && route_kind(get(live, route_target("/newspapers-efimerides/", "")))? == "not_found 404"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Elasticsearch
+// ---------------------------------------------------------------------------
+
+/// A stand-in for Elasticsearch on a real socket. It notes what it is asked and says yes to everything.
+priv struct FakeEs {
+    asked: Vec<str> = []
+    /// What a search finds.
+    hit: i64 = 0
+}
+
+priv fn fake_es_reply(es: Mutex<FakeEs>, line: str) -> str {
+    Mutex.with(es) { s =>
+        s.asked.push(line.clone())
+        if line.contains("/_search") { "{\"hits\":{\"total\":{\"value\":1},\"hits\":[{\"_id\":\"${s.hit}\",\"_score\":1.5}]}}" } else if line.contains("/_cluster/health") { "{\"status\":\"green\"}" } else if line.contains("/_count") { "{\"count\":42}" } else if line.contains("/_bulk") { "{\"errors\":false}" } else { "{}" }
+    }
+}
+
+/// The request lines since the last call.
+priv fn fake_es_asked(es: Mutex<FakeEs>) -> Vec<str> { Mutex.with(es) { s => std.mem.replace(mut s.asked, []) } }
+
+priv fn fake_es_talk(peer: std.os.Fd, es: Mutex<FakeEs>) needs { std.sys.Net } fails { std.sys.IoError } {
+    let rx = std.bytes.Bytes.new()
+    let whole: u64 = 0
+    while whole == 0 || rx.len() < whole {
+        if std.sys.Net.recv_upto(peer, mut rx, 65_536)? == 0 { return }
+        let text = std.text.from_utf8_lossy(rx.view_of())
+        let end = std.bytes.find(rx.view_of(), 0, rx.len(), b"\r\n\r\n")
+        if whole > 0 || end >= rx.len() { continue }
+        whole = end + 4
+        for l in text.split("\r\n") { if std.text.ascii_lower_str(l).starts_with("content-length:") { whole = end + 4 + (std.num.parse_u64(l[15..].trim()) ?? 0) } }
+    }
+    let line = std.text.from_utf8_lossy(rx.view_of()).split(" HTTP/1.1")[0].clone()
+    let reply = fake_es_reply(es, line)
+    std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.1 200 OK\r\nX-Elastic-Product: Elasticsearch\r\nContent-Type: application/json\r\nContent-Length: ${reply.len()}\r\nConnection: close\r\n\r\n${if line.starts_with("HEAD ") { "" } else { reply }}"))?
+}
+
+priv fn fake_es_serve(listener: std.os.Fd, stop: Atomic<u32>, es: Mutex<FakeEs>) needs { std.sys.Net, std.sys.Clock } {
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    while stop.load(.Acquire) == 0 {
+        let got: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(listener)?) } catch { _ => .None }
+        if move got is .Some(peer) {
+            let _ = try std.sys.Net.set_nonblocking(peer, false)
+            let _ = try fake_es_talk(peer, es)
+            std.sys.Net.close_quiet(move peer)
+        } else {
+            std.sys.Clock.sleep(std.time.millis(2))
+        }
+    }
+}
+
+priv const STATUS_AT: str = "/wp-json/bp/v1/status"
+
+/// A value in the JSON of an answer, written as JSON; "-" when it is not there.
+priv fn json_at(json: str, path: [str]) -> str fails { std.json.Bad } {
+    let here = std.json.Value.parse(json)?
+    for name in path {
+        let next = if here.get_view(name) is .Some(x) { x.to_owned() } else { return "-" }
+        here = next
+    }
+    here.encode()
+}
+
+test "status: how the server is, for anyone and without secrets" {
+    provide { std.sys.Host, NoPlugins } {
+        let f = open_fixture()?
+        defer close_fixture(move f)
+        let live: view Live = f.live
+        let _ = get(live, "/")
+        let _ = get(live, "/")
+        // It may talk to other servers, so it never runs on the thread that reads the sockets.
+        assert live.quick(ask("GET", STATUS_AT, "", "")) is .None && live.quick(ask("GET", "/healthz", "", "")) is .Some(_)
+        let r = get(live, STATUS_AT)
+        let json = body_of(r)
+        assert r.status == 200 && r.content_type.starts_with("application/json") && r.header("Cache-Control") == .Some("no-store")
+        assert json_at(json, ["version"])? == "\"${bp.core.VERSION}\"" && json_at(json, ["theme"])? != "-" && json_at(json, ["workers"])? == "4"
+        assert json_at(json, ["redis", "enabled"])? == "false" && json_at(json, ["redis", "ok"])? == "false" && json_at(json, ["redis", "db_cache_hits"])? != "-" && json_at(json, ["redis", "db_cache_misses"])? != "-"
+        assert json_at(json, ["elasticsearch"])? == "{\"enabled\":false,\"ok\":false,\"engine\":\"postgresql\"}"
+        assert json_at(json, ["page_cache", "hits"])? == "1" && json_at(json, ["page_cache", "misses"])? != "0"
+        assert get(live, "/?rest_route=/bp/v1/status").status == 200
+        let head = live.handle(ask("HEAD", STATUS_AT, "", ""))
+        assert head.status == 200 && head.body.as_bytes().len() == 0
+        assert live.handle(ask("POST", STATUS_AT, "", "")).status == 404
+    }
+}
+
+test "status: an Elasticsearch and a Redis out of reach are told, their secrets are not" {
+    provide { std.sys.Host, NoPlugins } {
+        let f = open_fixture_with(bp.search.EsConfig { url: "http://127.0.0.1:1", index: "bp_test", username: "es-USER", password: "es-SECRET", api_key: "es-KEY" })?
+        defer close_fixture(move f)
+        let config = f.config.clone()
+        config.db.redis_host = "127.0.0.1"
+        config.db.redis_port = 1
+        config.db.redis_password = "redis-SECRET"
+        let live = Live.open(config)?
+        defer live.close()
+        let json = body_of(get(live, STATUS_AT))
+        assert json_at(json, ["elasticsearch"])? == "{\"enabled\":true,\"ok\":false,\"status\":\"\",\"index\":\"bp_test\",\"doc_count\":0}"
+        assert json_at(json, ["redis", "enabled"])? == "true" && json_at(json, ["redis", "ok"])? == "false"
+        for secret in ["SECRET", "es-USER", "es-KEY", "127.0.0.1", "password"] { assert "$secret ${json.contains(secret)}" == "$secret false" }
+        // Saving goes on without them.
+        let lines = json_lines(live)
+        assert live.handle(ask("POST", "/wp-json/wp/v2/posts/1", lines, "{\"title\":\"Saved\"}")).status == 200 && body_of(get(live, "/?s=saved")).contains("Saved")
+    }
+}
+
+/// The headers of a logged-in client of the REST API.
+priv fn json_lines(live: Live) -> str needs { SiteIo, std.sys.Stdio, Plugins } {
+    let cookie = log_in(live)
+    let nonce = body_of(live.handle(ask("GET", "/wp-admin/admin-ajax.php?action=rest-nonce", "Cookie: $cookie\r\n", "")))
+    "Cookie: $cookie\r\nX-WP-Nonce: $nonce\r\nContent-Type: application/json\r\n"
+}
+
+/// The value of the hidden field `name` in a page.
+priv fn hidden_value(html: str, name: str) -> str { between(html, "name=\"$name\" value=\"", "\"") }
+
+/// The documents written and removed since the last call, such as "PUT 5".
+priv fn synced(es: Mutex<FakeEs>) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in fake_es_asked(es) { if l.contains("/bp_test/_doc/") { out.push(l.replace(" /bp_test/_doc/", " ")) } }
+    out
+}
+
+/// The address of a link in a screen, as the browser follows it.
+priv fn link_with(html: str, part: str) -> str {
+    for x in html.split("href=\"") {
+        let to = x[..x.find("\"") ?? 0].clone().replace("&amp;", "&").replace("&#038;", "&")
+        if to.contains(part) { return to[to.find("/wp-admin/") ?? 0..].clone() }
+    }
+    ""
+}
+
+test "Elasticsearch follows every write of an article" {
+    provide { std.sys.Host, std.tasks.PoolTasks, NoPlugins } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 32 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let es: Mutex<FakeEs> = Mutex.new(FakeEs {})
+        defer { let _ = Mutex.into_inner(move es) }
+        let stop: Atomic<u32> = Atomic.new(0)
+        let f = open_fixture_with(bp.search.EsConfig { url: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}", index: "bp_test", password: "SECRET" })?
+        defer close_fixture(move f)
+        scope {
+            let server = fork { fake_es_serve(listener, stop, es) }
+            defer {
+                stop.store(1, .Release)
+                let _ = server.join()
+            }
+            sync_by_rest(f.live, es)
+            sync_by_batch(f.live, es)
+            sync_by_screens(f.live, es)
+
+            let json = body_of(get(f.live, STATUS_AT))
+            assert json_at(json, ["elasticsearch"])? == "{\"enabled\":true,\"ok\":true,\"status\":\"green\",\"index\":\"bp_test\",\"doc_count\":42}" && !json.contains("SECRET")
+            let _ = fake_es_asked(es)
+            // The health check asks nobody.
+            assert get(f.live, "/healthz").status == 200 && f.live.quick(ask("GET", "/healthz", "", "")) is .Some(_) && fake_es_asked(es).len() == 0
+
+            assert (try es_reindex(f.config, ["es-reindex", "--batch=1", "--limit=1", "--recreate"])).is_ok()
+            let asked = fake_es_asked(es)
+            assert asked.contains("DELETE /bp_test") && asked.contains("PUT /bp_test") && [l.clone() for l in asked if l.contains("/_bulk")].len() == 1
+            let wrong = f.config.clone()
+            wrong.db.schema = "bpsrvt_no_such_schema"
+            assert (try es_reindex(wrong, ["es-reindex", "--recreate"])).is_err() && fake_es_asked(es).len() == 0
+        }
+    }
+}
+
+priv fn sync_by_rest(live: Live, es: Mutex<FakeEs>) needs { SiteIo, std.sys.Stdio, Plugins } {
+    let lines = json_lines(live)
+    let _ = synced(es)
+    let made = live.handle(ask("POST", "/wp-json/wp/v2/posts", lines, "{\"title\":\"Νέο\",\"status\":\"publish\"}"))
+    let id = id_in("", made.body.as_bytes(), "id")
+    assert made.status == 201 && id > 0 && synced(es) == ["PUT $id"]
+    let at = "/wp-json/wp/v2/posts/$id"
+    assert live.handle(ask("PUT", at, lines, "{\"title\":\"Άλλο\"}")).status == 200 && synced(es) == ["PUT $id"]
+    assert live.handle(ask("DELETE", at, lines, "")).status == 200 && synced(es) == ["DELETE $id"]
+    assert live.handle(ask("PUT", at, lines, "{\"status\":\"publish\"}")).status == 200 && synced(es) == ["PUT $id"]
+    assert live.handle(ask("DELETE", "$at?force=true", lines, "")).status == 200 && synced(es) == ["DELETE $id"]
+    // Refused, or only read.
+    assert live.handle(ask("PUT", "/wp-json/wp/v2/posts/1", "Content-Type: application/json\r\n", "{\"title\":\"x\"}")).status == 401 && get(live, "/wp-json/wp/v2/posts/1").status == 200 && synced(es).len() == 0
+}
+
+priv fn sync_by_batch(live: Live, es: Mutex<FakeEs>) needs { SiteIo, std.sys.Stdio, Plugins } {
+    let lines = json_lines(live)
+    let _ = synced(es)
+    let r = live.handle(ask("POST", "/wp-json/batch/v1", lines, "{\"requests\":[{\"path\":\"/wp/v2/posts\",\"body\":{\"title\":\"B\",\"status\":\"publish\"}},{\"path\":\"/wp/v2/posts/1?x=1\",\"method\":\"PUT\",\"body\":{\"title\":\"C\"}},{\"path\":\"/wp/v2/nope\"}]}"))
+    let made = sql_text(live, "SELECT max(id)::text FROM bp_posts WHERE post_title = 'B'")
+    assert r.status == 207 && !made.is_empty() && synced(es) == ["PUT $made", "PUT 1"]
+}
+
+priv fn sync_by_screens(live: Live, es: Mutex<FakeEs>) needs { SiteIo, std.sys.Stdio, Plugins } {
+    let lines = "Cookie: ${log_in(live)}\r\nContent-Type: application/x-www-form-urlencoded\r\n"
+    let screen = body_of(live.handle(ask("GET", "/wp-admin/edit.php", lines, "")))
+    let _ = synced(es)
+    let trash = link_with(screen, "post.php?post=1&action=trash")
+    assert !trash.is_empty() && live.handle(ask("GET", trash, lines, "")).status == 302 && synced(es) == ["DELETE 1"]
+    // The same without its nonce changes nothing.
+    let _ = live.handle(ask("GET", "/wp-admin/post.php?post=1&action=trash", lines, ""))
+    assert synced(es).len() == 0
+    run_sql(live, "UPDATE bp_posts SET post_status = 'publish' WHERE id = 1")
+    let nonce = hidden_value(screen, "_wpnonce")
+    assert !nonce.is_empty() && live.handle(ask("GET", "/wp-admin/edit.php?post_type=post&action=trash&post%5B%5D=1&_wpnonce=$nonce", lines, "")).status == 302 && synced(es) == ["DELETE 1"]
+    run_sql(live, "UPDATE bp_posts SET post_status = 'publish' WHERE id = 1")
+}
+
+test "the posts a request names are found, whatever it holds" {
+    assert admin_ids([("post[]", "3"), ("post[]", " 4 "), ("post[]", "3"), ("ids", "5,x,6"), ("post_ID", "-7"), ("id", "8"), ("post_type", "9")], "") == [3, 4, 5, 6]
+    assert admin_ids([("revision", "2")], "http://a/wp-admin/post.php?post=12&action=edit&message=5") == [12]
+    assert admin_ids([], "/wp-admin/edit.php?post=12").len() == 0
+    let registry = bp.core.SiteRegistry.wp_default("7.2")
+    for bad in ["", "[]", "{}", "{\"requests\":7}", "{\"requests\":[7,{},{\"path\":3}]}"] { assert batch_ids(registry, std.bytes.of_str(bad), b"{\"responses\":[]}").len() == 0 }
+    // Before the answer only the ones that exist are known.
+    assert batch_ids(registry, b"{\"requests\":[{\"path\":\"/wp/v2/posts\"},{\"path\":\"/wp/v2/posts/7\"}]}", []) == [7]
+}

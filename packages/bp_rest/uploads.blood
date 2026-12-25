@@ -1,0 +1,291 @@
+namespace bp.rest
+
+// Files of the media library on disk: names, types, writing them and the sizes made of a picture.
+
+/// Extensions and types of `wp_get_mime_types()` without programs, which nobody may upload.
+priv const MIMES: [(str, str); 78] = [
+    ("jpg|jpeg|jpe", "image/jpeg"), ("gif", "image/gif"), ("png", "image/png"), ("bmp", "image/bmp"), ("tiff|tif", "image/tiff"), ("webp", "image/webp"),
+    ("avif", "image/avif"), ("ico", "image/x-icon"), ("heic", "image/heic"), ("heif", "image/heif"), ("heics", "image/heic-sequence"), ("heifs", "image/heif-sequence"),
+    ("asf|asx", "video/x-ms-asf"), ("wmv", "video/x-ms-wmv"), ("wmx", "video/x-ms-wmx"), ("wm", "video/x-ms-wm"), ("avi", "video/avi"), ("divx", "video/divx"),
+    ("flv", "video/x-flv"), ("mov|qt", "video/quicktime"), ("mpeg|mpg|mpe", "video/mpeg"), ("mp4|m4v", "video/mp4"), ("ogv", "video/ogg"), ("webm", "video/webm"),
+    ("mkv", "video/x-matroska"), ("3gp|3gpp", "video/3gpp"), ("3g2|3gp2", "video/3gpp2"), ("txt|asc|c|cc|h|srt", "text/plain"), ("csv", "text/csv"),
+    ("tsv", "text/tab-separated-values"), ("ics", "text/calendar"), ("rtx", "text/richtext"), ("css", "text/css"), ("htm|html", "text/html"), ("vtt", "text/vtt"),
+    ("dfxp", "application/ttaf+xml"), ("mp3|m4a|m4b", "audio/mpeg"), ("aac", "audio/aac"), ("ra|ram", "audio/x-realaudio"), ("wav|x-wav", "audio/wav"),
+    ("ogg|oga", "audio/ogg"), ("flac", "audio/flac"), ("mid|midi", "audio/midi"), ("wma", "audio/x-ms-wma"), ("wax", "audio/x-ms-wax"), ("mka", "audio/x-matroska"),
+    ("rtf", "application/rtf"), ("js", "application/javascript"), ("pdf", "application/pdf"), ("class", "application/java"), ("tar", "application/x-tar"),
+    ("zip", "application/zip"), ("gz|gzip", "application/x-gzip"), ("rar", "application/rar"), ("7z", "application/x-7z-compressed"), ("psd|xcf", "application/octet-stream"),
+    ("doc", "application/msword"), ("pot|pps|ppt", "application/vnd.ms-powerpoint"), ("wri", "application/vnd.ms-write"), ("xla|xls|xlt|xlw", "application/vnd.ms-excel"),
+    ("mdb", "application/vnd.ms-access"), ("mpp", "application/vnd.ms-project"), ("docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+    ("dotx", "application/vnd.openxmlformats-officedocument.wordprocessingml.template"), ("xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+    ("xltx", "application/vnd.openxmlformats-officedocument.spreadsheetml.template"), ("pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+    ("ppsx", "application/vnd.openxmlformats-officedocument.presentationml.slideshow"), ("potx", "application/vnd.openxmlformats-officedocument.presentationml.template"),
+    ("onetoc|onetoc2|onetmp|onepkg", "application/onenote"), ("odt", "application/vnd.oasis.opendocument.text"), ("odp", "application/vnd.oasis.opendocument.presentation"),
+    ("ods", "application/vnd.oasis.opendocument.spreadsheet"), ("odg", "application/vnd.oasis.opendocument.graphics"), ("key", "application/vnd.apple.keynote"),
+    ("numbers", "application/vnd.apple.numbers"), ("pages", "application/vnd.apple.pages"), ("svg", "image/svg+xml"),
+]
+
+/// A name and its extension, "" when it has none.
+priv fn split_name(name: str) -> (str, str) {
+    let parts = name.split(".")
+    if parts.len() < 2 { return (name.clone(), "") }
+    let ext = parts[parts.len() - 1].clone()
+    (cut(name, 0, name.len() - ext.len() - 1), ext)
+}
+
+/// `wp_check_filetype()`, "" for an unknown extension.
+priv fn mime_of(name: str) -> str {
+    let ext = std.text.lower(split_name(name).1)
+    if ext.len() == 0 || ext.contains("|") { return "" }
+    for m in MIMES { if "|${m.0}|".contains("|$ext|") { return m.1.clone() } }
+    ""
+}
+
+/// Whether this user may upload files of a type. SVG can run scripts, so WordPress refuses it.
+priv fn may_upload(x: Cx, mime: str) -> bool {
+    if mime.len() == 0 || mime == "image/svg+xml" { return false }
+    if mime == "text/html" || mime == "application/javascript" { can(x, "unfiltered_html") } else { true }
+}
+
+priv fn char_text(c: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(4)
+    b.push_scalar(c)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// `sanitize_file_name()`
+priv fn clean_file_name(raw: str) -> str {
+    let out = ""
+    for c in raw.chars() {
+        let one = char_text(c)
+        if c < 0x20 || c == 0x7f || (c >= 0x80 && c < 0xa0) || "?[]/\\=<>:;,'\"&$$#*()|~`!{}%+\u{2019}\u{ab}\u{bb}\u{201d}\u{201c}".contains(one) {
+            if c == '\n' || c == '\r' || c == '\t' || one == "+" { out.push("-") }
+            continue
+        }
+        // Letters with accents lose them; other alphabets stay as they are.
+        if (c >= 0xc0 && c < 0x250) || (c >= 0x1e00 && c < 0x1f00) {
+            let plain = bp.core.sanitize_title(one)
+            if plain.len() > 0 && plain.is_ascii() && !plain.contains("%") {
+                out.push(plain)
+                continue
+            }
+        }
+        out.push(if one == " " || c == 0xa0 || (c >= 0x2000 && c <= 0x200a) || c == 0x202f || c == 0x3000 { "-" } else { one })
+    }
+    while out.contains("..") { out = out.replace("..", ".") }
+    while out.contains("--") { out = out.replace("--", "-") }
+    out = out.trim_matches(".-_")
+    if !out.contains(".") && mime_of("a.$out").len() > 0 { return "unnamed-file.$out" }
+    // `photo.php.jpg` could run on some servers, so an inner extension is made harmless.
+    let parts = out.split(".")
+    if parts.len() <= 2 { return limited_name(out) }
+    let safe = parts[0].clone()
+    for i in 1..parts.len() - 1 {
+        safe.push(".${parts[i]}")
+        if parts[i].len() >= 2 && parts[i].len() <= 6 && parts[i].is_ascii() && mime_of("a.${parts[i]}").len() == 0 && !is_digits(parts[i]) { safe.push("_") }
+    }
+    limited_name("$safe.${parts[parts.len() - 1]}")
+}
+
+/// File systems take names of up to 255 bytes, and the sizes add a suffix.
+priv fn limited_name(name: str) -> str {
+    let n = split_name(name)
+    if name.len() <= 200 { return name.clone() }
+    let stem = ""
+    for c in n.0.chars() {
+        if stem.len() > 180 { break }
+        stem.push(char_text(c))
+    }
+    if n.1.len() > 0 && n.1.len() < 12 { "$stem.${n.1}" } else { stem }
+}
+
+/// `300x200`, `scaled` or `rotated`: what the files made of a picture end with.
+priv fn is_size_suffix(s: str) -> bool {
+    if s == "scaled" || s == "rotated" { return true }
+    let parts = s.split("x")
+    parts.len() == 2 && is_digits(parts[0]) && is_digits(parts[1])
+}
+
+/// What follows the last `-` of a name.
+priv fn suffix_of(stem: str) -> str {
+    let parts = stem.split("-")
+    if parts.len() < 2 { "" } else { parts[parts.len() - 1].clone() }
+}
+
+/// `wp_unique_filename()`: a name no file has, and none of whose sizes could be another file.
+priv fn free_name(dir: str, name: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let n = split_name(name)
+    let ext = if n.1.len() > 0 { ".${std.text.lower(n.1)}" } else { "" }
+    let there: std.SecureMap<str, bool> = std.SecureMap.new()?
+    let sized: std.SecureMap<str, bool> = std.SecureMap.new()?
+    for f in dir_names(dir) {
+        let low = std.text.lower(f)
+        let stem = split_name(low).0
+        let tail_part = suffix_of(stem)
+        if is_size_suffix(tail_part) { sized.insert(cut(stem, 0, stem.len() - tail_part.len() - 1), true) }
+        there.insert(low, true)
+    }
+    let number: u64 = if is_size_suffix(suffix_of(n.0)) { 1 } else { 0 }
+    while true {
+        let stem = if number > 0 { "${n.0}-$number" } else { n.0.clone() }
+        if !there.contains(std.text.lower("$stem$ext")) && !sized.contains(std.text.lower(stem)) { return "$stem$ext" }
+        number += 1
+    }
+    name.clone()
+}
+
+/// Writes a file that is not there yet and returns its name.
+priv fn save_new(dir: str, name: str, bytes: [u8]) -> Option<str> needs { std.sys.Fs, std.sys.Random } {
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => return .None }
+    // Another request may take a name between looking and creating it.
+    for _ in 0..20 {
+        let one = free_name(dir, name) catch { std.sys.IoError { .. } => return .None }
+        let fd = std.sys.Fs.open("$dir/$one", .CreateNew) catch { std.sys.IoError { .. } => continue }
+        let done = try std.sys.Fs.write_all(fd, bytes)
+        let closed = try std.sys.Fs.close(move fd)
+        if done is .Ok(_) { if closed is .Ok(_) { return .Some(one) } }
+        std.sys.Fs.remove("$dir/$one") catch { std.sys.IoError { .. } => {} }
+        return .None
+    }
+    .None
+}
+
+priv fn uploads_url(x: Cx) -> str { "${x.env.config.site_url}/wp-content/uploads" }
+
+priv fn below(folder: str, name: str) -> str { if folder.len() > 0 { "$folder/$name" } else { name.clone() } }
+
+priv fn folder_of(file: str) -> str {
+    let parts = file.split("/")
+    cut(file, 0, file.len() - std.num.min(parts[parts.len() - 1].len() + 1, file.len()))
+}
+
+priv fn base_name(file: str) -> str {
+    let parts = file.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+/// The path of a file below the uploads folder, "" when it would leave it.
+priv fn upload_path(x: Cx, file: str) -> str { if x.env.config.uploads_dir.len() == 0 || !is_safe_name(file) { "" } else { "${x.env.config.uploads_dir}/$file" } }
+
+priv fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } { if path.len() == 0 { [] } else { std.sys.Fs.read(path) catch { std.sys.IoError { .. } => [] } } }
+
+priv fn stored_size(set: Map<str, str>, key: str, usual: i64) -> i64 { if set.lookup(key) is .Some(v) { to_int(v) } else { usual } }
+
+/// The sizes pictures are made in: those of the settings, WordPress's two large ones and the theme's.
+priv fn image_sizes(x: Cx) -> Vec<SizeDef> needs { RestIo } fails { bp.core.BpError } {
+    let set: Map<str, str> = Map.new()
+    for row in x.env.db.query("SELECT option_name, option_value FROM bp_options WHERE option_name LIKE '%\\_size\\__' OR option_name = 'thumbnail_crop'", [], 0)?.rows { set.insert(bp.db.col_str(row, 0), bp.db.col_str(row, 1)) }
+    let out: Vec<SizeDef> = [
+        SizeDef { name: "thumbnail", w: stored_size(set, "thumbnail_size_w", 150), h: stored_size(set, "thumbnail_size_h", 150), crop: stored_size(set, "thumbnail_crop", 1) != 0 }
+        SizeDef { name: "medium", w: stored_size(set, "medium_size_w", 300), h: stored_size(set, "medium_size_h", 300), crop: false }
+        SizeDef { name: "medium_large", w: stored_size(set, "medium_large_size_w", 768), h: stored_size(set, "medium_large_size_h", 0), crop: false }
+        SizeDef { name: "large", w: stored_size(set, "large_size_w", 1024), h: stored_size(set, "large_size_h", 1024), crop: false }
+        SizeDef { name: "1536x1536", w: 1536, h: 1536, crop: false }
+        SizeDef { name: "2048x2048", w: 2048, h: 2048, crop: false }
+    ]
+    let theme = x.env.config.active_theme
+    let site = PhpSite { theme_uri: "", home: "" }
+    let text = read_file("${theme_path(x, theme)}/functions.php")
+    for a in php_calls(text, "add_image_size", site) { if a.len() >= 3 { out.push(SizeDef { name: a[0].scalar(), w: as_int(a[1]), h: as_int(a[2]), crop: a.len() > 3 && (a[3].is_true() || a[3].is_arr()) }) } }
+    for a in php_calls(text, "set_post_thumbnail_size", site) { if a.len() >= 2 { out.push(SizeDef { name: "post-thumbnail", w: as_int(a[0]), h: as_int(a[1]), crop: a.len() > 2 && (a[2].is_true() || a[2].is_arr()) }) } }
+    let kept: Vec<SizeDef> = []
+    for s in out { if s.name.len() > 0 && s.w >= 0 && s.h >= 0 && s.w + s.h > 0 { kept.push(s.clone()) } }
+    kept
+}
+
+/// The threshold above which a picture is scaled down before it is used.
+priv const BIG: i64 = 2560
+
+/// Makes the sizes that `sizes` does not have yet; `im` may be smaller than the full `w` x `h`.
+priv fn make_sizes(dir: str, stem: str, ext: str, mime: str, im: image.Image, w: i64, h: i64, defs: Vec<SizeDef>, mut sizes: bp.blocks.J) needs { std.sys.Fs } {
+    let order: Vec<SizeDef> = []
+    // The sizes the editor waits for come first.
+    for name in ["medium", "large", "thumbnail", "medium_large"] { for d in defs { if d.name == name { order.push(d.clone()) } } }
+    for d in defs { if d.name != "medium" && d.name != "large" && d.name != "thumbnail" && d.name != "medium_large" { order.push(d.clone()) } }
+    for d in order {
+        if sizes.has(d.name) { continue }
+        let fit = fitted(w, h, d) ?? continue
+        let scale = im.w.to_f64() / w.to_f64()
+        let part = if d.crop { cropped(im, (fit.0.x.to_f64() * scale).to_u64(), (fit.0.y.to_f64() * scale).to_u64(), rounded(fit.0.w.to_f64() * scale).to_u64(), rounded(fit.0.h.to_f64() * scale).to_u64()) } else { im.clone() }
+        let small = image.resize(part, fit.1.to_u32(), fit.2.to_u32()) catch { _ => continue }
+        let bytes = encoded(small, mime) ?? continue
+        let file = "$stem-${fit.1}x${fit.2}.$ext"
+        let len = bytes.len()
+        std.sys.Fs.write("$dir/$file", bytes) catch { std.sys.IoError { .. } => continue }
+        let one = bp.blocks.J.obj()
+        one.set("file", bp.blocks.J.str(file))
+        one.set("width", bp.blocks.J.int(fit.1))
+        one.set("height", bp.blocks.J.int(fit.2))
+        one.set("mime-type", bp.blocks.J.str(mime))
+        one.set("filesize", bp.blocks.J.int(len.to_i64()))
+        sizes.set(d.name, one)
+    }
+}
+
+/// `wp_generate_attachment_metadata()` of a stored file: the metadata, and the file the attachment
+/// shows, which for a very large or turned picture is a new one.
+priv fn describe_file_on_disk(x: Cx, folder: str, name: str, mime: str, bytes: Vec<u8>, sizes: bool) -> (bp.blocks.J, str) needs { RestIo } fails { bp.core.BpError } {
+    let j = bp.blocks.J.obj()
+    let rel = below(folder, name)
+    let size = if mime.starts_with("image/") { picture_size(bytes) } else { Option<(i64, i64)>.None }
+    let .Some(dims) = size else {
+        j.set("filesize", bp.blocks.J.int(bytes.len().to_i64()))
+        if mime.starts_with("audio/") || mime.starts_with("video/") { j.set("mime_type", bp.blocks.J.str(mime)) }
+        return (j, rel)
+    }
+    let photo = photo_meta(bytes)
+    j.set("width", bp.blocks.J.int(dims.0))
+    j.set("height", bp.blocks.J.int(dims.1))
+    j.set("file", bp.blocks.J.str(rel))
+    j.set("filesize", bp.blocks.J.int(bytes.len().to_i64()))
+    j.set("sizes", bp.blocks.J.obj())
+    let orientation = to_int(photo.str_at(["orientation"]))
+    let done = (j.clone(), rel.clone())
+    done.0.set("image_meta", photo.clone())
+    if !sizes || !is_editable(mime) { return done }
+    let raw = pixels_of(bytes, BIG.to_u64()) ?? return done
+    let im = upright(raw, orientation)
+    let w = if orientation >= 5 && orientation <= 8 { dims.1 } else { dims.0 }
+    let h = if orientation >= 5 && orientation <= 8 { dims.0 } else { dims.1 }
+    let n = split_name(name)
+    let dir = "${x.env.config.uploads_dir}/$folder"
+    let shown = rel
+    let turned = orientation >= 2 && orientation <= 8
+    let original = ""
+    if w > BIG || h > BIG || turned {
+        let c = constrained(w, h, BIG, BIG)
+        let fit = if im.w.to_i64() == c.0 && im.h.to_i64() == c.1 { im.clone() } else { image.resize(im, c.0.to_u32(), c.1.to_u32()) catch { _ => return done } }
+        let out = encoded(fit, mime) ?? return done
+        let file = "${n.0}-${if w > BIG || h > BIG { "scaled" } else { "rotated" }}.${n.1}"
+        let len = out.len()
+        std.sys.Fs.write("$dir/$file", out) catch { std.sys.IoError { .. } => return done }
+        shown = below(folder, file)
+        j.set("width", bp.blocks.J.int(c.0))
+        j.set("height", bp.blocks.J.int(c.1))
+        j.set("file", bp.blocks.J.str(shown))
+        j.set("filesize", bp.blocks.J.int(len.to_i64()))
+        if turned { photo.set("orientation", bp.blocks.J.str("1")) }
+        original = name.clone()
+    }
+    let made = bp.blocks.J.obj()
+    make_sizes(dir, n.0, n.1, mime, im, w, h, image_sizes(x)?, mut made)
+    j.set("sizes", made)
+    j.set("image_meta", photo)
+    if original.len() > 0 { j.set("original_image", bp.blocks.J.str(original)) }
+    (j, shown)
+}
+
+/// `wp_delete_attachment_files()`
+priv fn remove_files(x: Cx, p: bp.core.Post) needs { RestIo } fails { bp.core.BpError } {
+    let info = media_info(x, p.id)?
+    if info.file.len() == 0 { return }
+    let folder = folder_of(info.file)
+    let files: Vec<str> = [base_name(info.file)]
+    for s in info.meta.copy_at(["sizes"]).items { files.push(s.str_at(["file"])) }
+    for key in ["original_image", "source_image", "animated_video", "animated_video_poster"] { files.push(info.meta.str_at([key.clone()])) }
+    for f in files {
+        // Metadata may name anything; only files beside the attachment are its own.
+        if f.len() == 0 || f.contains("/") { continue }
+        let path = upload_path(x, below(folder, f))
+        if path.len() > 0 { std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => {} } }
+    }
+}

@@ -1,0 +1,227 @@
+namespace bp.front
+
+// Comments of a post and the form for new ones, as the comments block of WordPress 7.2 shows them.
+
+/// A page shows this many comments at most, the oldest ones.
+priv const MAX_COMMENTS: i64 = 1000
+
+/// Whether anyone needs the post's password first. There is no way yet to have given it.
+pub fn locked(p: bp.core.Post) -> bool { p.post_password.len() > 0 }
+
+priv fn load_comments(env: FrontEnv, mut b: Build, post_id: i64) -> Vec<bp.core.Comment> needs { bp.db.Io } fails { bp.core.BpError } {
+    if b.comments is .Some(all) { return all.clone() }
+    let found = bp.db.list_comments(env.db, bp.db.CommentQuery { post_id: .Some(post_id), status: "approve", order: "asc", per_page: MAX_COMMENTS })?.items
+    let ids: Vec<i64> = []
+    for c in found { if c.user_id > 0 && !ids.contains(c.user_id) { ids.push(c.user_id) } }
+    if ids.len() > 0 { b.commenters = load_authors(env.db, ids)? }
+    b.comments = .Some(found.clone())
+    found
+}
+
+priv fn expand_comments(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Block, a: bp.blocks.J, pl: Place) -> bp.blocks.Block needs { bp.db.Io, BlockPlugins } fails { bp.core.BpError } {
+    let .Some(p) = pl.post else { return finished(x, "") }
+    if pl.in_loop || locked(p) { return finished(x, "") }
+    let all = load_comments(env, mut b, p.id)?
+    if all.len() == 0 { return finished(x, "") }
+    let out = bp.blocks.Block { name: x.name.clone(), attrs_json: x.attrs_json.clone(), inner_content: [.Some("<ol ${wrapper_attrs(env.theme, x.name, a, "")}>")] }
+    let deepest = if opt_on(info.options, "thread_comments", true) { std.num.clamp(to_i64(opt(info.options, "thread_comments_depth", "5")), 1, 10) } else { 1 }
+    comment_items(env, info, mut b, x, pl, all, 0, 1, deepest, mut out)?
+    out.inner_content.push(.Some("</ol>"))
+    out
+}
+
+priv fn comment_items(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Block, pl: Place, all: [bp.core.Comment], parent: i64, depth: i64, deepest: i64, mut out: bp.blocks.Block) needs { bp.db.Io, BlockPlugins } fails { bp.core.BpError } {
+    let .Some(p) = pl.post else { return }
+    let seen: Vec<i64> = []
+    if parent == 0 { for c in all { seen.push(c.comment_id) } }
+    for c in all {
+        // A reply whose parent is not shown stands on its own.
+        let here = if parent == 0 { c.comment_parent == 0 || !seen.contains(c.comment_parent) || deepest == 1 } else { c.comment_parent == parent }
+        if !here || c.comment_id == parent { continue }
+        out.inner_content.push(.Some("<li id=\"comment-${c.comment_id}\" class=\"${comment_classes(mut b, c, p, depth)}\">"))
+        let inner = pl.clone()
+        inner.comment = .Some(c.clone())
+        inner.comment_depth = depth
+        for one in expand_list(env, info, mut b, x.inner_blocks, inner)? { out.inner_blocks.push(one.clone()) }
+        for piece in x.inner_content { out.inner_content.push(piece.clone()) }
+        if deepest > 1 && all.any({ r => r.comment_parent == c.comment_id }) {
+            // Past the deepest level replies go on in the same list.
+            if depth < deepest {
+                out.inner_content.push(.Some("<ol>"))
+                comment_items(env, info, mut b, x, pl, all, c.comment_id, depth + 1, deepest, mut out)?
+                out.inner_content.push(.Some("</ol>"))
+            } else if b.depth < MAX_TREE_DEPTH {
+                b.depth += 1
+                comment_items(env, info, mut b, x, pl, all, c.comment_id, depth, deepest, mut out)?
+                b.depth -= 1
+            }
+        }
+        out.inner_content.push(.Some("</li>"))
+    }
+}
+
+/// `get_comment_class()`.
+priv fn comment_classes(mut b: Build, c: bp.core.Comment, p: bp.core.Post, depth: i64) -> str {
+    let out = if c.comment_type.len() == 0 { "comment" } else { esc(c.comment_type) }
+    if b.commenters.get_view(c.user_id) is .Some(u) {
+        out.push(" byuser comment-author-${esc(u.slug)}")
+        if c.user_id == p.post_author { out.push(" bypostauthor") }
+    }
+    out.push(if b.comment_alt % 2 == 1 { " odd alt" } else { " even" })
+    b.comment_alt += 1
+    if depth == 1 {
+        out.push(if b.thread_alt % 2 == 1 { " thread-odd thread-alt" } else { " thread-even" })
+        b.thread_alt += 1
+    }
+    out.push(" depth-$depth")
+    out
+}
+
+priv fn commenter_name(c: bp.core.Comment) -> str { if c.comment_author.trim_view().len() > 0 { no_shortcodes(esc(c.comment_author)) } else { "Anonymous" } }
+
+/// `comment_text()`. What a visitor wrote is cleaned again, whatever let it in.
+priv fn comment_text(c: bp.core.Comment) -> str { no_shortcodes(bp.core.wpautop(bp.core.wptexturize(bp.core.kses_post(c.comment_content)))) }
+
+/// A block that stands for one comment.
+priv fn comment_block_html(env: FrontEnv, info: PageInfo, b: Build, name: str, a: bp.blocks.J, c: bp.core.Comment, pl: Place) -> str {
+    let .Some(p) = pl.post else { return "" }
+    let who = commenter_name(c)
+    let url = if c.comment_author_url == "http://" || c.comment_author_url == "https://" { "" } else { c.comment_author_url.clone() }
+    let target = if a.has("linkTarget") { a.s("linkTarget") } else { "_self" }
+    match name {
+        "core/avatar" => {
+            let img = avatar_img(c.comment_author_email, std.num.clamp(a.i64_or("size", 96), 1, 1024), "$who Avatar", "wp-block-avatar__image", avatar_style(a))
+            if a.truthy("isLink") && url.len() > 0 { img = "<a href=\"${esc_url(url)}\" target=\"${esc(target)}\" ${if target == "_blank" { "aria-label=\"${esc("($who website link, opens in a new tab)")}\"" } else { "" }} class=\"wp-block-avatar__link\">$img</a>" }
+            "<div ${wrapper_attrs(env.theme, name, a, "")}>$img</div>"
+        }
+        "core/comment-author-name" => {
+            let linked = !a.has("isLink") || a.truthy("isLink")
+            "<div ${wrapper_attrs(env.theme, name, a, text_class(a))}>${if linked && url.len() > 0 && target.len() > 0 { "<a rel=\"external nofollow ugc\" href=\"${esc_url(url)}\" target=\"${esc(target)}\" >$who</a>" } else { who }}</div>"
+        }
+        "core/comment-date" => {
+            let format = a.s("format")
+            let offset = gap_of(c.comment_date, c.comment_date_gmt)
+            let text = if format == "human-diff" { "${time_diff(bp.core.iso_to_unix(c.comment_date_gmt) ?? info.now, info.now)} ago" } else { date_text(if format.len() > 0 { format } else { env.config.date_format.clone() }, c.comment_date, offset) }
+            let shown = esc(text)
+            if !a.has("isLink") || a.truthy("isLink") { shown = "<a href=\"${esc_url("${info.url}#comment-${c.comment_id}")}\">$shown</a>" }
+            "<div ${wrapper_attrs(env.theme, name, a, link_class(a))}><time datetime=\"${date_text("c", c.comment_date, offset)}\">$shown</time></div>"
+        }
+        "core/comment-content" => if c.comment_content.len() == 0 { "" } else { "<div ${wrapper_attrs(env.theme, name, a, text_class(a))}>${comment_text(c)}</div>" }
+        "core/comment-edit-link" => {
+            let may = match info.user {
+                .Some(u) => bp.core.user_can_edit_post(u, p.to_owned())
+                .None => false
+            }
+            if may { "<div ${wrapper_attrs(env.theme, name, a, text_class(a))}><a href=\"${esc_url("${site_of(env.config)}/wp-admin/comment.php?action=editcomment&c=${c.comment_id}")}\" target=\"${esc(target)}\">Edit</a></div>" } else { "" }
+        }
+        "core/comment-reply-link" => {
+            let deepest = std.num.clamp(to_i64(opt(info.options, "thread_comments_depth", "5")), 1, 10)
+            if !opt_on(info.options, "thread_comments", true) || p.comment_status != "open" || pl.comment_depth >= deepest { return "" }
+            let link = if opt_on(info.options, "comment_registration", false) && info.user.is_none() { "<a rel=\"nofollow\" class=\"comment-reply-login\" href=\"${esc_url(login_url(env, info.url))}\">Log in to Reply</a>" } else { "<a rel=\"nofollow\" class=\"comment-reply-link\" href=\"${esc_url(bp.core.add_query_arg(info.url, "replytocom", "${c.comment_id}"))}#respond\" data-commentid=\"${c.comment_id}\" data-postid=\"${p.id}\" data-belowelement=\"comment-${c.comment_id}\" data-respondelement=\"respond\" data-replyto=\"Reply to $who\" aria-label=\"Reply to $who\">Reply</a>" }
+            "<div ${wrapper_attrs(env.theme, name, a, text_class(a))}>$link</div>"
+        }
+        _ => ""
+    }
+}
+
+priv fn comments_title(env: FrontEnv, a: bp.blocks.J, pl: Place) -> str {
+    let .Some(p) = pl.post else { return "" }
+    let n = p.comment_count
+    if n == 0 || locked(p) { return "" }
+    let title = title_of(p)
+    let named = !a.has("showPostTitle") || a.truthy("showPostTitle")
+    let counted = !a.has("showCommentsCount") || a.truthy("showCommentsCount")
+    let text = if counted { "${if n == 1 { "One" } else { thousands(n) }} response${if n == 1 { "" } else { "s" }}" } else if n == 1 { "Response" } else { "Responses" }
+    if named { text.push(" to &#8220;$title&#8221;") }
+    let tag = "h${std.num.clamp(a.i64_or("level", 2), 1, 6)}"
+    let align = a.s("textAlign")
+    "<$tag id=\"comments\" ${wrapper_attrs(env.theme, "core/comments-title", a, if align.len() > 0 { "has-text-align-$align" } else { "" })}>$text</$tag>"
+}
+
+/// `comment_form()` as block themes get it.
+priv fn comment_form(env: FrontEnv, info: PageInfo, a: bp.blocks.J, pl: Place) -> str {
+    let .Some(p) = pl.post else { return "" }
+    if p.comment_status != "open" || locked(p) || pl.in_loop { return "" }
+    let wrap = wrapper_attrs(env.theme, "core/post-comments-form", a, "comment-respond ${text_class(a)}".trim())
+    let site = site_of(env.config)
+    let star = "<span class=\"required\">*</span>"
+    let marked = "<span class=\"required-field-message\">Required fields are marked $star</span>"
+    let out = "\t<div id=\"respond\" $wrap>\n\t\t<h3 id=\"reply-title\" class=\"comment-reply-title\">Leave a Reply <small><a rel=\"nofollow\" id=\"cancel-comment-reply-link\" href=\"${esc_url(url_path(info.url, env.config))}#respond\" style=\"display:none;\">Cancel reply</a></small></h3>"
+    if info.user.is_none() && opt_on(info.options, "comment_registration", false) {
+        return "$out<p class=\"must-log-in\">You must be <a href=\"${esc_url(login_url(env, info.url))}\">logged in</a> to post a comment.</p>\t</div><!-- #respond -->\n\t"
+    }
+    out.push("<form action=\"$site/wp-comments-post.php\" method=\"post\" id=\"commentform\" class=\"comment-form\">")
+    if info.user is .Some(u) {
+        out.push("<p class=\"logged-in-as\">Logged in as ${esc(u.display_name)}. <a href=\"$site/wp-admin/profile.php\">Edit your profile</a>. <a href=\"${logout_url(env, info, info.url).replace("&", "&amp;")}\">Log out?</a> $marked</p>")
+    } else {
+        out.push("<p class=\"comment-notes\"><span id=\"email-notes\">Your email address will not be published.</span> $marked</p>")
+    }
+    out.push("<p class=\"comment-form-comment\"><label for=\"comment\">Comment $star</label> <textarea id=\"comment\" name=\"comment\" cols=\"45\" rows=\"8\" maxlength=\"65525\" required></textarea></p>")
+    if info.user.is_none() { out.push(visitor_fields(info)) }
+    out.push("<p class=\"form-submit wp-block-button\"><input name=\"submit\" type=\"submit\" id=\"submit\" class=\"wp-block-button__link wp-element-button\" value=\"Post Comment\" /> <input type='hidden' name='comment_post_ID' value='${p.id}' id='comment_post_ID' />\n<input type='hidden' name='comment_parent' id='comment_parent' value='0' />\n</p>")
+    if info.user is .Some(u) {
+        if bp.core.user_has_cap(u, "unfiltered_html") {
+            let nonce = bp.core.wp_create_nonce(env.config, "unfiltered-html-comment_${p.id}", u.id, info.token, info.now)
+            out.push("<input type=\"hidden\" id=\"_wp_unfiltered_html_comment_disabled\" name=\"_wp_unfiltered_html_comment_disabled\" value=\"$nonce\" /><script>\n(function(){if(window===window.parent){document.getElementById('_wp_unfiltered_html_comment_disabled').name='_wp_unfiltered_html_comment';}})();\n//# sourceURL=wp_comment_form_unfiltered_html_nonce\n</script>\n")
+        }
+    }
+    out.push("</form>\t</div><!-- #respond -->\n\t")
+    out
+}
+
+priv fn visitor_fields(info: PageInfo) -> str {
+    let must = opt_on(info.options, "require_name_email", true)
+    let star = if must { " <span class=\"required\">*</span>" } else { "" }
+    let need = if must { " required" } else { "" }
+    let out = "<p class=\"comment-form-author\"><label for=\"author\">Name$star</label> <input id=\"author\" name=\"author\" type=\"text\" value=\"\" size=\"30\" maxlength=\"245\" autocomplete=\"name\"$need /></p>\n<p class=\"comment-form-email\"><label for=\"email\">Email$star</label> <input id=\"email\" name=\"email\" type=\"email\" value=\"\" size=\"30\" maxlength=\"100\" aria-describedby=\"email-notes\" autocomplete=\"email\"$need /></p>\n<p class=\"comment-form-url\"><label for=\"url\">Website</label> <input id=\"url\" name=\"url\" type=\"url\" value=\"\" size=\"30\" maxlength=\"200\" autocomplete=\"url\" /></p>\n"
+    if opt_on(info.options, "show_comments_cookies_opt_in", true) { out.push("<p class=\"comment-form-cookies-consent\"><input id=\"wp-comment-cookies-consent\" name=\"wp-comment-cookies-consent\" type=\"checkbox\" value=\"yes\" /> <label for=\"wp-comment-cookies-consent\">Save my name, email, and website in this browser for the next time I comment.</label></p>\n") }
+    out
+}
+
+/// The newest approved comments, with their posts.
+struct RecentComments {
+    items: Vec<bp.core.Comment> = []
+    posts: Map<i64, bp.core.Post> = Map.new()
+    facts: PostFacts = PostFacts {}
+}
+
+/// Comments on posts that everyone may read; `post_id` narrows them to one.
+priv fn recent_comments(env: FrontEnv, post_id: Option<i64>, count: i64) -> RecentComments needs { bp.db.Io } fails { bp.core.BpError } {
+    let out = RecentComments {}
+    let found = bp.db.list_comments(env.db, bp.db.CommentQuery { post_id, status: "approve", per_page: std.num.min(count * 2, 200) })?.items
+    let ids: Vec<i64> = []
+    for c in found { if !ids.contains(c.comment_post_id) { ids.push(c.comment_post_id) } }
+    let posts = bp.db.get_posts_by_ids(env.db, ids)?
+    posts.retain { p => p.post_status == "publish" && !locked(p) }
+    out.facts = load_facts(env.db, env.registry, posts, false)?
+    for p in posts { out.posts.insert(p.id, p.clone()) }
+    for c in found { if out.posts.contains(c.comment_post_id) && out.items.len().to_i64() < count { out.items.push(c.clone()) } }
+    out
+}
+
+priv fn latest_comments(env: FrontEnv, a: bp.blocks.J) -> str needs { bp.db.Io } fails { bp.core.BpError } {
+    let on = "displayAvatar"
+    let avatars = !a.has(on) || a.truthy(on)
+    let dates = !a.has("displayDate") || a.truthy("displayDate")
+    let content = if a.has("displayExcerpt") { if a.truthy("displayExcerpt") { "excerpt" } else { "none" } } else if a.has("displayContent") { a.s("displayContent") } else { "excerpt" }
+    let recent = recent_comments(env, .None, std.num.clamp(a.i64_or("commentsToShow", 5), 1, 100))?
+    let class = "${if avatars { "has-avatars " } else { "" }}${if dates { "has-dates " } else { "" }}${if content != "none" { "has-excerpts " } else { "" }}${if recent.items.len() == 0 { "no-comments" } else { "" }}".trim()
+    let wrap = wrapper_attrs(env.theme, "core/latest-comments", a, class)
+    if recent.items.len() == 0 { return "<div $wrap>No comments to show.</div>" }
+    let items = ""
+    for c in recent.items {
+        let .Some(p) = recent.posts.lookup(c.comment_post_id) else { continue }
+        let who = commenter_name(c)
+        items.push("<li class=\"wp-block-latest-comments__comment\">")
+        if avatars { items.push(avatar_img(c.comment_author_email, 48, "", "wp-block-latest-comments__comment-avatar", "")) }
+        items.push("<article><footer class=\"wp-block-latest-comments__comment-meta\">")
+        items.push(if c.comment_author_url.len() > 0 { "<a class=\"wp-block-latest-comments__comment-author\" href=\"${esc_url(c.comment_author_url)}\">$who</a>" } else { "<span class=\"wp-block-latest-comments__comment-author\">$who</span>" })
+        items.push(" on <a class=\"wp-block-latest-comments__comment-link\" href=\"${esc_url("${post_url(p, recent.facts, env.config, env.registry)}#comment-${c.comment_id}")}\">${esc(bp.core.strip_all_tags(title_of(p)))}</a>")
+        if dates { items.push("<time datetime=\"${date_text("c", c.comment_date, gap_of(c.comment_date, c.comment_date_gmt))}\" class=\"wp-block-latest-comments__comment-date\">${date_text(env.config.date_format, c.comment_date, 0)}</time>") }
+        items.push("</footer>")
+        if content == "full" { items.push("<div class=\"wp-block-latest-comments__comment-excerpt\">${comment_text(c)}</div>") }
+        if content == "excerpt" { items.push("<div class=\"wp-block-latest-comments__comment-excerpt\">${bp.core.wpautop(no_shortcodes(bp.core.wp_trim_words(c.comment_content, 20, "&hellip;")))}</div>") }
+        items.push("</article></li>")
+    }
+    "<ol $wrap>$items</ol>"
+}

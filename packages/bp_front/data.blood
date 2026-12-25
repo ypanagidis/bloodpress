@@ -1,0 +1,327 @@
+namespace bp.front
+
+// What pages, feeds and sitemaps read from the database, a batch at a time, and the addresses made
+// from it.
+
+/// Options that `SiteConfig` does not carry.
+pub struct SiteOptions {
+    pub values: Map<str, str> = Map.new()
+}
+
+const OPTION_NAMES: [str; 14] = [
+    "blog_public", "site_logo", "site_icon", "thread_comments", "thread_comments_depth", "comment_order", "comment_registration", "require_name_email",
+    "show_comments_cookies_opt_in", "posts_per_rss", "rss_use_excerpt", "WPLANG", "users_can_register", "bp_front_home_sections",
+]
+
+pub fn opt(o: SiteOptions, name: str, fallback: str) -> str { o.values.lookup(name) ?? fallback.clone() }
+pub fn opt_on(o: SiteOptions, name: str, fallback: bool) -> bool {
+    let v = opt(o, name, if fallback { "1" } else { "" })
+    v.len() > 0 && v != "0" && v != "false"
+}
+
+/// "en-US" for the `lang` attribute.
+pub fn language(o: SiteOptions) -> str {
+    let l = opt(o, "WPLANG", "")
+    if l.len() == 0 { "en-US" } else { l.replace("_", "-") }
+}
+
+pub fn load_options(db: bp.db.Db) -> SiteOptions needs { bp.db.Io } fails { bp.core.BpError } {
+    let out = SiteOptions {}
+    let names: Vec<str> = []
+    for n in OPTION_NAMES { names.push(n.clone()) }
+    let res = db.query("SELECT option_name, option_value FROM bp_options WHERE option_name = ANY($1::text[])", [bp.db.p_strs(names)], 0)?
+    for r in res.rows { out.values.insert(bp.db.col_str(r, 0), bp.db.col_str(r, 1)) }
+    out
+}
+
+// Posts.
+
+/// A page of posts, and how many pages there are.
+pub struct Listing {
+    pub posts: Vec<bp.core.Post> = []
+    pub total: i64 = 0
+    pub pages: i64 = 0
+    pub page: i64 = 1
+}
+
+pub fn list_posts(db: bp.db.Db, q: bp.core.PostQuery) -> Listing needs { bp.db.Io } fails { bp.core.BpError } {
+    let r = bp.db.query_posts(db, q)?
+    Listing { posts: r.items, total: r.total, pages: r.total_pages, page: q.page }
+}
+
+/// Types that archives by date, author and search show.
+pub fn public_types(reg: bp.core.SiteRegistry) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in reg.post_types { if t.public && t.viewable && t.slug != "attachment" { out.push(t.slug.clone()) } }
+    if out.len() == 0 { out.push("post") }
+    out
+}
+
+/// The posts with a name, whatever their type, published ones first.
+pub fn post_by_slug(db: bp.db.Db, segment: str, types: [str]) -> Option<bp.core.Post> needs { bp.db.Io } fails { bp.core.BpError } {
+    for slug in slug_forms(segment) {
+        for t in types { if bp.db.get_post_by_slug(db, slug, t)? is .Some(p) { return .Some(p) } }
+    }
+    .None
+}
+
+/// How a slug from a URL may be stored: as it is, or as WordPress stores letters outside ASCII.
+pub fn slug_forms(segment: str) -> Vec<str> {
+    let plain = bp.core.url_decode_path(segment)
+    if plain.len() == 0 || plain.len() > 800 || plain.contains("\0") { return [] }
+    if std.text.is_ascii(plain) { return [plain] }
+    let b = std.bytes.Bytes.new()
+    for i in 0..plain.len() {
+        let c = plain.byte(i)
+        if c < 128 { b.push_byte(c) } else {
+            b.push_byte('%')
+            b.push_byte(std.text.ascii_lower(hex_digit(c >> 4)))
+            b.push_byte(std.text.ascii_lower(hex_digit(c & 15)))
+        }
+    }
+    [std.text.from_utf8_lossy(b.view_of()), plain]
+}
+
+/// `get_page_by_path()`: the page whose ancestors are the segments before it.
+pub fn page_by_path(db: bp.db.Db, segments: [str]) -> Option<bp.core.Post> needs { bp.db.Io } fails { bp.core.BpError } {
+    if segments.len() == 0 || segments.len() > 12 { return .None }
+    let names: Vec<str> = []
+    for s in segments { names.append_move(slug_forms(s)) }
+    let res = db.query("SELECT id, post_parent, post_name FROM bp_posts WHERE post_name = ANY($1::text[]) AND post_type = 'page' AND post_status IN ('publish', 'private') ORDER BY (post_status = 'publish') DESC, id", [bp.db.p_strs(names)], 0)?
+    let parent: i64 = 0
+    let id: i64 = 0
+    for i in 0..segments.len() {
+        let forms = slug_forms(segments[i])
+        id = 0
+        for r in res.rows { if id == 0 && bp.db.col_i64(r, 1) == parent && forms.contains(bp.db.col_str(r, 2)) { id = bp.db.col_i64(r, 0) } }
+        if id == 0 { return .None }
+        parent = id
+    }
+    bp.db.get_post(db, id)?
+}
+
+/// Paths of pages with their parents, such as "about/team".
+pub fn page_paths(db: bp.db.Db, ids: [i64]) -> Map<i64, str> needs { bp.db.Io } fails { bp.core.BpError } {
+    let out: Map<i64, str> = Map.new()
+    if ids.len() == 0 { return out }
+    let sql = "WITH RECURSIVE up AS (SELECT p.id AS leaf, p.post_parent AS parent, p.post_name AS path, 1 AS depth FROM bp_posts p WHERE p.id = ANY($1::bigint[]) UNION ALL SELECT up.leaf, p.post_parent, p.post_name || '/' || up.path, up.depth + 1 FROM up JOIN bp_posts p ON p.id = up.parent AND p.post_type = 'page' WHERE up.depth < 12) SELECT DISTINCT ON (leaf) leaf, path FROM up ORDER BY leaf, depth DESC"
+    let res = db.query(sql, [bp.db.p_ids(ids)], 0)?
+    for r in res.rows { out.insert(bp.db.col_i64(r, 0), bp.db.col_str(r, 1)) }
+    out
+}
+
+// Terms, authors and files of many posts.
+
+pub struct Author {
+    pub id: i64 = 0
+    pub name: str = ""
+    pub slug: str = ""
+    pub bio: str = ""
+    pub email: str = ""
+}
+
+/// Everything about a set of posts that their pages and links need.
+pub struct PostFacts {
+    pub terms: Map<i64, Vec<bp.core.Term>> = Map.new()
+    pub authors: Map<i64, Author> = Map.new()
+    /// Ancestors of the terms, for their paths.
+    pub ancestors: Map<i64, bp.core.Term> = Map.new()
+    pub paths: Map<i64, str> = Map.new()
+    pub media: Vec<bp.blocks.Media> = []
+}
+
+pub const TERM_FIELDS: str = "t.term_id, tt.term_taxonomy_id, tt.taxonomy, t.name, t.slug, tt.description, tt.parent, tt.count"
+
+pub fn term_of(r: [Option<Vec<u8>>], from: u64) -> bp.core.Term {
+    bp.core.Term {
+        term_id: bp.db.col_i64(r, from), term_taxonomy_id: bp.db.col_i64(r, from + 1), taxonomy: bp.db.col_str(r, from + 2), name: bp.db.col_str(r, from + 3),
+        slug: bp.db.col_str(r, from + 4), description: bp.db.col_str(r, from + 5), parent: bp.db.col_i64(r, from + 6), count: bp.db.col_i64(r, from + 7),
+    }
+}
+
+pub fn load_facts(db: bp.db.Db, reg: bp.core.SiteRegistry, posts: [bp.core.Post], media: bool) -> PostFacts needs { bp.db.Io } fails { bp.core.BpError } {
+    let out = PostFacts {}
+    if posts.len() == 0 { return out }
+    let ids: Vec<i64> = []
+    let authors: Vec<i64> = []
+    let files: Vec<i64> = []
+    let pages: Vec<i64> = []
+    for p in posts {
+        ids.push(p.id)
+        if !authors.contains(p.post_author) { authors.push(p.post_author) }
+        if p.featured_media > 0 && !files.contains(p.featured_media) { files.push(p.featured_media) }
+        if p.post_type == "page" && p.post_parent > 0 { pages.push(p.id) }
+    }
+    let taxonomies: Vec<str> = []
+    for t in reg.taxonomies { if t.public { taxonomies.push(t.slug.clone()) } }
+    let sql = "SELECT r.object_id, $TERM_FIELDS FROM bp_term_relationships r JOIN bp_term_taxonomy tt ON tt.term_taxonomy_id = r.term_taxonomy_id JOIN bp_terms t ON t.term_id = tt.term_id WHERE r.object_id = ANY($$1::bigint[]) AND tt.taxonomy = ANY($$2::text[]) ORDER BY r.object_id, array_position($$2::text[], tt.taxonomy), t.name_norm, t.term_id"
+    let res = db.query(sql, [bp.db.p_ids(ids), bp.db.p_strs(taxonomies)], 0)?
+    for r in res.rows { out.terms.push_entry(bp.db.col_i64(r, 0), term_of(r, 1)) }
+    load_ancestors(db, mut out)?
+    out.authors = load_authors(db, authors)?
+    if pages.len() > 0 { out.paths = page_paths(db, pages)? }
+    if media { out.media = load_media(db, files)? }
+    out
+}
+
+priv fn load_ancestors(db: bp.db.Db, mut f: PostFacts) needs { bp.db.Io } fails { bp.core.BpError } {
+    let parents: Vec<i64> = []
+    for list in f.terms.values_view() { for t in list { if t.parent > 0 && !parents.contains(t.parent) { parents.push(t.parent) } } }
+    f.ancestors = term_ancestors(db, parents)?
+}
+
+/// These terms and the terms above them, by id.
+pub fn term_ancestors(db: bp.db.Db, ids: [i64]) -> Map<i64, bp.core.Term> needs { bp.db.Io } fails { bp.core.BpError } {
+    let out: Map<i64, bp.core.Term> = Map.new()
+    if ids.len() == 0 { return out }
+    let sql = "WITH RECURSIVE up AS (SELECT tt.term_id, tt.taxonomy, tt.parent, 1 AS depth FROM bp_term_taxonomy tt WHERE tt.term_id = ANY($$1::bigint[]) UNION SELECT tt.term_id, tt.taxonomy, tt.parent, up.depth + 1 FROM up JOIN bp_term_taxonomy tt ON tt.term_id = up.parent AND tt.taxonomy = up.taxonomy WHERE up.depth < 20) SELECT DISTINCT $TERM_FIELDS FROM up JOIN bp_term_taxonomy tt ON tt.term_id = up.term_id AND tt.taxonomy = up.taxonomy JOIN bp_terms t ON t.term_id = tt.term_id"
+    let res = db.query(sql, [bp.db.p_ids(ids)], 0)?
+    for r in res.rows { out.insert(bp.db.col_i64(r, 0), term_of(r, 0)) }
+    out
+}
+
+priv fn load_authors(db: bp.db.Db, ids: [i64]) -> Map<i64, Author> needs { bp.db.Io } fails { bp.core.BpError } {
+    let out: Map<i64, Author> = Map.new()
+    let res = db.query("SELECT id, display_name, user_nicename, description, user_email FROM bp_users WHERE id = ANY($1::bigint[])", [bp.db.p_ids(ids)], 0)?
+    for r in res.rows { out.insert(bp.db.col_i64(r, 0), Author { id: bp.db.col_i64(r, 0), name: bp.db.col_str(r, 1), slug: bp.db.col_str(r, 2), bio: bp.db.col_str(r, 3), email: bp.db.col_str(r, 4) }) }
+    out
+}
+
+/// Attachments with their sizes and texts.
+pub fn load_media(db: bp.db.Db, ids: [i64]) -> Vec<bp.blocks.Media> needs { bp.db.Io } fails { bp.core.BpError } {
+    if ids.len() == 0 { return [] }
+    let sql = "SELECT p.id, p.guid, p.post_parent, p.post_excerpt, (SELECT m.meta_value FROM bp_postmeta m WHERE m.post_id = p.id AND m.meta_key = '_wp_attached_file' LIMIT 1), (SELECT m.meta_value FROM bp_postmeta m WHERE m.post_id = p.id AND m.meta_key = '_wp_attachment_metadata' LIMIT 1), (SELECT m.meta_value FROM bp_postmeta m WHERE m.post_id = p.id AND m.meta_key = '_wp_attachment_image_alt' LIMIT 1) FROM bp_posts p WHERE p.id = ANY($1::bigint[]) AND p.post_type = 'attachment'"
+    let res = db.query(sql, [bp.db.p_ids(ids)], 0)?
+    [media_of(r) for r in res.rows]
+}
+
+pub fn media_of(r: [Option<Vec<u8>>]) -> bp.blocks.Media {
+    let file = bp.db.col_str(r, 4)
+    let url = if file.starts_with("http://") || file.starts_with("https://") { file.clone() } else if file.len() > 0 { "/wp-content/uploads/${file.trim_matches("/")}" } else { bp.db.col_str(r, 1) }
+    let data = bp.blocks.J.parse(bp.db.col_str(r, 5)) ?? bp.blocks.J.obj()
+    let out = bp.blocks.Media { id: bp.db.col_i64(r, 0), parent: bp.db.col_i64(r, 2), url: url.clone(), alt: bp.db.col_str(r, 6), caption: bp.db.col_str(r, 3), width: data.i64_or("width", 0), height: data.i64_or("height", 0) }
+    let slash = url.rfind("/") ?? 0
+    let folder = part(url, 0, slash + 1)
+    let sizes = data.copy_at(["sizes"])
+    for i in 0..std.num.min(sizes.keys.len(), sizes.items.len()) {
+        let s = sizes.items[i]
+        if s.s("file").len() == 0 { continue }
+        out.sizes.push(bp.blocks.MediaSize { name: sizes.keys[i].clone(), url: "$folder${s.s("file")}", width: s.i64_or("width", 0), height: s.i64_or("height", 0) })
+    }
+    out
+}
+
+/// Files on this site get its address in front.
+pub fn with_home(move media: Vec<bp.blocks.Media>, cfg: bp.core.SiteConfig) -> Vec<bp.blocks.Media> {
+    let site = site_of(cfg)
+    for m in mut media {
+        if m.url.starts_with("/") { m.url = "$site${m.url}" }
+        for s in mut m.sizes { if s.url.starts_with("/") { s.url = "$site${s.url}" } }
+    }
+    media
+}
+
+/// `get_avatar_url()`.
+pub fn avatar_url(email: str, size: i64) -> str {
+    "https://secure.gravatar.com/avatar/${bp.core.sha256_hex(std.bytes.of_str(std.text.lower(email.trim())))}?s=$size&d=mm&r=g"
+}
+
+/// `get_avatar()`.
+pub fn avatar_img(email: str, size: i64, alt: str, class: str, extra: str) -> str {
+    let quoted = esc(alt)
+    "<img alt='$quoted' src='${esc_url(avatar_url(email, size))}' srcset='${esc_url(avatar_url(email, size * 2))} 2x' class='avatar avatar-$size photo${if class.len() > 0 { " ${esc(class)}" } else { "" }}' height='$size' width='$size'$extra decoding='async'/>"
+}
+
+// Addresses.
+
+/// The category in a post's address: its primary one, or the one with the lowest id.
+priv fn address_category(p: bp.core.Post, f: PostFacts) -> str {
+    let best: Option<bp.core.Term> = .None
+    if f.terms.get_view(p.id) is .Some(list) {
+        for i in 0..list.len() {
+            let t = list[i]
+            if t.taxonomy != "category" { continue }
+            if t.term_id == p.primary_category_id { return term_path(t, f.ancestors) }
+            let lower = match best {
+                .Some(b) => t.term_id < b.term_id
+                .None => true
+            }
+            if lower { best = .Some(t.clone()) }
+        }
+    }
+    match best {
+        .Some(t) => term_path(t, f.ancestors)
+        .None => "uncategorized"
+    }
+}
+
+/// A term's slug after those of its ancestors.
+pub fn term_path(t: bp.core.Term, all: Map<i64, bp.core.Term>) -> str {
+    let path = t.slug.clone()
+    let parent = t.parent
+    for _ in 0..20 {
+        let .Some(up) = all.lookup(parent) else { break }
+        path = "${up.slug}/$path"
+        parent = up.parent
+    }
+    path
+}
+
+/// The structure of the addresses of a post type, "" for a type without addresses of its own.
+priv fn structure_of(post_type: str, cfg: bp.core.SiteConfig, reg: bp.core.SiteRegistry) -> str {
+    if cfg.permalink_structure.len() == 0 { return "" }
+    if post_type == "post" { return trim_slashes(cfg.permalink_structure) }
+    if post_type == "page" { return "%pagename%" }
+    let .Some(d) = reg.get_post_type(post_type) else { return "" }
+    if !d.public || d.rewrite_slug.len() == 0 { return "" }
+    let base = trim_slashes(d.rewrite_slug)
+    if base.contains("%postname%") { base } else { "$base/%postname%" }
+}
+
+/// `get_permalink()`.
+pub fn post_url(p: bp.core.Post, f: PostFacts, cfg: bp.core.SiteConfig, reg: bp.core.SiteRegistry) -> str {
+    let home = home_of(cfg)
+    if p.post_type == "page" && cfg.show_on_front == "page" && cfg.page_on_front == p.id { return "$home/" }
+    let form = structure_of(p.post_type, cfg, reg)
+    let listed = p.post_status == "publish" || p.post_status == "private" || p.post_status == "inherit"
+    if form.len() == 0 || p.post_name.len() == 0 || !listed || p.post_date.len() < 19 {
+        return if p.post_type == "page" { "$home/?page_id=${p.id}" } else if p.post_type == "post" { "$home/?p=${p.id}" } else { "$home/?post_type=${p.post_type}&p=${p.id}" }
+    }
+    let d = p.post_date
+    let out = form.replace("%year%", part(d, 0, 4)).replace("%monthnum%", part(d, 5, 7)).replace("%day%", part(d, 8, 10))
+    out = out.replace("%hour%", part(d, 11, 13)).replace("%minute%", part(d, 14, 16)).replace("%second%", part(d, 17, 19)).replace("%post_id%", "${p.id}")
+    if out.contains("%category%") { out = out.replace("%category%", address_category(p, f)) }
+    if out.contains("%author%") {
+        let slug = if f.authors.get_view(p.post_author) is .Some(a) { a.slug.clone() } else { "" }
+        if slug.len() == 0 { return "$home/?p=${p.id}" }
+        out = out.replace("%author%", slug)
+    }
+    out = out.replace("%pagename%", f.paths.lookup(p.id) ?? p.post_name).replace("%postname%", p.post_name)
+    slashed(cfg, "$home/$out")
+}
+
+/// `get_term_link()`.
+pub fn term_url(t: bp.core.Term, ancestors: Map<i64, bp.core.Term>, cfg: bp.core.SiteConfig, reg: bp.core.SiteRegistry) -> str {
+    let home = home_of(cfg)
+    if cfg.permalink_structure.len() == 0 { return if t.taxonomy == "category" { "$home/?cat=${t.term_id}" } else if t.taxonomy == "post_tag" { "$home/?tag=${t.slug}" } else { "$home/?${t.taxonomy}=${t.slug}" } }
+    let base = t.taxonomy.clone()
+    if reg.get_taxonomy(t.taxonomy) is .Some(d) { if d.rewrite_slug.len() > 0 { base = trim_slashes(d.rewrite_slug) } }
+    slashed(cfg, "$home/${if base.len() > 0 { "$base/" } else { "" }}${term_path(t, ancestors)}")
+}
+
+pub fn author_url(slug: str, id: i64, cfg: bp.core.SiteConfig) -> str {
+    if cfg.permalink_structure.len() == 0 { "${home_of(cfg)}/?author=$id" } else { slashed(cfg, "${home_of(cfg)}/author/$slug") }
+}
+
+/// The address of another page of a listing: "/category/news/page/2/".
+pub fn paged_url(base: str, page: i64, cfg: bp.core.SiteConfig) -> str {
+    if page <= 1 { return base.clone() }
+    let query = ""
+    let path = base.clone()
+    if (try base.find("?")).ok() is .Some(q) {
+        path = part(base, 0, q)
+        query = part(base, q + 1, base.len())
+    }
+    if cfg.permalink_structure.len() == 0 { return "$path?${if query.len() > 0 { "$query&" } else { "" }}paged=$page" }
+    "${slashed(cfg, "${if path.ends_with("/") { path.clone() } else { "$path/" }}page/$page")}${if query.len() > 0 { "?$query" } else { "" }}"
+}

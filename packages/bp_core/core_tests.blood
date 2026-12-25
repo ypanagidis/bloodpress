@@ -1,0 +1,835 @@
+namespace bp.core
+
+// Expected values marked "from WordPress" were written by WordPress 7.2 on PHP 8.4, with the
+// salts of the default `SiteConfig`.
+
+// ---- Digests ----
+
+test "digests cases" {
+    assert hex_lower(b"\x00\x0f\xff") == "000fff"
+    assert hex_lower([]) == ""
+    assert md5_hex(b"") == "d41d8cd98f00b204e9800998ecf8427e"
+    assert sha256_hex(b"abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "hmac_md5 matches RFC 2202 and PHP" {
+    let digest = hmac_md5(b"Jefe", b"what do ya want for nothing?")
+    assert hex_lower(digest) == "750c783e6ab0b503eaa86e310a5db738"
+    assert hmac_md5_hex("Jefe", "what do ya want for nothing?") == "750c783e6ab0b503eaa86e310a5db738"
+    // A key longer than a block is hashed first.
+    assert hmac_md5_hex("k".repeat(100), "data") == "38a034384b6cbf08275f34dc859e6d6b"
+}
+
+test "random_hex cases" {
+    provide { std.sys.Random.Live } {
+        let a = random_hex(16)?
+        let b = random_hex(16)?
+        assert a.len() == 32
+        assert a != b
+        assert random_hex(0)? == ""
+    }
+}
+
+// ---- Passwords ----
+
+test "bcrypt matches crypt(3)" {
+    // From PHP's crypt(): the 72-byte limit, a key of exactly 71 and its NUL, none, high bytes.
+    assert verify_wp_password("ab".repeat(36), "$$2y$$04$$abcdefghijklmnopqrstuuM7VGf5m9F/mCbwd9338qP/WEb3LjMbu")
+    assert verify_wp_password("${"ab".repeat(36)}c", "$$2y$$04$$abcdefghijklmnopqrstuuM7VGf5m9F/mCbwd9338qP/WEb3LjMbu")
+    assert verify_wp_password("a".repeat(71), "$$2y$$05$$......................QRDD8J6orLXQdF7mRHrTCAVpeHL8ui.")
+    assert !verify_wp_password("a".repeat(70), "$$2y$$05$$......................QRDD8J6orLXQdF7mRHrTCAVpeHL8ui.")
+    assert verify_wp_password("", "$$2y$$04$$zzzzzzzzzzzzzzzzzzzzzui03xBzXgofNodTRmeXjY4xrMhnsNteq")
+    assert verify_wp_password("ÿπ£", "$$2b$$04$$zzzzzzzzzzzzzzzzzzzzzuoJV26u/7NkcVOZeOFwa8jkBANo4Wgv.")
+    // The vector every implementation carries.
+    assert verify_wp_password("U*U", "$$2a$$05$$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW")
+    assert !verify_wp_password("U*V", "$$2a$$05$$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW")
+}
+
+test "passwords hashed by WordPress verify" {
+    let cases: [(str, str); 12] = [
+        ("secret", "$$wp$$2y$$04$$1bqFCXYGgoF9aQM7nMuXsOZEBvERbj6frfeLBBguwUQti0zUhBwh2")
+        ("secret", "$$2y$$04$$s.g0hgQO/sPdIYNUMmBoj.xwh6VfMllFG0/QXqHiAE1eveJkllQ4i")
+        ("secret", "$$P$$Bno8zfmH3jSvTyo4jPgdiuXdR8rsi41")
+        ("secret", "5ebe2294ecd0e0f08eab7690d2a6ee69")
+        ("Κωδικός 123", "$$wp$$2y$$04$$3ptDD1JdiFjY/Y.qgaN71uyiUlbt02Nz.5ddG9sYGPMgsnLexMDMi")
+        ("Κωδικός 123", "$$2y$$04$$dSuV9gQggefCbSusTfKrBeA3lUc1dC0IiiiK/6pvRb3CKamPuvQ72")
+        ("Κωδικός 123", "$$P$$Bd14pjQ5u7aCe/K.r6LVRwZfxdQw/U/")
+        // Hashing trims, checking does not.
+        ("padded", "$$wp$$2y$$04$$e84YwVTydzwZPxmZdq8OKOBpl4Tm/Mur5DlKPu.KKC6rvdFYxI85.")
+        (" padded ", "$$2y$$04$$qmpYuNx7VuH5SP8ZIopbIOsW1.UFdLG9AFlZBdQlFDh/JiC3.hXFW")
+        (" padded ", "$$P$$B8w/x7o2f.jwf7eMmqFBZ.4xQCmAyp1")
+        ("$LONG", "$$wp$$2y$$04$$2Mmly0lPeOxG5FLZQkrj.uKB6lyg4BQ63vCC.edfbZRhITgeEXjOa")
+        ("$LONG", "$$P$$BWE/T8ca./H7oCPT0zbBspaO4eeagf/")
+    ]
+    for c in cases {
+        assert verify_wp_password(c.0, c.1)
+        assert !verify_wp_password("${c.0}x", c.1)
+        assert !verify_wp_password("", c.1)
+    }
+    assert !verify_wp_password(" padded ", "$$wp$$2y$$04$$e84YwVTydzwZPxmZdq8OKOBpl4Tm/Mur5DlKPu.KKC6rvdFYxI85.")
+}
+
+const LONG: str = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+
+test "phpBB hashes verify" {
+    assert verify_wp_password("secret", "$$H$$Bno8zfmH3jSvTyo4jPgdiuXdR8rsi41")
+}
+
+test "malformed hashes never verify" {
+    let hashes: [str; 12] = [
+        "", "*", "x", "$$wp", "$$wp$$2y$$04$$short", "$$P$$", "$$P$$!no8zfmH3jSvTyo4jPgdiuXdR8rsi41"
+        "$$2y$$99$$zzzzzzzzzzzzzzzzzzzzzui03xBzXgofNodTRmeXjY4xrMhnsNteq"
+        "$$2y$$03$$zzzzzzzzzzzzzzzzzzzzzui03xBzXgofNodTRmeXjY4xrMhnsNteq"
+        "$$2y$$0x$$zzzzzzzzzzzzzzzzzzzzzui03xBzXgofNodTRmeXjY4xrMhnsNteq"
+        "$$2z$$04$$zzzzzzzzzzzzzzzzzzzzzui03xBzXgofNodTRmeXjY4xrMhnsNteq"
+        "$$2y$$04$$zzzz zzzzzzzzzzzzzzzzui03xBzXgofNodTRmeXjY4xrMhnsNteq"
+    ]
+    for h in hashes { assert !verify_wp_password("", h) }
+    // A NUL must not cut the password short.
+    assert !verify_wp_password("\0", "$$2y$$04$$zzzzzzzzzzzzzzzzzzzzzui03xBzXgofNodTRmeXjY4xrMhnsNteq")
+    assert !verify_wp_password("a".repeat(4097), md5_hex(std.bytes.of_str("a".repeat(4097))))
+}
+
+test "hash_wp_password cases" {
+    provide { std.sys.Random.Live } {
+        let hash = hash_wp_password("  Μυστικό!  ")?
+        assert hash.starts_with("$$wp$$2y$$10$$")
+        assert hash.len() == 63
+        assert verify_wp_password("Μυστικό!", hash)
+        assert !verify_wp_password("μυστικό!", hash)
+        assert !wp_password_needs_rehash(hash)
+        assert hash_wp_password("a".repeat(4097))? == "*"
+    }
+}
+
+test "wp_password_needs_rehash cases" {
+    assert wp_password_needs_rehash("$$P$$Bno8zfmH3jSvTyo4jPgdiuXdR8rsi41")
+    assert wp_password_needs_rehash("5ebe2294ecd0e0f08eab7690d2a6ee69")
+    assert wp_password_needs_rehash("$$wp$$2y$$04$$1bqFCXYGgoF9aQM7nMuXsOZEBvERbj6frfeLBBguwUQti0zUhBwh2")
+    // PHP 8.4 hashes with cost 12: do not weaken it.
+    assert !wp_password_needs_rehash("$$wp$$2y$$12$$75L1QZ0SzizCKnmiR4ZO7ezGa9x1gO2i1cwlfDIhVo7Hlz0g7u.vu")
+}
+
+// ---- Nonces ----
+
+const NOW: i64 = 1798156800
+
+test "wp_nonce_tick rounds up" {
+    assert wp_nonce_tick(NOW) == 41624
+    assert wp_nonce_tick(NOW + 1) == 41625
+    assert wp_nonce_tick(NOW + 43200) == 41625
+    assert wp_nonce_tick(0) == 0
+}
+
+test "nonces from WordPress" {
+    let cfg = SiteConfig {}
+    assert wp_create_nonce(cfg, "wp_rest", 7, "tok123", NOW) == "90d10c6c5f"
+    assert wp_create_nonce(cfg, "wp_rest", 7, "tok123", NOW - 43200) == "0142df8d40"
+    assert wp_create_nonce(cfg, "heartbeat-nonce", 0, "", NOW) == "78f6568684"
+}
+
+test "wp_verify_nonce cases" {
+    let cfg = SiteConfig {}
+    assert wp_verify_nonce(cfg, "90d10c6c5f", "wp_rest", 7, "tok123", NOW) == 1
+    assert wp_verify_nonce(cfg, "0142df8d40", "wp_rest", 7, "tok123", NOW) == 2
+    assert wp_verify_nonce(cfg, "90d10c6c5f", "wp_rest", 7, "tok123", NOW + 43200) == 2
+    assert wp_verify_nonce(cfg, "90d10c6c5f", "wp_rest", 7, "tok123", NOW + 86400) == 0
+    assert wp_verify_nonce(cfg, "90d10c6c5f", "wp_rest", 8, "tok123", NOW) == 0
+    assert wp_verify_nonce(cfg, "90d10c6c5f", "wp_rest", 7, "other", NOW) == 0
+    assert wp_verify_nonce(cfg, "90d10c6c5f", "delete-post_1", 7, "tok123", NOW) == 0
+    assert wp_verify_nonce(cfg, "", "wp_rest", 7, "tok123", NOW) == 0
+}
+
+test "wp_salt and wp_hash" {
+    let cfg = SiteConfig {}
+    assert wp_salt(cfg, "auth") == "bloodpress-auth-key-change-mebloodpress-auth-salt-change-me"
+    assert wp_salt(cfg, "nonce") == "bloodpress-nonce-key-change-mebloodpress-nonce-salt-change-me"
+    assert wp_salt(cfg, "secure_auth") != wp_salt(cfg, "logged_in")
+    assert wp_salt(cfg, "other") == "${cfg.auth_key}${hmac_md5_hex(cfg.auth_key, "other")}"
+    assert wp_hash(cfg, "41624|wp_rest|7|tok123", "nonce")[20..30] == "90d10c6c5f"
+}
+
+// ---- Auth cookies ----
+
+const EXPIRES: i64 = 1798329600
+
+priv fn cookie_user(user_pass: str) -> User {
+    User { id: 9, user_login: "maria.k", user_pass: user_pass.clone() }
+}
+
+test "cookie names" {
+    let site = "http://127.0.0.1:8080"
+    assert cookie_hash(site) == "ef301f25d1b8e2bca70fafc1316f1a92"
+    assert cookie_hash("") == ""
+    assert logged_in_cookie_name(site) == "wordpress_logged_in_ef301f25d1b8e2bca70fafc1316f1a92"
+    assert auth_cookie_name(site) == "wordpress_ef301f25d1b8e2bca70fafc1316f1a92"
+    assert secure_auth_cookie_name(site) == "wordpress_sec_ef301f25d1b8e2bca70fafc1316f1a92"
+}
+
+test "auth cookies from WordPress" {
+    // (user_pass, scheme, hmac) for every hash format, from wp_generate_auth_cookie().
+    let cases: [(str, str, str); 7] = [
+        ("$$P$$Bno8zfmH3jSvTyo4jPgdiuXdR8rsi41", "auth", "3f33e967d5a58a3aec0b3070bcac03ee657f75175a1c13b72f8c8f1e715053f0")
+        ("$$P$$Bno8zfmH3jSvTyo4jPgdiuXdR8rsi41", "secure_auth", "20c4b4d319a2c52363b267c180e720d4b44ec8d72eb86b4f2c7f5aacca96117b")
+        ("$$P$$Bno8zfmH3jSvTyo4jPgdiuXdR8rsi41", "logged_in", "134a9e391b8d5d7114037875037336b11f6580bd55a0d20d24271c4a84797dbd")
+        ("$$wp$$2y$$04$$1bqFCXYGgoF9aQM7nMuXsOZEBvERbj6frfeLBBguwUQti0zUhBwh2", "auth", "bd875113d3dd32f673ce50ae6b7a79176cbdcdf6dcd8fdf2aade5f03793049f0")
+        ("$$wp$$2y$$04$$1bqFCXYGgoF9aQM7nMuXsOZEBvERbj6frfeLBBguwUQti0zUhBwh2", "logged_in", "3f44f677a10a194ec213732653bbcbaeab0456d86333a513e35f6995a665b01f")
+        ("$$2y$$04$$s.g0hgQO/sPdIYNUMmBoj.xwh6VfMllFG0/QXqHiAE1eveJkllQ4i", "logged_in", "6670c22063a2a6e7e3c9c4e91c07cb3b1d08e73e88e9944eade0a4062006a6ea")
+        ("5ebe2294ecd0e0f08eab7690d2a6ee69", "logged_in", "afd08d843a2e857c17c36299e3d47aa3e0ec0dc17db5a82b2751e98e65420284")
+    ]
+    let cfg = SiteConfig {}
+    for c in cases {
+        let user = cookie_user(c.0)
+        let cookie = build_auth_cookie(cfg, user, EXPIRES, "TOKENabc", c.1)
+        assert cookie == "maria.k|$EXPIRES|TOKENabc|${c.2}"
+        assert verify_auth_cookie(cfg, cookie, user, c.1, NOW) == .Some("TOKENabc")
+    }
+}
+
+test "parse_auth_cookie cases" {
+    let .Some(p) = parse_auth_cookie("bob|123|tok|mac") else { fail NotFound {} }
+    assert p.0 == "bob" && p.1 == 123 && p.2 == "tok" && p.3 == "mac"
+    let .Some(q) = parse_auth_cookie("bob%7C123%7Ctok%7Cmac") else { fail NotFound {} }
+    assert q.0 == "bob" && q.3 == "mac"
+    for bad in ["", "bob", "bob|123|tok", "bob|123|tok|mac|x", "bob|x|tok|mac", "bob|99999999999999999999|tok|mac", "%7C", "|||"] {
+        assert parse_auth_cookie(bad).is_none()
+    }
+}
+
+test "verify_auth_cookie refuses what is not genuine" {
+    let cfg = SiteConfig {}
+    let user = cookie_user("$$P$$Bno8zfmH3jSvTyo4jPgdiuXdR8rsi41")
+    let cookie = build_auth_cookie(cfg, user, EXPIRES, "TOKENabc", "logged_in")
+    assert verify_auth_cookie(cfg, url_encode(cookie), user, "logged_in", NOW) == .Some("TOKENabc")
+    assert verify_auth_cookie(cfg, cookie, user, "logged_in", EXPIRES).is_some()
+    assert verify_auth_cookie(cfg, cookie, user, "logged_in", EXPIRES + 1).is_none()
+    assert verify_auth_cookie_grace(cfg, cookie, user, "logged_in", EXPIRES + 3600, 3600).is_some()
+    assert verify_auth_cookie_grace(cfg, cookie, user, "logged_in", EXPIRES + 3601, 3600).is_none()
+    assert verify_auth_cookie(cfg, cookie, user, "auth", NOW).is_none()
+    assert verify_auth_cookie(cfg, cookie.replace("TOKENabc", "TOKENabd"), user, "logged_in", NOW).is_none()
+    assert verify_auth_cookie(cfg, cookie.replace("$EXPIRES", "9223372036854775807"), user, "logged_in", NOW).is_none()
+    assert verify_auth_cookie(cfg, cookie, User { user_login: "maria", ..user.clone() }, "logged_in", NOW).is_none()
+    assert verify_auth_cookie(cfg, cookie, User { user_pass: "$$P$$BchangedjSvTyo4jPgdiuXdR8rsi41", ..user.clone() }, "logged_in", NOW).is_none()
+    assert verify_auth_cookie(SiteConfig { logged_in_salt: "x" }, cookie, user, "logged_in", NOW).is_none()
+    assert verify_auth_cookie(cfg, "", user, "logged_in", NOW).is_none()
+}
+
+// ---- JWT ----
+
+const JWT: str = "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJodHRwczovL3d3dy5leGFtcGxlLmdyIiwiaWF0IjoxNzk4MTU2ODAwLCJuYmYiOjE3OTgxNTY4MDAsImV4cCI6MTc5ODc2MTYwMCwiZGF0YSI6eyJ1c2VyIjp7ImlkIjoiNDIifX19.qreagseFx730CoCEDO1RNRY1gjKACLzB7sKyB81s0eY"
+
+/// A token over any header and payload, signed with "jwt-secret".
+priv fn signed_jwt(header: str, payload: str) -> str {
+    let body = "${std.enc.base64_str(std.bytes.of_str(header), .UrlNoPad)}.${std.enc.base64_str(std.bytes.of_str(payload), .UrlNoPad)}"
+    let mac = std.crypto.hmac_sha256(b"jwt-secret", std.bytes.of_str(body))
+    "$body.${std.enc.base64_str(mac, .UrlNoPad)}"
+}
+
+test "sign_jwt writes the token PHP writes" {
+    assert sign_jwt("jwt-secret", 42, "https://www.example.gr", NOW, 604800) == JWT
+    assert sign_jwt("", 42, "https://www.example.gr", NOW, 604800) == ""
+}
+
+test "verify_jwt cases" {
+    assert verify_jwt("jwt-secret", JWT, NOW) == .Some(42)
+    assert verify_jwt("jwt-secret", JWT, NOW + 604799) == .Some(42)
+    assert verify_jwt("jwt-secret", JWT, NOW + 604800).is_none()
+    assert verify_jwt("jwt-secret", JWT, NOW - 1).is_none()
+    assert verify_jwt("other", JWT, NOW).is_none()
+    assert verify_jwt("", JWT, NOW).is_none()
+    assert verify_jwt_issuer("jwt-secret", JWT, "https://www.example.gr", NOW) == .Some(42)
+    assert verify_jwt_issuer("jwt-secret", JWT, "https://evil.example", NOW).is_none()
+    for bad in ["", ".", "..", "a.b.c", "${JWT}x", "$JWT.x", JWT[0..100]] { assert verify_jwt("jwt-secret", bad, NOW).is_none() }
+}
+
+test "verify_jwt checks the claims" {
+    let head = "{\"typ\":\"JWT\",\"alg\":\"HS256\"}"
+    assert verify_jwt("jwt-secret", signed_jwt(head, "{\"exp\":2000000000,\"data\":{\"user\":{\"id\":5}}}"), NOW) == .Some(5)
+    assert verify_jwt("jwt-secret", signed_jwt("{\"alg\":\"none\"}", "{\"exp\":2000000000,\"data\":{\"user\":{\"id\":5}}}"), NOW).is_none()
+    for payload in ["{}", "[]", "nope", "{\"data\":{\"user\":{\"id\":5}}}", "{\"exp\":2000000000,\"data\":{\"user\":{\"id\":0}}}", "{\"exp\":2000000000,\"data\":{\"user\":{\"id\":\"x\"}}}", "{\"exp\":2000000000,\"data\":[]}"] {
+        assert verify_jwt("jwt-secret", signed_jwt(head, payload), NOW).is_none()
+    }
+}
+
+// ---- Roles and capabilities ----
+
+const ROLES: [str; 6] = ["administrator", "editor", "author", "contributor", "subscriber", ""]
+
+priv fn role_user(role: str) -> User {
+    User { id: 5, roles: if role.is_empty() { [] } else { [role.clone()] } }
+}
+
+test "role_caps cases" {
+    assert role_caps("administrator").len() == 61
+    assert role_caps("editor").len() == 34
+    assert role_caps("author").len() == 10
+    assert role_caps("contributor").len() == 5
+    assert role_caps("subscriber") == ["read", "level_0"]
+    assert role_caps("shop_manager").is_empty()
+    assert role_caps("administrator").contains("manage_options") && !role_caps("editor").contains("manage_options")
+}
+
+test "plugins add capabilities to roles" {
+    let r = SiteRegistry.wp_default("7.2")
+    r.register_role_cap("editor", "manage_layouts")
+    r.register_role_cap("editor", "manage_layouts")
+    r.register_role_cap("editor", "edit_posts")
+    r.register_role_cap("fact_checker", "check_facts")
+    r.register_role_cap("", "x")
+    assert r.role_caps.len() == 3 && r.caps_of_role("editor").len() == role_caps("editor").len() + 1
+    assert r.caps_of_role("fact_checker") == ["check_facts"] && r.caps_of_role("author") == role_caps("author")
+    let editor = User { roles: ["editor"] }
+    assert !user_has_cap(editor, "manage_layouts")
+    r.grant_role_caps(mut editor)
+    assert user_has_cap(editor, "manage_layouts") && user_has_cap(editor, "edit_posts") && !user_has_cap(editor, "check_facts")
+    let author = User { roles: ["author"], plugin_caps: ["manage_layouts"] }
+    r.grant_role_caps(mut author)
+    assert !user_has_cap(author, "manage_layouts")
+    // What a user is refused by name stays refused.
+    let refused = User { roles: ["editor"], extra_caps_json: "{\"manage_layouts\":false}" }
+    r.grant_role_caps(mut refused)
+    assert !user_has_cap(refused, "manage_layouts")
+}
+
+test "user_has_cap answers as WordPress does" {
+    let caps: [str; 35] = [
+        "promote_user", "edit_user", "edit_css", "upload_themes", "update_languages", "install_languages", "resume_plugin", "resume_themes", "customize", "edit_categories"
+        "assign_categories", "assign_post_tags", "manage_privacy_options", "update_php", "update_https", "unfiltered_upload", "manage_links", "delete_site", "edit_post", "edit_blocks"
+        "publish_blocks", "view_site_health_checks", "activate_plugin", "level_7", "read", "administrator", "editor", "nope", "exist", "do_not_allow"
+        "edit_posts", "manage_options", "setup_network", "create_users", "edit_dashboard"
+    ]
+    let want: [str; 6] = [
+        "11111111111111100001111111001011111"
+        "00100000011100000001100110101010000"
+        "00000000001100000001100010001010000"
+        "00000000001100000001000010001010000"
+        "00000000000000000000000010001000000"
+        "00000000000000000000000000001000000"
+    ]
+    for r in 0..6 {
+        let user = role_user(ROLES[r])
+        for i in 0..caps.len() {
+            let got = "${ROLES[r]} ${caps[i]} ${user_has_cap(user, caps[i])}"
+            assert got == "${ROLES[r]} ${caps[i]} ${want[r].byte(i) == '1'}"
+        }
+    }
+}
+
+test "extra capabilities override roles" {
+    let user = User { id: 5, roles: ["editor"], extra_caps_json: "{\"manage_options\":true,\"publish_posts\":false}" }
+    assert user_has_cap(user, "manage_options")
+    assert !user_has_cap(user, "publish_posts")
+    assert user_has_cap(user, "edit_others_posts")
+    assert !user_has_cap(User { roles: ["editor"], extra_caps_json: "{\"do_not_allow\":true}" }, "do_not_allow")
+    // Broken JSON grants nothing and takes nothing away.
+    assert user_has_cap(User { roles: ["editor"], extra_caps_json: "{oops" }, "edit_posts")
+    assert !user_has_cap(User { extra_caps_json: "{oops" }, "edit_posts")
+    assert user_has_cap(User { roles: ["subscriber", "author"] }, "publish_posts")
+}
+
+test "user_can_edit_user cases" {
+    assert user_can_edit_user(role_user("subscriber"), 5)
+    assert !user_can_edit_user(role_user("editor"), 6)
+    assert user_can_edit_user(role_user("administrator"), 6)
+    assert !user_can_edit_user(User {}, 0)
+}
+
+/// One hex digit per status and author (own, then another's): edit 8, delete 4, read 2, publish 1.
+priv fn post_matrix(user: User, post_type: str) -> str {
+    let out = ""
+    for status in ["publish", "future", "draft", "pending", "private", "trash"] {
+        for author in [5i64, 9] {
+            let post = Post { id: 1, post_type: post_type.clone(), post_status: status.clone(), post_author: author }
+            let bits: u64 = 0
+            if user_can_edit_post(user, post) { bits += 8 }
+            if user_can_delete_post(user, post) { bits += 4 }
+            if user_can_read_post(user, post) { bits += 2 }
+            if user_can_publish_post(user, post) { bits += 1 }
+            assert user_can_post(user, "edit_post", post) == (bits & 8 != 0)
+            assert user_can_post(user, "delete_page", post) == (bits & 4 != 0)
+            assert user_can_post(user, "read_post", post) == (bits & 2 != 0)
+            assert user_can_post(user, "publish_post", post) == (bits & 1 != 0)
+            out.push(["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"][bits])
+        }
+    }
+    out
+}
+
+test "post capabilities by role, type, status and author, from WordPress" {
+    let types: [str; 11] = ["post", "page", "attachment", "wp_block", "nav_menu_item", "wp_navigation", "wp_template", "wp_template_part", "wp_font_family", "wp_font_face", "wp_global_styles"]
+    let want: [(str, str); 6] = [
+        // Patterns differ on purpose: see `post_type_caps`.
+        ("administrator", "ffffffffffff ffffffffffff ffffffffffff ffffffffffff ffffffffffff ffffffffffff ffffffffffff ffffffffffff ffffffffffff ffffffffffff ffffffffffff")
+        ("editor", "ffffffffffff ffffffffffff ffffffffffff ffffffffffff 222020202020 222020202020 000000000000 000000000000 000000000000 000000000000 333171717371")
+        ("author", "f3f1f1f1f1f1 222020202020 f3f3f3f3f1f1 f3f1f1f1f1f1 222020202020 222020202020 000000000000 000000000000 000000000000 000000000000 333171717171")
+        ("contributor", "2220e0e0e0e0 222020202020 2222e2e2e0e0 2220e0e0e0e0 222020202020 222020202020 000000000000 000000000000 000000000000 000000000000 222060606060")
+        ("subscriber", "222020202020 222020202020 222222222020 000000000000 222020202020 222020202020 000000000000 000000000000 000000000000 000000000000 000000000000")
+        ("", "000000000000 000000000000 000000000000 000000000000 000000000000 000000000000 000000000000 000000000000 000000000000 000000000000 000000000000")
+    ]
+    for c in want {
+        let user = role_user(c.0)
+        let columns = c.1.split(" ")
+        for i in 0..types.len() {
+            assert "${c.0} ${types[i]} ${post_matrix(user, types[i])}" == "${c.0} ${types[i]} ${columns[i]}"
+        }
+    }
+}
+
+test "post_type_caps cases" {
+    assert post_type_caps("page").edit_others == "edit_others_pages"
+    assert post_type_caps("attachment").create == "upload_files"
+    assert post_type_caps("wp_block").read == "edit_posts"
+    assert post_type_caps("wp_template").delete_private == "edit_theme_options"
+    assert post_type_caps("wp_font_face").edit_private == "edit_private_posts"
+    assert post_type_caps("timeline").publish == "publish_posts"
+}
+
+test "trashed posts remember that they were published" {
+    let draft = Post { post_author: 5, post_status: "trash", meta_json: "{\"_wp_trash_meta_status\":\"draft\"}" }
+    let published = Post { post_author: 5, post_status: "trash", meta_json: "{\"_wp_trash_meta_status\":[\"publish\"]}" }
+    assert user_can_edit_post(role_user("contributor"), draft)
+    assert !user_can_edit_post(role_user("contributor"), published)
+    assert !user_can_delete_post(role_user("contributor"), published)
+    assert user_can_edit_post(role_user("author"), published)
+}
+
+test "reading attachments and visitors" {
+    let loose = Post { post_type: "attachment", post_status: "inherit", post_author: 9 }
+    assert user_can_read_post(role_user("subscriber"), loose)
+    assert !user_can_read_post(role_user("subscriber"), Post { post_parent: 3, ..loose.clone() })
+    assert !user_can_read_post(User {}, Post { post_author: 0 })
+    // Nobody owns a post without an author.
+    assert !user_can_edit_post(User { roles: ["contributor"] }, Post { post_author: 0, post_status: "draft" })
+}
+
+// ---- Greeklish and slugs ----
+
+test "greek_to_latin cases" {
+    let cases: [(str, str); 28] = [
+        ("Η Ελλάδα", "I Ellada")
+        ("ουρανός", "ouranos")
+        ("αίμα και είναι οικονομία", "aima kai einai oikonomia")
+        ("αυγό αυτό", "avgo afto")
+        ("Ευρώπη ευχαριστώ", "Evropi efxaristo")
+        ("εφηύρε", "efivre")
+        ("ταύρος ναυτικό", "tavros naftiko")
+        ("ταυ", "taf")
+        ("μπάλα κόμπος", "bala kompos")
+        ("ντομάτα κέντρο", "domata kentro")
+        ("Αγκυρα αγγελία γκολ", "Agyra agelia gol")
+        ("τσάι τζάμι", "tsai tzami")
+        ("θάλασσα ψωμί ξένος χώρα", "thalassa psomi ksenos xora")
+        ("άυλος προϋπολογισμός", "aylos proypologismos")
+        ("μαΐου Μάιος", "maiou Maios")
+        ("ΘΕΣΣΑΛΟΝΙΚΗ", "THESSALONIKI")
+        ("ΨΥΧΗ Ψυχή", "PSYXI Psyxi")
+        ("ΟΥΚΡΑΝΙΑ Ουκρανία", "OUKRANIA Oukrania")
+        ("ΑΥΤΟ", "AFTO")
+        ("ΜΠΑΛΑ Μπάλα", "BALA Bala")
+        ("ΐ ΰ Ϊ Ϋ", "i y I Y")
+        ("σεισμός", "seismos")
+        ("ᾠδή τῷ Ἀθηναίων", "odi to Athinaion")
+        ("εὐχή", "efxi")
+        ("Covid-19: μέτρα", "Covid-19: metra")
+        ("Brexit", "Brexit")
+        ("αι\u{308}", "ai")
+        ("«Ωραία» €5", "«Oraia» €5")
+    ]
+    for c in cases { assert "${c.0} ${greek_to_latin(c.0)}" == "${c.0} ${c.1}" }
+    // Decomposed text reads the same as composed.
+    assert greek_to_latin("Ευ\u{301}βοια") == "Evvoia"
+    assert greek_to_latin("α\u{301}υλος") == "aylos"
+}
+
+test "greek_to_latin covers every letter" {
+    let lower = "αβγδεζηθικλμνξοπρσςτυφχψωάέήίόύώϊϋΐΰ"
+    for c in lower.chars() {
+        let latin = greek_to_latin(std.text.from_scalar(c))
+        assert latin.len() > 0 && latin.is_ascii()
+        let upper = greek_to_latin(std.text.from_scalar(c).upper())
+        assert upper.lower() == latin
+    }
+}
+
+test "greek_to_latin_strict spells slugs letter by letter" {
+    let cases: [(str, str); 8] = [
+        ("Αυτό ευχαριστώ", "ayto eyxaristo")
+        ("Αγγελία άγκυρα", "aggelia agkyra")
+        ("μπάλα ντομάτα", "mpala ntomata")
+        ("ουρανός άυλος", "ouranos aylos")
+        ("ηυξημένος ηυρε", "ifksimenos iure")
+        ("ψυχή ξένος", "psyxi ksenos")
+        ("5€ τζάμι", "5  tzami")
+        ("Brexit", "Brexit")
+    ]
+    for c in cases { assert "${c.0} ${greek_to_latin_strict(c.0)}" == "${c.0} ${c.1}" }
+}
+
+test "sanitize_title cases" {
+    for c in SANITIZE_LATIN_CASES { assert "${c.0} ${sanitize_title(c.0)}" == "${c.0} ${c.1}" }
+    assert sanitize_title("Η κυβέρνηση ανακοίνωσε νέα μέτρα – Τι αλλάζει!") == "i-kyvernisi-anakoinose-nea-metra-ti-allazei"
+    assert sanitize_title("«Αυστηρό» μήνυμα/Μητσοτάκης: 100% «ναι»") == "afstiro-minyma-mitsotakis-100-nai"
+    assert sanitize_title("") == ""
+    assert sanitize_title("!!!") == ""
+    assert sanitize_title("α".repeat(500)).len() == 200
+    assert sanitize_title("/../../etc\0") == "etc"
+}
+
+// ---- Entities, tags, typography ----
+
+test "decode_entities cases" {
+    let cases: [(str, str); 12] = [
+        ("&lt;b&gt; &amp; &quot;x&quot; &apos;", "<b> & \"x\" '")
+        ("&Alpha;&theta;ή&nu;&alpha;", "Αθήνα")
+        ("&hellip;&nbsp;&euro;", "…\u{a0}€")
+        ("&#8217;&#x2019;&#X2019;", "’’’")
+        ("&#128512;", "😀")
+        ("&#146;", "’")
+        ("&#0;&#xD800;&#x110000;&#99999999999999999999;", "\u{fffd}\u{fffd}\u{fffd}\u{fffd}")
+        ("&amp;lt;", "&lt;")
+        ("&nope; &amp &; &#; &#x; &", "&nope; &amp &; &#; &#x; &")
+        ("AT&T", "AT&T")
+        ("", "")
+        ("&toolongtobeanentity;", "&toolongtobeanentity;")
+    ]
+    for c in cases { assert decode_entities(c.0) == c.1 }
+    // Every entry of the table decodes.
+    for i in 0..ENTITIES.len() { assert decode_entities("&${ENTITIES[i].0};") == std.text.from_scalar(ENTITIES[i].1) }
+}
+
+test "wpautop cases" {
+    for c in WPAUTOP_CASES { assert wpautop(c.0) == c.1 }
+    assert wpautop_with("a\nb", false) == "<p>a\nb</p>\n"
+}
+
+test "wptexturize cases" {
+    for c in WPTEXTURIZE_CASES { assert wptexturize(c.0) == c.1 }
+    assert wptexturize("[note a=\"1\"]") == "[note a=&#8221;1&#8243;]"
+    assert wptexturize_with("[note a=\"1\"] \"x\"", ["note"]) == "[note a=\"1\"] &#8220;x&#8221;"
+    assert wptexturize_with("[code]\"x\"[/code] \"y\"", ["code"]) == "[code]\"x\"[/code] &#8220;y&#8221;"
+}
+
+test "strip_tags cases" {
+    for c in STRIP_TAGS_CASES { assert strip_tags(c.0) == c.1 }
+    for c in STRIP_ALL_TAGS_CASES { assert strip_all_tags(c.0) == c.1 }
+}
+
+test "excerpts cases" {
+    for c in EXCERPT_CASES { assert wp_trim_excerpt(c.0, 5) == c.1 }
+    assert wp_trim_words("a b  c", 2, "...") == "a b..."
+    assert wp_trim_words("a b", 2, "...") == "a b"
+    assert wp_trim_excerpt("a b", 0) == " [&hellip;]"
+}
+
+// ---- KSES ----
+
+test "kses_post cases" {
+    for c in KSES_POST_CASES { assert kses_post(c.0) == c.1 }
+}
+
+test "kses_post output is safe and stable" {
+    let attacks: [str; 14] = [
+        "<img src=\"x\" onerror=\"alert(1)\"><IMG SRC=x OnError=alert(1)>"
+        "<a href=\"java\tscript:alert(1)\">a</a>"
+        "<a href=\"&#0000106avascript&#x3A;alert(1)\">a</a>"
+        "<a href='data:text/html;base64,PHNjcmlwdD4='>a</a>"
+        "<a href=\"vbscript:x\">a</a><a href=\"javascript:javascript:x\">b</a>"
+        "<<script>script>alert(1)<</script>/script>"
+        "<scr<script>ipt>alert(1)</scr</script>ipt>"
+        "<!--<img src=\"--><img src=x onerror=alert(1)//\">"
+        "<p style=\"background:url('java&#115;cript:x')\">x</p>"
+        "<p style=\"color:\\72 ed;width:expression(alert(1))\">x</p>"
+        "<iframe srcdoc=\"<script>x</script>\"></iframe>"
+        "<math><mi href=\"javascript:x\" onclick=y>x</mi></math>"
+        "<form action=\"javascript:x\"><input onfocus=x autofocus></form>"
+        "<div\nonmouseover\n=\nalert(1)>x</div>"
+    ]
+    for a in attacks {
+        let once = kses_post(a)
+        assert kses_post(once) == once
+        let tags = once.ascii_lower_str()
+        for bad in ["<script", "<iframe", "<form", "<input", " on"] { assert "$a: ${tags.contains(bad)}" == "$a: false" }
+        let values = decode_entities(tags)
+        for bad in ["javascript:", "vbscript:", "data:", "expression"] { assert "$a: ${values.contains(bad)}" == "$a: false" }
+    }
+}
+
+test "kses_post survives deep and broken input" {
+    assert kses_post("<!x <b>".repeat(200)).len() > 0
+    assert kses_post("<!-- a>".repeat(2000)).len() > 0
+    assert kses_post("<".repeat(1000)) == "&lt;".repeat(1000)
+    assert kses_post("<a href=\"") == "&lt;a href=&quot;"
+    assert kses_post("") == ""
+}
+
+test "kses_post_with_iframes cases" {
+    assert kses_post_with_iframes("<iframe src=\"https://www.youtube.com/embed/x\" width=560 onload=\"a()\" srcdoc=\"&lt;b&gt;\" allowfullscreen></iframe>") == "<iframe src=\"https://www.youtube.com/embed/x\" width=\"560\" allowfullscreen></iframe>"
+    assert kses_post_with_iframes("<iframe src=\"javascript:alert(1)\"></iframe><script>x</script>") == "<iframe src=\"alert(1)\"></iframe>x"
+}
+
+// ---- Dates ----
+
+test "dates cases" {
+    assert unix_to_iso(NOW) == "2026-12-25T00:00:00"
+    assert unix_to_sql(NOW - 1) == "2026-12-24 23:59:59"
+    assert unix_to_rfc2822(951786061) == "Tue, 29 Feb 2000 01:01:01 +0000"
+    assert unix_to_rfc2822(-1) == "Wed, 31 Dec 1969 23:59:59 +0000"
+    assert unix_to_iso(std.i64.MAX) == "9999-12-31T23:59:59"
+    assert unix_to_iso(std.i64.MIN) == "0001-01-01T00:00:00"
+}
+
+test "iso_to_unix cases" {
+    for t in [0i64, 1, NOW, 951786061, -1, -2208988800] {
+        assert iso_to_unix(unix_to_iso(t)) == .Some(t)
+        assert iso_to_unix(unix_to_sql(t)) == .Some(t)
+    }
+    for bad in ["", "2026-12-25", "2026-02-30T00:00:00", "2026-12-25T24:00:00", "2026-12-25T00:60:00", "2026/12/25 00:00:00", "ελληνικά κείμενα"] {
+        assert iso_to_unix(bad).is_none()
+    }
+    assert iso_to_unix("0000-00-00 00:00:00").is_none()
+}
+
+// ---- Permalinks ----
+
+test "format_permalink cases" {
+    let cfg = SiteConfig { home_url: "https://www.example.gr/" }
+    let post = Post { id: 7, post_name: "nea-metra", post_date: "2026-12-24T22:05:09" }
+    assert format_permalink(cfg, post, "politiki") == "https://www.example.gr/2026/12/24/nea-metra/"
+    let by_category = SiteConfig { permalink_structure: "/%category%/%post_id%-%postname%", ..cfg.clone() }
+    assert format_permalink(by_category, post, "greece/politiki") == "https://www.example.gr/greece/politiki/7-nea-metra"
+    assert format_permalink(by_category, post, "") == "https://www.example.gr/uncategorized/7-nea-metra"
+    let timed = SiteConfig { permalink_structure: "/a%b/%hour%%minute%%second%/%nope%/", ..cfg.clone() }
+    assert format_permalink(timed, post, "") == "https://www.example.gr/a%b/220509/%nope%/"
+    assert format_permalink(SiteConfig { permalink_structure: "", ..cfg.clone() }, post, "") == "https://www.example.gr/?p=7"
+    assert format_permalink(cfg, Post { post_status: "draft", ..post.clone() }, "") == "https://www.example.gr/?p=7"
+    assert format_permalink(cfg, Post { post_date: "bad", ..post.clone() }, "") == "https://www.example.gr/?p=7"
+    let by_author = SiteConfig { permalink_structure: "/%author%/%postname%/", ..cfg.clone() }
+    assert format_permalink(by_author, post, "") == "https://www.example.gr/?p=7"
+    assert format_permalink_with(by_author, post, "", "maria") == "https://www.example.gr/maria/nea-metra/"
+}
+
+test "format_permalink for other types" {
+    let cfg = SiteConfig { home_url: "https://www.example.gr", show_on_front: "page", page_on_front: 2 }
+    let page = Post { id: 3, post_type: "page", post_name: "about" }
+    assert format_permalink(cfg, page, "") == "https://www.example.gr/about/"
+    assert format_permalink(cfg, Post { id: 2, ..page.clone() }, "") == "https://www.example.gr/"
+    assert format_permalink(cfg, Post { post_status: "draft", ..page.clone() }, "") == "https://www.example.gr/?page_id=3"
+    assert format_permalink(cfg, Post { post_type: "timeline", ..page.clone() }, "") == "https://www.example.gr/timeline/about/"
+    assert format_permalink(cfg, Post { post_type: "timeline", post_status: "draft", ..page.clone() }, "") == "https://www.example.gr/?post_type=timeline&p=3"
+    assert format_permalink(cfg, Post { post_type: "attachment", post_status: "inherit", ..page.clone() }, "") == "https://www.example.gr/about/"
+}
+
+// ---- URLs ----
+
+test "url encoding" {
+    assert url_decode("a+b%20%CE%B1") == "a b α"
+    assert url_decode_path("a+b%7Cc") == "a+b|c"
+    assert url_decode("100%") == "100%"
+    assert url_decode("%zz%4") == "%zz%4"
+    assert url_decode("%FF") == "\u{fffd}"
+    assert url_encode("a b/α&~") == "a%20b%2F%CE%B1%26~"
+    assert url_decode(url_encode("Ώρα 5+5=10 & ?#")) == "Ώρα 5+5=10 & ?#"
+}
+
+test "query strings" {
+    let q = "?a=1&b=x+y&&c&a=2&=z&d=1=2"
+    assert parse_query(q).len() == 5
+    assert query_get(q, "a") == .Some("2")
+    assert query_get(q, "b") == .Some("x y")
+    assert query_get(q, "c") == .Some("")
+    assert query_get(q, "d") == .Some("1=2")
+    assert query_get(q, "e").is_none()
+    assert parse_query("").is_empty()
+    assert parse_query("a=1&".repeat(5000)).len() == 1000
+    assert add_query_arg("/x", "a", "1 2") == "/x?a=1%202"
+    assert add_query_arg("/x?b=1#top", "a", "2") == "/x?b=1&a=2#top"
+}
+
+// ---- Registry ----
+
+test "core post types" {
+    let r = SiteRegistry.wp_default("7.2")
+    for slug in ["post", "page", "attachment", "wp_block", "wp_template", "wp_template_part", "wp_navigation", "wp_global_styles", "wp_font_family", "wp_font_face", "nav_menu_item"] {
+        assert "$slug ${r.get_post_type(slug).is_some()}" == "$slug true"
+    }
+    assert r.get_post_type("revision").is_none()
+    let .Some(post) = r.get_post_type("post") else { fail NotFound {} }
+    assert post.rest_base == "posts" && post.taxonomies.contains("post_format") && post.supports.contains("trackbacks")
+    let .Some(page) = r.get_post_type_by_rest_base("pages") else { fail NotFound {} }
+    assert page.slug == "page" && page.hierarchical && page.menu_position == 20 && page.capability_type == "page"
+    let .Some(media) = r.get_post_type_by_rest_base("media") else { fail NotFound {} }
+    assert media.slug == "attachment"
+    assert r.get_post_type_by_rest_base("post").is_none()
+    let .Some(block) = r.get_post_type("wp_block") else { fail NotFound {} }
+    assert !block.viewable && block.show_ui && block.supports.contains("author")
+    let .Some(old) = SiteRegistry.wp_default("6.9.4").get_post_type("wp_block") else { fail NotFound {} }
+    assert !old.supports.contains("author")
+}
+
+test "core taxonomies and statuses" {
+    let r = SiteRegistry.wp_default("6.9")
+    for slug in ["category", "post_tag", "nav_menu", "wp_pattern_category", "wp_theme", "post_format"] {
+        assert "$slug ${r.get_taxonomy(slug).is_some()}" == "$slug true"
+    }
+    let .Some(tag) = r.get_taxonomy_by_rest_base("tags") else { fail NotFound {} }
+    assert tag.slug == "post_tag" && tag.rewrite_slug == "tag" && !tag.hierarchical
+    let .Some(pattern) = r.get_taxonomy_by_rest_base("wp_pattern_category") else { fail NotFound {} }
+    assert pattern.object_types == ["wp_block"]
+    assert r.get_taxonomy_by_rest_base("wp_theme").is_none()
+    for slug in ["publish", "future", "draft", "pending", "private", "trash", "auto-draft", "inherit"] {
+        assert "$slug ${r.get_status(slug).is_some()}" == "$slug true"
+    }
+    let .Some(publish) = r.get_status("publish") else { fail NotFound {} }
+    assert publish.public && publish.queryable
+    let .Some(draft) = r.get_status("draft") else { fail NotFound {} }
+    assert draft.protected && !draft.public
+    assert r.get_status("nope").is_none()
+}
+
+test "registering types and taxonomies" {
+    let r = SiteRegistry.wp_default("7.2")
+    let n = r.post_types.len()
+    r.register_taxonomy(TaxonomyDef { slug: "era", name: "Eras", singular_name: "Era", object_types: ["post", "timeline"] })
+    r.register_post_type(PostTypeDef { slug: "timeline", name: "Timelines", singular_name: "Timeline", has_archive: true })
+    let .Some(timeline) = r.get_post_type_by_rest_base("timeline") else { fail NotFound {} }
+    assert timeline.rewrite_slug == "timeline" && timeline.archive_slug == "timeline" && timeline.taxonomies == ["era"]
+    let .Some(post) = r.get_post_type("post") else { fail NotFound {} }
+    assert post.taxonomies.contains("era")
+    // Registering again replaces.
+    r.register_post_type(PostTypeDef { slug: "timeline", name: "Stories", singular_name: "Story", rest_base: "stories" })
+    assert r.post_types.len() == n + 1
+    assert r.get_post_type_by_rest_base("timeline").is_none()
+    assert r.get_post_type_by_rest_base("stories").is_some()
+    assert SiteRegistry.empty("7.2").post_types.is_empty()
+}
+
+test "wp_version_at_least cases" {
+    assert wp_version_at_least("7.2", 7, 2) && wp_version_at_least("7.2-beta1", 7, 2) && wp_version_at_least("8", 7, 2)
+    assert !wp_version_at_least("7.1.5", 7, 2) && !wp_version_at_least("6.9.4", 7, 0) && !wp_version_at_least("", 6, 9)
+    assert wp_version_at_least("7.10", 7, 2)
+}
+
+// ---- Hostile input ----
+
+const SHRAPNEL: [str; 48] = [
+    "<", ">", "</", "<!--", "-->", "<!", "<?", "?>", "&", "&#", "&#x", ";", "%", "%4", "[", "]", "[[", "[/", "[gallery", "[caption]", "[/caption]", "\"", "'", "=", "/", "\\"
+    "<p", "<p>", "<pre", "</pre>", "<br", "<br />", "<a href=", "<p style=\"", "url(", "calc(", ")", ":", "\n", " ", "\0", "9", "x", "-", "ά", "ΟΥ", "\u{301}", "😀"
+]
+
+/// Every function that sees request input takes any text without trapping.
+test "random input never traps" (seed: u64) {
+    let state = seed * 7919 + 1
+    let cfg = SiteConfig {}
+    let user = User { id: 1, user_login: "a", roles: ["author"] }
+    for _ in 0..300 {
+        let s = ""
+        for _ in 0..state % 30 + 1 {
+            state = (state * 1103515245 + 12345) % 2147483648
+            s.push(SHRAPNEL[state / 65536 % 48])
+        }
+        let html = "${wpautop(s)}${wptexturize(s)}${strip_all_tags(s)}${wp_trim_excerpt(s, 3)}${decode_entities(s)}"
+        assert sanitize_title(s).is_ascii() && greek_to_latin_strict(html).len() < 1000000
+        let clean = kses_post(s)
+        assert kses_post(clean) == kses_post(kses_post(clean))
+        assert verify_auth_cookie(cfg, s, user, "auth", 0).is_none() && verify_jwt("k", s, 0).is_none() && iso_to_unix(s).is_none()
+        assert !verify_wp_password(s, s) && wp_verify_nonce(cfg, s, s, 1, s, 0) == 0
+        assert parse_query(s).len() <= 30 && !user_has_cap(User { extra_caps_json: s.clone() }, "read")
+        assert format_permalink(SiteConfig { permalink_structure: s.clone() }, Post { post_name: s.clone(), post_date: s.clone() }, s).starts_with("http://127.0.0.1:8080/")
+    }
+}
+
+// ---- Cases from WordPress ----
+
+const WPAUTOP_CASES: [(str, str); 14] = [
+    ("Πρώτη γραμμή\nδεύτερη\n\nΝέα παράγραφος", "<p>Πρώτη γραμμή<br />\nδεύτερη</p>\n<p>Νέα παράγραφος</p>\n"),
+    ("<h2>Title</h2>\nText\n<ul>\n<li>a</li>\n<li>b</li>\n</ul>", "<h2>Title</h2>\n<p>Text</p>\n<ul>\n<li>a</li>\n<li>b</li>\n</ul>\n"),
+    ("a<br><br>b", "<p>a</p>\n<p>b</p>\n"),
+    ("<pre>x\n\ny</pre>\n\nafter", "<pre>x\n\ny</pre>\n<p>after</p>\n"),
+    ("<blockquote>quote\n\nmore</blockquote>", "<blockquote><p>quote</p>\n<p>more</p></blockquote>\n"),
+    ("<div>inner</div> tail", "<div>inner</div>\n<p> tail</p>\n"),
+    ("<script>\nvar a = 1;\n</script>\ntext", "<p><script>\nvar a = 1;\n</script><br />\ntext</p>\n"),
+    ("<a href=\"x\ny\">l</a>\n\nz", "<p><a href=\"x\ny\">l</a></p>\n<p>z</p>\n"),
+    ("<figure>\n<img src=\"a\">\n<figcaption>c</figcaption>\n</figure>", "<figure>\n<img src=\"a\"><figcaption>c</figcaption></figure>\n"),
+    ("one\r\ntwo\r\n\r\nthree", "<p>one<br />\ntwo</p>\n<p>three</p>\n"),
+    ("<hr>x", "<hr>\n<p>x</p>\n"),
+    ("  \n ", ""),
+    ("<option> a </option>", "<p><option> a </option></p>\n"),
+    ("<!--more-->\n\ntext", "<p><!--more--></p>\n<p>text</p>\n")
+]
+
+const WPTEXTURIZE_CASES: [(str, str); 15] = [
+    ("\"Hello,\" she said -- 'it's fine'...", "&#8220;Hello,&#8221; she said &#8212; &#8216;it&#8217;s fine&#8217;&#8230;"),
+    ("Η \"Αθήνα\" - πόλη --- 'νέα'", "Η &#8220;Αθήνα&#8221; &#8211; πόλη &#8212; &#8216;νέα&#8217;"),
+    ("rock 'n' roll in the '90s", "rock &#8216;n&#8217; roll in the &#8217;90s"),
+    ("6'2\" tall, 9x9 and 0x9f", "6&#8217;2&#8243; tall, 9&#215;9 and 0x9f"),
+    ("<code>\"x\" -- y</code> \"z\"", "<code>\"x\" -- y</code> &#8220;z&#8221;"),
+    ("<a title=\"a & b\" href='c'>\"d\"</a>", "<a title=\"a &#038; b\" href='c'>&#8220;d&#8221;</a>"),
+    ("[gallery ids=\"1,2\"] \"x\"", "[gallery ids=\"1,2\"] &#8220;x&#8221;"),
+    ("'twas the night", "&#8217;twas the night"),
+    ("AT&T &amp; co &copy;", "AT&#038;T &amp; co &copy;"),
+    ("xn--p1ai a--b", "xn--p1ai a&#8211;b"),
+    ("``quoted''  (tm)", "&#8220;quoted&#8221;  &#8482;"),
+    ("\"'nested' quotes\"", "&#8220;&#8216;nested&#8217; quotes&#8221;"),
+    ("he said \"42\" and '0.42'", "he said &#8220;42&#8221; and &#8216;0.42&#8217;"),
+    ("<!-- \"keep\" -->\"curl\"", "<!-- \"keep\" -->&#8220;curl&#8221;"),
+    ("<pre>\"a\"</pre><b>'b'</b>", "<pre>\"a\"</pre><b>&#8216;b&#8217;</b>")
+]
+
+const STRIP_TAGS_CASES: [(str, str); 8] = [
+    ("<p>Γεια <b>σου</b></p>", "Γεια σου"),
+    ("a < b > c", "a < b > c"),
+    ("x<!-- <b> -->y", "xy"),
+    ("<a title=\"1>2\">z</a>", "z"),
+    ("<script>alert(1)</script>", "alert(1)"),
+    ("a<br/>b", "ab"),
+    ("<?php echo 1; ?>k", "k"),
+    ("<unclosed", "")
+]
+
+const STRIP_ALL_TAGS_CASES: [(str, str); 3] = [
+    (" <script>x()</script><p>a</p><STYLE type=\"a\">p{}</STYLE> b ", "a b"),
+    ("<script>never closed", "never closed"),
+    ("plain", "plain")
+]
+
+const KSES_POST_CASES: [(str, str); 20] = [
+    ("<p onclick=\"x()\" class=\"a\">ok</p>", "<p class=\"a\">ok</p>"),
+    ("<script>alert(1)</script>", "alert(1)"),
+    ("<iframe src=\"https://x\"></iframe>z", "z"),
+    ("<a href=\"javascript:alert(1)\">a</a>", "<a href=\"alert(1)\">a</a>"),
+    ("<a href=\"JaVa&#115;cript&colon;alert(1)\">a</a>", "<a href=\"alert(1)\">a</a>"),
+    ("<a href=\"feed:javascript:x\">a</a>", "<a href=\"feed:x\">a</a>"),
+    ("<a href=\"https://www.example.com/?a=1&b=2\" target=\"_blank\">a</a>", "<a href=\"https://www.example.com/?a=1&amp;b=2\" target=\"_blank\">a</a>"),
+    ("<img src=x onerror=alert(1)>", "<img src=\"x\">"),
+    ("<img src=\"a.jpg\" alt='q\"q' width=10 />", "<img src=\"a.jpg\" alt=\"q&quot;q\" width=\"10\" />"),
+    ("<p style=\"color:red;behavior:url(x);position:absolute\">s</p>", "<p style=\"color:red;position:absolute\">s</p>"),
+    ("<p style=\"background:url(javascript:a)\">s</p>", "<p>s</p>"),
+    ("<p style=\"width:calc(100% - (2px + 1em));--x:var(--y)\">s</p>", "<p style=\"width:calc(100% - (2px + 1em));--x:var(--y)\">s</p>"),
+    ("<!-- wp:image {\"id\":5} --><figure class=\"wp-block-image\"></figure><!-- /wp:image -->", "<!-- wp:image {\"id\":5} --><figure class=\"wp-block-image\"></figure><!-- /wp:image -->"),
+    ("1 < 2 & 3 > 2", "1  2"),
+    ("<div data-id=\"1\" DATA-X=2 id=c>d</div>", "<div data-id=\"1\" data-x=\"2\" id=\"c\">d</div>"),
+    ("<svg onload=x><circle/></svg>", ""),
+    ("<b", "&lt;b"),
+    ("&eacute; &bogus; &#39; &#0;", "&eacute; &amp;bogus; &#039; &amp;#0;"),
+    ("<!-- <script>x</script> -->", "&lt;!-- x --&gt;"),
+    ("<a href=\"/x\" href=\"javascript:1\">f</a>", "<a href=\"/x\">f</a>")
+]
+
+const SANITIZE_LATIN_CASES: [(str, str); 8] = [
+    ("Hello World!", "hello-world"),
+    ("  Crème Brûlée & café -- 50% off ", "creme-brulee-cafe-50-off"),
+    ("a/b.c_d", "a-b-c_d"),
+    ("Привет", "%d0%bf%d1%80%d0%b8%d0%b2%d0%b5%d1%82"),
+    ("“Quotes” – and—dashes…", "quotes-and-dashes"),
+    ("<b>Bold</b> title", "bold-title"),
+    ("%41bc 100%", "%41bc-100"),
+    ("AT&amp;T 3×4", "att-3x4")
+]
+
+const EXCERPT_CASES: [(str, str); 5] = [
+    ("<p>one two</p><p>three four five six</p>", "one two three four five [&hellip;]"),
+    ("short \"text\"", "short &#8220;text&#8221;"),
+    ("[gallery ids=\"1\"]a b [caption id=\"x\"]gone[/caption] c d e", "a b c d e"),
+    ("<!-- wp:paragraph --><p>Η κυβέρνηση ανακοίνωσε νέα μέτρα για την ακρίβεια</p><!-- /wp:paragraph -->", "Η κυβέρνηση ανακοίνωσε νέα μέτρα [&hellip;]"),
+    ("", "")
+]

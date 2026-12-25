@@ -1,0 +1,485 @@
+namespace bp.rest
+
+// Block templates and template parts: files of the theme, and the versions of them that people
+// saved, which are posts linked to the theme by a term.
+
+priv struct Tmpl {
+    slug: str
+    theme: str
+    kind: str
+    content: str = ""
+    title: str = ""
+    description: str = ""
+    source: str = "theme"
+    origin: str = ""
+    status: str = "publish"
+    area: str = "uncategorized"
+    post_types: Vec<str> = []
+    wp_id: i64 = 0
+    author: i64 = 0
+    date: str = ""
+    modified: str = ""
+    has_file: bool = false
+    is_custom: bool = true
+}
+
+priv fn tmpl_id(t: Tmpl) -> str { "${t.theme}//${t.slug}" }
+
+/// Title and description WordPress gives a template by its name.
+priv fn default_type(slug: str) -> Option<(str, str)> {
+    for t in (bp.blocks.J.parse(DEFAULT_TEMPLATE_TYPES) ?? bp.blocks.J.list()).items { if t.str_at(["slug"]) == slug { return .Some((t.str_at(["title"]), t.str_at(["description"]))) } }
+    .None
+}
+
+/// Every template part of a file's blocks belongs to the theme of the file.
+priv fn inject_theme(mut blocks: Vec<bp.blocks.Block>, theme: str, depth: u64) {
+    if depth > bp.blocks.MAX_BLOCK_DEPTH { return }
+    for b in mut blocks {
+        if b.name == "core/template-part" {
+            let a = bp.blocks.J.parse(b.attrs_json) ?? bp.blocks.J.obj()
+            if !a.has("theme") {
+                a.set("theme", bp.blocks.J.str(theme))
+                b.attrs_json = a.encode()
+            }
+        }
+        inject_theme(mut b.inner_blocks, theme, depth + 1)
+    }
+}
+
+priv fn template_dirs(kind: str) -> [str; 2] { if kind == "wp_template" { ["templates", "block-templates"] } else { ["parts", "block-template-parts"] } }
+
+/// `_build_block_template_result_from_file()`
+priv fn file_template(x: Cx, kind: str, slug: str, theme: bp.blocks.J) -> Option<Tmpl> needs { RestIo } {
+    if !is_safe_name(slug) { return .None }
+    let name = x.env.config.active_theme
+    let text = ""
+    for dir in template_dirs(kind) { if text.len() == 0 { text = read_file("${theme_path(x, name)}/$dir/$slug.html") } }
+    if text.len() == 0 { return .None }
+    let blocks = bp.blocks.parse_blocks(text)
+    inject_theme(mut blocks, name, 0)
+    let t = Tmpl { slug: slug.clone(), theme: name.clone(), kind: kind.clone(), content: bp.blocks.serialize_blocks(blocks), title: slug.clone(), has_file: true }
+    describe_file(mut t, theme)
+    .Some(t)
+}
+
+priv fn describe_file(mut t: Tmpl, theme: bp.blocks.J) {
+    if t.kind == "wp_template" {
+        for c in theme.copy_at(["customTemplates"]).items {
+            if c.str_at(["name"]) != t.slug { continue }
+            if c.str_at(["title"]).len() > 0 { t.title = c.str_at(["title"]) }
+            t.post_types = as_strs(c.copy_at(["postTypes"]))
+        }
+        if default_type(t.slug) is .Some(d) {
+            t.title = d.0.clone()
+            t.description = d.1.clone()
+            t.is_custom = false
+        }
+        return
+    }
+    for c in theme.copy_at(["templateParts"]).items {
+        if c.str_at(["name"]) != t.slug { continue }
+        if c.str_at(["title"]).len() > 0 { t.title = c.str_at(["title"]) }
+        t.area = known_area(c.str_at(["area"]))
+    }
+}
+
+/// `_filter_block_template_part_area()`
+priv fn known_area(area: str) -> str {
+    for a in (bp.blocks.J.parse(TEMPLATE_PART_AREAS) ?? bp.blocks.J.list()).items { if a.str_at(["area"]) == area { return area.clone() } }
+    "uncategorized"
+}
+
+/// `_build_block_template_result_from_post()`
+priv fn post_template(x: Cx, p: bp.core.Post, theme: str) -> Tmpl needs { RestIo } fails { bp.core.BpError } {
+    let t = Tmpl { slug: p.post_name.clone(), theme: theme.clone(), kind: p.post_type.clone(), content: p.post_content.clone(), title: p.post_title.clone(), description: p.post_excerpt.clone(), source: "custom", status: p.post_status.clone(), wp_id: p.id, author: p.post_author, date: p.post_date.clone(), modified: p.post_modified.clone() }
+    let meta = bp.blocks.J.parse(p.meta_json) ?? bp.blocks.J.obj()
+    t.origin = meta.str_at(["origin"])
+    for dir in template_dirs(t.kind) { if is_safe_name(t.slug) && file_exists("${theme_path(x, theme)}/$dir/${t.slug}.html") { t.has_file = true } }
+    if t.kind == "wp_template" {
+        t.is_custom = default_type(t.slug).is_none() && !meta.truthy("is_wp_suggestion")
+    } else {
+        let areas = bp.db.get_post_terms(x.env.db, p.id, "wp_template_part_area")?
+        if areas.len() > 0 { t.area = known_area(areas[0].slug) }
+    }
+    t
+}
+
+/// The saved templates of the active theme, one per slug.
+priv fn saved_templates(x: Cx, kind: str, slug: str) -> Vec<bp.core.Post> needs { RestIo } fails { bp.core.BpError } {
+    let sql = "SELECT p.id FROM bp_posts p JOIN bp_term_relationships tr ON tr.object_id = p.id JOIN bp_term_taxonomy tt ON tt.term_taxonomy_id = tr.term_taxonomy_id AND tt.taxonomy = 'wp_theme' JOIN bp_terms t ON t.term_id = tt.term_id WHERE p.post_type = $1 AND p.post_status IN ('publish', 'draft', 'auto-draft') AND t.name = $2 AND ($3 = '' OR p.post_name = $3) ORDER BY p.post_date DESC, p.id DESC"
+    let res = x.env.db.query(sql, [bp.db.p_str(kind), bp.db.p_str(x.env.config.active_theme), bp.db.p_str(slug)], 0)?
+    bp.db.get_posts_by_ids(x.env.db, [bp.db.col_i64(row, 0) for row in res.rows])?
+}
+
+/// `get_block_templates()`
+priv fn list_templates(x: Cx, kind: str) -> Vec<Tmpl> needs { RestIo } fails { bp.core.BpError } {
+    let out: Vec<Tmpl> = []
+    let slugs: Vec<str> = []
+    for p in saved_templates(x, kind, "")? {
+        if slugs.contains(p.post_name) { continue }
+        slugs.push(p.post_name.clone())
+        out.push(post_template(x, p, x.env.config.active_theme)?)
+    }
+    let theme = theme_json(x)
+    for dir in template_dirs(kind) {
+        for file in dir_names("${theme_path(x, x.env.config.active_theme)}/$dir") {
+            if !file.ends_with(".html") { continue }
+            let slug = cut(file, 0, file.len() - 5)
+            if slugs.contains(slug) { continue }
+            slugs.push(slug.clone())
+            if file_template(x, kind, slug, theme) is .Some(t) { out.push(t) }
+        }
+    }
+    out
+}
+
+/// `get_block_template()` for an id "theme//slug"; `file_only` ignores what was saved.
+priv fn find_template(x: Cx, kind: str, id: str, file_only: bool) -> Option<Tmpl> needs { RestIo } fails { bp.core.BpError } {
+    let parts = std.text.splitn(id, "//", 2)
+    if parts.len() != 2 || parts[0] != x.env.config.active_theme { return .None }
+    if !file_only { for p in saved_templates(x, kind, parts[1])? { return .Some(post_template(x, p, parts[0])?) } }
+    file_template(x, kind, parts[1], theme_json(x))
+}
+
+/// `_sanitize_template_id()`: the last slash of an id is always double.
+priv fn template_id(raw: str) -> str {
+    let id = bp.core.url_decode_path(raw)
+    let slash = (try id.rfind("/")).ok() ?? return id
+    if slash > 0 && id.byte(slash - 1) == '/' { return id }
+    "${cut(id, 0, slash)}/${cut(id, slash, id.len())}"
+}
+
+/// Templates that may be chosen for posts of a type, for `template` of a post.
+priv fn page_templates(x: Cx, post_type: str) -> Vec<str> needs { RestIo } fails { bp.core.BpError } {
+    let out: Vec<str> = []
+    for c in theme_json(x).copy_at(["customTemplates"]).items {
+        let types = as_strs(c.copy_at(["postTypes"]))
+        if (types.len() == 0 && post_type == "page") || types.contains(post_type) { out.push(c.str_at(["name"])) }
+    }
+    for p in saved_templates(x, "wp_template", "")? {
+        let t = post_template(x, p, x.env.config.active_theme)?
+        if t.is_custom && !out.contains(t.slug) { out.push(t.slug.clone()) }
+    }
+    out
+}
+
+// JSON.
+
+/// `get_wp_templates_original_source_field()`
+priv fn original_source(t: Tmpl) -> str {
+    if t.has_file && (t.origin == "theme" || (t.origin.len() == 0 && (t.source == "theme" || t.source == "custom"))) { return "theme" }
+    if t.origin == "plugin" { return "plugin" }
+    if !t.has_file && t.source == "custom" && t.author == 0 { return "site" }
+    "user"
+}
+
+priv fn author_text(x: Cx, t: Tmpl) -> str needs { RestIo } fails { bp.core.BpError } {
+    match original_source(t) {
+        "theme" => theme_name(x, t.theme)
+        "plugin" => t.theme.clone()
+        "site" => x.env.config.blog_name.clone()
+        _ => if bp.db.get_user(x.env.db, t.author)? is .Some(u) { u.display_name } else { "Unknown author" }
+    }
+}
+
+/// `prepare_item_for_response()`; `self_path` and `extra` are for revisions.
+priv fn template_json(x: Cx, r: Req, t: Tmpl, patterns: [PatternDef]) -> bp.blocks.J needs { RestIo } fails { bp.core.BpError } {
+    let f = r.f
+    let part = t.kind == "wp_template_part"
+    let j = bp.blocks.J.obj()
+    j.set("id", bp.blocks.J.str(tmpl_id(t)))
+    j.set("theme", bp.blocks.J.str(t.theme))
+    if has(f, "content") {
+        let blocks = resolve_patterns(bp.blocks.parse_blocks(t.content), patterns, [])
+        if t.source == "theme" { inject_theme(mut blocks, t.theme, 0) }
+        let raw = bp.blocks.serialize_blocks(blocks)
+        let c = bp.blocks.J.obj()
+        c.set("raw", bp.blocks.J.str(raw))
+        if has(f, "content.block_version") { c.set("block_version", bp.blocks.J.int(block_version(raw))) }
+        j.set("content", c)
+    }
+    j.set("slug", bp.blocks.J.str(t.slug))
+    j.set("source", bp.blocks.J.str(t.source))
+    j.set("origin", if t.origin.len() > 0 { bp.blocks.J.str(t.origin) } else { bp.blocks.J.null() })
+    j.set("type", bp.blocks.J.str(t.kind))
+    j.set("description", bp.blocks.J.str(t.description))
+    j.set("title", both(t.title, if t.wp_id > 0 { bp.core.wptexturize(t.title) } else { t.title }))
+    j.set("status", bp.blocks.J.str(t.status))
+    j.set("wp_id", bp.blocks.J.int(t.wp_id))
+    j.set("has_theme_file", bp.blocks.J.bool(t.has_file))
+    if !part { j.set("is_custom", bp.blocks.J.bool(t.is_custom)) }
+    j.set("author", bp.blocks.J.int(t.author))
+    if part { j.set("area", bp.blocks.J.str(t.area)) }
+    j.set("modified", if t.modified.len() > 0 { bp.blocks.J.str(t.modified) } else { bp.blocks.J.null() })
+    j.set("date", if t.date.len() > 0 { bp.blocks.J.str(t.date) } else { bp.blocks.J.null() })
+    if has(f, "author_text") { j.set("author_text", bp.blocks.J.str(author_text(x, t)?)) }
+    j.set("original_source", bp.blocks.J.str(original_source(t)))
+    let out = bp.blocks.J.obj()
+    for i in 0..j.keys.len() { if f.names.contains(j.keys[i]) { out.set(j.keys[i], j.items[i].clone()) } }
+    out
+}
+
+priv fn template_links(x: Cx, r: Req, t: Tmpl) -> Vec<Link> needs { RestIo } fails { bp.core.BpError } {
+    let base = "${x.root}${type_base(post_type(r.route))}"
+    let own = "$base/${tmpl_id(t)}"
+    let allow: Vec<str> = ["GET"]
+    if can(x, "edit_theme_options") { for m in ["POST", "PUT", "PATCH", "DELETE"] { allow.push(m.clone()) } }
+    let out: Vec<Link> = [Link { allow, ..link("self", own) }, link("collection", base), link("about", "${x.root}/wp/v2/types/${post_type(r.route).slug}")]
+    if t.wp_id > 0 {
+        let n = revision_counts(x, [t.wp_id])?.lookup(t.wp_id) ?? (0, 0)
+        out.push(Link { attrs: [("count", "${n.0}")], ..link("version-history", "$own/revisions") })
+        if n.0 > 0 { out.push(Link { attrs: [("id", "${n.1}")], ..link("predecessor-version", "$own/revisions/${n.1}") }) }
+    }
+    if can(x, "edit_theme_options") { out.push(link("wp:action-publish", own)) }
+    if can(x, "unfiltered_html") { out.push(link("wp:action-unfiltered-html", own)) }
+    out
+}
+
+priv fn full_template(x: Cx, r: Req, t: Tmpl, patterns: [PatternDef]) -> bp.blocks.J needs { RestIo } fails { bp.core.BpError } {
+    let j = template_json(x, r, t, patterns)?
+    if r.f.links { with_links(j, template_links(x, r, t)?) } else { j }
+}
+
+priv fn template_out(x: Cx, r: Req, t: Tmpl) -> Out needs { RestIo } fails { bp.core.BpError } { answer(x, r, full_template(x, r, t, load_patterns(x))?) }
+
+// Requests.
+
+priv fn permit_templates(x: Cx, method: str) fails { RestErr } {
+    if can(x, "edit_theme_options") || (method == "GET" && can(x, "edit_posts")) { return }
+    fail refuse(x, "rest_cannot_manage_templates", "Sorry, you are not allowed to access the templates on this site.")
+}
+
+priv fn templates_out(x: Cx, r: Req) -> Out needs { RestIo } fails { bp.core.BpError } {
+    let patterns = load_patterns(x)
+    let list = bp.blocks.J.list()
+    for t in list_templates(x, post_type(r.route).slug)? {
+        if given(r, "wp_id") && p_int(r, "wp_id") != t.wp_id { continue }
+        if p_text(r, "area").len() > 0 && p_text(r, "area") != t.area { continue }
+        // A template for some post types is listed for those only; one that says nothing is not listed.
+        let kind = p_text(r, "post_type")
+        if kind.len() > 0 && t.is_custom && !(t.post_types.contains(kind) || (t.source == "custom" && t.post_types.len() == 0)) { continue }
+        list.items.push(full_template(x, r, t, patterns)?)
+    }
+    answer(x, r, list)
+}
+
+priv fn no_template() -> RestErr { err("rest_template_not_found", "No templates exist with that id.", 404) }
+
+priv fn get_template(x: Cx, r: Req) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+    let source = p_text(r, "source")
+    let t = find_template(x, post_type(r.route).slug, template_id(p_text(r, "id")), source == "theme" || source == "plugin")? ?? fail no_template()
+    template_out(x, r, t)?
+}
+
+/// Names of templates that would show the same page, most specific first: `get_template_hierarchy()`.
+priv fn template_hierarchy(x: Cx, slug: str, custom: bool, prefix: str) -> Vec<str> {
+    if slug == "index" { return ["index"] }
+    if custom { return ["page", "singular", "index"] }
+    if slug == "front-page" { return ["front-page", "home", "index"] }
+    let out: Vec<str> = [slug.clone()]
+    if prefix.len() > 0 {
+        let kind = before(prefix, "-")
+        if prefix != slug && prefix != kind { out.push(prefix.clone()) }
+        if slug != kind { out.push(kind) }
+    } else {
+        for one in ["author", "category", "archive", "tag", "page"] { if slug.starts_with("$one-") && slug.len() > one.len() + 1 { out.push(one.clone()) } }
+        for one in ["taxonomy", "single"] {
+            if !slug.starts_with("$one-") { continue }
+            let rest = cut(slug, one.len() + 1, slug.len())
+            let names: Vec<str> = if one == "single" { [p.slug.clone() for p in x.env.registry.post_types] } else { [t.slug.clone() for t in x.env.registry.taxonomies] }
+            for name in names {
+                if !rest.starts_with(name) { continue }
+                if rest.len() > name.len() { out.push("$one-$name") }
+                out.push(one.clone())
+                break
+            }
+        }
+    }
+    if slug.starts_with("author") || slug.starts_with("taxonomy") || slug.starts_with("category") || slug.starts_with("tag") || slug == "date" { out.push("archive") }
+    if slug == "attachment" { out.push("single") }
+    if slug.starts_with("single") || slug.starts_with("page") || slug == "attachment" { out.push("singular") }
+    out.push("index")
+    out
+}
+
+/// The template WordPress would fall back to, as the editor asks before creating a new one.
+priv fn lookup_template(x: Cx, r: Req) -> Out needs { RestIo } fails { bp.core.BpError } {
+    for slug in template_hierarchy(x, p_text(r, "slug"), p_flag(r, "is_custom"), p_text(r, "template_prefix")) {
+        // Parts are looked up among templates too.
+        if find_template(x, "wp_template", "${x.env.config.active_theme}//$slug", false)? is .Some(t) { if t.content.trim_view().len() > 0 { return template_out(x, r, t)? } }
+    }
+    Out { body: "{}" }
+}
+
+/// Marks a post as belonging to the active theme, and a part as belonging to an area.
+priv fn tag_template(x: Cx, p: bp.core.Post, taxonomy: str, name: str) needs { RestIo } fails { bp.core.BpError } {
+    let slug = bp.core.sanitize_title(name)
+    let term = match bp.db.get_term_by_slug(x.env.db, slug, taxonomy)? {
+        .Some(t) => t
+        .None => bp.db.create_term(x.env.db, bp.core.Term { taxonomy: taxonomy.clone(), name: name.clone(), slug })?
+    }
+    bp.db.set_post_terms(x.env.db, p, taxonomy, [term.term_id])?
+}
+
+/// Creates a template, or saves a change to one: the first change to a theme's file makes a post.
+priv fn save_template(x: Cx, mut r: Req, old: Option<Tmpl>) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+    let kind = post_type(r.route).slug
+    let stored = if old is .Some(t) { if t.wp_id > 0 { bp.db.get_post(x.env.db, t.wp_id)? } else { Option<bp.core.Post>.None } } else { Option<bp.core.Post>.None }
+    let p = stored.clone() ?? bp.core.Post { post_type: kind.clone(), post_author: uid(x), comment_status: "closed", ping_status: "closed" }
+    p.post_status = "publish"
+    let area = "uncategorized"
+    if old is .Some(t) {
+        area = t.area.clone()
+        if stored is .None {
+            p.post_name = t.slug.clone()
+            p.post_content = t.content.clone()
+            p.post_title = t.title.clone()
+            p.post_excerpt = t.description.clone()
+            p.meta_json = "{\"origin\":\"${t.source}\"}"
+        }
+    } else {
+        p.post_name = bp.core.sanitize_title(p_text(r, "slug"))
+        if p.post_name.len() == 0 { p.post_name = bp.core.sanitize_title(raw_param(r, "title") ?? "template") }
+    }
+    if raw_param(r, "content") is .Some(c) { p.post_content = clean_content(x, c) }
+    if raw_param(r, "title") is .Some(t) { if t.len() > 0 { p.post_title = clean_line(x, t) } }
+    if given(r, "description") { p.post_excerpt = clean_line(x, p_text(r, "description")) }
+    if p_flag(r, "is_wp_suggestion") && kind == "wp_template" { set_flag(mut p, "is_wp_suggestion", true) }
+    if given(r, "area") { area = known_area(p_text(r, "area")) }
+    apply_author(x, r, post_type(r.route), p.clone(), mut p)?
+    let saved = match stored {
+        .Some(o) => bp.db.update_post(x.env.db, o, p, needs_revision(x, post_type(r.route), p)?, uid(x))?
+        .None => {
+            p.post_name = free_template_slug(x, kind, p.post_name)?
+            bp.db.create_post(x.env.db, p)?
+        }
+    }
+    if stored is .None { tag_template(x, saved, "wp_theme", x.env.config.active_theme)? }
+    if kind == "wp_template_part" { tag_template(x, saved, "wp_template_part_area", area)? }
+    posts_changed(x)
+    if old is .Some(_) { set_context(x, mut r, "edit") }
+    let t = post_template(x, saved, x.env.config.active_theme)?
+    let out = template_out(x, r, t)?
+    if old is .None {
+        out.status = 201
+        out.headers.push(("Location", "${x.root}${type_base(post_type(r.route))}/${tmpl_id(t)}"))
+    }
+    out
+}
+
+/// Slugs of templates are unique within a theme: `wp_filter_wp_template_unique_post_slug()`.
+priv fn free_template_slug(x: Cx, kind: str, slug: str) -> str needs { RestIo } fails { bp.core.BpError } {
+    let one = slug.clone()
+    let n: u64 = 2
+    while saved_templates(x, kind, one)?.len() > 0 {
+        one = "$slug-$n"
+        n += 1
+    }
+    one
+}
+
+priv fn change_template(x: Cx, mut r: Req) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+    let kind = post_type(r.route).slug
+    let id = template_id(p_text(r, "id"))
+    let t = find_template(x, kind, id, false)? ?? fail no_template()
+    if verb(r.method) == "DELETE" { return delete_template(x, mut r, t)? }
+    if p_text(r, "source") == "theme" {
+        // "Reset": what was saved goes, the theme's file is back.
+        if t.wp_id > 0 { bp.db.delete_post(x.env.db, t.wp_id)? }
+        posts_changed(x)
+        set_context(x, mut r, "edit")
+        return template_out(x, r, find_template(x, kind, id, true)? ?? fail no_template())?
+    }
+    save_template(x, mut r, .Some(t))?
+}
+
+priv fn delete_template(x: Cx, mut r: Req, t: Tmpl) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+    if t.source != "custom" { fail err("rest_invalid_template", "Templates based on theme files can't be removed.", 400) }
+    set_context(x, mut r, "edit")
+    if p_flag(r, "force") {
+        let previous = template_json(x, r, t, load_patterns(x))?
+        bp.db.delete_post(x.env.db, t.wp_id)?
+        posts_changed(x)
+        let out = deleted(previous.encode())
+        // The route still answers for the theme's file of the same name.
+        out.gone = false
+        return out
+    }
+    let _ = bp.db.trash_post(x.env.db, t.wp_id, uid(x))?
+    posts_changed(x)
+    template_out(x, r, Tmpl { status: "trash", ..t.clone() })?
+}
+
+// Revisions and autosaves of saved templates.
+
+/// The saved template a path such as `/templates/{id}/revisions` is about, and its post.
+priv fn template_parent(x: Cx, r: Req, name: str) -> (Tmpl, bp.core.Post) needs { RestIo } fails { RestErr, bp.core.BpError } {
+    let t = find_template(x, post_type(r.route).slug, template_id(p_text(r, name)), false)? ?? fail err("rest_post_invalid_parent", "Invalid template parent ID.", 404)
+    if t.wp_id <= 0 { fail err("rest_invalid_template", "Templates based on theme files can't have revisions.", 400) }
+    let p = bp.db.get_post(x.env.db, t.wp_id)? ?? fail err("rest_post_invalid_parent", "Invalid template parent ID.", 404)
+    (t, p)
+}
+
+priv fn permit_template_history(x: Cx, r: Req, method: str) fails { RestErr } {
+    if can(x, "edit_theme_options") { return }
+    if method == "DELETE" { fail refuse(x, "rest_cannot_delete", "Sorry, you are not allowed to delete revisions of this post.") }
+    if method == "POST" { fail refuse(x, "rest_cannot_manage_templates", "Sorry, you are not allowed to access the templates on this site.") }
+    let what = if r.route.kind is .TemplateAutosaves | .TemplateAutosave { "autosaves" } else { "revisions" }
+    fail refuse(x, "rest_cannot_read", "Sorry, you are not allowed to view $what of this post.")
+}
+
+/// A revision looks like the template it is of, with its own content.
+priv fn template_rev_json(x: Cx, r: Req, t: Tmpl, v: bp.core.Revision, patterns: [PatternDef]) -> bp.blocks.J needs { RestIo } fails { bp.core.BpError } {
+    let date = site_time(x, "${v.created_at}Z")?
+    let own = Tmpl { content: v.post_content.clone(), title: v.post_title.clone(), description: v.post_excerpt.clone(), wp_id: v.id, author: v.author_id, date: date.clone(), modified: date, status: "inherit", ..t.clone() }
+    let j = template_json(x, r, own, patterns)?
+    if has(r.f, "parent") { j.set("parent", bp.blocks.J.int(v.post_id)) }
+    if !r.f.links { return j }
+    let base = "${x.root}${type_base(post_type(r.route))}/${tmpl_id(t)}"
+    with_links(j, [link("self", "$base/${if v.is_autosave { "autosaves" } else { "revisions" }}/${v.id}"), link("parent", base)])
+}
+
+priv fn template_history(x: Cx, mut r: Req) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+    let kind = r.route.kind
+    let (t, p) = template_parent(x, r, if kind is .TemplateAutosaves { "id" } else { "parent" })?
+    let patterns = load_patterns(x)
+    match kind {
+        .TemplateRevisions => {
+            let list = bp.blocks.J.list()
+            for v in bp.db.list_revisions(x.env.db, p.id)? { list.items.push(template_rev_json(x, r, t, v, patterns)?) }
+            for v in bp.db.list_autosaves(x.env.db, p.id)? { list.items.push(template_rev_json(x, r, t, v, patterns)?) }
+            let total = list.items.len().to_i64()
+            let out = answer(x, r, list)
+            page_headers(mut out, x, r, "${type_base(post_type(r.route))}/${tmpl_id(t)}/revisions", total, if total > 0 { 1 } else { 0 }, 1)
+            out
+        }
+        .TemplateRevision => {
+            let v = load_revision(x, r, p)?
+            if r.method == "DELETE" {
+                if !p_flag(r, "force") { fail err("rest_trash_not_supported", "Revisions do not support trashing. Set 'force=true' to delete.", 501) }
+                r.f.links = false
+                let previous = template_rev_json(x, r, t, v, patterns)?
+                let _ = bp.db.delete_revision(x.env.db, v.id)?
+                return deleted(previous.encode())
+            }
+            answer(x, r, template_rev_json(x, r, t, v, patterns)?)
+        }
+        .TemplateAutosave => {
+            let all = bp.db.list_autosaves(x.env.db, p.id)?
+            if all.len() == 0 { fail err("rest_post_no_autosave", "There is no autosave revision for this template.", 404) }
+            answer(x, r, template_rev_json(x, r, t, all[0], patterns)?)
+        }
+        _ => {
+            if r.method == "GET" {
+                let list = bp.blocks.J.list()
+                for v in bp.db.list_autosaves(x.env.db, p.id)? { list.items.push(template_rev_json(x, r, t, v, patterns)?) }
+                return answer(x, r, list)
+            }
+            let content = if raw_param(r, "content") is .Some(c) { clean_content(x, c) } else { p.post_content.clone() }
+            let title = if raw_param(r, "title") is .Some(c) { clean_line(x, c) } else { p.post_title.clone() }
+            let v = bp.db.upsert_autosave(x.env.db, p.id, uid(x), title, content, p.post_excerpt, p.meta_json)?
+            set_context(x, mut r, "edit")
+            answer(x, r, template_rev_json(x, r, t, v, patterns)?)
+        }
+    }
+}

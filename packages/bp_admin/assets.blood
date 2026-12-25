@@ -1,0 +1,158 @@
+namespace bp.admin
+
+// Static WordPress files, and the concatenating endpoints WordPress had until 7.1.
+
+/// The Content-Type for a static file, or `application/octet-stream` when it is not a known asset.
+pub fn mime_type_for_path(path: str) -> str {
+    let dot = try std.text.rfind(path, ".")
+    let ext = match dot {
+        .Ok(i) => std.text.ascii_lower_str(path[i + 1..].clone())
+        .Err(_) => ""
+    }
+    match ext {
+        "js" | "mjs" => "application/javascript; charset=UTF-8"
+        "css" => "text/css; charset=UTF-8"
+        "json" | "map" => "application/json; charset=UTF-8"
+        "txt" => "text/plain; charset=UTF-8"
+        "svg" => "image/svg+xml"
+        "png" => "image/png"
+        "gif" => "image/gif"
+        "jpg" | "jpeg" => "image/jpeg"
+        "webp" => "image/webp"
+        "avif" => "image/avif"
+        "ico" => "image/x-icon"
+        "woff2" => "font/woff2"
+        "woff" => "font/woff"
+        "ttf" => "font/ttf"
+        "otf" => "font/otf"
+        "eot" => "application/vnd.ms-fontobject"
+        "wasm" => "application/wasm"
+        "mp3" => "audio/mpeg"
+        "mp4" => "video/mp4"
+        "webm" => "video/webm"
+        _ => "application/octet-stream"
+    }
+}
+
+/// Whether a request path names a static WordPress asset. Every asset name uses only these
+/// characters, so percent-encoding, backslashes and control bytes are refused outright.
+/// PHP and other unknown file types are refused too, since this server never runs them.
+priv fn is_asset_path(path: str) -> bool {
+    let allowed_dir = path.starts_with("/wp-includes/") || path.starts_with("/wp-admin/css/")
+        || path.starts_with("/wp-admin/js/") || path.starts_with("/wp-admin/images/")
+    if !allowed_dir || mime_type_for_path(path) == "application/octet-stream" { return false }
+    let at_segment_start = false
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        // An empty segment, a hidden file, `.` or `..`.
+        if at_segment_start && (c == '/' || c == '.') { return false }
+        at_segment_start = c == '/'
+        if !(std.text.is_ascii_alnum(c) || c == '/' || c == '.' || c == '-' || c == '_') { return false }
+    }
+    true
+}
+
+/// The other build of a script or stylesheet: `x.js` for `x.min.js` and the reverse.
+priv fn other_build(path: str) -> Option<str> {
+    for ext in [".js", ".css"] {
+        if !path.ends_with(ext) { continue }
+        let base = std.text.strip_suffix(path, ext) ?? ""
+        let plain = try std.text.strip_suffix(base, ".min")
+        return match plain {
+            .Ok(p) => .Some("$p$ext")
+            .Err(_) => .Some("$base.min$ext")
+        }
+    }
+    .None
+}
+
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = try std.sys.Fs.stat(path)
+    match st {
+        .Ok(s) => s.kind is .File
+        .Err(_) => false
+    }
+}
+
+/// The file on disk for a request path such as `/wp-includes/js/jquery/jquery.min.js?ver=3.7.1`.
+/// Some scripts ship in only one build, so a missing `.min` file falls back to the plain one and
+/// the reverse. `.None` means the request gets a 404.
+pub fn resolve_wp_asset_path(wp_assets_dir: str, req_path: str) -> Option<str> needs { std.sys.Fs } {
+    let end = std.num.min(req_path.find("?") ?? req_path.len(), req_path.find("#") ?? req_path.len())
+    let path = req_path[..end].clone()
+    if !is_asset_path(path) { return .None }
+    let root = std.text.strip_suffix(wp_assets_dir, "/") ?? wp_assets_dir.clone()
+    let exact = "$root$path"
+    if is_file(exact) { return .Some(exact) }
+    if other_build(path) is .Some(alt) {
+        let file = "$root$alt"
+        if is_file(file) { return .Some(file) }
+    }
+    .None
+}
+
+/// The distinct handles of a `load` parameter. WordPress drops every other character first.
+priv fn load_handles(load_param: str) -> Vec<str> {
+    let clean = std.bytes.Bytes.with_capacity(load_param.len())
+    for i in 0..load_param.len() {
+        let c = load_param.byte(i)
+        if std.text.is_ascii_alnum(c) || c == ',' || c == '_' || c == '-' { clean.push_byte(c) }
+    }
+    std.text.from_utf8_lossy(clean.view_of()).split(",")
+}
+
+/// A registered file's text, or nothing when it cannot be read, as in WordPress.
+priv fn asset_text(wp_assets_dir: str, src: str) -> str needs { std.sys.Fs } {
+    if !src.starts_with("/") || src.starts_with("//") { return "" }
+    let bytes = try std.sys.Fs.read("$wp_assets_dir$src")
+    match bytes {
+        .Ok(b) => std.text.from_utf8_lossy(b)
+        .Err(_) => ""
+    }
+}
+
+/// `/wp-admin/load-styles.php`: status, Content-Type and body.
+/// `load_param` is the joined `load[]` values, a comma-separated list of handles.
+pub fn handle_load_styles(reg: AssetRegistry, wp_assets_dir: str, load_param: str) -> (u16, str, Vec<u8>) needs { std.sys.Fs } {
+    if !reg.version.has_load_scripts {
+        return (410, "text/plain; charset=UTF-8", std.bytes.of_str("Styles are no longer concatenated."))
+    }
+    let done: Vec<bool> = Vec.filled(reg.styles.len(), false)
+    let out = std.bytes.Bytes.new()
+    for handle in load_handles(load_param) {
+        let .Some(i) = reg.style_index.lookup_str(handle) else { continue }
+        if done[i] { continue }
+        done[i] = true
+        let src: view str = reg.styles[i].src
+        // `colors` depends on the user, so it is never part of a shared bundle.
+        if src.is_empty() || handle == "colors" { continue }
+        let css = asset_text(wp_assets_dir, src)
+        // Relative URLs now start from /wp-admin/ instead of the stylesheet's own directory.
+        let moved = if src.starts_with("/wp-includes/css/") {
+            css.replace("../images/", "../wp-includes/images/").replace("../js/tinymce/", "../wp-includes/js/tinymce/").replace("../fonts/", "../wp-includes/fonts/")
+        } else {
+            css.replace("../images/", "images/")
+        }
+        out.push_str(moved)
+        out.push_byte('\n')
+    }
+    (200, "text/css; charset=UTF-8", out.into_vec())
+}
+
+/// `/wp-admin/load-scripts.php`: status, Content-Type and body.
+/// `load_param` is the joined `load[]` values, a comma-separated list of handles.
+pub fn handle_load_scripts(reg: AssetRegistry, wp_assets_dir: str, load_param: str) -> (u16, str, Vec<u8>) needs { std.sys.Fs } {
+    if !reg.version.has_load_scripts {
+        return (410, "text/plain; charset=UTF-8", std.bytes.of_str("Scripts are no longer concatenated."))
+    }
+    let done: Vec<bool> = Vec.filled(reg.scripts.len(), false)
+    let out = std.bytes.Bytes.new()
+    for handle in load_handles(load_param) {
+        let .Some(i) = reg.script_index.lookup_str(handle) else { continue }
+        if done[i] { continue }
+        done[i] = true
+        out.push_str(asset_text(wp_assets_dir, reg.scripts[i].src))
+        out.push_byte('\n')
+    }
+    (200, "application/javascript; charset=UTF-8", out.into_vec())
+}

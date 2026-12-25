@@ -1,0 +1,210 @@
+namespace bp.blocks
+
+// Edits to tags in a piece of HTML, giving the same text as WordPress's WP_HTML_Tag_Processor.
+
+struct Attr {
+    name: str
+    start: u64
+    end: u64
+    /// The value between its quotes; empty for an attribute without one.
+    value_start: u64
+    value_end: u64
+}
+
+pub struct Tag {
+    /// Lower case.
+    pub name: str
+    pub closer: bool
+    pub start: u64
+    pub end: u64
+    name_end: u64
+    /// Where to look for the next tag: past the text of a script, style and the like.
+    pub resume: u64
+    attrs: Vec<Attr>
+}
+
+/// The next tag at or after `from`, skipping comments and declarations.
+pub fn next_tag(s: str, from: u64) -> Option<Tag> {
+    let end = s.len()
+    let at = from
+    while at < end {
+        let lt = s.find_from("<", at) catch { NotFound { .. } => return .None }
+        if lt + 1 >= end { return .None }
+        let c = s.byte(lt + 1)
+        if c == '!' {
+            at = if std.text.matches_at(s, lt, "<!--") { html_comment_end(s, lt) } else { after(s, ">", lt) }
+            continue
+        }
+        if c == '?' {
+            at = after(s, ">", lt)
+            continue
+        }
+        let closer = c == '/'
+        let name_at = if closer { lt + 2 } else { lt + 1 }
+        if name_at >= end || !std.text.is_ascii_alpha(s.byte(name_at)) {
+            at = lt + 1
+            continue
+        }
+        return read_tag(s, lt, name_at, closer)
+    }
+    .None
+}
+
+priv fn after(s: str, what: str, from: u64) -> u64 {
+    let at = s.find_from(what, from) catch { NotFound { .. } => return s.len() }
+    at + what.len()
+}
+
+priv fn read_tag(s: str, lt: u64, name_at: u64, closer: bool) -> Option<Tag> {
+    let end = s.len()
+    let p = name_at
+    while p < end && !is_ws(s.byte(p)) && s.byte(p) != '/' && s.byte(p) != '>' { p += 1 }
+    let name = std.text.ascii_lower_str(sub(s, name_at, p))
+    let name_end = p
+    let attrs: Vec<Attr> = []
+    loop {
+        while p < end && (is_ws(s.byte(p)) || s.byte(p) == '/') { p += 1 }
+        if p >= end { return .None }
+        if s.byte(p) == '>' { break }
+        let start = p
+        p += 1
+        while p < end && !is_ws(s.byte(p)) && s.byte(p) != '/' && s.byte(p) != '>' && s.byte(p) != '=' { p += 1 }
+        let attr_name = std.text.ascii_lower_str(sub(s, start, p))
+        let attr_end = p
+        let q = skip_ws(s, p)
+        let v0 = p
+        let v1 = p
+        if q < end && s.byte(q) == '=' {
+            q = skip_ws(s, q + 1)
+            if q >= end { return .None }
+            let quote = s.byte(q)
+            if quote == '"' || quote == '\'' {
+                v0 = q + 1
+                v1 = s.find_from(if quote == '"' { "\"" } else { "'" }, v0) catch { NotFound { .. } => return .None }
+                p = v1 + 1
+            } else {
+                v0 = q
+                while q < end && !is_ws(s.byte(q)) && s.byte(q) != '>' { q += 1 }
+                v1 = q
+                p = q
+            }
+            attr_end = p
+        }
+        // The first of two attributes with the same name counts, and no real tag has hundreds.
+        if attrs.len() < 256 && !attrs.any({ a => a.name == attr_name }) {
+            attrs.push(Attr { name: attr_name, start: start, end: attr_end, value_start: v0, value_end: v1 })
+        }
+    }
+    let tag_end = p + 1
+    let resume = tag_end
+    if !closer && (name == "script" || name == "style" || name == "textarea" || name == "title" || name == "iframe" || name == "xmp" || name == "noembed" || name == "noframes") {
+        resume = std.text.find_fold_from(s, "</$name", tag_end) ?? end
+    }
+    .Some(Tag { name: name, closer: closer, start: lt, end: tag_end, name_end: name_end, resume: resume, attrs: attrs })
+}
+
+/// The next opening tag with one of these names, or any opening tag when none are given.
+pub fn find_tag(s: str, from: u64, names: [str]) -> Option<Tag> {
+    let at = from
+    while next_tag(s, at) is .Some(t) {
+        if !t.closer {
+            if names.len() == 0 { return .Some(t) }
+            for n in names { if n == t.name { return .Some(t) } }
+        }
+        at = t.resume
+    }
+    .None
+}
+
+/// The value of an attribute with its character references decoded.
+pub fn Tag.attr(t: Tag, s: str, name: str) -> Option<str> {
+    for a in t.attrs {
+        if a.name == name { return .Some(decode_attr(sub(s, a.value_start, a.value_end))) }
+    }
+    .None
+}
+
+priv fn decode_attr(v: str) -> str {
+    if !v.contains("&") { return v.clone() }
+    let out = v.replace("&quot;", "\"").replace("&#034;", "\"").replace("&#039;", "'").replace("&#39;", "'").replace("&apos;", "'")
+    out.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&").replace("&#038;", "&")
+}
+
+priv fn encode_attr(v: str) -> str {
+    v.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&apos;")
+}
+
+/// `s` with attributes of the tag set. New ones go right after the tag name, in the order of their
+/// text, which is where WordPress puts them.
+pub fn set_attrs(s: str, t: Tag, values: [(str, str)]) -> str {
+    let added: Vec<str> = []
+    let out = sub(s, 0, t.name_end)
+    for v in values {
+        if !t.attrs.any({ a => a.name == v.0 }) { added.push(" ${v.0}=\"${encode_attr(v.1)}\"") }
+    }
+    added.sort()
+    for a in added { out.push(a) }
+    let at = t.name_end
+    for a in t.attrs {
+        for v in values {
+            if v.0 == a.name {
+                out.push(s[at..a.start])
+                out.push("${v.0}=\"${encode_attr(v.1)}\"")
+                at = a.end
+            }
+        }
+    }
+    out.push(s[at..])
+    out
+}
+
+/// The class attribute after adding classes, or `.None` when it already has them all.
+priv fn with_classes(existing: str, added: [str]) -> Option<str> {
+    let seen: Vec<str> = []
+    let out = ""
+    let at: u64 = 0
+    while at < existing.len() {
+        let ws = at
+        at = skip_ws(existing, at)
+        let name_at = at
+        while at < existing.len() && !is_ws(existing.byte(at)) { at += 1 }
+        if at == name_at { break }
+        let name = sub(existing, name_at, at)
+        if seen.contains(name) { continue }
+        if out.len() > 0 { out.push(existing[ws..name_at]) }
+        out.push(name)
+        seen.push(name)
+    }
+    let changed = false
+    for c in added {
+        if c.len() == 0 || seen.contains(c) { continue }
+        if out.len() > 0 { out.push(" ") }
+        out.push(c)
+        seen.push(c.clone())
+        changed = true
+    }
+    if changed { .Some(out) } else { .None }
+}
+
+/// `s` with classes added to a tag that was found in it.
+pub fn add_classes(s: str, t: Tag, classes: [str]) -> str {
+    match with_classes(t.attr(s, "class") ?? "", classes) {
+        .Some(c) => set_attrs(s, t, [("class", c)])
+        .None => s.clone()
+    }
+}
+
+/// `s` with classes added to its first tag with one of these names (any tag when none are given).
+pub fn add_classes_to_first(s: str, names: [str], classes: [str]) -> str {
+    match find_tag(s, 0, names) {
+        .Some(t) => add_classes(s, t, classes)
+        .None => s.clone()
+    }
+}
+
+priv fn is_void_tag(name: str) -> bool {
+    match name {
+        "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "source" | "track" | "wbr" => true
+        _ => false
+    }
+}

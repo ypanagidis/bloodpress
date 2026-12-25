@@ -1,0 +1,256 @@
+namespace bp.front
+
+// Text, URL and date helpers shared by the router, the themes and the feeds.
+
+/// `esc_html()` and `esc_attr()`: entities that are there already stay as they are.
+pub fn esc(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 16)
+    let start: u64 = 0
+    for i in 0..s.len() {
+        let rep = match s.byte(i) {
+            '&' => if entity_at(s, i) { "" } else { "&amp;" }
+            '<' => "&lt;"
+            '>' => "&gt;"
+            '"' => "&quot;"
+            '\'' => "&#039;"
+            _ => ""
+        }
+        if rep.len() == 0 { continue }
+        b.push_str(s[start..i])
+        b.push_str(rep)
+        start = i + 1
+    }
+    b.push_str(s[start..])
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// Whether a character reference such as `&amp;` or `&#8217;` starts here.
+priv fn entity_at(s: str, at: u64) -> bool {
+    let i = at + 1
+    let numeric = i < s.len() && s.byte(i) == '#'
+    if numeric { i += 1 }
+    let from = i
+    while i < s.len() && i - from < 10 {
+        let c = s.byte(i)
+        if c == ';' { return i > from }
+        let ok = if numeric { std.text.is_ascii_hexdigit(c) || c == 'x' || c == 'X' } else { std.text.is_ascii_alnum(c) }
+        if !ok { return false }
+        i += 1
+    }
+    false
+}
+
+/// `esc_url()` for an attribute. A scheme a browser would run gives "".
+pub fn esc_url(url: str) -> str {
+    let clean = clean_url(url)
+    let head = clean.split("/")[0]
+    let lower = std.text.ascii_lower_str(head)
+    if lower.contains(":") && !lower.starts_with("http:") && !lower.starts_with("https:") && !lower.starts_with("mailto:") && !lower.starts_with("tel:") && !lower.starts_with("#") && !lower.starts_with("?") { return "" }
+    clean.replace("&#038;", "&").replace("&amp;", "&").replace("&", "&#038;").replace("'", "&#039;")
+}
+
+/// A URL that is safe in a header line and in quotes: anything outside printable ASCII is encoded.
+pub fn clean_url(url: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(url.len() + 8)
+    for i in 0..url.len() {
+        let c = url.byte(i)
+        if c > 32 && c < 127 && c != '"' && c != '<' && c != '>' && c != '\\' && c != '`' {
+            b.push_byte(c)
+        } else if c >= 32 {
+            b.push_byte('%')
+            b.push_byte(hex_digit(c >> 4))
+            b.push_byte(hex_digit(c & 15))
+        }
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn hex_digit(n: u8) -> u8 { if n < 10 { '0' + n } else { 'A' + (n - 10) } }
+
+/// Text inside a `<script>` element cannot close it.
+pub fn script_safe(s: str) -> str { s.replace("<", "\\u003C").replace(">", "\\u003E") }
+
+/// The part of a string between two offsets, "" when it is not there.
+pub fn part(s: str, from: u64, to: u64) -> str {
+    if from >= s.len() || from >= to { return "" }
+    match std.text.get_view(s, from, std.num.min(to, s.len())) {
+        .Some(v) => v.to_owned()
+        .None => ""
+    }
+}
+
+pub fn in_list(list: [str], x: str) -> bool {
+    for one in list { if one == x { return true } }
+    false
+}
+
+pub fn trim_slashes(s: str) -> str { s.trim_matches("/") }
+
+/// `home_url()` without a slash at the end.
+pub fn home_of(cfg: bp.core.SiteConfig) -> str {
+    let end = cfg.home_url.len()
+    while end > 0 && cfg.home_url.byte(end - 1) == '/' { end -= 1 }
+    part(cfg.home_url, 0, end)
+}
+
+pub fn site_of(cfg: bp.core.SiteConfig) -> str {
+    let end = cfg.site_url.len()
+    while end > 0 && cfg.site_url.byte(end - 1) == '/' { end -= 1 }
+    part(cfg.site_url, 0, end)
+}
+
+/// A home page in a folder, such as "/news" for "https://example.com/news"; "" at the root.
+pub fn home_path(cfg: bp.core.SiteConfig) -> str {
+    let home = home_of(cfg)
+    let at = home.find("://") ?? 0
+    let slash = home.find_from("/", if at > 0 { at + 3 } else { 0 }) catch { NotFound { .. } => return "" }
+    part(home, slash, home.len())
+}
+
+/// The path of a URL on this site, for `REQUEST_URI`.
+pub fn url_path(url: str, cfg: bp.core.SiteConfig) -> str {
+    let home = home_of(cfg)
+    if url.starts_with(home) { "${home_path(cfg)}${part(url, home.len(), url.len())}" } else { url.clone() }
+}
+
+/// `user_trailingslashit()`.
+pub fn slashed(cfg: bp.core.SiteConfig, url: str) -> str {
+    if cfg.permalink_structure.len() > 0 && !cfg.permalink_structure.ends_with("/") { return url.clone() }
+    if url.ends_with("/") { url.clone() } else { "$url/" }
+}
+
+/// `number_format_i18n()` in English.
+pub fn thousands(n: i64) -> str {
+    let digits = "${n.abs()}"
+    let out = if n < 0 { "-" } else { "" }
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+pub fn to_i64(s: str) -> i64 {
+    std.num.parse_i64(s) catch {
+        std.Malformed { .. } => 0
+        std.Overflow { .. } => 0
+    }
+}
+
+pub fn all_digits(s: str) -> bool {
+    if s.len() == 0 || s.len() > 18 { return false }
+    for i in 0..s.len() { if !std.text.is_ascii_digit(s.byte(i)) { return false } }
+    true
+}
+
+/// `get_the_title()`.
+pub fn title_of(p: bp.core.Post) -> str {
+    let title = bp.core.wptexturize(p.post_title).trim()
+    if p.post_password.len() > 0 { return "Protected: $title" }
+    if p.post_status == "private" { return "Private: $title" }
+    title
+}
+
+pub fn plain_title(p: bp.core.Post) -> str { bp.core.decode_entities(bp.core.strip_all_tags(title_of(p))) }
+
+// Dates.
+
+pub const MONTH_NAMES: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+const DAY_NAMES: [str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+
+pub fn two(n: i64) -> str { if n >= 0 && n < 10 { "0$n" } else { "$n" } }
+
+/// Seconds the site's clock is ahead of UTC.
+pub fn site_offset(cfg: bp.core.SiteConfig) -> i64 {
+    let hours = std.num.parse_f64(cfg.gmt_offset) catch { std.Malformed { .. } => 0.0 }
+    std.num.clamp(hours * 3600.0, -86400.0, 86400.0).to_i64()
+}
+
+priv fn offset_text(offset: i64) -> str {
+    let m = offset.abs() / 60
+    "${if offset < 0 { "-" } else { "+" }}${two(m / 60)}:${two(m % 60)}"
+}
+
+/// Seconds between a local date and the same moment in UTC, 0 when either is not a date.
+pub fn gap_of(local: str, gmt: str) -> i64 {
+    let .Some(l) = bp.core.iso_to_unix(local) else { return 0 }
+    let .Some(g) = bp.core.iso_to_unix(gmt) else { return 0 }
+    if (l - g).abs() <= 50400 { l - g } else { 0 }
+}
+
+/// PHP's `date()` for a wall-clock date such as "2026-12-24T18:55:26", with English names.
+pub fn date_text(format: str, local: str, offset: i64) -> str {
+    let .Some(at) = bp.core.iso_to_unix(local) else { return "" }
+    let iso = bp.core.unix_to_iso(at)
+    let year = part(iso, 0, 4)
+    let month = to_i64(part(iso, 5, 7))
+    let day = to_i64(part(iso, 8, 10))
+    let hour = to_i64(part(iso, 11, 13))
+    let week = (((at - ((at % 86400) + 86400) % 86400) / 86400 + 4) % 7 + 7) % 7
+    let name = if month >= 1 && month <= 12 { MONTH_NAMES[(month - 1).to_u64()].clone() } else { "" }
+    let twelve = if hour % 12 == 0 { 12 } else { hour % 12 }
+    let out = ""
+    let i: u64 = 0
+    while i < format.len() {
+        let from = i
+        i += 1
+        while i < format.len() && !format.is_char_boundary(i) { i += 1 }
+        match format.byte(from) {
+            'd' => out.push(two(day))
+            'j' => out.push("$day")
+            'D' => out.push(part(DAY_NAMES[week.to_u64()], 0, 3))
+            'l' => out.push(DAY_NAMES[week.to_u64()])
+            'S' => out.push(if day % 10 == 1 && day != 11 { "st" } else if day % 10 == 2 && day != 12 { "nd" } else if day % 10 == 3 && day != 13 { "rd" } else { "th" })
+            'F' => out.push(name)
+            'M' => out.push(part(name, 0, 3))
+            'm' => out.push(two(month))
+            'n' => out.push("$month")
+            'Y' => out.push(year)
+            'y' => out.push(part(year, 2, 4))
+            'a' => out.push(if hour < 12 { "am" } else { "pm" })
+            'A' => out.push(if hour < 12 { "AM" } else { "PM" })
+            'g' => out.push("$twelve")
+            'G' => out.push("$hour")
+            'h' => out.push(two(twelve))
+            'H' => out.push(two(hour))
+            'i' => out.push(part(iso, 14, 16))
+            's' => out.push(part(iso, 17, 19))
+            'P' => out.push(offset_text(offset))
+            'c' => out.push("${part(iso, 0, 19)}${offset_text(offset)}")
+            '\\' if i < format.len() => {
+                let c = i
+                i += 1
+                while i < format.len() && !format.is_char_boundary(i) { i += 1 }
+                out.push(format[c..i])
+            }
+            _ => out.push(format[from..i])
+        }
+    }
+    out
+}
+
+/// `human_time_diff()`.
+pub fn time_diff(from: i64, to: i64) -> str {
+    let d = (to - from).abs()
+    let units: [(i64, str); 7] = [(31536000, "year"), (2592000, "month"), (604800, "week"), (86400, "day"), (3600, "hour"), (60, "minute"), (1, "second")]
+    for u in units {
+        if d >= u.0 {
+            let n = std.num.max(1, (d + u.0 / 2) / u.0)
+            return "$n ${u.1}${if n == 1 { "" } else { "s" }}"
+        }
+    }
+    "1 second"
+}
+
+/// A UTC date in RFC 2822 form for feeds.
+pub fn rfc2822(gmt: str) -> str {
+    match bp.core.iso_to_unix(gmt) {
+        .Some(t) => bp.core.unix_to_rfc2822(t)
+        .None => ""
+    }
+}
+
+/// "2026-12-24T18:55:26Z".
+pub fn zulu(gmt: str) -> str { if gmt.len() >= 19 { "${part(gmt, 0, 10)}T${part(gmt, 11, 19)}Z" } else { "" } }
+
+pub fn now_unix() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }

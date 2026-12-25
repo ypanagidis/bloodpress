@@ -1,0 +1,242 @@
+namespace bp.front
+
+// The public side of a site: `handle_front()` answers every request that is not for the admin
+// screens, the REST API or a file.
+
+/// Name of the theme that `news_theme.blood` renders without any theme files.
+pub const DEFAULT_THEME: str = "bloodpress-news"
+
+/// Reads the theme's files once for all requests. Call it when the server starts, and again after a
+/// change of theme.
+pub fn FrontEnv.load(move db: bp.db.Db, move cache: bp.db.BpCache, config: bp.core.SiteConfig, registry: bp.core.SiteRegistry, move render_env: bp.blocks.RenderEnv, move page_cache: PageCache) -> FrontEnv needs { std.sys.Fs } {
+    let own = render_env
+    let theme = BlockTheme.load(config, mut own)
+    FrontEnv { db: move db, cache: move cache, config: config.clone(), registry: registry.clone(), render_env: own, page_cache: move page_cache, theme }
+}
+
+pub fn FrontEnv.close(move env: FrontEnv) needs { std.sys.Net, std.sys.Poll } {
+    let FrontEnv { db, cache, page_cache, .. } = move env
+    page_cache.close()
+    cache.close()
+    db.close()
+}
+
+/// Answers one request. Plugins are asked first about everything that is not in the page cache.
+pub fn handle_front(env: FrontEnv, req: FrontReq) -> http.Response needs { FrontIo, FrontPlugins, BlockPlugins } {
+    let FrontReq { method, path, query, headers, auth, .. } = req.clone()
+    if method != "GET" && method != "HEAD" {
+        if plugin_answer(env, req) is .Some(own) { return private_response(own, "${own.headers}X-Content-Type-Options: nosniff\r\n", PageRequest {}) }
+        return http.Response { status: 405, content_type: "text/plain; charset=UTF-8", headers: "Allow: GET, HEAD\r\nCache-Control: no-store\r\n", body: .Text("Method Not Allowed") }
+    }
+    let key: Option<str> = if auth.is_logged_in() { .None } else { page_key(method, path, query, headers) }
+    let ask = PageRequest.from_headers(method, headers)
+    let epoch = env.page_cache.begin()
+    if key is .Some(k) { if env.page_cache.get(k, ask, std.sys.Clock.now()) is .Some(hit) { return hit } }
+    let answer = plugin_answer(env, req) ?? answer_or_error(env, auth, path, query)
+    let more = "${answer.headers}X-Content-Type-Options: nosniff\r\n"
+    if key is .Some(k) {
+        if answer.keep {
+            let page = CachedPage.make(answer.status, answer.content_type, more, std.bytes.of_str(answer.body))
+            let out = page.respond(ask)
+            env.page_cache.put(k, page, answer.tags, epoch, std.sys.Clock.now())
+            return out
+        }
+    }
+    private_response(answer, more, ask)
+}
+
+/// A plugin's answer. A failure of a plugin is answered like one of BloodPress itself.
+priv fn plugin_answer(env: FrontEnv, req: FrontReq) -> Option<FrontAnswer> needs { FrontPlugins } {
+    match move (try FrontPlugins.handle_front(env, req)) {
+        .Ok(x) => x
+        .Err(e) => .Some(error_answer(e))
+    }
+}
+
+/// An answer for one visitor alone, or one that must not be kept.
+priv fn private_response(a: FrontAnswer, more: str, ask: PageRequest) -> http.Response {
+    let headers = "${more}Cache-Control: no-cache, must-revalidate, max-age=0, no-store, private\r\nVary: Accept-Encoding, Cookie\r\n"
+    let body = std.bytes.of_str(a.body)
+    if ask.gzip && body.len() > 1024 {
+        // The lightest level, because this page is made for one request.
+        body = std.compress.gzip.compress_level(body, 1)
+        headers.push("Content-Encoding: gzip\r\n")
+    }
+    let sent: http.Body = if ask.head { .SizedEmpty(body.len()) } else if body.len() == 0 { .Empty } else { .Bytes(body) }
+    http.Response { status: a.status, content_type: a.content_type.clone(), headers, body: sent }
+}
+
+priv fn answer_or_error(env: FrontEnv, auth: bp.core.AuthContext, path: str, query: str) -> FrontAnswer needs { FrontIo, FrontPlugins, BlockPlugins } {
+    match move (try answer(env, auth, path, query)) {
+        .Ok(a) => a.clone()
+        .Err(e) => error_answer(e)
+    }
+}
+
+/// The kind of failure is for whoever runs the site; the message could tell a visitor too much.
+priv fn error_answer(e: bp.core.BpError) -> FrontAnswer {
+    FrontAnswer { status: if e is .Db(_) | .Io(_) { 503 } else { 500 }, headers: "Retry-After: 5\r\nX-BloodPress-Error: ${e.wp_code()}\r\n", body: "<!DOCTYPE html>\n<html lang=\"en-US\">\n<head><meta charset=\"UTF-8\" /><title>Service unavailable</title></head>\n<body><h1>The site is having trouble</h1><p>Please try again in a moment.</p></body>\n</html>\n", keep: false }
+}
+
+priv fn answer(env: FrontEnv, auth: bp.core.AuthContext, path: str, query: str) -> FrontAnswer needs { FrontIo, FrontPlugins, BlockPlugins } fails { bp.core.BpError } {
+    let found = resolve(env, auth, path, query)?
+    if found is .Redirect { location, status } { return redirect_answer(location, status) }
+    let options = load_options(env.db)?
+    if found is .RobotsTxt { return FrontAnswer { content_type: "text/plain; charset=utf-8", body: robots_txt(env, options), tags: ["options"] } }
+    if found is .Sitemap { kind, page } { if sitemap(env, options, kind, page)? is .Some(xml) { return FrontAnswer { content_type: "application/xml; charset=UTF-8", headers: "X-Robots-Tag: noindex, follow\r\n", body: xml, tags: ["sitemap"] } } }
+    if found is .Feed { kind, scope, slug } { if feed(env, options, kind, scope, slug)? is .Some(f) { return f } }
+    let info = page_info(env, auth, found, query, options)?
+    ask_plugins(env, mut info)?
+    let page = if is_news_theme(env) { render_news_page(env, info)? } else { render_block_page(env, info)? }
+    FrontAnswer { status: page.status, body: page.html, tags: page.tags, headers: if page.status == 404 { "" } else { "Link: <${clean_url("${home_of(env.config)}/wp-json/")}>; rel=\"https://api.w.org/\"\r\n" } }
+}
+
+priv fn redirect_answer(location: str, status: u16) -> FrontAnswer {
+    if location.len() == 0 { return FrontAnswer { status, body: "<!DOCTYPE html>\n<html lang=\"en-US\">\n<head><meta charset=\"UTF-8\" /><meta name='robots' content='noindex' /><title>Gone</title></head>\n<body><h1>This page is no longer here</h1></body>\n</html>\n", keep: false } }
+    FrontAnswer { status, headers: "Location: ${clean_url(location)}\r\nX-Redirect-By: BloodPress\r\n", keep: false }
+}
+
+/// Whether pages come from `news_theme.blood`: for its own name, and for a theme without templates.
+priv fn is_news_theme(env: FrontEnv) -> bool { env.config.active_theme == DEFAULT_THEME || !env.theme.is_block_theme() }
+
+/// Loads what a page shows.
+priv fn page_info(env: FrontEnv, auth: bp.core.AuthContext, found: RouteMatch, query: str, options: SiteOptions) -> PageInfo needs { bp.db.Io, std.sys.Clock } fails { bp.core.BpError } {
+    let info = PageInfo { user: auth.user.clone(), token: auth.token.clone(), now: now_unix(), params: bp.core.parse_query(query), options: options.clone() }
+    let home = home_of(env.config)
+    let per = std.num.clamp(env.config.posts_per_page, 1, 100)
+    let ask = bp.core.PostQuery { per_page: per }
+    match found {
+        .Home { page } => {
+            info.kind = "home"
+            info.url = if env.config.show_on_front == "page" && env.config.page_for_posts > 0 { "$home/${page_paths(env.db, [env.config.page_for_posts])?.lookup(env.config.page_for_posts) ?? ""}/" } else { "$home/" }
+            ask.page = page
+        }
+        .SinglePost { post } | .SinglePage { post } => {
+            info.kind = if post.post_type == "page" { "page" } else { "single" }
+            let p = previewed(env, info, post)?
+            let facts = load_facts(env.db, env.registry, [p.clone()], false)?
+            info.url = post_url(p, facts, env.config, env.registry)
+            info.post = .Some(p)
+            return info
+        }
+        .CategoryArchive { term, page } | .TagArchive { term, page } | .TaxonomyArchive { term, page, .. } => {
+            info.kind = if term.taxonomy == "category" { "category" } else if term.taxonomy == "post_tag" { "tag" } else { "taxonomy" }
+            info.prefix = if env.registry.get_taxonomy(term.taxonomy) is .Some(d) { d.singular_name.clone() } else { "Archives" }
+            info.name = bp.core.wptexturize(esc(term.name))
+            info.url = term_url(term, term_ancestors(env.db, [term.parent])?, env.config, env.registry)
+            info.term = .Some(term.clone())
+            term_query(env, term, mut ask)?
+            ask.page = page
+        }
+        .PostTypeArchive { post_type, page } => {
+            let .Some(d) = env.registry.get_post_type(post_type) else { return info }
+            info.kind = "type"
+            info.post_type = post_type.clone()
+            info.prefix = "Archives"
+            info.name = esc(d.name)
+            info.url = slashed(env.config, "$home/${trim_slashes(d.archive_slug)}")
+            ask.post_type = post_type.clone()
+            ask.page = page
+        }
+        .AuthorArchive { user, page } => {
+            info.kind = "author"
+            info.prefix = "Author"
+            info.name = esc(user.display_name)
+            info.url = author_url(user.user_nicename, user.id, env.config)
+            ask.author = .Some(user.id)
+            ask.page = page
+            info.author = .Some(user.clone())
+        }
+        .DateArchive { year, month, day, page } => {
+            date_query(year, month, day, mut info, mut ask, home, env.config)
+            ask.page = page
+        }
+        .Search { query: words, page } => {
+            info.kind = "search"
+            info.search = words.clone()
+            info.url = bp.core.add_query_arg("$home/", "s", words)
+            ask.search = .Some(words.clone())
+            ask.post_types = public_types(env.registry)
+            ask.orderby = "relevance"
+            ask.page = page
+        }
+        _ => return info
+    }
+    // WordPress finds everything for an empty search.
+    if info.kind == "search" && info.search.len() == 0 { ask.search = .None }
+    info.listing = if info.kind == "search" && info.search.len() > 0 { ranked_search(env, info.search, ask.page, per)? } else { list_posts(env.db, ask)? }
+    if info.kind == "home" && ask.page == 1 && !is_news_theme(env) { sticky_first(env.db, mut info.listing)? }
+    // Past the last page there is nothing, and a day without posts was never an archive.
+    if info.listing.posts.len() == 0 && (ask.page > 1 || info.kind == "date") { return PageInfo { user: auth.user.clone(), token: auth.token.clone(), now: info.now, options: info.options.clone() } }
+    info
+}
+
+/// Search by relevance, through Elasticsearch when the site has one and it answers, else in PostgreSQL.
+/// Words are compared without case and accents, and a query with typing errors finds similar titles.
+priv fn ranked_search(env: FrontEnv, words: str, page: i64, per_page: i64) -> Listing needs { bp.db.Io } fails { bp.core.BpError } {
+    let r = bp.search.search_articles_with_es(env.db, env.es, bp.search.SearchQuery { text: words.clone(), post_types: public_types(env.registry), page, per_page, facets: false })?
+    Listing { posts: [h.post.clone() for h in r.hits], total: r.total, pages: r.total_pages, page }
+}
+
+priv fn date_query(year: i64, month: Option<i64>, day: Option<i64>, mut info: PageInfo, mut ask: bp.core.PostQuery, home: str, cfg: bp.core.SiteConfig) {
+    info.kind = "date"
+    info.prefix = "Year"
+    info.name = "$year"
+    let path = "$year"
+    ask.year = .Some(year)
+    if month is .Some(m) {
+        let name = if m >= 1 && m <= 12 { MONTH_NAMES[(m - 1).to_u64()].clone() } else { "" }
+        info.prefix = "Month"
+        info.name = "$name $year"
+        path = "$year/${two(m)}"
+        ask.month = .Some(m)
+        if day is .Some(d) {
+            info.prefix = "Day"
+            let start = "$year-${two(m)}-${two(d)}T00:00:00"
+            info.name = date_text(cfg.date_format, start, 0)
+            path = "$path/${two(d)}"
+            let at = bp.core.iso_to_unix(start) ?? 0
+            ask.after = .Some(bp.core.unix_to_iso(at - 1))
+            ask.before = .Some(bp.core.unix_to_iso(at + 86400))
+        }
+    }
+    info.url = slashed(cfg, "$home/$path")
+}
+
+/// The posts of a term's archive.
+priv fn term_query(env: FrontEnv, term: bp.core.Term, mut ask: bp.core.PostQuery) needs { bp.db.Io } fails { bp.core.BpError } {
+    ask.term_taxonomy_ids = term_tree(env, term)?
+    if term.taxonomy == "category" || term.taxonomy == "post_tag" { return }
+    let types: Vec<str> = []
+    if env.registry.get_taxonomy(term.taxonomy) is .Some(d) { for t in d.object_types { if public_types(env.registry).contains(t) { types.push(t.clone()) } } }
+    if types.len() > 0 { ask.post_types = types }
+}
+
+/// Posts an editor made sticky come first on the first page of the blog, whatever their date.
+priv fn sticky_first(db: bp.db.Db, mut l: Listing) needs { bp.db.Io } fails { bp.core.BpError } {
+    let out = list_posts(db, bp.core.PostQuery { sticky: .Some(true), per_page: 100, no_found_rows: true })?.posts
+    if out.len() == 0 { return }
+    for p in l.posts { if !out.any({ x => x.id == p.id }) { out.push(p.clone()) } }
+    l.posts = out
+}
+
+/// With `?preview=true` an editor sees the post as it was last autosaved.
+priv fn previewed(env: FrontEnv, info: PageInfo, p: bp.core.Post) -> bp.core.Post needs { bp.db.Io } fails { bp.core.BpError } {
+    let out = p.clone()
+    let .Some(u) = info.user else { return out }
+    if !info.params.any({ q => q.0 == "preview" }) || !bp.core.user_can_edit_post(u, p) { return out }
+    let newest: Option<bp.core.Revision> = .None
+    for r in bp.db.list_autosaves(env.db, p.id)? {
+        let later = match newest {
+            .Some(n) => r.created_at > n.created_at
+            .None => r.created_at > p.post_modified_gmt
+        }
+        if later { newest = .Some(r.clone()) }
+    }
+    if newest is .Some(r) {
+        out.post_title = r.post_title.clone()
+        out.post_content = r.post_content.clone()
+        out.post_excerpt = r.post_excerpt.clone()
+    }
+    out
+}

@@ -1,0 +1,97 @@
+namespace bp.front
+
+// The toolbar above the site for people who are logged in, as WordPress 7.2 prints it.
+
+pub fn shows_admin_bar(info: PageInfo) -> bool {
+    match info.user {
+        .Some(u) => u.show_admin_bar_front
+        .None => false
+    }
+}
+
+pub fn admin_bar_styles(env: FrontEnv) -> str {
+    let inc = "${site_of(env.config)}/wp-includes/css"
+    let v = esc(env.config.wp_version)
+    "<link rel='stylesheet' id='dashicons-css' href='$inc/dashicons.min.css?ver=$v' media='all' />\n<link rel='stylesheet' id='admin-bar-css' href='$inc/admin-bar.min.css?ver=$v' media='all' />\n<style id=\"admin-bar-inline-css\">\n\n\t\t@media screen { html { margin-top: 32px !important; } }\n\t\t@media screen and ( max-width: 782px ) { html { margin-top: 46px !important; } }\n\t\n@media print { #wpadminbar { display:none; } }\n/*# sourceURL=admin-bar-inline-css */\n</style>\n"
+}
+
+const LOGO_ICON: str = "<svg aria-hidden=\"true\" focusable=\"false\" height=\"24\" width=\"24\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"currentColor\">\n\t<path d=\"M 22 12 C 22 6.49 17.51 2 12 2 C 6.48 2 2 6.49 2 12 C 2 17.52 6.48 22 12 22 C 17.51 22 22 17.52 22 12 M 9.78 17.37 L 6.37 8.22 C 6.92 8.2 7.54 8.14 7.54 8.14 C 8.04 8.08 7.98 7.01 7.48 7.03 C 7.48 7.03 6.03 7.14 5.11 7.14 C 4.93 7.14 4.74 7.14 4.53 7.13 C 6.12 4.69 8.87 3.11 12 3.11 C 14.33 3.11 16.45 3.98 18.05 5.45 C 17.37 5.34 16.4 5.84 16.4 7.03 C 16.4 7.77 16.85 8.39 17.3 9.13 C 17.65 9.74 17.85 10.49 17.85 11.59 C 17.85 13.08 16.45 16.59 16.45 16.59 L 13.42 8.22 C 13.96 8.2 14.24 8.05 14.24 8.05 C 14.74 8 14.68 6.8 14.18 6.83 C 14.18 6.83 12.74 6.95 11.8 6.95 C 10.93 6.95 9.47 6.83 9.47 6.83 C 8.97 6.8 8.91 8.03 9.41 8.05 L 10.33 8.13 L 11.59 11.54 L 9.78 17.37 M 19.41 12 C 19.65 11.36 20.15 10.13 19.84 7.75 C 20.54 9.04 20.89 10.46 20.89 12 C 20.89 15.29 19.16 18.24 16.49 19.78 C 17.46 17.19 18.43 14.58 19.41 12 M 8.1 20.09 C 5.12 18.65 3.11 15.53 3.11 12 C 3.11 10.7 3.34 9.52 3.83 8.41 C 5.25 12.3 6.67 16.2 8.1 20.09 M 12.13 13.46 L 14.71 20.44 C 13.85 20.73 12.95 20.89 12 20.89 C 11.21 20.89 10.43 20.78 9.71 20.56 C 10.52 18.18 11.33 15.82 12.13 13.46 L 12.13 13.46\" />\n</svg>\n"
+const SITE_PATH: str = "<path d=\"M18 6L12.5303 11.4697M12.5303 11.4697C12.3946 11.3339 12.2071 11.25 12 11.25C11.5858 11.25 11.25 11.5858 11.25 12C11.25 12.4142 11.5858 12.75 12 12.75C12.4142 12.75 12.75 12.4142 12.75 12C12.75 11.7929 12.6661 11.6054 12.5303 11.4697ZM18.2798 8.37444C18.8968 9.44094 19.25 10.6792 19.25 12C19.25 14.002 18.4385 15.8145 17.1266 17.1265M15.6256 5.72029C14.5591 5.1032 13.3208 4.75 12 4.75C7.99594 4.75 4.75 7.99594 4.75 12C4.75 14.002 5.5615 15.8146 6.87351 17.1266\" stroke-linejoin=\"round\" />"
+const BRUSH_PATH: str = "<path d=\"M17 15.25L17.5858 14.6642C18.3668 13.8832 18.3668 12.6168 17.5858 11.8358L16.7071 10.9571C16.3166 10.5666 16.3166 9.93342 16.7071 9.54289L20 6.25C20.5523 5.69772 20.5523 4.80228 20 4.25C19.4477 3.69772 18.5523 3.69771 18 4.25L14.7071 7.54289C14.3166 7.93342 13.6834 7.93342 13.2929 7.54289L12.4142 6.66421C11.6332 5.88316 10.3668 5.88316 9.58579 6.66421L9 7.25M17 15.25L14.1213 18.1287C12.9497 19.3003 11.0503 19.3003 9.87868 18.1287L8 16.25M17 15.25L9 7.25M9 7.25L4 12.25L6 14.25M6 14.25L8 12.25M6 14.25L8 16.25M8 16.25L10 14.25\" />"
+const COMMENT_PATH: str = "<path d=\"M18 5.5H6C5.30964 5.5 4.75 6.05964 4.75 6.75V16V18.4096C4.75 18.8725 5.32471 19.0869 5.62784 18.7371L8 16H18C18.6904 16 19.25 15.4404 19.25 14.75V6.75C19.25 6.05964 18.6904 5.5 18 5.5Z\" />"
+const PLUS_PATH: str = "<path d=\"M12 18V6M18 12H6\" />"
+const PENCIL_PATH: str = "<path d=\"M5 19.25H12\" />\n\t<path d=\"M10 15L7.5 15.5L8 13L16 5L18 7L10 15Z\" fill=\"currentColor\" />"
+const SEARCH_PATH: str = "<path d=\"M5 19L9.28769 14.7123M18.25 11C18.25 13.8995 15.8995 16.25 13 16.25C10.1005 16.25 7.75 13.8995 7.75 11C7.75 8.10051 10.1005 5.75 13 5.75C15.8995 5.75 18.25 8.10051 18.25 11Z\" />"
+
+priv fn bar_icon(path: str) -> str { "<span class=\"ab-icon svg-icon\" aria-hidden=\"true\"><svg aria-hidden=\"true\" focusable=\"false\" height=\"24\" width=\"24\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" style=\"fill: none\" stroke=\"currentColor\" stroke-width=\"1.5\">\n\t$path\n</svg>\n</span>" }
+
+/// A plain item. `text` is HTML.
+priv fn bar_item(id: str, url: str, text: str) -> str { "<li role='group' id='wp-admin-bar-$id'><a class='ab-item' role=\"menuitem\" href='${esc_url(url)}'>$text</a></li>" }
+
+/// An item with menus under it, each as (id, class, items).
+priv fn bar_menu(id: str, class: str, url: str, text: str, label: str, menus: [(str, str, str)]) -> str {
+    let lists = ""
+    for m in menus { if m.2.len() > 0 { lists.push("<ul role='menu' aria-label='${esc(label)}' id='wp-admin-bar-${m.0}' class=\"${m.1}\">${m.2}</ul>") } }
+    "<li role='group' id='wp-admin-bar-$id' class=\"$class\"><a class='ab-item' role=\"menuitem\" aria-expanded=\"false\" href='${esc_url(url)}'>$text</a><div class=\"ab-sub-wrapper\">$lists</div></li>"
+}
+
+pub fn admin_bar(env: FrontEnv, info: PageInfo, template: str) -> str {
+    let .Some(u) = info.user else { return "" }
+    let admin = "${site_of(env.config)}/wp-admin"
+    let can = bar_caps(u)
+    let left = bar_menu("wp-logo", "menupop", if can.read { "$admin/about.php" } else { "https://wordpress.org/" }, "<span class=\"ab-icon svg-icon\" aria-hidden=\"true\">$LOGO_ICON</span><span class=\"screen-reader-text\">About WordPress</span>", "About WordPress", [
+        ("wp-logo-default", "ab-submenu", if can.read { "${bar_item("about", "$admin/about.php", "About WordPress")}${bar_item("contribute", "$admin/contribute.php", "Get Involved")}" } else { "" }),
+        ("wp-logo-external", "ab-sub-secondary ab-submenu", "${bar_item("wporg", "https://wordpress.org/", "WordPress.org")}${bar_item("documentation", "https://wordpress.org/documentation/", "Documentation")}${bar_item("learn", "https://learn.wordpress.org/", "Learn WordPress")}${bar_item("support-forums", "https://wordpress.org/support/forums/", "Support")}${bar_item("feedback", "https://wordpress.org/support/forum/requests-and-feedback", "Feedback")}"),
+    ])
+    let site = esc(env.config.blog_name)
+    left.push(bar_menu("site-name", "menupop", "$admin/", "${bar_icon(SITE_PATH)}$site", env.config.blog_name, [
+        ("site-name-default", "ab-submenu", "${bar_item("dashboard", "$admin/", "Dashboard")}${if can.plugins { bar_item("plugins", "$admin/plugins.php", "Plugins") } else { "" }}"),
+        ("appearance", "ab-submenu", if can.themes { bar_item("themes", "$admin/themes.php", "Themes") } else { "" }),
+    ]))
+    if can.themes && env.theme.is_block_theme() { left.push(bar_item("site-editor", "$admin/site-editor.php?postType=wp_template&postId=${env.config.active_theme}//$template&canvas=edit", "${bar_icon(BRUSH_PATH)}Edit Site")) }
+    if can.posts { left.push(bar_item("comments", "$admin/edit-comments.php", "${bar_icon(COMMENT_PATH)}<span class=\"ab-label awaiting-mod pending-count count-0\" aria-hidden=\"true\">0</span><span class=\"screen-reader-text comments-in-moderation-text\">0 Comments in moderation</span>")) }
+    let fresh = "${if can.posts { bar_item("new-post", "$admin/post-new.php", "Post") } else { "" }}${if can.files { bar_item("new-media", "$admin/media-new.php", "Media") } else { "" }}${if can.pages { bar_item("new-page", "$admin/post-new.php?post_type=page", "Page") } else { "" }}${if can.users { bar_item("new-user", "$admin/user-new.php", "User") } else { "" }}"
+    if fresh.len() > 0 { left.push(bar_menu("new-content", "menupop", "$admin/post-new.php", "${bar_icon(PLUS_PATH)}<span class=\"ab-label\">New</span>", "New", [("new-content-default", "ab-submenu", fresh)])) }
+    left.push(edit_item(env, info, u, admin))
+    let out = "\t\t<div id=\"wpadminbar\" class=\"nojq nojs\">\n\t\t\t\t\t\t\t<a class=\"screen-reader-shortcut\" href=\"#wp-toolbar-skip-target\">Skip toolbar</a>\n\t\t\t\t\t\t<div class=\"quicklinks\" id=\"wp-toolbar\" role=\"navigation\" aria-label=\"Toolbar\">\n\t\t\t\t<ul role='menu' id='wp-admin-bar-root-default' class=\"ab-top-menu\">$left</ul>"
+    out.push("<ul role='menu' id='wp-admin-bar-top-secondary' class=\"ab-top-secondary ab-top-menu\">${account_menu(env, info, u, admin)}${bar_search(env)}</ul>\t\t\t</div>\n\t\t\t\t\t\t\t<div id=\"wp-toolbar-skip-target\"></div>\n\t\t\t\t\t</div>\n\n\t\t")
+    out
+}
+
+@derive(Copy)
+struct BarCaps { read: bool, plugins: bool, themes: bool, posts: bool, files: bool, pages: bool, users: bool }
+
+priv fn bar_caps(u: bp.core.User) -> BarCaps {
+    BarCaps {
+        read: bp.core.user_has_cap(u, "read"), plugins: bp.core.user_has_cap(u, "activate_plugins"), themes: bp.core.user_has_cap(u, "edit_theme_options"), posts: bp.core.user_has_cap(u, "edit_posts"),
+        files: bp.core.user_has_cap(u, "upload_files"), pages: bp.core.user_has_cap(u, "edit_pages"), users: bp.core.user_has_cap(u, "create_users"),
+    }
+}
+
+/// "Edit Post" and its likes, for what the page shows.
+priv fn edit_item(env: FrontEnv, info: PageInfo, u: bp.core.User, admin: str) -> str {
+    if info.post is .Some(p) {
+        if !bp.core.user_can_edit_post(u, p) { return "" }
+        let name = if env.registry.get_post_type(p.post_type) is .Some(d) { d.singular_name.clone() } else { "Post" }
+        return bar_item("edit", "$admin/post.php?post=${p.id}&action=edit", "${bar_icon(PENCIL_PATH)}Edit ${esc(name)}")
+    }
+    if info.term is .Some(t) {
+        if !bp.core.user_has_cap(u, "manage_categories") { return "" }
+        let name = if env.registry.get_taxonomy(t.taxonomy) is .Some(d) { d.singular_name.clone() } else { "Term" }
+        return bar_item("edit", "$admin/term.php?taxonomy=${t.taxonomy}&tag_ID=${t.term_id}", "${bar_icon(PENCIL_PATH)}Edit ${esc(name)}")
+    }
+    ""
+}
+
+priv fn account_menu(env: FrontEnv, info: PageInfo, u: bp.core.User, admin: str) -> str {
+    let name = esc(u.display_name)
+    let login = if u.display_name != u.user_login { "<span class='username'>${esc(u.user_login)}</span>" } else { "<span class='username' hidden>${esc(u.user_login)}</span>" }
+    let small = avatar_img(u.user_email, 28, "", "", " loading='lazy'")
+    let large = avatar_img(u.user_email, 64, "", "", " loading='lazy'")
+    let card = bar_item("user-info", "$admin/profile.php", "$large<span class='display-name howdy'>Howdy, <span class='user-display-name'>$name</span></span>$login<span class='display-name edit-profile'>Edit Profile</span>")
+    bar_menu("my-account", "menupop with-avatar", "$admin/profile.php", "<span class=\"display-name user-display-name\">$name</span>$small", u.display_name, [("user-actions", "ab-submenu", "$card${bar_item("logout", logout_url(env, info, ""), "Log Out")}")])
+}
+
+priv fn bar_search(env: FrontEnv) -> str {
+    "<li role='group' id='wp-admin-bar-search' class=\"admin-bar-search\"><div class=\"ab-item ab-empty-item\" tabindex=\"-1\" role=\"menuitem\"><form action=\"${esc_url("${home_of(env.config)}/")}\" method=\"get\" id=\"adminbarsearch\">${bar_icon(SEARCH_PATH)}<input class=\"adminbar-input\" name=\"s\" id=\"adminbar-search\" type=\"text\" value=\"\" maxlength=\"150\" /><label for=\"adminbar-search\" class=\"screen-reader-text\">Search</label><input type=\"submit\" class=\"adminbar-button\" value=\"Search\" /></form></div></li>"
+}

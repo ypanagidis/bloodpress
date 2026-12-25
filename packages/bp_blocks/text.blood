@@ -1,0 +1,562 @@
+namespace bp.blocks
+
+// Text helpers the renderers share. Each gives the same text as the WordPress function it names.
+
+priv fn is_word(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' }
+
+/// The length of the character reference at `at` ("&amp;", "&#38;", "&#x26;"), 0 when it is not one.
+priv fn entity_len(s: str, at: u64) -> u64 {
+    let i = at + 1
+    let end = s.len()
+    if i < end && s.byte(i) == '#' {
+        i += 1
+        let hex = i < end && (s.byte(i) == 'x' || s.byte(i) == 'X')
+        if hex { i += 1 }
+        let from = i
+        while i < end && i - from < 8 && (if hex { std.text.is_ascii_hexdigit(s.byte(i)) } else { std.text.is_ascii_digit(s.byte(i)) }) { i += 1 }
+        if i == from { return 0 }
+    } else {
+        let from = i
+        while i < end && i - from < 32 && std.text.is_ascii_alnum(s.byte(i)) { i += 1 }
+        if i == from || !std.text.is_ascii_alpha(s.byte(from)) { return 0 }
+    }
+    if i < end && s.byte(i) == ';' { i + 1 - at } else { 0 }
+}
+
+priv fn escape(s: str, quotes: bool, amp: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16)
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        match c {
+            '&' => out.push_str(if entity_len(s, i) > 0 { "&" } else { amp })
+            '<' => out.push_str("&lt;")
+            '>' => out.push_str("&gt;")
+            '"' if quotes => out.push_str("&quot;")
+            '\'' if quotes => out.push_str("&#039;")
+            _ => out.push_byte(c)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// `esc_html()` and `esc_attr()`: existing character references are left alone.
+priv fn esc(s: str) -> str { escape(s, true, "&amp;") }
+
+/// `esc_url()`: "" for a protocol that could run code.
+priv fn esc_url(url: str) -> str {
+    let raw = url.trim()
+    if raw.len() == 0 { return "" }
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 16)
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        match c {
+            ' ' => out.push_str("%20")
+            '&' => out.push_str(if std.text.matches_at(raw, i, "&amp;") { "&#038;" } else { "&#038;" })
+            '\'' => out.push_str("&#039;")
+            '<' | '>' | '"' | '\\' | '^' | '`' | '{' | '}' => {}
+            _ => if c > 32 && c != 127 { out.push_byte(c) }
+        }
+    }
+    let clean = std.text.from_utf8_lossy(out.view_of()).replace("&#038;amp;", "&#038;")
+    let first = clean.byte(0)
+    if first == '/' || first == '#' || first == '?' { return clean }
+    match url_scheme(clean) {
+        .Some(s) => if is_safe_scheme(s) { clean } else { "" }
+        .None => if clean.contains(":") && !clean.contains("/") { "" } else { "http://$clean" }
+    }
+}
+
+priv fn url_scheme(url: str) -> Option<str> {
+    let at: u64 = 0
+    while at < url.len() && (std.text.is_ascii_alnum(url.byte(at)) || url.byte(at) == '+' || url.byte(at) == '-' || url.byte(at) == '.') { at += 1 }
+    if at == 0 || at >= url.len() || url.byte(at) != ':' { return .None }
+    // "localhost:8080/x" has a port, not a scheme.
+    if at + 1 < url.len() && std.text.is_ascii_digit(url.byte(at + 1)) { return .None }
+    .Some(std.text.ascii_lower_str(sub(url, 0, at)))
+}
+
+priv fn is_safe_scheme(s: str) -> bool {
+    match s {
+        "http" | "https" | "ftp" | "ftps" | "mailto" | "news" | "irc" | "irc6" | "ircs" | "gopher" | "nntp" | "feed" | "telnet" | "mms" | "rtsp" | "sms" | "svn" | "tel" | "fax" | "xmpp" | "webcal" | "urn" => true
+        _ => false
+    }
+}
+
+/// `wp_strip_all_tags()`, with the text of scripts and styles removed too.
+priv fn strip_tags(s: str) -> str {
+    if !s.contains("<") { return s.trim() }
+    let out = ""
+    let at: u64 = 0
+    while next_tag(s, at) is .Some(t) {
+        push_without_comments(mut out, sub(s, at, t.start))
+        at = if (t.name == "script" || t.name == "style") && !t.closer { after(s, ">", t.resume) } else { t.end }
+    }
+    push_without_comments(mut out, sub(s, at, s.len()))
+    out.trim()
+}
+
+priv fn push_without_comments(mut out: str, s: str) {
+    let at: u64 = 0
+    loop {
+        let open = s.find_from("<!--", at) catch { NotFound { .. } => break }
+        out.push(s[at..open])
+        at = html_comment_end(s, open)
+    }
+    out.push(s[at..])
+}
+
+/// `wp_trim_words()` with an ellipsis for `more`.
+priv fn trim_words(s: str, count: i64, more: str) -> str {
+    let plain = strip_tags(s)
+    let out = ""
+    let n: i64 = 0
+    let at: u64 = 0
+    while at < plain.len() {
+        at = skip_ws(plain, at)
+        let from = at
+        while at < plain.len() && !is_ws(plain.byte(at)) { at += 1 }
+        if at == from { break }
+        if n == count {
+            out.push(more)
+            return out
+        }
+        if n > 0 { out.push(" ") }
+        out.push(plain[from..at])
+        n += 1
+    }
+    out
+}
+
+/// `sanitize_html_class()`.
+priv fn html_class(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if is_word(c) || c == '-' { out.push(s[i..i + 1]) }
+    }
+    out
+}
+
+/// `sanitize_title()` for the ASCII words that end up in class names.
+priv fn title_slug(s: str) -> str {
+    let out = ""
+    let dash = false
+    for i in 0..s.len() {
+        let c = std.text.ascii_lower(s.byte(i))
+        if is_word(c) || c >= 128 {
+            if dash && out.len() > 0 { out.push("-") }
+            dash = false
+            if c < 128 { std.text.push_byte(mut out, c) }
+        } else if c == '-' || c == ' ' || c == '\t' || c == '\n' {
+            dash = true
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq)
+enum CharKind { Break, Lower, Upper, Digit }
+
+/// The kind and length of the character at `at` in the terms of lodash's `kebabCase()`.
+priv fn char_kind(s: str, at: u64) -> (CharKind, u64) {
+    let c = s.byte(at)
+    if c < 128 {
+        let kind: CharKind = if std.text.is_ascii_lower(c) { .Lower } else if std.text.is_ascii_upper(c) { .Upper } else if std.text.is_ascii_digit(c) { .Digit } else { .Break }
+        return (kind, 1)
+    }
+    let d = std.text.decode_char(s, at)
+    let cp = d.c
+    let kind: CharKind = if cp < 192 || (cp >= 0x2000 && cp <= 0x206f) { .Break } else { .Lower }
+    (kind, d.len)
+}
+
+/// `_wp_to_kebab_case()`: how a preset slug is written in a class or variable name.
+priv fn kebab(input: str) -> str {
+    let s = input.replace("'", "")
+    let out = ""
+    let at: u64 = 0
+    while at < s.len() {
+        let (kind, len) = char_kind(s, at)
+        if kind == .Break {
+            at += len
+            continue
+        }
+        let end = word_end(s, at, kind)
+        if out.len() > 0 { out.push("-") }
+        out.push(std.text.ascii_lower_str(sub(s, at, end)))
+        at = end
+    }
+    out
+}
+
+/// The end of a run of characters of one kind.
+priv fn run_end(s: str, from: u64, kind: CharKind) -> u64 {
+    let at = from
+    while at < s.len() {
+        let (k, len) = char_kind(s, at)
+        if k != kind { break }
+        at += len
+    }
+    at
+}
+
+priv fn word_end(s: str, at: u64, kind: CharKind) -> u64 {
+    let end = run_end(s, at, kind)
+    match kind {
+        .Upper => {
+            if end >= s.len() { return end }
+            let (next, _) = char_kind(s, end)
+            if next != .Lower { return end }
+            // "XXLarge" is "XX" and "Large".
+            if end - at > 1 { end - 1 } else { run_end(s, end, .Lower) }
+        }
+        .Digit => {
+            if end + 2 > s.len() { return end }
+            let last = s.byte(end - 1)
+            let suffix = std.text.ascii_lower_str(sub_ascii(s, end, end + 2))
+            let ordinal = match suffix {
+                "st" => last == '1'
+                "nd" => last == '2'
+                "rd" => last == '3'
+                "th" => last != '1' && last != '2' && last != '3'
+                _ => false
+            }
+            let closed = end + 2 == s.len() || !is_word(s.byte(end + 2)) || s.byte(end + 2) == '_' || std.text.is_ascii_upper(s.byte(end + 2))
+            if ordinal && closed { end + 2 } else { end }
+        }
+        _ => end
+    }
+}
+
+/// Part of a text, "" when a bound falls inside a character.
+priv fn sub_ascii(s: str, from: u64, to: u64) -> str {
+    if to > s.len() || !s.is_char_boundary(from) || !s.is_char_boundary(to) { return "" }
+    sub(s, from, to)
+}
+
+/// The slug in "var:preset|color|x" for one kind of preset, "" when the value is not such a preset.
+priv fn preset_slug(value: str, kind: str) -> str {
+    if !value.contains("var:preset|$kind|") { return "" }
+    let at = std.text.rfind(value, "|") ?? 0
+    kebab(sub(value, at + 1, value.len()))
+}
+
+/// "var(--wp--preset--KIND--SLUG)" for a preset value and the value itself for any other.
+priv fn preset_var(value: str, kind: str) -> str {
+    if !value.contains("var:preset|$kind|") { return value.clone() }
+    "var(--wp--preset--$kind--${preset_slug(value, kind)})"
+}
+
+const CSS_PROPERTIES: [str; 158] = [
+    "background", "background-color", "background-image", "background-position", "background-repeat", "background-size",
+    "background-attachment", "background-blend-mode", "background-clip", "-webkit-background-clip", "-webkit-text-fill-color",
+    "border", "border-radius", "border-width", "border-color", "border-style", "border-right", "border-right-color",
+    "border-right-style", "border-right-width", "border-bottom", "border-bottom-color", "border-bottom-left-radius",
+    "border-bottom-right-radius", "border-bottom-style", "border-bottom-width", "border-left", "border-left-color",
+    "border-left-style", "border-left-width", "border-top", "border-top-color", "border-top-left-radius",
+    "border-top-right-radius", "border-top-style", "border-top-width", "border-spacing", "border-collapse", "caption-side",
+    "columns", "column-count", "column-fill", "column-gap", "column-rule", "column-span", "column-width", "display", "color",
+    "filter", "font", "font-family", "font-size", "font-style", "font-variant", "font-weight", "letter-spacing", "line-height",
+    "text-align", "text-decoration", "text-indent", "text-shadow", "text-transform", "white-space", "height", "min-height",
+    "max-height", "width", "min-width", "max-width", "margin", "margin-right", "margin-bottom", "margin-left", "margin-top",
+    "margin-block-start", "margin-block-end", "margin-inline-start", "margin-inline-end", "padding", "padding-right",
+    "padding-bottom", "padding-left", "padding-top", "padding-block-start", "padding-block-end", "padding-inline-start",
+    "padding-inline-end", "flex", "flex-basis", "flex-direction", "flex-flow", "flex-grow", "flex-shrink", "flex-wrap", "gap",
+    "row-gap", "grid-template-columns", "grid-auto-columns", "grid-column-start", "grid-column-end", "grid-column",
+    "grid-column-gap", "grid-template-rows", "grid-auto-rows", "grid-row-start", "grid-row-end", "grid-row", "grid-row-gap",
+    "grid-gap", "justify-content", "justify-items", "justify-self", "align-content", "align-items", "align-self", "clear",
+    "cursor", "direction", "float", "list-style-type", "object-fit", "object-position", "opacity", "overflow", "vertical-align",
+    "writing-mode", "position", "top", "right", "bottom", "left", "z-index", "box-shadow", "aspect-ratio", "container-type",
+    "fill", "fill-opacity", "fill-rule", "stroke", "stroke-width", "clip-path", "mask", "x", "y", "r", "cx", "cy", "word-spacing",
+    "transform", "transform-origin", "pointer-events", "visibility", "anchor-name", "position-anchor", "position-area",
+    "text-anchor", "unicode-bidi", "image-rendering",
+]
+
+const CSS_FUNCTIONS: [str; 32] = [
+    "var", "calc", "min", "max", "minmax", "clamp", "repeat", "matrix", "matrix3d", "perspective", "rotate", "rotate3d",
+    "rotateX", "rotateY", "rotateZ", "scale", "scale3d", "scaleX", "scaleY", "scaleZ", "skew", "translate", "translate3d",
+    "translateX", "translateY", "translateZ", "circle", "ellipse", "inset", "path", "polygon", "xywh",
+]
+
+/// The offset after the parenthesis that closes the one at `open`, or `.None` when it never does.
+priv fn close_paren(s: str, open: u64) -> Option<u64> {
+    let depth: u64 = 0
+    for i in open..s.len() {
+        let c = s.byte(i)
+        if c == '(' { depth += 1 }
+        if c == ')' {
+            depth -= 1
+            if depth == 0 { return .Some(i + 1) }
+        }
+    }
+    .None
+}
+
+/// Whether a CSS value has nothing left that could run code once its known functions are removed.
+priv fn is_safe_css_value(prop: str, value: str) -> bool {
+    let custom = prop.starts_with("--")
+    let at: u64 = 0
+    let word: u64 = 0
+    while at < value.len() {
+        let c = value.byte(at)
+        if c == '\\' || c == '&' || c == '=' || c == '}' { return false }
+        if c == '/' && at + 1 < value.len() && value.byte(at + 1) == '*' { return false }
+        if c == '(' {
+            let name: view str = value[word..at]
+            let .Some(end) = close_paren(value, at) else { return false }
+            if name == "url" {
+                if !takes_url(prop) && !(custom && word == 0) { return false }
+                if !is_safe_css_url(value[at + 1..end - 1]) { return false }
+            } else if name.ends_with("-gradient") {
+                if !(prop == "background" || prop == "background-image" || custom) { return false }
+            } else {
+                let known = false
+                for f in CSS_FUNCTIONS { if f == name { known = true } }
+                if !known { return false }
+            }
+            at = end
+            word = at
+            continue
+        }
+        at += 1
+        if !is_word(c) && c != '-' { word = at }
+    }
+    true
+}
+
+priv fn takes_url(prop: str) -> bool {
+    match prop {
+        "background" | "background-image" | "cursor" | "filter" | "clip-path" | "fill" | "mask" | "stroke" => true
+        _ => false
+    }
+}
+
+priv fn is_safe_css_url(raw: str) -> bool {
+    let u = std.text.trim_bytes(raw, { b => b == ' ' || b == '\'' || b == '"' })
+    if u.len() == 0 { return false }
+    if url_scheme(u) is .Some(s) { return is_safe_scheme(s) }
+    true
+}
+
+/// `safecss_filter_attr()`: keeps the declarations that are known to be harmless.
+priv fn safe_css(css: str) -> str {
+    let out = ""
+    let clean = css.replace("\n", "").replace("\r", "").replace("\t", "")
+    for part in clean.trim().split(";") {
+        let item = part.trim()
+        if item.len() == 0 { continue }
+        let ok = true
+        if (try item.find(":")) is .Ok(colon) {
+            let prop = sub(item, 0, colon).trim()
+            let known = prop.starts_with("--")
+            for p in CSS_PROPERTIES { if p == prop { known = true } }
+            ok = known && is_safe_css_value(prop, sub(item, colon + 1, item.len()).trim())
+        } else {
+            ok = is_safe_css_value("", item)
+        }
+        if !ok { continue }
+        if out.len() > 0 { out.push(";") }
+        out.push(item)
+    }
+    out
+}
+
+const KSES_TAGS: [str; 60] = [
+    "a", "abbr", "address", "article", "aside", "audio", "b", "big", "blockquote", "br", "button", "caption", "cite", "code",
+    "col", "colgroup", "dd", "del", "details", "dfn", "div", "dl", "dt", "em", "figcaption", "figure", "footer", "h1", "h2",
+    "h3", "h4", "h5", "h6", "header", "hr", "i", "img", "ins", "kbd", "li", "main", "mark", "nav", "ol", "p", "pre", "q", "s",
+    "section", "small", "span", "strike", "strong", "sub", "summary", "sup", "table", "u", "ul", "wbr",
+]
+
+/// `wp_kses_post()` for the short texts that block attributes hold: unknown tags go, and known ones
+/// keep only attributes that cannot run code.
+priv fn kses(s: str) -> str {
+    if !s.contains("<") && !s.contains(">") { return escape(s, false, "&amp;") }
+    let out = ""
+    let at: u64 = 0
+    while next_tag(s, at) is .Some(t) {
+        let text = ""
+        push_without_comments(mut text, sub(s, at, t.start))
+        out.push(escape(text, false, "&amp;"))
+        at = t.end
+        let known = false
+        for n in KSES_TAGS { if n == t.name { known = true } }
+        if !known {
+            if t.name == "script" || t.name == "style" { at = t.resume }
+            continue
+        }
+        if t.closer {
+            out.push("</${t.name}>")
+            continue
+        }
+        out.push("<${t.name}")
+        for a in t.attrs {
+            if !is_safe_attr(a.name) { continue }
+            let v = decode_attr(sub(s, a.value_start, a.value_end))
+            if a.name == "href" || a.name == "src" {
+                out.push(" ${a.name}=\"${esc_url(v)}\"")
+            } else if a.name == "style" {
+                out.push(" style=\"${esc(safe_css(v))}\"")
+            } else {
+                out.push(" ${a.name}=\"${esc(v)}\"")
+            }
+        }
+        out.push(if is_void_tag(t.name) { " />" } else { ">" })
+    }
+    let rest = ""
+    push_without_comments(mut rest, sub(s, at, s.len()))
+    out.push(escape(rest, false, "&amp;"))
+    out
+}
+
+priv fn is_safe_attr(name: str) -> bool {
+    if name.starts_with("aria-") || name.starts_with("data-") { return true }
+    match name {
+        "alt" | "class" | "colspan" | "datetime" | "dir" | "height" | "href" | "id" | "lang" | "rel" | "role" | "rowspan" | "src" | "style" | "target" | "title" | "width" => true
+        _ => false
+    }
+}
+
+priv fn is_raw_text_tag(name: str) -> bool {
+    match name {
+        "pre" | "code" | "kbd" | "style" | "script" | "tt" => true
+        _ => false
+    }
+}
+
+/// `wptexturize()`: curly quotes, dashes and ellipses in the text between tags.
+priv fn texturize(s: str) -> str {
+    let out = ""
+    let raw = ""
+    let at: u64 = 0
+    while next_tag(s, at) is .Some(t) {
+        if raw.len() > 0 {
+            out.push(s[at..t.end])
+        } else {
+            texturize_text(mut out, sub(s, at, t.start))
+            out.push(s[t.start..t.end])
+        }
+        at = t.end
+        if raw.len() == 0 && !t.closer && is_raw_text_tag(t.name) {
+            raw = t.name.clone()
+        } else if t.closer && t.name == raw {
+            raw = ""
+        }
+    }
+    if raw.len() > 0 { out.push(s[at..]) } else { texturize_text(mut out, sub(s, at, s.len())) }
+    out
+}
+
+/// Comments in the text, block delimiters among them, stay as they are.
+priv fn texturize_text(mut out: str, s: str) {
+    let at: u64 = 0
+    while (try s.find_from("<!--", at)) is .Ok(open) {
+        let end = html_comment_end(s, open)
+        texturize_run(mut out, sub(s, at, open))
+        out.push(s[open..end])
+        at = end
+    }
+    texturize_run(mut out, sub(s, at, s.len()))
+}
+
+priv fn texturize_run(mut out: str, s: str) {
+    let at: u64 = 0
+    let end = s.len()
+    let open_double = false
+    while at < end {
+        let c = s.byte(at)
+        let prev: u8 = if at > 0 { s.byte(at - 1) } else { ' ' }
+        let next: u8 = if at + 1 < end { s.byte(at + 1) } else { ' ' }
+        let opening = is_ws(prev) || prev == '(' || prev == '[' || prev == '{' || prev == '-'
+        if c == '"' {
+            if std.text.is_ascii_digit(prev) && at > 0 && !open_double {
+                out.push("&#8243;")
+            } else if opening && !is_ws(next) {
+                out.push("&#8220;")
+                open_double = true
+            } else {
+                out.push("&#8221;")
+                open_double = false
+            }
+        } else if c == '\'' {
+            if std.text.is_ascii_digit(prev) && at > 0 && is_ws(next) {
+                out.push("&#8242;")
+            } else if opening && std.text.is_ascii_digit(next) && at + 2 < end && std.text.is_ascii_digit(s.byte(at + 2)) {
+                out.push("&#8217;")
+            } else if (opening || prev == '"') && !is_ws(next) {
+                out.push("&#8216;")
+            } else {
+                out.push("&#8217;")
+            }
+        } else if c == '.' && std.text.matches_at(s, at, "...") {
+            out.push("&#8230;")
+            at += 3
+            continue
+        } else if c == '-' && next == '-' {
+            if std.text.matches_at(s, at, "---") {
+                out.push("&#8212;")
+                at += 3
+            } else {
+                out.push(if is_ws(prev) && at + 2 < end && is_ws(s.byte(at + 2)) { "&#8212;" } else { "&#8211;" })
+                at += 2
+            }
+            continue
+        } else if c == '-' && prev == ' ' && next == ' ' && at > 0 {
+            out.push("&#8211;")
+        } else if c == 'x' && std.text.is_ascii_digit(prev) && at > 0 && std.text.is_ascii_digit(next) && !std.text.matches_at(s, at - 1, "0x") {
+            out.push("&#215;")
+        } else if c == '&' && entity_len(s, at) == 0 {
+            out.push("&#038;")
+        } else {
+            let from = at
+            at += 1
+            while at < end && !s.is_char_boundary(at) { at += 1 }
+            out.push(s[from..at])
+            continue
+        }
+        at += 1
+    }
+}
+
+priv fn is_block_tag(name: str) -> bool {
+    match name {
+        "table" | "thead" | "tfoot" | "caption" | "col" | "colgroup" | "tbody" | "tr" | "td" | "th" | "div" | "dl" | "dd" | "dt" | "ul" | "ol" | "li" | "pre" | "form" | "map" | "area" | "blockquote" | "address" | "style" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "hr" | "fieldset" | "legend" | "section" | "article" | "aside" | "hgroup" | "header" | "footer" | "nav" | "figure" | "figcaption" | "details" | "menu" | "summary" => true
+        _ => false
+    }
+}
+
+/// `wpautop()`: paragraphs from blank lines and `<br />` from single ones, around block-level tags.
+priv fn autop(input: str) -> str {
+    if input.trim_view().len() == 0 { return "" }
+    let s = input.replace("\r\n", "\n").replace("\r", "\n").replace("<br>", "<br />")
+    let parts = ""
+    let at: u64 = 0
+    let pre: u64 = 0
+    while next_tag(s, at) is .Some(t) {
+        parts.push(if pre > 0 { sub(s, at, t.start).replace("\n", "\u{1}") } else { sub(s, at, t.start) })
+        if t.name == "pre" && t.closer && pre > 0 { pre -= 1 }
+        let block = is_block_tag(t.name) && pre == 0
+        if block && !t.closer { parts.push("\n\n") }
+        parts.push(s[t.start..t.end])
+        if block && (t.closer || t.name == "hr") { parts.push("\n\n") }
+        if t.name == "pre" && !t.closer { pre += 1 }
+        at = t.end
+    }
+    parts.push(s[at..])
+    let out = ""
+    for piece in parts.split("\n\n") {
+        let p = std.text.trim_bytes(piece, { b => b == '\n' })
+        if p.trim_view().len() == 0 { continue }
+        let text = p.replace("<br />\n", "\n").replace("\n", "<br />\n")
+        let starts_block = if next_tag(p, 0) is .Some(t) { t.start == 0 && is_block_tag(t.name) } else { false }
+        if starts_block {
+            out.push(p)
+            out.push("\n")
+        } else {
+            out.push("<p>")
+            out.push(text)
+            out.push("</p>\n")
+        }
+    }
+    out.replace("\u{1}", "\n")
+}

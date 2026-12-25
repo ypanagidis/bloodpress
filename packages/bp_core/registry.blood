@@ -1,0 +1,456 @@
+namespace bp.core
+
+// The post types, taxonomies and statuses of a site: WordPress's own, plus what plugins add.
+// The definitions of `wp_default` are what a stock WordPress 7.2 registers.
+
+pub struct SiteRegistry {
+    pub wp_version: str = ""
+    pub post_types: Vec<PostTypeDef> = []
+    pub taxonomies: Vec<TaxonomyDef> = []
+    pub statuses: Vec<PostStatusDef> = []
+    /// Capabilities that plugins add to roles, as (role, capability).
+    pub role_caps: Vec<(str, str)> = []
+}
+
+/// A registry without any definitions.
+pub fn SiteRegistry.empty(wp_version: str) -> SiteRegistry {
+    SiteRegistry { wp_version: wp_version.clone() }
+}
+
+/// Everything WordPress registers itself. Revisions, custom CSS, changesets, oEmbed caches and
+/// privacy requests are left out: they are not served as posts here.
+pub fn SiteRegistry.wp_default(wp_version: str) -> SiteRegistry {
+    let r = SiteRegistry.empty(wp_version)
+    register_content_types(mut r)
+    register_design_types(mut r)
+    register_core_taxonomies(mut r)
+    register_core_statuses(mut r)
+    // Patterns got authors in 7.2.
+    if !wp_version_at_least(wp_version, 7, 2) {
+        for t in mut r.post_types {
+            if t.slug == "wp_block" { t.supports.retain { s => s != "author" } }
+        }
+    }
+    r
+}
+
+/// Compares the first two numbers of a version such as "6.9.4" or "7.2-beta1".
+pub fn wp_version_at_least(version: str, major: u64, minor: u64) -> bool {
+    let parts = version.split(".")
+    let have_major = leading_number(parts[0])
+    let have_minor: u64 = if parts.len() > 1 { leading_number(parts[1]) } else { 0 }
+    have_major > major || (have_major == major && have_minor >= minor)
+}
+
+priv fn leading_number(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' || n > 100000 { break }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    n
+}
+
+/// Adds a post type, replacing one with the same slug. An empty `rest_base` becomes the slug,
+/// a public type without `rewrite_slug` gets its slug, and taxonomies already registered for
+/// this type are listed in it.
+pub fn SiteRegistry.register_post_type(mut r: SiteRegistry, move def: PostTypeDef) {
+    if def.show_in_rest && def.rest_base.is_empty() { def.rest_base = def.slug.clone() }
+    if def.public && def.rewrite_slug.is_empty() && !is_core_post_type(def.slug) { def.rewrite_slug = def.slug.clone() }
+    if def.has_archive && def.archive_slug.is_empty() { def.archive_slug = def.rewrite_slug.clone() }
+    for t in r.taxonomies {
+        if t.object_types.contains(def.slug) && !def.taxonomies.contains(t.slug) { def.taxonomies.push(t.slug.clone()) }
+    }
+    for i in 0..r.post_types.len() {
+        if r.post_types[i].slug == def.slug {
+            r.post_types[i] = move def
+            return
+        }
+    }
+    r.post_types.push(move def)
+}
+
+/// Types WordPress serves at fixed addresses, without a rewrite slug of their own.
+priv fn is_core_post_type(slug: str) -> bool {
+    slug == "post" || slug == "page" || slug == "attachment"
+}
+
+/// Adds a taxonomy, replacing one with the same slug, and lists it in its post types. An
+/// empty `rest_base` becomes the slug.
+pub fn SiteRegistry.register_taxonomy(mut r: SiteRegistry, move def: TaxonomyDef) {
+    if def.show_in_rest && def.rest_base.is_empty() { def.rest_base = def.slug.clone() }
+    if def.public && def.rewrite_slug.is_empty() { def.rewrite_slug = def.slug.clone() }
+    for p in mut r.post_types {
+        if def.object_types.contains(p.slug) && !p.taxonomies.contains(def.slug) { p.taxonomies.push(def.slug.clone()) }
+    }
+    for i in 0..r.taxonomies.len() {
+        if r.taxonomies[i].slug == def.slug {
+            r.taxonomies[i] = move def
+            return
+        }
+    }
+    r.taxonomies.push(move def)
+}
+
+/// Adds a post status, replacing one with the same slug.
+pub fn SiteRegistry.register_status(mut r: SiteRegistry, move def: PostStatusDef) {
+    for i in 0..r.statuses.len() {
+        if r.statuses[i].slug == def.slug {
+            r.statuses[i] = move def
+            return
+        }
+    }
+    r.statuses.push(move def)
+}
+
+/// `get_role( $role )->add_cap( $cap )`: lets everyone with a role do something more. The role may be
+/// one that WordPress does not have.
+pub fn SiteRegistry.register_role_cap(mut r: SiteRegistry, role: str, cap: str) {
+    if role.is_empty() || cap.is_empty() || r.role_caps.any({ x => x.0 == role && x.1 == cap }) { return }
+    r.role_caps.push((role.clone(), cap.clone()))
+}
+
+/// Everything a role may do on this site: WordPress's capabilities, then those of plugins.
+pub fn SiteRegistry.caps_of_role(r: SiteRegistry, role: str) -> Vec<str> {
+    let out = role_caps(role)
+    for x in r.role_caps { if x.0 == role && !out.contains(x.1) { out.push(x.1.clone()) } }
+    out
+}
+
+/// Gives a user what plugins added to their roles. Whoever reads a user from the database to ask what
+/// they may do calls this first.
+pub fn SiteRegistry.grant_role_caps(r: SiteRegistry, mut user: User) {
+    user.plugin_caps = []
+    for x in r.role_caps { if user.roles.contains(x.0) && !user.plugin_caps.contains(x.1) { user.plugin_caps.push(x.1.clone()) } }
+}
+
+pub fn SiteRegistry.get_post_type(r: SiteRegistry, slug: str) -> Option<PostTypeDef> {
+    for t in r.post_types {
+        if t.slug == slug { return .Some(t.clone()) }
+    }
+    .None
+}
+
+/// The post type served at `/wp/v2/{base}`; types hidden from REST are not found.
+pub fn SiteRegistry.get_post_type_by_rest_base(r: SiteRegistry, base: str) -> Option<PostTypeDef> {
+    for t in r.post_types {
+        if t.show_in_rest && t.rest_base == base { return .Some(t.clone()) }
+    }
+    .None
+}
+
+pub fn SiteRegistry.get_taxonomy(r: SiteRegistry, slug: str) -> Option<TaxonomyDef> {
+    for t in r.taxonomies {
+        if t.slug == slug { return .Some(t.clone()) }
+    }
+    .None
+}
+
+/// The taxonomy served at `/wp/v2/{base}`; taxonomies hidden from REST are not found.
+pub fn SiteRegistry.get_taxonomy_by_rest_base(r: SiteRegistry, base: str) -> Option<TaxonomyDef> {
+    for t in r.taxonomies {
+        if t.show_in_rest && t.rest_base == base { return .Some(t.clone()) }
+    }
+    .None
+}
+
+pub fn SiteRegistry.get_status(r: SiteRegistry, slug: str) -> Option<PostStatusDef> {
+    for s in r.statuses {
+        if s.slug == slug { return .Some(s.clone()) }
+    }
+    .None
+}
+
+/// Posts, pages, media and classic menu items.
+priv fn register_content_types(mut r: SiteRegistry) {
+    r.register_post_type(PostTypeDef {
+        slug: "post"
+        name: "Posts"
+        singular_name: "Post"
+        description: ""
+        public: true
+        show_ui: true
+        show_in_rest: true
+        rest_base: "posts"
+        hierarchical: false
+        menu_icon: "dashicons-admin-post"
+        menu_position: 5
+        supports: ["title", "editor", "author", "thumbnail", "excerpt", "trackbacks", "custom-fields", "comments", "revisions", "post-formats"]
+        taxonomies: ["category", "post_tag", "post_format"]
+        capability_type: "post"
+        viewable: true
+    })
+    r.register_post_type(PostTypeDef {
+        slug: "page"
+        name: "Pages"
+        singular_name: "Page"
+        description: ""
+        public: true
+        show_ui: true
+        show_in_rest: true
+        rest_base: "pages"
+        hierarchical: true
+        menu_icon: "dashicons-admin-page"
+        menu_position: 20
+        supports: ["title", "editor", "author", "thumbnail", "page-attributes", "custom-fields", "comments", "revisions"]
+        taxonomies: []
+        capability_type: "page"
+        viewable: true
+    })
+    r.register_post_type(PostTypeDef {
+        slug: "attachment"
+        name: "Media"
+        singular_name: "Media"
+        description: ""
+        public: true
+        show_ui: true
+        show_in_rest: true
+        rest_base: "media"
+        hierarchical: false
+        menu_icon: "dashicons-admin-media"
+        menu_position: 10
+        supports: ["title", "author", "comments"]
+        taxonomies: []
+        capability_type: "post"
+        viewable: true
+    })
+    r.register_post_type(PostTypeDef {
+        slug: "nav_menu_item"
+        name: "Navigation Menu Items"
+        singular_name: "Navigation Menu Item"
+        description: ""
+        public: false
+        show_ui: false
+        show_in_rest: true
+        rest_base: "menu-items"
+        hierarchical: false
+        menu_icon: ""
+        menu_position: 0
+        supports: ["title", "editor"]
+        taxonomies: ["nav_menu"]
+        capability_type: "edit_theme_options"
+        viewable: false
+    })
+}
+
+/// Patterns, templates, styles, navigation and fonts.
+priv fn register_design_types(mut r: SiteRegistry) {
+    r.register_post_type(PostTypeDef {
+        slug: "wp_block"
+        name: "Patterns"
+        singular_name: "Pattern"
+        description: ""
+        public: false
+        show_ui: true
+        show_in_rest: true
+        rest_base: "blocks"
+        hierarchical: false
+        menu_icon: ""
+        menu_position: 0
+        supports: ["title", "excerpt", "editor", "revisions", "custom-fields", "author"]
+        taxonomies: ["wp_pattern_category"]
+        capability_type: "block"
+        viewable: false
+    })
+    r.register_post_type(PostTypeDef {
+        slug: "wp_template"
+        name: "Templates"
+        singular_name: "Template"
+        description: "Templates to include in your theme."
+        public: false
+        show_ui: false
+        show_in_rest: true
+        rest_base: "templates"
+        hierarchical: false
+        menu_icon: ""
+        menu_position: 0
+        supports: ["title", "slug", "excerpt", "editor", "revisions", "author"]
+        taxonomies: ["wp_theme"]
+        capability_type: "template"
+        viewable: false
+    })
+    r.register_post_type(PostTypeDef {
+        slug: "wp_template_part"
+        name: "Template Parts"
+        singular_name: "Template Part"
+        description: "Template parts to include in your templates."
+        public: false
+        show_ui: false
+        show_in_rest: true
+        rest_base: "template-parts"
+        hierarchical: false
+        menu_icon: ""
+        menu_position: 0
+        supports: ["title", "slug", "excerpt", "editor", "revisions", "author"]
+        taxonomies: ["wp_theme", "wp_template_part_area"]
+        capability_type: "post"
+        viewable: false
+    })
+    r.register_post_type(PostTypeDef {
+        slug: "wp_global_styles"
+        name: "Global Styles"
+        singular_name: "Global Styles"
+        description: "Global styles to include in themes."
+        public: false
+        show_ui: false
+        show_in_rest: true
+        rest_base: "global-styles"
+        hierarchical: false
+        menu_icon: ""
+        menu_position: 0
+        supports: ["title", "editor", "revisions"]
+        taxonomies: ["wp_theme"]
+        capability_type: "post"
+        viewable: false
+    })
+    r.register_post_type(PostTypeDef {
+        slug: "wp_navigation"
+        name: "Navigation Menus"
+        singular_name: "Navigation Menu"
+        description: "Navigation menus that can be inserted into your site."
+        public: false
+        show_ui: true
+        show_in_rest: true
+        rest_base: "navigation"
+        hierarchical: false
+        menu_icon: ""
+        menu_position: 0
+        supports: ["title", "editor", "revisions"]
+        taxonomies: []
+        capability_type: "post"
+        viewable: false
+    })
+    r.register_post_type(PostTypeDef {
+        slug: "wp_font_family"
+        name: "Font Families"
+        singular_name: "Font Family"
+        description: ""
+        public: false
+        show_ui: false
+        show_in_rest: true
+        rest_base: "font-families"
+        hierarchical: false
+        menu_icon: ""
+        menu_position: 0
+        supports: ["title"]
+        taxonomies: []
+        capability_type: "post"
+        viewable: false
+    })
+    r.register_post_type(PostTypeDef {
+        slug: "wp_font_face"
+        name: "Font Faces"
+        singular_name: "Font Face"
+        description: ""
+        public: false
+        show_ui: false
+        show_in_rest: true
+        rest_base: "font-families/(?P<font_family_id>[\\d]+)/font-faces"
+        hierarchical: false
+        menu_icon: ""
+        menu_position: 0
+        supports: ["title"]
+        taxonomies: []
+        capability_type: "post"
+        viewable: false
+    })
+}
+
+priv fn register_core_taxonomies(mut r: SiteRegistry) {
+    r.register_taxonomy(TaxonomyDef {
+        slug: "category"
+        name: "Categories"
+        singular_name: "Category"
+        public: true
+        show_ui: true
+        show_in_rest: true
+        rest_base: "categories"
+        hierarchical: true
+        rewrite_slug: "category"
+        object_types: ["post"]
+    })
+    r.register_taxonomy(TaxonomyDef {
+        slug: "post_tag"
+        name: "Tags"
+        singular_name: "Tag"
+        public: true
+        show_ui: true
+        show_in_rest: true
+        rest_base: "tags"
+        hierarchical: false
+        rewrite_slug: "tag"
+        object_types: ["post"]
+    })
+    r.register_taxonomy(TaxonomyDef {
+        slug: "nav_menu"
+        name: "Navigation Menus"
+        singular_name: "Navigation Menu"
+        public: false
+        show_ui: false
+        show_in_rest: true
+        rest_base: "menus"
+        hierarchical: false
+        rewrite_slug: ""
+        object_types: ["nav_menu_item"]
+    })
+    r.register_taxonomy(TaxonomyDef {
+        slug: "post_format"
+        name: "Formats"
+        singular_name: "Format"
+        public: true
+        show_ui: false
+        show_in_rest: false
+        rest_base: ""
+        hierarchical: false
+        rewrite_slug: "type"
+        object_types: ["post"]
+    })
+    r.register_taxonomy(TaxonomyDef {
+        slug: "wp_theme"
+        name: "Themes"
+        singular_name: "Theme"
+        public: false
+        show_ui: false
+        show_in_rest: false
+        rest_base: ""
+        hierarchical: false
+        rewrite_slug: ""
+        object_types: ["wp_template", "wp_template_part", "wp_global_styles"]
+    })
+    r.register_taxonomy(TaxonomyDef {
+        slug: "wp_template_part_area"
+        name: "Template Part Areas"
+        singular_name: "Template Part Area"
+        public: false
+        show_ui: false
+        show_in_rest: false
+        rest_base: ""
+        hierarchical: false
+        rewrite_slug: ""
+        object_types: ["wp_template_part"]
+    })
+    r.register_taxonomy(TaxonomyDef {
+        slug: "wp_pattern_category"
+        name: "Pattern Categories"
+        singular_name: "Pattern Category"
+        public: false
+        show_ui: true
+        show_in_rest: true
+        rest_base: ""
+        hierarchical: false
+        rewrite_slug: ""
+        object_types: ["wp_block"]
+    })
+}
+
+priv fn register_core_statuses(mut r: SiteRegistry) {
+    r.register_status(PostStatusDef { slug: "publish", name: "Published", public: true, private: false, protected: false, queryable: true, show_in_list: true })
+    r.register_status(PostStatusDef { slug: "future", name: "Scheduled", public: false, private: false, protected: true, queryable: false, show_in_list: true })
+    r.register_status(PostStatusDef { slug: "draft", name: "Draft", public: false, private: false, protected: true, queryable: false, show_in_list: true })
+    r.register_status(PostStatusDef { slug: "pending", name: "Pending", public: false, private: false, protected: true, queryable: false, show_in_list: true })
+    r.register_status(PostStatusDef { slug: "private", name: "Private", public: false, private: true, protected: false, queryable: false, show_in_list: true })
+    r.register_status(PostStatusDef { slug: "trash", name: "Trash", public: false, private: false, protected: false, queryable: false, show_in_list: true })
+    r.register_status(PostStatusDef { slug: "auto-draft", name: "auto-draft", public: false, private: false, protected: false, queryable: false, show_in_list: false })
+    r.register_status(PostStatusDef { slug: "inherit", name: "inherit", public: false, private: false, protected: false, queryable: false, show_in_list: false })
+}

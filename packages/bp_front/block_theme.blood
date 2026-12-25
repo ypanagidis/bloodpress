@@ -1,0 +1,532 @@
+namespace bp.front
+
+// Whole pages from a block theme: chooses the template, loads what its blocks show, renders it with
+// `bp.blocks` and writes the document around it as `wp-includes/template-canvas.php` does.
+
+struct Page {
+    html: str = ""
+    status: u16 = 200
+    /// For the page cache: what is on it.
+    tags: Vec<str> = []
+}
+
+/// Templates to look for, the most specific first: `get_query_template()`.
+priv fn template_names(info: PageInfo, cfg: bp.core.SiteConfig) -> Vec<str> {
+    let out: Vec<str> = []
+    match info.kind {
+        "home" => out.append_move(if cfg.show_on_front == "page" { ["home"] } else { ["front-page", "home"] })
+        "single" | "page" => if info.post is .Some(p) { post_templates(p, cfg, mut out) }
+        "category" | "tag" | "taxonomy" => if info.term is .Some(t) {
+            let base = if info.kind == "taxonomy" { "taxonomy-${t.taxonomy}" } else { info.kind.clone() }
+            out.append_move(["$base-${bp.core.url_decode_path(t.slug)}", "$base-${t.slug}", "$base-${t.term_id}", base, info.kind.clone()])
+        }
+        "author" => if info.author is .Some(u) { out.append_move(["author-${u.user_nicename}", "author-${u.id}", "author"]) }
+        "date" => out.push("date")
+        "type" => out.push("archive-${info.name}")
+        "search" => out.push("search")
+        _ => out.push("404")
+    }
+    if is_archive(info) { out.push("archive") }
+    out.push("index")
+    out
+}
+
+priv fn post_templates(p: bp.core.Post, cfg: bp.core.SiteConfig, mut out: Vec<str>) {
+    if cfg.show_on_front == "page" && cfg.page_on_front == p.id { out.push("front-page") }
+    let own = p.page_template.replace(".html", "").replace("templates/", "")
+    if own.len() > 0 && own != "default" { out.push(own) }
+    if p.post_type == "page" { out.append_move(["page-${bp.core.url_decode_path(p.post_name)}", "page-${p.id}", "page"]) } else { out.append_move(["single-${p.post_type}-${bp.core.url_decode_path(p.post_name)}", "single-${p.post_type}", "single"]) }
+    out.push("singular")
+}
+
+/// Templates and parts saved in the site editor, which go before the theme's files.
+priv fn saved_templates(env: FrontEnv, mut b: Build) -> Map<str, str> needs { bp.db.Io } fails { bp.core.BpError } {
+    let out: Map<str, str> = Map.new()
+    let sql = "SELECT p.post_type, p.post_name, p.post_content FROM bp_term_taxonomy tt JOIN bp_terms t ON t.term_id = tt.term_id JOIN bp_term_relationships r ON r.term_taxonomy_id = tt.term_taxonomy_id JOIN bp_posts p ON p.id = r.object_id WHERE tt.taxonomy = 'wp_theme' AND t.slug = $1 AND p.post_type IN ('wp_template', 'wp_template_part') AND p.post_status = 'publish'"
+    let res = env.db.query(sql, [bp.db.p_str(env.config.active_theme)], 0)?
+    for r in res.rows { if bp.db.col_str(r, 0) == "wp_template" { out.insert(bp.db.col_str(r, 1), bp.db.col_str(r, 2)) } else { b.part_sources.insert(bp.db.col_str(r, 1), bp.db.col_str(r, 2)) } }
+    out
+}
+
+/// Renders a page with the active block theme.
+priv fn render_block_page(env: FrontEnv, info: PageInfo) -> Page needs { bp.db.Io, BlockPlugins } fails { bp.core.BpError } {
+    let b = Build {}
+    let saved = saved_templates(env, mut b)?
+    let markup = ""
+    let name = ""
+    for n in template_names(info, env.config) {
+        if saved.lookup(n) is .Some(text) { markup = with_patterns(text, env.theme.patterns) } else if env.theme.templates.lookup(n) is .Some(text) { markup = text }
+        if markup.len() > 0 {
+            name = n.clone()
+            break
+        }
+    }
+    let here = Place {}
+    if info.post is .Some(p) { here.post = .Some(p) }
+    let tree = expand_list(env, info, mut b, bp.blocks.parse_blocks(markup), here)?
+    let ctx = page_context(env, info, mut b, tree)?
+    let st = bp.blocks.RenderState.new()
+    let html = bp.core.wptexturize(bp.blocks.render_blocks_with(tree, ctx.render, env.render_env, mut st))
+    html = settle_classes(fill_slots(env, info, b, html, ctx.posts, ctx.links, ctx.facts)).replace("]]>", "]]&gt;").replace("&amp;#091;", "&#091;")
+    html = with_slots(info, html)
+    let page = Page { html: document(env, info, b, st, skip_target(html), name), status: if info.kind == "404" { 404 } else { 200 } }
+    page.tags = page_tags(info, ctx.posts, ctx.facts)
+    page
+}
+
+struct Loaded {
+    render: bp.blocks.RenderContext
+    /// Every post on the page, and where each stands by its link.
+    posts: Vec<bp.core.Post>
+    links: Map<str, u64>
+    facts: PostFacts
+}
+
+/// Loads what the blocks of the tree show and hands it to `bp.blocks`.
+priv fn page_context(env: FrontEnv, info: PageInfo, mut b: Build, tree: [bp.blocks.Block]) -> Loaded needs { bp.db.Io, BlockPlugins } fails { bp.core.BpError } {
+    let main: Vec<bp.core.Post> = []
+    if info.post is .Some(p) { main.push(with_content(env, info, mut b, p)?) }
+    let list = info.listing.posts.clone()
+    if b.loop_content { for i in 0..list.len() { list[i] = with_content(env, info, mut b, list[i])? } }
+    let results: Map<i64, Vec<bp.core.Post>> = Map.new()
+    for id in b.results.keys() {
+        let posts = b.results.lookup(id) ?? []
+        if b.loop_content { for i in 0..posts.len() { posts[i] = with_content(env, info, mut b, posts[i])? } }
+        results.insert(id, posts)
+    }
+    let latest = recent_posts(env, b)?
+
+    let all: Vec<bp.core.Post> = []
+    for p in main { all.push(p.clone()) }
+    for p in list { all.push(p.clone()) }
+    for posts in results.values_view() { for p in posts { all.push(p.clone()) } }
+    for p in latest { all.push(p.clone()) }
+    let facts = load_facts(env.db, env.registry, all, true)?
+    let logo = to_i64(opt(info.options, "site_logo", "0"))
+    facts.media = with_home(facts.media, env.config)
+    facts.media.append_move(with_home(gallery_media(env, all, logo)?, env.config))
+
+    // Posts carry their finished path as their name, because the renderer cannot know the parents
+    // of a page or of a category.
+    let pretty = env.config.permalink_structure.len() > 0
+    let site = env.config.clone()
+    site.permalink_structure = if pretty { "/%postname%/" } else { "" }
+    let ctx = bp.blocks.RenderContext {
+        site, site_logo: logo, search_query: no_shortcodes(info.search), now: info.now, template_parts: b.parts.clone(), patterns: env.theme.patterns.clone(),
+        is_front_page: is_front(info, env.config), post_terms: facts.terms.clone(), media: facts.media.clone(),
+        queried_post_id: if info.kind == "single" || info.kind == "page" { if info.post is .Some(p) { p.id } else { 0 } } else { 0 },
+        queried_term_id: if info.term is .Some(t) { t.term_id } else { 0 },
+    }
+    ctx.menus.insert(0, "")
+    ctx.custom_rendered = b.custom.clone()
+    for a in facts.authors.values_view() { ctx.authors.insert(a.id, bp.blocks.RenderAuthor { name: a.name.clone(), slug: a.slug.clone(), bio: a.bio.clone(), avatar_url: avatar_url(a.email, 96) }) }
+    ctx.latest_posts = with_paths(latest, facts, env)
+    for one in with_paths(main, facts, env) { ctx.post = .Some(one.clone()) }
+    ctx.main_query = .Some(with_paths(list, facts, env))
+    for id in results.keys() { ctx.query_results.insert(id, with_paths(results.lookup(id) ?? [], facts, env)) }
+    for t in facts.ancestors.values_view() { ctx.categories.push(t.clone()) }
+    for taxonomy in b.taxonomies {
+        for t in bp.db.list_terms(env.db, taxonomy, .None, .None, false, "name", "asc", 1, 1000)?.items { if !ctx.categories.any({ x => x.term_id == t.term_id }) { ctx.categories.push(t.clone()) } }
+    }
+    if is_archive(info) { ctx.breadcrumbs = [(info.name.clone(), info.url.clone())] }
+    if info.kind == "search" { ctx.breadcrumbs = [("Search results", info.url.clone())] }
+    let links: Map<str, u64> = Map.new()
+    let named = with_paths(all, facts, env)
+    for i in 0..named.len() { links.insert(bp.blocks.post_permalink(named[i], ctx).replace("&", "&#038;"), i) }
+    Loaded { render: ctx, posts: all, links, facts }
+}
+
+pub fn is_front(info: PageInfo, cfg: bp.core.SiteConfig) -> bool {
+    if info.kind == "home" { return cfg.show_on_front != "page" }
+    match info.post {
+        .Some(p) => info.kind == "page" && cfg.show_on_front == "page" && cfg.page_on_front == p.id
+        .None => false
+    }
+}
+
+/// Posts whose name is their whole path.
+priv fn with_paths(posts: [bp.core.Post], f: PostFacts, env: FrontEnv) -> Vec<bp.core.Post> {
+    let out: Vec<bp.core.Post> = []
+    let home = home_of(env.config)
+    for p in posts {
+        let one = p.clone()
+        if (p.post_type == "post" || p.post_type == "page") && env.config.permalink_structure.len() > 0 {
+            let url = post_url(p, f, env.config, env.registry)
+            one.post_name = if url.contains("?") { "" } else { trim_slashes(part(url, home.len(), url.len())) }
+        }
+        out.push(one)
+    }
+    out
+}
+
+/// The post with the blocks in its content prepared like those of the template.
+priv fn with_content(env: FrontEnv, info: PageInfo, mut b: Build, p: bp.core.Post) -> bp.core.Post needs { bp.db.Io, BlockPlugins } fails { bp.core.BpError } {
+    let out = p.clone()
+    if locked(p) || !bp.blocks.has_blocks(p.post_content) { return out }
+    let blocks = expand_list(env, info, mut b, bp.blocks.parse_blocks(p.post_content), Place { post: .Some(p) })?
+    out.post_content = bp.blocks.serialize_blocks(blocks)
+    out
+}
+
+/// Recent posts for "latest posts" blocks, and more of the categories they name.
+priv fn recent_posts(env: FrontEnv, b: Build) -> Vec<bp.core.Post> needs { bp.db.Io } fails { bp.core.BpError } {
+    if b.latest == 0 { return [] }
+    let out = list_posts(env.db, bp.core.PostQuery { per_page: b.latest, no_found_rows: true })?.posts
+    if b.latest_categories.len() == 0 { return out }
+    for p in list_posts(env.db, bp.core.PostQuery { per_page: b.latest, no_found_rows: true, categories: b.latest_categories.clone() })?.posts { if !out.any({ x => x.id == p.id }) { out.push(p.clone()) } }
+    out.sort_by { x, y => std.text.cmp(y.post_date, x.post_date) }
+    out
+}
+
+/// Files that gallery shortcodes show: the ones they name, or those uploaded to the post.
+priv fn gallery_media(env: FrontEnv, posts: [bp.core.Post], logo: i64) -> Vec<bp.blocks.Media> needs { bp.db.Io } fails { bp.core.BpError } {
+    let ids: Vec<i64> = []
+    if logo > 0 { ids.push(logo) }
+    let parents: Vec<i64> = []
+    for p in posts {
+        let at: u64 = 0
+        while bp.blocks.next_shortcode(p.post_content, at, ["gallery"]) is .Some(c) {
+            at = c.end
+            let named = "${c.attr("ids") ?? ""},${c.attr("include") ?? ""}"
+            if named.len() < 2 { parents.push(p.id) }
+            for n in named.split(",") { if all_digits(n.trim()) && ids.len() < 500 { ids.push(to_i64(n.trim())) } }
+        }
+    }
+    if parents.len() > 0 {
+        let res = env.db.query("SELECT id FROM bp_posts WHERE post_parent = ANY($1::bigint[]) AND post_type = 'attachment' AND post_mime_type LIKE 'image/%' ORDER BY menu_order, id LIMIT 500", [bp.db.p_ids(parents)], 0)?
+        for r in res.rows { ids.push(bp.db.col_i64(r, 0)) }
+    }
+    load_media(env.db, ids)?
+}
+
+pub fn page_tags(info: PageInfo, posts: [bp.core.Post], facts: PostFacts) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in posts { out.push("post:${p.id}") }
+    match info.kind {
+        "home" => out.push("home")
+        "date" | "search" => out.push("list")
+        "404" => out.push("missing")
+        "type" => out.push("type:${info.name}")
+        _ => {}
+    }
+    if info.term is .Some(t) { out.push("term:${t.term_id}") }
+    if info.author is .Some(u) { out.push("author:${u.id}") }
+    for id in facts.authors.keys() { out.push("user:$id") }
+    out
+}
+
+// The document.
+
+/// Marks where the skip link leads: the first `<main>`.
+priv fn skip_target(html: str) -> str {
+    let .Some(t) = bp.blocks.find_tag(html, 0, ["main"]) else { return html.clone() }
+    if t.attr(html, "id") is .Some(_) { return html.clone() }
+    "${part(html, 0, t.start)}<main id=\"wp--skip-link--target\"${part(html, t.start + 5, html.len())}"
+}
+
+/// `wp_get_document_title()`, escaped.
+pub fn document_title(info: PageInfo, cfg: bp.core.SiteConfig) -> str {
+    let site = bp.core.wptexturize(esc(cfg.blog_name))
+    let own = match info.kind {
+        "home" => ""
+        "single" | "page" => if info.post is .Some(p) { esc(plain_title(p)) } else { "" }
+        "search" => "Search Results for &#8220;${esc(info.search)}&#8221;"
+        "404" => "Page not found"
+        _ => info.name.clone()
+    }
+    if is_front(info, cfg) || own.len() == 0 {
+        own = site
+        site = bp.core.wptexturize(esc(cfg.blog_description))
+    }
+    let paged = if info.listing.page > 1 { " &#8211; Page ${info.listing.page}" } else { "" }
+    if site.len() > 0 { "$own$paged &#8211; $site" } else { "$own$paged" }
+}
+
+pub fn body_classes(info: PageInfo, env: FrontEnv) -> str {
+    let out: Vec<str> = []
+    match info.kind {
+        "home" => {
+            if env.config.show_on_front != "page" { out.push("home") }
+            out.push("blog")
+        }
+        "single" | "page" => if info.post is .Some(p) {
+            if is_front(info, env.config) { out.push("home") }
+            out.push("wp-singular")
+            let kind = if p.post_type == "page" { "page" } else { p.post_type.clone() }
+            out.push(if p.page_template.len() > 0 { "$kind-template" } else { "$kind-template-default" })
+            if p.page_template.len() > 0 { out.push("$kind-template-${esc(p.page_template.replace(".", "-").replace("/", "-"))}") }
+            if p.post_type == "page" { out.append_move(["page", "page-id-${p.id}"]) } else { out.append_move(["single", "single-${p.post_type}", "postid-${p.id}"]) }
+            if p.post_type == "page" && p.post_parent > 0 { out.append_move(["page-child", "parent-pageid-${p.post_parent}"]) }
+            if p.post_type == "post" { out.push("single-format-${esc(p.post_format)}") }
+        }
+        "category" | "tag" | "taxonomy" => if info.term is .Some(t) {
+            let base = if info.kind == "taxonomy" { "term" } else { info.kind.clone() }
+            out.append_move(["archive", if info.kind == "taxonomy" { "tax-${t.taxonomy}" } else { base.clone() }, "$base-${esc(t.slug)}", "$base-${t.term_id}"])
+        }
+        "author" => if info.author is .Some(u) { out.append_move(["archive", "author", "author-${esc(u.user_nicename)}", "author-${u.id}"]) }
+        "date" => out.append_move(["archive", "date"])
+        "type" => out.append_move(["archive", "post-type-archive"])
+        "search" => out.append_move(["search", if info.listing.posts.len() > 0 { "search-results" } else { "search-no-results" }])
+        _ => out.push("error404")
+    }
+    if info.listing.page > 1 { out.append_move(["paged", "paged-${info.listing.page}"]) }
+    if info.user.is_some() { out.push("logged-in") }
+    if shows_admin_bar(info) { out.append_move(["admin-bar", "no-customize-support"]) }
+    out.append_move(["wp-embed-responsive", "wp-theme-${esc(env.config.active_theme)}"])
+    std.text.join(out, " ")
+}
+
+priv fn alternate(title: str, url: str) -> str { "<link rel=\"alternate\" type=\"application/rss+xml\" title=\"$title\" href=\"${esc_url(url)}\" />\n" }
+
+/// The address of a feed of a page: "/category/news/feed/".
+pub fn feed_url(base: str, kind: str, cfg: bp.core.SiteConfig) -> str {
+    if cfg.permalink_structure.len() == 0 || base.contains("?") { return bp.core.add_query_arg(base, "feed", if kind.len() > 0 { kind } else { "rss2" }) }
+    let from = if base.ends_with("/") { base.clone() } else { "$base/" }
+    slashed(cfg, "${from}feed${if kind.len() > 0 { "/$kind" } else { "" }}")
+}
+
+/// Feeds, REST and oEmbed addresses, and the canonical one.
+pub fn head_links(info: PageInfo, env: FrontEnv) -> str {
+    let cfg = env.config
+    let home = home_of(cfg)
+    let site = esc(cfg.blog_name)
+    let out = alternate("$site &raquo; Feed", feed_url("$home/", "", cfg))
+    out.push(alternate("$site &raquo; Comments Feed", if cfg.permalink_structure.len() == 0 { "$home/?feed=comments-rss2" } else { slashed(cfg, "$home/comments/feed") }))
+    if info.post is .Some(p) {
+        let title = esc(plain_title(p))
+        if p.comment_status == "open" || p.comment_count > 0 { out.push(alternate("$site &raquo; $title Comments Feed", feed_url(info.url, "", cfg))) }
+        let embed = "$home/wp-json/oembed/1.0/embed?url=${bp.core.url_encode(info.url)}"
+        out.push("<link rel=\"alternate\" title=\"oEmbed (JSON)\" type=\"application/json+oembed\" href=\"${esc_url(embed)}\" />\n<link rel=\"alternate\" title=\"oEmbed (XML)\" type=\"text/xml+oembed\" href=\"${esc_url("$embed&format=xml")}\" />\n")
+    } else if info.term is .Some(t) {
+        let kind = if env.registry.get_taxonomy(t.taxonomy) is .Some(d) { d.singular_name.clone() } else { "" }
+        out.push(alternate("$site &raquo; ${esc(t.name)} ${esc(kind)} Feed", feed_url(info.url, "", cfg)))
+    } else if info.author is .Some(u) {
+        out.push(alternate("$site &raquo; Posts by ${esc(u.display_name)} Feed", feed_url(info.url, "", cfg)))
+    } else if info.kind == "search" {
+        out.push(alternate("$site &raquo; Search Results for &#8220;${esc(info.search)}&#8221; Feed", feed_url(info.url, "rss2", cfg)))
+    }
+    out
+}
+
+/// The links that come after the styles.
+pub fn late_links(info: PageInfo, env: FrontEnv) -> str {
+    let home = home_of(env.config)
+    let out = "<link rel=\"https://api.w.org/\" href=\"${esc_url("$home/wp-json/")}\" />"
+    let object = ""
+    if info.post is .Some(p) { if env.registry.get_post_type(p.post_type) is .Some(d) { if d.show_in_rest { object = "${d.rest_namespace}/${if d.rest_base.len() > 0 { d.rest_base.clone() } else { d.slug.clone() }}/${p.id}" } } }
+    if info.term is .Some(t) { if env.registry.get_taxonomy(t.taxonomy) is .Some(d) { if d.show_in_rest { object = "${d.rest_namespace}/${if d.rest_base.len() > 0 { d.rest_base.clone() } else { d.slug.clone() }}/${t.term_id}" } } }
+    if info.author is .Some(u) { object = "wp/v2/users/${u.id}" }
+    if object.len() > 0 { out.push("<link rel=\"alternate\" title=\"JSON\" type=\"application/json\" href=\"${esc_url("$home/wp-json/$object")}\" />") }
+    out.push("<link rel=\"EditURI\" type=\"application/rsd+xml\" title=\"RSD\" href=\"${esc_url("${site_of(env.config)}/xmlrpc.php?rsd")}\" />\n<meta name=\"generator\" content=\"WordPress ${esc(env.config.wp_version)}\" />\n")
+    if info.kind != "404" && info.kind != "search" && info.url.len() > 0 && info.seo.len() == 0 { out.push("<link rel=\"canonical\" href=\"${esc_url(paged_url(info.url, info.listing.page, env.config))}\" />\n") }
+    if info.post is .Some(p) { out.push("<link rel='shortlink' href='${esc_url("$home/?p=${p.id}")}' />\n") }
+    out
+}
+
+pub fn robots_meta(info: PageInfo) -> str {
+    if !opt_on(info.options, "blog_public", true) { return "<meta name='robots' content='noindex, nofollow' />\n" }
+    if info.kind == "search" { return "<meta name='robots' content='noindex, follow, max-image-preview:large' />\n" }
+    "<meta name='robots' content='max-image-preview:large' />\n"
+}
+
+/// A stylesheet that is part of the page: `WP_Styles::print_inline_style()`. `source` is the file it is
+/// from, "" when it is from several places.
+pub fn style(id: str, css: str, source: str) -> str {
+    if css.len() == 0 { return "" }
+    "<style id=\"$id-inline-css\">\n$css\n/*# sourceURL=${if source.len() > 0 { source.clone() } else { "$id-inline-css" }} */\n</style>\n"
+}
+
+/// A stylesheet with a file of its own, and what is added to it.
+struct Sheet {
+    id: str
+    css: str = ""
+    extra: str = ""
+    /// The address of the file as WordPress registers it, and as the browser asks for it.
+    source: str = ""
+    url: str = ""
+    linked: bool = false
+}
+
+priv fn Sheet.html(s: Sheet) -> str {
+    if s.linked { return "<link rel='stylesheet' id='${s.id}-css' href='${esc_url(s.url)}' media='all' />\n${style(s.id, s.extra, "")}" }
+    if s.css.len() == 0 { return style(s.id, s.extra, "") }
+    if s.extra.len() == 0 { style(s.id, s.css, s.source) } else { style(s.id, "${s.css}\n${s.extra}", "") }
+}
+
+/// How many bytes of stylesheets go into the page itself.
+priv const INLINE_LIMIT: u64 = 40_000
+
+/// `wp_maybe_inline_styles()`: puts the smallest files into the page, as many as fit, and links to the
+/// others.
+priv fn choose_inline(mut sheets: Vec<Sheet>) {
+    let order: Vec<(u64, u64)> = []
+    for i in 0..sheets.len() { if sheets[i].css.len() > 0 { order.push((sheets[i].css.len(), i)) } }
+    order.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    let total: u64 = 0
+    let full = false
+    for o in order {
+        if total + o.0 > INLINE_LIMIT { full = true }
+        if full { sheets[o.1].linked = true } else { total += o.0 }
+    }
+}
+
+priv fn block_handle(name: str) -> str { "wp-block-${name.replace("core/", "").replace("/", "-")}" }
+
+priv fn is_void(tag: str) -> bool { in_list(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"], tag) }
+
+/// The blocks of `used` that show in the page, in the order in which they were finished: inner ones
+/// first. WordPress loads styles in that order, and none for a block that came out empty.
+priv fn shown_blocks(html: str, used: [str]) -> Vec<str> {
+    let left: Map<str, str> = Map.new()
+    for name in used { left.insert(block_handle(name), name.clone()) }
+    let out: Vec<str> = []
+    let open: Vec<(str, Vec<str>)> = []
+    let at: u64 = 0
+    while bp.blocks.next_tag(html, at) is .Some(t) {
+        at = t.resume
+        if left.len() == 0 { break }
+        if t.closer {
+            let i = open.len()
+            while i > 0 && open[i - 1].0 != t.name { i -= 1 }
+            if i == 0 { continue }
+            while open.len() >= i {
+                for c in open[open.len() - 1].1 { if left.lookup(c) is .Some(name) {
+                    out.push(name)
+                    left.remove(c)
+                } }
+                open.truncate(open.len() - 1)
+            }
+            continue
+        }
+        let mine: Vec<str> = []
+        let class = t.attr(html, "class") ?? ""
+        if class.contains("wp-block-") {
+            for c in class.split(" ") {
+                // The list in a menu has the classes of the whole menu.
+                if left.contains(c) && !class.contains("${c}__container") { mine.push(c.clone()) }
+            }
+        }
+        if !is_void(t.name) {
+            open.push((t.name.clone(), mine))
+            continue
+        }
+        for c in mine { if left.lookup(c) is .Some(name) {
+            out.push(name)
+            left.remove(c)
+        } }
+    }
+    // Elements that are never closed end with the page.
+    while (try open.pop()).ok() is .Some(e) { for c in e.1 { if left.lookup(c) is .Some(name) {
+        out.push(name)
+        left.remove(c)
+    } } }
+    out
+}
+
+const EMOJI_CSS: str = "\n\timg.wp-smiley, img.emoji {\n\t\tdisplay: inline !important;\n\t\tborder: none !important;\n\t\tbox-shadow: none !important;\n\t\theight: 1em !important;\n\t\twidth: 1em !important;\n\t\tmargin: 0 0.07em !important;\n\t\tvertical-align: -0.1em !important;\n\t\tbackground: none !important;\n\t\tpadding: 0 !important;\n\t}"
+
+/// The stylesheets of the blocks on the page and of the theme, in the order WordPress prints them.
+priv fn page_styles(env: FrontEnv, info: PageInfo, b: Build, st: bp.blocks.RenderState, html: str) -> str {
+    let t = env.theme
+    let site = site_of(env.config)
+    let version = esc(env.config.wp_version)
+    let handles: Vec<str> = []
+    // Blocks that never have a class, such as list items, cannot be seen in the page.
+    let shown = shown_blocks(html, b.used)
+    for name in b.used { if env.render_env.registry.find(name) is .Some(d) { if d.supports.get("className") is .Some(v) { if v.is_empty() { shown.push(name.clone()) } } } }
+    for name in shown {
+        let own: Vec<str> = [block_handle(name)]
+        if env.render_env.registry.find(name) is .Some(d) { for h in d.style_handles { own.push(h.clone()) } }
+        for h in own { if !handles.contains(h) { handles.push(h.clone()) } }
+    }
+    let sheets: Vec<Sheet> = []
+    for h in handles {
+        let file = "$site/wp-includes/blocks/${part(h, 9, h.len())}/style.min.css"
+        sheets.push(Sheet { id: h.clone(), css: t.block_css.lookup(h) ?? "", extra: t.block_extra.lookup(h) ?? "", url: "$file?ver=$version", source: file })
+    }
+    let common = "/wp-includes/css/dist/block-library/common.min.css"
+    let skip = "/wp-includes/css/wp-block-template-skip-link.min.css"
+    let own = "$site${t.path}/${t.theme_file}"
+    sheets.push(Sheet { id: "wp-block-library", css: t.common_css.clone(), url: "$site$common?ver=$version", source: common })
+    sheets.push(Sheet { id: "wp-block-template-skip-link", css: t.skip_link_css.clone(), url: "$site$skip?ver=$version", source: skip })
+    sheets.push(Sheet { id: "${t.slug}-style", css: t.theme_css.replace("</", "<\\/"), url: "$own?ver=${esc(t.version)}", source: own })
+    choose_inline(mut sheets)
+
+    let out = style("wp-img-auto-sizes-contain", "img:is([sizes=auto i],[sizes^=\"auto,\" i]){contain-intrinsic-size:3000px 1500px}", "")
+    if shows_admin_bar(info) { out.push(admin_bar_styles(env)) }
+    for i in 0..handles.len() + 1 { out.push(sheets[i].html()) }
+    let global = t.global_css.clone()
+    for one in t.global_blocks { if !one.0.starts_with("core/") || handles.contains(block_handle(one.0)) { global.push("\n${one.1}") } }
+    out.push(style("global-styles", global, ""))
+    out.push(style("block-style-variation-styles", st.variation_css.replace("</", "<\\/"), ""))
+    out.push(style("wp-emoji-styles", EMOJI_CSS, ""))
+    out.push(style("core-block-supports", st.css.to_css(), ""))
+    for i in handles.len() + 1..sheets.len() { out.push(sheets[i].html()) }
+    out
+}
+
+/// The import map and what to load early for the page's script modules.
+priv fn module_head(env: FrontEnv, st: bp.blocks.RenderState) -> str {
+    let map = bp.blocks.J.obj()
+    let early = ""
+    for d in module_imports(env.theme, st.script_modules) {
+        let url = module_url(env.theme, d.0, env.config)
+        if url.len() == 0 { continue }
+        map.set(d.0, bp.blocks.J.str(url))
+        if d.1 { early.push("<link rel=\"modulepreload\" href=\"${esc_url(url)}\" id=\"${esc(d.0)}-js-modulepreload\" fetchpriority=\"low\">\n") }
+    }
+    if map.items.len() == 0 { return "" }
+    let all = bp.blocks.J.obj()
+    all.set("imports", map)
+    "<script id=\"wp-importmap\" type=\"importmap\">\n${script_safe(all.encode())}\n</script>\n$early"
+}
+
+priv fn page_scripts(env: FrontEnv, info: PageInfo, b: Build, st: bp.blocks.RenderState) -> str {
+    let site = site_of(env.config)
+    let out = ""
+    for id in st.script_modules {
+        let url = module_url(env.theme, id, env.config)
+        if url.len() == 0 { continue }
+        let router = if id.starts_with("@wordpress/block-library") { "data-wp-router-options=\"{&quot;loadOnClientNavigation&quot;:true}\" " } else { "" }
+        out.push("<script ${router}fetchpriority=\"low\" id=\"${esc(id)}-js-module\" src=\"${esc_url(url)}\" type=\"module\"></script>\n")
+    }
+    if shows_admin_bar(info) { out.push("<script id=\"hoverintent-js-js\" src=\"$site/wp-includes/js/hoverintent-js.min.js?ver=2.2.1\"></script>\n<script id=\"admin-bar-js\" src=\"$site/wp-includes/js/admin-bar.min.js?ver=${esc(env.config.wp_version)}\"></script>\n") }
+    if b.comment_script { out.push("<script async data-wp-strategy=\"async\" fetchpriority=\"low\" id=\"comment-reply-js\" src=\"$site/wp-includes/js/comment-reply.min.js?ver=${esc(env.config.wp_version)}\"></script>\n") }
+    out.push(emoji_script(env))
+    out
+}
+
+/// `_print_emoji_detection_script()`.
+priv fn emoji_script(env: FrontEnv) -> str {
+    if env.theme.emoji_js.len() == 0 { return "" }
+    let inc = "${site_of(env.config)}/wp-includes"
+    let images = "https://s.w.org/images/core/emoji/17.0.2"
+    let source = bp.blocks.J.obj()
+    source.set("concatemoji", bp.blocks.J.str("$inc/js/wp-emoji-release.min.js?ver=${env.config.wp_version}"))
+    let settings = bp.blocks.J.obj()
+    for (name, value) in [("baseUrl", "$images/72x72/"), ("ext", ".png"), ("svgUrl", "$images/svg/"), ("svgExt", ".svg")] { settings.set(name, bp.blocks.J.str(value)) }
+    settings.set("source", source)
+    "<script id=\"wp-emoji-settings\" type=\"application/json\">\n${script_safe(settings.encode())}\n</script>\n<script type=\"module\">\n${env.theme.emoji_js}\n//# sourceURL=$inc/js/wp-emoji-loader.min.js\n</script>\n"
+}
+
+/// `template-canvas.php`.
+priv fn document(env: FrontEnv, info: PageInfo, b: Build, st: bp.blocks.RenderState, html: str, template: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(html.len() + 120_000)
+    out.push_str("<!DOCTYPE html>\n<html lang=\"${esc(language(info.options))}\">\n<head>\n\t<meta charset=\"UTF-8\" />\n\t<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n")
+    out.push_str(head_start(info, env.config))
+    out.push_str(head_links(info, env))
+    out.push_str(page_styles(env, info, b, st, html))
+    out.push_str(late_links(info, env))
+    out.push_str(info.slots.head)
+    out.push_str(module_head(env, st))
+    if env.theme.font_css.len() > 0 { out.push_str("<style class=\"wp-fonts-local\">\n${env.theme.font_css}</style>\n") }
+    out.push_str("</head>\n\n<body class=\"${body_classes(info, env)}\">\n")
+    if shows_admin_bar(info) { out.push_str(admin_bar(env, info, template)) }
+    if html.contains("id=\"wp--skip-link--target\"") { out.push_str("\n<a class=\"skip-link screen-reader-text\" id=\"wp-skip-link\" href=\"#wp--skip-link--target\">Skip to content</a>") }
+    out.push_str("<div class=\"wp-site-blocks\">")
+    out.push_str(html)
+    out.push_str("</div>\n")
+    out.push_str(page_scripts(env, info, b, st))
+    out.push_str("</body>\n</html>\n")
+    std.text.from_utf8_lossy(out.view_of())
+}

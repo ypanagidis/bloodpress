@@ -1,0 +1,426 @@
+namespace bp.db
+
+// Copies of hot reads, kept in `Db`'s own cache.
+//
+// Every copy belongs to a group, and every write flushes the groups it can change, after its commit
+// and before it returns. Writes made with SQL from other packages are covered as well: `Db.exec`,
+// `Db.query` and `Db.simple_query` look at which tables a statement names, and `Db.tx` and
+// `Db.with_conn`, whose statements they do not see, flush everything.
+
+priv const OPTIONS: str = "db_options"
+priv const POSTS: str = "db_posts"
+priv const COUNTS: str = "db_counts"
+priv const QUERIES: str = "db_post_queries"
+priv const TERMS: str = "db_terms"
+priv const META: str = "db_post_meta"
+
+priv const OPTIONS_TTL: u64 = 300_000_000_000
+priv const POSTS_TTL: u64 = 120_000_000_000
+priv const COUNTS_TTL: u64 = 60_000_000_000
+priv const QUERIES_TTL: u64 = 60_000_000_000
+priv const TERMS_TTL: u64 = 180_000_000_000
+priv const META_TTL: u64 = 120_000_000_000
+
+/// Part of every key. Change it with the format below, so that servers of two versions sharing one
+/// Redis do not read each other's copies.
+priv const FORMAT: str = "1"
+
+priv fn all_groups() -> Vec<str> { [OPTIONS.clone(), POSTS.clone(), COUNTS.clone(), QUERIES.clone(), TERMS.clone(), META.clone()] }
+
+/// What a change of a post's row can show in: its status moves the counts of its terms, and
+/// trashing or renaming it writes meta.
+priv fn post_groups() -> Vec<str> { [POSTS.clone(), COUNTS.clone(), QUERIES.clone(), TERMS.clone(), META.clone()] }
+
+/// A new post has neither terms nor meta yet.
+priv fn new_post_groups() -> Vec<str> { [POSTS.clone(), COUNTS.clone(), QUERIES.clone()] }
+
+/// Posts carry their number of comments.
+priv fn comment_groups() -> Vec<str> { [POSTS.clone(), QUERIES.clone()] }
+
+priv fn term_groups() -> Vec<str> { [TERMS.clone(), QUERIES.clone()] }
+
+/// Links between posts and terms, including a post's primary category.
+priv fn term_link_groups() -> Vec<str> { [TERMS.clone(), QUERIES.clone(), POSTS.clone(), COUNTS.clone()] }
+
+// ---------------------------------------------------------------------------
+// Statements
+// ---------------------------------------------------------------------------
+
+/// The groups that running `sql` may change. Naming a table anywhere in a statement that writes is
+/// enough: flushing too much only costs a few reads.
+priv fn groups_written(sql: str) -> Vec<str> {
+    // Only a WITH in front can make a SELECT write.
+    if sql.starts_with("SELECT") && !sql.contains(";") { return [] }
+    let low = std.text.ascii_lower_str(sql)
+    if has_word(low, "drop") { return all_groups() }
+    let writes = false
+    for w in ["insert", "update", "delete", "truncate", "alter", "merge", "copy"] {
+        if has_word(low, w) {
+            writes = true
+            break
+        }
+    }
+    if !writes { return [] }
+    // Rows of every other table here go away with their post.
+    if low.contains("bp_posts") {
+        let out = post_groups()
+        if low.contains("bp_options") { out.push(OPTIONS.clone()) }
+        return out
+    }
+    let out: Vec<str> = []
+    if low.contains("bp_options") { out.push(OPTIONS.clone()) }
+    if low.contains("bp_postmeta") { out.push(META.clone()) }
+    if low.contains("bp_term") {
+        // bp_terms, bp_term_taxonomy, bp_term_relationships and bp_term_feed, but also bp_termmeta.
+        for g in term_groups() { out.push(g.clone()) }
+    }
+    if low.contains("bp_post_status_counts") || low.contains("bp_post_author_counts") || low.contains("bp_post_month_counts") {
+        out.push(COUNTS.clone())
+        if !out.contains(QUERIES) { out.push(QUERIES.clone()) }
+    }
+    out
+}
+
+priv fn has_word(s: str, word: str) -> bool {
+    let from: u64 = 0
+    while true {
+        let at = std.text.find_from(s, word, from) catch { _ => return false }
+        let end = at + word.len()
+        if (at == 0 || !is_ident_byte(s.byte(at - 1))) && (end == s.len() || !is_ident_byte(s.byte(end))) { return true }
+        from = end
+    }
+    false
+}
+
+priv fn is_ident_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+// ---------------------------------------------------------------------------
+// Looking up
+// ---------------------------------------------------------------------------
+
+/// The value under `key`, or else what `load` reads from the database, which is then kept. A copy
+/// that cannot be decoded counts as missing.
+priv fn cached<T>(db: Db, group: str, key: str, ttl_ns: u64, pack: (mut std.bytes.Bytes, T) -> (), unpack: ([u8], mut u64) -> Option<T>, load: () -> T fails E) -> T needs { Io } fails E {
+    if !db.query_cache { return load()? }
+    let slot = slot_of(db.cache, group, "$FORMAT:$key")
+    if slot_fetch(db.cache, slot) is .Some(text) {
+        let b: [u8] = text
+        let at: u64 = 0
+        if unpack(b, mut at) is .Some(v) { if at == b.len() { return v } }
+    }
+    let made = load()?
+    let out = std.bytes.Bytes.new()
+    pack(mut out, made)
+    slot_fill(db.cache, slot, std.bytes.Bytes.into_str_lossy(move out), ttl_ns)
+    made
+}
+
+// ---------------------------------------------------------------------------
+// Format: numbers end in `;` and text is led by its length in bytes, so that any text is safe.
+// ---------------------------------------------------------------------------
+
+priv fn put_i64(mut b: std.bytes.Bytes, n: i64) {
+    b.push_i64(n)
+    b.push_byte(';')
+}
+
+priv fn put_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u64(s.len())
+    b.push_byte(':')
+    b.push_str(s)
+}
+
+priv fn put_bool(mut b: std.bytes.Bytes, x: bool) { b.push_byte(if x { 't' } else { 'f' }) }
+
+priv fn put_len(mut b: std.bytes.Bytes, n: u64) { put_i64(mut b, n.to_i64()) }
+
+priv fn take_number(b: [u8], mut at: u64, mark: u8) -> Option<i64> {
+    let end = std.bytes.find_byte(b, at, b.len(), mark)
+    if end >= b.len() { return .None }
+    let n = try { std.num.parse_i64_bytes(b[at..end])? } catch { _ => return .None }
+    at = end + 1
+    .Some(n)
+}
+
+priv fn take_i64(b: [u8], mut at: u64) -> Option<i64> { take_number(b, mut at, ';') }
+
+priv fn take_str(b: [u8], mut at: u64) -> Option<str> {
+    let n = take_number(b, mut at, ':')?
+    if n < 0 || n.to_u64() > b.len() - at { return .None }
+    let from = at
+    at = from + n.to_u64()
+    try { .Some(std.text.from_utf8_slice(b[from..at])?) } catch { _ => .None }
+}
+
+priv fn take_bool(b: [u8], mut at: u64) -> Option<bool> {
+    if at >= b.len() || (b[at] != 't' && b[at] != 'f') { return .None }
+    at += 1
+    .Some(b[at - 1] == 't')
+}
+
+/// A number of items, each of which takes at least one byte.
+priv fn take_len(b: [u8], mut at: u64) -> Option<u64> {
+    let n = take_i64(b, mut at)?
+    if n < 0 || n.to_u64() > b.len() - at { .None } else { .Some(n.to_u64()) }
+}
+
+priv fn put_opt_str(mut b: std.bytes.Bytes, s: Option<str>) {
+    put_bool(mut b, s.is_some())
+    if s is .Some(v) { put_str(mut b, v) }
+}
+
+priv fn take_opt_str(b: [u8], mut at: u64) -> Option<Option<str>> {
+    if take_bool(b, mut at)? { .Some(.Some(take_str(b, mut at)?)) } else { .Some(.None) }
+}
+
+priv fn put_strs(mut b: std.bytes.Bytes, v: Vec<str>) {
+    put_len(mut b, v.len())
+    for s in v { put_str(mut b, s) }
+}
+
+priv fn take_strs(b: [u8], mut at: u64) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    for _ in 0..take_len(b, mut at)? { out.push(take_str(b, mut at)?) }
+    .Some(out)
+}
+
+priv fn put_pairs(mut b: std.bytes.Bytes, m: Map<str, str>) {
+    put_len(mut b, m.len())
+    for (k, v) in m.entries() {
+        put_str(mut b, k)
+        put_str(mut b, v)
+    }
+}
+
+priv fn take_pairs(b: [u8], mut at: u64) -> Option<Map<str, str>> {
+    let out: Map<str, str> = Map.new()
+    for _ in 0..take_len(b, mut at)? {
+        let k = take_str(b, mut at)?
+        out.insert(k, take_str(b, mut at)?)
+    }
+    .Some(out)
+}
+
+priv fn put_post(mut b: std.bytes.Bytes, p: bp.core.Post) {
+    for n in [p.id, p.post_author, p.post_parent, p.menu_order, p.comment_count, p.featured_media, p.primary_category_id] { put_i64(mut b, n) }
+    put_bool(mut b, p.is_sticky)
+    put_str(mut b, p.post_date)
+    put_str(mut b, p.post_date_gmt)
+    put_str(mut b, p.post_content)
+    put_str(mut b, p.post_title)
+    put_str(mut b, p.post_excerpt)
+    put_str(mut b, p.post_status)
+    put_str(mut b, p.comment_status)
+    put_str(mut b, p.ping_status)
+    put_str(mut b, p.post_password)
+    put_str(mut b, p.post_name)
+    put_str(mut b, p.to_ping)
+    put_str(mut b, p.pinged)
+    put_str(mut b, p.post_modified)
+    put_str(mut b, p.post_modified_gmt)
+    put_str(mut b, p.post_content_filtered)
+    put_str(mut b, p.guid)
+    put_str(mut b, p.post_type)
+    put_str(mut b, p.post_mime_type)
+    put_str(mut b, p.post_format)
+    put_str(mut b, p.page_template)
+    put_str(mut b, p.meta_json)
+}
+
+priv fn take_post(b: [u8], mut at: u64) -> Option<bp.core.Post> {
+    .Some(bp.core.Post {
+        id: take_i64(b, mut at)?,
+        post_author: take_i64(b, mut at)?,
+        post_parent: take_i64(b, mut at)?,
+        menu_order: take_i64(b, mut at)?,
+        comment_count: take_i64(b, mut at)?,
+        featured_media: take_i64(b, mut at)?,
+        primary_category_id: take_i64(b, mut at)?,
+        is_sticky: take_bool(b, mut at)?,
+        post_date: take_str(b, mut at)?,
+        post_date_gmt: take_str(b, mut at)?,
+        post_content: take_str(b, mut at)?,
+        post_title: take_str(b, mut at)?,
+        post_excerpt: take_str(b, mut at)?,
+        post_status: take_str(b, mut at)?,
+        comment_status: take_str(b, mut at)?,
+        ping_status: take_str(b, mut at)?,
+        post_password: take_str(b, mut at)?,
+        post_name: take_str(b, mut at)?,
+        to_ping: take_str(b, mut at)?,
+        pinged: take_str(b, mut at)?,
+        post_modified: take_str(b, mut at)?,
+        post_modified_gmt: take_str(b, mut at)?,
+        post_content_filtered: take_str(b, mut at)?,
+        guid: take_str(b, mut at)?,
+        post_type: take_str(b, mut at)?,
+        post_mime_type: take_str(b, mut at)?,
+        post_format: take_str(b, mut at)?,
+        page_template: take_str(b, mut at)?,
+        meta_json: take_str(b, mut at)?,
+    })
+}
+
+priv fn put_opt_post(mut b: std.bytes.Bytes, p: Option<bp.core.Post>) {
+    put_bool(mut b, p.is_some())
+    if p is .Some(v) { put_post(mut b, v) }
+}
+
+priv fn take_opt_post(b: [u8], mut at: u64) -> Option<Option<bp.core.Post>> {
+    if take_bool(b, mut at)? { .Some(.Some(take_post(b, mut at)?)) } else { .Some(.None) }
+}
+
+priv fn put_post_page(mut b: std.bytes.Bytes, r: bp.core.PageResult<bp.core.Post>) {
+    put_i64(mut b, r.total)
+    put_i64(mut b, r.total_pages)
+    put_len(mut b, r.items.len())
+    for p in r.items { put_post(mut b, p) }
+}
+
+priv fn take_post_page(b: [u8], mut at: u64) -> Option<bp.core.PageResult<bp.core.Post>> {
+    let total = take_i64(b, mut at)?
+    let total_pages = take_i64(b, mut at)?
+    let items: Vec<bp.core.Post> = []
+    for _ in 0..take_len(b, mut at)? { items.push(take_post(b, mut at)?) }
+    .Some(bp.core.PageResult<bp.core.Post> { items, total, total_pages })
+}
+
+priv fn put_term(mut b: std.bytes.Bytes, t: bp.core.Term) {
+    for n in [t.term_id, t.term_taxonomy_id, t.parent, t.count, t.term_group, t.term_order] { put_i64(mut b, n) }
+    put_str(mut b, t.taxonomy)
+    put_str(mut b, t.name)
+    put_str(mut b, t.slug)
+    put_str(mut b, t.description)
+}
+
+priv fn take_term(b: [u8], mut at: u64) -> Option<bp.core.Term> {
+    .Some(bp.core.Term {
+        term_id: take_i64(b, mut at)?,
+        term_taxonomy_id: take_i64(b, mut at)?,
+        parent: take_i64(b, mut at)?,
+        count: take_i64(b, mut at)?,
+        term_group: take_i64(b, mut at)?,
+        term_order: take_i64(b, mut at)?,
+        taxonomy: take_str(b, mut at)?,
+        name: take_str(b, mut at)?,
+        slug: take_str(b, mut at)?,
+        description: take_str(b, mut at)?,
+    })
+}
+
+priv fn put_opt_term(mut b: std.bytes.Bytes, t: Option<bp.core.Term>) {
+    put_bool(mut b, t.is_some())
+    if t is .Some(v) { put_term(mut b, v) }
+}
+
+priv fn take_opt_term(b: [u8], mut at: u64) -> Option<Option<bp.core.Term>> {
+    if take_bool(b, mut at)? { .Some(.Some(take_term(b, mut at)?)) } else { .Some(.None) }
+}
+
+priv fn put_terms(mut b: std.bytes.Bytes, v: Vec<bp.core.Term>) {
+    put_len(mut b, v.len())
+    for t in v { put_term(mut b, t) }
+}
+
+priv fn take_terms(b: [u8], mut at: u64) -> Option<Vec<bp.core.Term>> {
+    let out: Vec<bp.core.Term> = []
+    for _ in 0..take_len(b, mut at)? { out.push(take_term(b, mut at)?) }
+    .Some(out)
+}
+
+priv fn put_term_page(mut b: std.bytes.Bytes, r: bp.core.PageResult<bp.core.Term>) {
+    put_i64(mut b, r.total)
+    put_i64(mut b, r.total_pages)
+    put_terms(mut b, r.items)
+}
+
+priv fn take_term_page(b: [u8], mut at: u64) -> Option<bp.core.PageResult<bp.core.Term>> {
+    let total = take_i64(b, mut at)?
+    let total_pages = take_i64(b, mut at)?
+    .Some(bp.core.PageResult<bp.core.Term> { items: take_terms(b, mut at)?, total, total_pages })
+}
+
+priv fn put_meta_rows(mut b: std.bytes.Bytes, v: Vec<bp.core.MetaEntry>) {
+    put_len(mut b, v.len())
+    for m in v {
+        put_i64(mut b, m.meta_id)
+        put_i64(mut b, m.object_id)
+        put_str(mut b, m.meta_key)
+        put_str(mut b, m.meta_value)
+    }
+}
+
+priv fn take_meta_rows(b: [u8], mut at: u64) -> Option<Vec<bp.core.MetaEntry>> {
+    let out: Vec<bp.core.MetaEntry> = []
+    for _ in 0..take_len(b, mut at)? {
+        out.push(bp.core.MetaEntry { meta_id: take_i64(b, mut at)?, object_id: take_i64(b, mut at)?, meta_key: take_str(b, mut at)?, meta_value: take_str(b, mut at)? })
+    }
+    .Some(out)
+}
+
+priv fn put_statuses(mut b: std.bytes.Bytes, v: Vec<bp.core.StatusCount>) {
+    put_len(mut b, v.len())
+    for c in v {
+        put_str(mut b, c.status)
+        put_i64(mut b, c.total)
+    }
+}
+
+priv fn take_statuses(b: [u8], mut at: u64) -> Option<Vec<bp.core.StatusCount>> {
+    let out: Vec<bp.core.StatusCount> = []
+    for _ in 0..take_len(b, mut at)? { out.push(bp.core.StatusCount { status: take_str(b, mut at)?, total: take_i64(b, mut at)? }) }
+    .Some(out)
+}
+
+priv fn put_months(mut b: std.bytes.Bytes, v: Vec<bp.core.MonthCount>) {
+    put_len(mut b, v.len())
+    for c in v { for n in [c.year, c.month, c.total] { put_i64(mut b, n) } }
+}
+
+priv fn take_months(b: [u8], mut at: u64) -> Option<Vec<bp.core.MonthCount>> {
+    let out: Vec<bp.core.MonthCount> = []
+    for _ in 0..take_len(b, mut at)? { out.push(bp.core.MonthCount { year: take_i64(b, mut at)?, month: take_i64(b, mut at)?, total: take_i64(b, mut at)? }) }
+    .Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// Keys
+// ---------------------------------------------------------------------------
+
+/// Two texts as one key, which no other two texts have.
+priv fn key_of_two(kind: str, a: str, b: str) -> str { "$kind:${a.len()}:$a:$b" }
+
+/// Every field of a query that is not a search. Fields that ask for the same thing in other words
+/// get keys of their own, which only costs room.
+priv fn query_key(q: bp.core.PostQuery, kind: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(kind)
+    b.push_byte(':')
+    put_str(mut b, q.post_type)
+    put_strs(mut b, q.post_types)
+    put_strs(mut b, q.statuses)
+    for ids in [q.author_exclude.view_of(), q.categories.view_of(), q.categories_exclude.view_of(), q.tags.view_of(), q.tags_exclude.view_of(), q.term_taxonomy_ids.view_of(), q.include.view_of(), q.exclude.view_of()] {
+        put_len(mut b, ids.len())
+        for id in ids { put_i64(mut b, id) }
+    }
+    for n in [q.author, q.parent, q.year, q.month, q.offset] {
+        put_bool(mut b, n.is_some())
+        if n is .Some(v) { put_i64(mut b, v) }
+    }
+    put_opt_str(mut b, q.slug)
+    put_opt_str(mut b, q.after)
+    put_opt_str(mut b, q.before)
+    put_opt_str(mut b, q.modified_after)
+    put_opt_str(mut b, q.modified_before)
+    put_opt_str(mut b, q.mime_type)
+    put_bool(mut b, q.sticky.is_some())
+    put_bool(mut b, q.sticky ?? false)
+    put_str(mut b, q.orderby)
+    put_str(mut b, q.order)
+    put_i64(mut b, q.page)
+    put_i64(mut b, q.per_page)
+    put_bool(mut b, q.no_found_rows)
+    std.bytes.Bytes.into_str_lossy(move b)
+}

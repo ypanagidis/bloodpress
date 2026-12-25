@@ -1,0 +1,727 @@
+namespace bp.rest
+
+// The media library: `/wp/v2/media`.
+
+/// What is stored about an attachment besides its post.
+priv struct MediaInfo { file: str = "", alt: str = "", root: i64 = 0, meta: bp.blocks.J }
+
+priv fn no_info() -> MediaInfo { MediaInfo { meta: bp.blocks.J.obj() } }
+
+priv fn load_media(x: Cx, ids: [i64]) -> Map<i64, MediaInfo> needs { RestIo } fails { bp.core.BpError } {
+    let out: Map<i64, MediaInfo> = Map.new()
+    if ids.len() == 0 { return out }
+    let res = x.env.db.query("SELECT post_id, meta_key, meta_value FROM bp_postmeta WHERE post_id = ANY($1::bigint[]) AND meta_key IN ('_wp_attached_file', '_wp_attachment_metadata', '_wp_attachment_image_alt', '_wp_attachment_edit_root_id') ORDER BY meta_id", [bp.db.p_ids(ids)], 0)?
+    for row in res.rows {
+        let id = bp.db.col_i64(row, 0)
+        let one = out.lookup(id) ?? no_info()
+        let v = bp.db.col_str(row, 2)
+        match bp.db.col_str(row, 1) {
+            "_wp_attached_file" => { one.file = v.trim_matches("/") }
+            "_wp_attachment_metadata" => {
+                let j = bp.blocks.J.parse(v) ?? bp.blocks.J.obj()
+                if j.kind == .Obj { one.meta = j }
+            }
+            "_wp_attachment_image_alt" => { one.alt = v }
+            _ => { one.root = to_int(v) }
+        }
+        out.insert(id, one)
+    }
+    out
+}
+
+priv fn media_info(x: Cx, id: i64) -> MediaInfo needs { RestIo } fails { bp.core.BpError } { load_media(x, [id])?.lookup(id) ?? no_info() }
+
+priv fn save_info(x: Cx, id: i64, file: str, meta: bp.blocks.J) needs { RestIo } fails { bp.core.BpError } {
+    if file.len() > 0 { bp.db.set_postmeta(x.env.db, id, "_wp_attached_file", file)? }
+    bp.db.set_postmeta(x.env.db, id, "_wp_attachment_metadata", meta.encode())?
+}
+
+/// `wp_get_attachment_url()`
+priv fn media_url(x: Cx, info: MediaInfo, guid: str) -> str {
+    if info.file.len() == 0 { return guid.clone() }
+    if info.file.contains("://") { info.file.clone() } else { "${uploads_url(x)}/${info.file}" }
+}
+
+priv fn attachment_url(x: Cx, id: i64) -> str needs { RestIo } fails { bp.core.BpError } {
+    let .Some(p) = bp.db.get_post(x.env.db, id)? else { return "" }
+    if p.post_type != "attachment" { "" } else { media_url(x, media_info(x, id)?, p.guid) }
+}
+
+/// The address of another file of the same attachment.
+priv fn beside(url: str, file: str) -> str { "${folder_of(url)}/$file" }
+
+/// The sizes as rendering and the API want them, with their addresses.
+priv fn as_media(x: Cx, p: bp.core.Post, info: MediaInfo) -> bp.blocks.Media {
+    let url = media_url(x, info, p.guid)
+    let sizes: Vec<bp.blocks.MediaSize> = []
+    let all = info.meta.copy_at(["sizes"])
+    for i in 0..all.keys.len() {
+        let s = all.items[i]
+        sizes.push(bp.blocks.MediaSize { name: all.keys[i].clone(), url: beside(url, s.str_at(["file"])), width: as_int(s.copy_at(["width"])), height: as_int(s.copy_at(["height"])) })
+    }
+    bp.blocks.Media { id: p.id, parent: p.post_parent, url, link: "${home_url(x)}/?attachment_id=${p.id}", alt: info.alt.clone(), caption: p.post_excerpt.clone(), width: as_int(info.meta.copy_at(["width"])), height: as_int(info.meta.copy_at(["height"])), sizes }
+}
+
+/// Pictures the blocks in a text show: featured images, the logo and galleries.
+priv fn load_block_media(x: Cx, mut ctx: bp.blocks.RenderContext, all: str) needs { RestIo } fails { bp.core.BpError } {
+    let ids: Vec<i64> = []
+    if ctx.post is .Some(p) { if p.featured_media > 0 { ids.push(p.featured_media) } }
+    for p in ctx.latest_posts { if p.featured_media > 0 { ids.push(p.featured_media) } }
+    if all.contains("<!-- wp:site-logo") {
+        ctx.site_logo = to_int(bp.db.get_option(x.env.db, "site_logo")? ?? "0")
+        if ctx.site_logo > 0 { ids.push(ctx.site_logo) }
+    }
+    let at: u64 = 0
+    while at < all.len() {
+        let open = all.find_from("[gallery", at) catch { NotFound { .. } => break }
+        let end = all.find_from("]", open) catch { NotFound { .. } => break }
+        let tag = cut(all, open, end)
+        for name in [" ids=", " include="] {
+            let list = before(after(tag, name).trim_matches("\"' "), "\"")
+            for one in list.split(",") { if to_int(one.trim()) > 0 && ids.len() < 500 { ids.push(to_int(one.trim())) } }
+        }
+        at = end
+    }
+    for p in ctx.media { ids = [i for i in ids if i != p.id] }
+    if ids.len() == 0 { return }
+    let infos = load_media(x, ids)?
+    for p in bp.db.get_posts_by_ids(x.env.db, ids)? { if p.post_type == "attachment" { ctx.media.push(as_media(x, p, infos.lookup(p.id) ?? no_info())) } }
+}
+
+/// The smallest file of a picture that is at least this wide: address, width, height.
+priv fn image_for_width(x: Cx, id: i64, width: i64) -> Option<(str, i64, i64)> needs { RestIo } fails { bp.core.BpError } {
+    let .Some(p) = bp.db.get_post(x.env.db, id)? else { return .None }
+    if p.post_type != "attachment" || !p.post_mime_type.starts_with("image/") { return .None }
+    let m = as_media(x, p, media_info(x, id)?)
+    if m.width <= 0 { return .None }
+    let best = (m.url.clone(), m.width, m.height)
+    for s in m.sizes {
+        let same = (s.width * m.height - s.height * m.width).abs() <= std.num.max(m.width, m.height)
+        if same && s.width >= width && s.width < best.1 { best = (s.url.clone(), s.width, s.height) }
+    }
+    let c = constrained(best.1, best.2, width, 0)
+    .Some((best.0, c.0, c.1))
+}
+
+// Answers.
+
+/// `media_details`: the stored metadata with the address of every size.
+priv fn details_json(m: bp.blocks.Media, info: MediaInfo, mime: str) -> bp.blocks.J {
+    let j = info.meta.clone()
+    if j.items.len() == 0 { return j }
+    let sizes = bp.blocks.J.obj()
+    let stored = j.copy_at(["sizes"])
+    for i in 0..stored.keys.len() {
+        let one = stored.items[i].clone()
+        if one.get("mime-type") is .Some(v) { one.set("mime_type", v.to_owned()) }
+        one.remove("mime-type")
+        for s in m.sizes { if s.name == stored.keys[i] { one.set("source_url", bp.blocks.J.str(s.url)) } }
+        sizes.set(stored.keys[i], one)
+    }
+    if stored.items.len() > 0 {
+        let full = bp.blocks.J.obj()
+        full.set("file", bp.blocks.J.str(base_name(m.url)))
+        full.set("width", bp.blocks.J.int(m.width))
+        full.set("height", bp.blocks.J.int(m.height))
+        full.set("mime_type", bp.blocks.J.str(mime))
+        full.set("source_url", bp.blocks.J.str(m.url))
+        sizes.set("full", full)
+    }
+    j.set("sizes", sizes)
+    j
+}
+
+/// `prepend_attachment()`: what the page of an attachment shows above its description.
+priv fn shown_file(p: bp.core.Post, m: bp.blocks.Media) -> str {
+    if !p.post_mime_type.starts_with("image/") { return "<p class=\"attachment\"><a href='${esc_html(m.url)}'>${esc_html(p.post_title)}</a></p>\n" }
+    let src = m.url.clone()
+    let c = constrained(m.width, m.height, 300, 300)
+    let set: Vec<str> = []
+    for s in m.sizes {
+        if s.name == "medium" {
+            src = s.url.clone()
+            c = (s.width, s.height)
+        }
+        if (s.width * m.height - s.height * m.width).abs() <= std.num.max(m.width, m.height) { set.push("${esc_html(s.url)} ${s.width}w") }
+    }
+    if set.len() > 0 { set.push("${esc_html(m.url)} ${m.width}w") }
+    let more = if set.len() > 1 { " srcset=\"${std.text.join(set, ", ")}\" sizes=\"auto, (max-width: ${c.0}px) 100vw, ${c.0}px\"" } else { "" }
+    "<p class=\"attachment\"><a href='${esc_html(m.url)}'><img loading=\"lazy\" decoding=\"async\" width=\"${c.0}\" height=\"${c.1}\" src=\"${esc_html(src)}\" class=\"attachment-medium size-medium\" alt=\"${esc_html(m.alt)}\"$more /></a></p>\n"
+}
+
+/// `wp_get_missing_image_subsizes()`
+priv fn missing_sizes(p: bp.core.Post, info: MediaInfo, defs: Vec<SizeDef>) -> Vec<str> {
+    let have = info.meta.copy_at(["sizes"])
+    let out: Vec<str> = []
+    let w = as_int(info.meta.copy_at(["width"]))
+    let h = as_int(info.meta.copy_at(["height"]))
+    for d in defs {
+        if have.has(d.name) { continue }
+        let due = if p.post_mime_type == "application/pdf" { d.name == "thumbnail" || d.name == "medium" || d.name == "large" } else { p.post_mime_type.starts_with("image/") && (w == 0 || fitted(w, h, d).is_some()) }
+        if due { out.push(d.name.clone()) }
+    }
+    out
+}
+
+/// The uploaded file: for a scaled picture the original it was made from.
+priv fn original_file(info: MediaInfo) -> str {
+    let original = info.meta.str_at(["original_image"])
+    if original.len() > 0 && !original.contains("/") { below(folder_of(info.file), original) } else { info.file.clone() }
+}
+
+priv fn write_media_fields(mut s: Sink, x: Cx, mut set: PostSet, p: bp.core.Post) needs { RestIo } fails { bp.core.BpError } {
+    let f = set.f.clone()
+    let info = set.media.lookup(p.id) ?? no_info()
+    let m = as_media(x, p, info)
+    let picture = p.post_mime_type.starts_with("image/")
+    write_post_head(mut s, x, set, p)
+    if has(f, "title") {
+        s.w.key("title")
+        s.w.begin_object()
+        if has(f, "title.raw") { s.w.field_str("raw", p.post_title) }
+        if has(f, "title.rendered") { s.w.field_str("rendered", shown_title(p)) }
+        s.w.end_object()
+    }
+    put_int(mut s, f, "author", p.post_author)
+    put_int(mut s, f, "featured_media", p.featured_media)
+    put_str(mut s, f, "comment_status", p.comment_status)
+    put_str(mut s, f, "ping_status", p.ping_status)
+    put_str(mut s, f, "template", p.page_template)
+    write_post_meta(mut s, set, p)
+    write_post_terms(mut s, set, p)
+    write_sample(mut s, x, set, p)?
+    if has(f, "description") {
+        s.w.key("description")
+        s.w.begin_object()
+        if has(f, "description.raw") { s.w.field_str("raw", p.post_content) }
+        if has(f, "description.rendered") { s.w.field_str("rendered", "${shown_file(p, m)}${if p.post_content.len() > 0 { render_post(x, mut set, p) } else { "" }}") }
+        s.w.end_object()
+    }
+    if has(f, "caption") {
+        s.w.key("caption")
+        s.w.begin_object()
+        if has(f, "caption.raw") { s.w.field_str("raw", p.post_excerpt) }
+        if has(f, "caption.rendered") { s.w.field_str("rendered", shown_excerpt(p, set.excerpt_length)) }
+        s.w.end_object()
+    }
+    put_str(mut s, f, "alt_text", info.alt)
+    put_str(mut s, f, "media_type", if picture { "image" } else { "file" })
+    put_str(mut s, f, "mime_type", p.post_mime_type)
+    if has(f, "media_details") { put_j(mut s, f, "media_details", details_json(m, info, p.post_mime_type)) }
+    if has(f, "post") { if p.post_parent > 0 { s.w.field_i64("post", p.post_parent) } else { s.w.field_null("post") } }
+    if set.edit { if info.root > 0 { put_int(mut s, f, "edit_root", info.root) } else if has(f, "edit_root") { s.w.field_null("edit_root") } }
+    put_str(mut s, f, "source_url", m.url)
+    if set.edit { put_j(mut s, f, "missing_image_sizes", str_list(missing_sizes(p, info, set.sizes))) }
+    if has(f, "filename") { if info.file.len() > 0 { s.w.field_str("filename", base_name(original_file(info))) } else { s.w.field_null("filename") } }
+    if has(f, "filesize") {
+        let n = as_int(info.meta.copy_at(["filesize"]))
+        if n <= 0 { n = file_length(upload_path(x, original_file(info))) }
+        if n > 0 { s.w.field_i64("filesize", n) } else { s.w.field_null("filesize") }
+    }
+    if picture && set.edit { write_encoding(mut s, f, info, p.post_mime_type) }
+}
+
+priv fn file_length(path: str) -> i64 needs { std.sys.Fs } {
+    if path.len() == 0 { return 0 }
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return 0 }
+    st.len.to_i64()
+}
+
+/// How an editor that makes the sizes itself should write them.
+priv fn write_encoding(mut s: Sink, f: Fields, info: MediaInfo, mime: str) {
+    put_int(mut s, f, "exif_orientation", std.num.max(1, as_int(info.meta.copy_at(["image_meta", "orientation"]))))
+    if has(f, "image_output_format") { s.w.field_null("image_output_format") }
+    put_bool(mut s, f, "image_save_progressive", false)
+    let q = bp.blocks.J.obj()
+    q.set("default", bp.blocks.J.int(if mime == "image/webp" { 86 } else { 82 }))
+    q.set("sizes", bp.blocks.J.list())
+    put_j(mut s, f, "image_quality", q)
+}
+
+/// Adds the links to the post a file was uploaded to and to the picture it was edited from.
+priv fn media_links(x: Cx, set: PostSet, p: bp.core.Post, move l: Vec<Link>) -> Vec<Link> needs { RestIo } fails { bp.core.BpError } {
+    if p.post_parent > 0 {
+        if bp.db.get_post(x.env.db, p.post_parent)? is .Some(up) {
+            let route = post_route_of(x, up.post_type, up.id)
+            if route.len() > 0 { l.push(Link { attrs: [("post_type", bp.blocks.J.str(up.post_type).encode()), ("id", "${up.id}")], ..embeddable("wp:attached-to", "${x.root}$route") }) }
+        }
+    }
+    let root = (set.media.lookup(p.id) ?? no_info()).root
+    if set.edit && root > 0 {
+        if bp.db.get_post(x.env.db, root)? is .Some(first) { if can_read(x, first)? { l.push(embeddable("wp:edit-root", "${x.root}/wp/v2/media/$root")) } }
+    }
+    l
+}
+
+// Uploading.
+
+/// `edit_media_item_permissions_check()`
+priv fn permit_media(x: Cx, r: Req, p: bp.core.Post) needs { RestIo } fails { RestErr, bp.core.BpError } {
+    if !(r.route.kind is .MediaPostProcess) && !can(x, "upload_files") { fail refuse(x, "rest_cannot_edit_image", "Sorry, you are not allowed to upload media on this site.") }
+    permit_post(x, r, p, "POST")?
+}
+
+priv fn permit_upload(x: Cx, r: Req) needs { RestIo } fails { RestErr, bp.core.BpError } {
+    if !can(x, "upload_files") { fail err("rest_cannot_create", "Sorry, you are not allowed to upload media on this site.", 400) }
+    let to = p_int(r, "post")
+    if to > 0 {
+        let p = bp.db.get_post(x.env.db, to)?
+        let may = if p is .Some(v) { can_edit(x, v) } else { false }
+        if !may { fail refuse(x, "rest_cannot_edit", "Sorry, you are not allowed to upload media to this post.") }
+    }
+    let kind = ""
+    for f in r.files { if f.field == "file" { kind = f.mime.clone() } }
+    let small = given(r, "generate_sub_sizes") && !p_flag(r, "generate_sub_sizes")
+    let known = is_editable(kind) || kind == "image/svg+xml" || kind == "image/heic" || kind == "image/heif"
+    if kind.starts_with("image/") && !known && !small { fail err("rest_upload_image_type_not_supported", "The web server cannot generate responsive image sizes for this image. Convert it to JPEG or PNG before uploading.", 400) }
+}
+
+/// A file may belong to a post, but not to another file.
+priv fn check_media_parent(x: Cx, r: Req) needs { RestIo } fails { RestErr, bp.core.BpError } {
+    if p_int(r, "post") <= 0 { return }
+    if bp.db.get_post(x.env.db, p_int(r, "post"))? is .Some(p) { if p.post_type == "attachment" || p.post_type == "revision" { fail err("rest_invalid_param", "Invalid parent type.", 400) } }
+}
+
+/// Caption, description and post of the request. `apply_request()` calls it for attachments.
+priv fn apply_media(x: Cx, r: Req, mut p: bp.core.Post) needs { RestIo } fails { RestErr, bp.core.BpError } {
+    check_media_parent(x, r)?
+    if raw_param(r, "caption") is .Some(t) { p.post_excerpt = clean_content(x, t) }
+    if raw_param(r, "description") is .Some(t) { p.post_content = clean_content(x, t) }
+    if given(r, "post") { p.post_parent = std.num.max(p_int(r, "post"), 0) }
+    if given(r, "featured_media") {
+        if !p.post_mime_type.starts_with("audio/") && !p.post_mime_type.starts_with("video/") { fail err("rest_no_featured_media", "This site does not support post thumbnails on attachments with MIME type ${p.post_mime_type}.", 400) }
+        p.featured_media = checked_thumbnail(x, p, p_int(r, "featured_media"))?
+    }
+    // Attachments are shown with their post, or are private or in the trash.
+    if p.post_status != "private" && p.post_status != "trash" { p.post_status = "inherit" }
+}
+
+priv fn save_alt(x: Cx, r: Req, id: i64) needs { RestIo } fails { bp.core.BpError } { if given(r, "alt_text") { bp.db.set_postmeta(x.env.db, id, "_wp_attachment_image_alt", p_text(r, "alt_text"))? } }
+
+/// A file that has arrived.
+priv struct Arrived { name: str, mime: str, bytes: Vec<u8>, folder: str }
+
+/// `get_filename_from_disposition()`
+priv fn disposition_name(header: str) -> str {
+    let out = ""
+    for part in after(header, ";").split(";") {
+        if before(part, "=").trim() != "filename" || !part.contains("=") { continue }
+        let v = after(part, "=").trim()
+        if v.len() >= 2 && v.starts_with("\"") && v.ends_with("\"") { v = cut(v, 1, v.len() - 1) }
+        out = v
+    }
+    out
+}
+
+/// The uploaded bytes and their name, from a form, the body or another site.
+priv fn sent_file(x: Cx, r: Req) -> (str, Vec<u8>) needs { RestIo } fails { RestErr } {
+    let disposition = header_of(r.headers, "Content-Disposition") ?? ""
+    let url = p_text(r, "url")
+    if url.len() > 0 {
+        if r.files.len() > 0 || disposition_name(disposition).len() > 0 { fail err("rest_invalid_param", "The url parameter cannot be combined with an uploaded file.", 400) }
+        return fetched_file(x, url)?
+    }
+    let md5 = (header_of(r.headers, "Content-MD5") ?? "").trim()
+    let mismatch = err("rest_upload_hash_mismatch", "Content hash did not match expected.", 412)
+    if r.files.len() > 0 {
+        for f in r.files {
+            if f.field != "file" { continue }
+            if md5.len() > 0 && md5 != bp.core.md5_hex(f.bytes) { fail mismatch }
+            if f.bytes.len() == 0 { fail err("rest_upload_unknown_error", "File is empty. Please upload something more substantial. This error could also be caused by uploads being disabled in your php.ini file or by post_max_size being defined as smaller than upload_max_filesize in php.ini.", 500) }
+            return (f.name.clone(), f.bytes.clone())
+        }
+        fail err("rest_upload_no_data", "No data supplied.", 400)
+    }
+    if r.body.len() == 0 { fail err("rest_upload_no_data", "No data supplied.", 400) }
+    if r.content_type.len() == 0 { fail err("rest_upload_no_content_type", "No Content-Type supplied.", 400) }
+    if disposition.len() == 0 { fail err("rest_upload_no_content_disposition", "No Content-Disposition supplied.", 400) }
+    let name = disposition_name(disposition)
+    if name.len() == 0 { fail err("rest_upload_invalid_disposition", "Invalid Content-Disposition supplied. Content-Disposition needs to be formatted as `attachment; filename=\"image.png\"` or similar.", 400) }
+    if md5.len() > 0 && md5 != bp.core.md5_hex(r.body) { fail mismatch }
+    (name, r.body.clone())
+}
+
+priv const MAX_FETCHED: u64 = 64_000_000
+
+priv fn fetched_file(x: Cx, raw: str) -> (str, Vec<u8>) needs { RestIo } fails { RestErr } {
+    let url = clean_url(raw)
+    if !is_web_url(url) { fail err("rest_invalid_url", "Invalid URL. Provide a valid, publicly reachable HTTP or HTTPS image URL.", 400) }
+    let path = before(before(after(url, "://"), "?"), "#")
+    let name = if path.contains("/") { bp.core.url_decode_path(base_name(path)) } else { "" }
+    if name.len() == 0 { fail err("rest_invalid_url", "Could not determine a filename from the provided URL.", 400) }
+    if !mime_of(name).starts_with("image/") { fail err("rest_invalid_url", "The provided URL does not point to a supported image file.", 400) }
+    let .Some(got) = remote_get(x, url, MAX_FETCHED) else { fail err("http_request_failed", "The file could not be downloaded.", 500) }
+    if got.status != 200 { fail err("http_404", "The file could not be downloaded.", 500) }
+    (name, got.body)
+}
+
+/// `wp_check_filetype_and_ext()`: the bytes have to be what the name says. A picture with the
+/// extension of another picture gets its own.
+priv fn checked_file(x: Cx, r: Req, folder: str) -> Arrived needs { RestIo } fails { RestErr } {
+    let sent = sent_file(x, r)?
+    let refused = err(if p_text(r, "url").len() > 0 { "rest_upload_invalid_file_type" } else if r.files.len() > 0 { "rest_upload_unknown_error" } else { "rest_upload_sideload_error" }, "Sorry, you are not allowed to upload this file type.", if p_text(r, "url").len() > 0 { 400 } else { 500 })
+    let name = clean_file_name(sent.0)
+    let mime = mime_of(name)
+    let real = picture_mime(sent.1)
+    if real.len() > 0 && real != mime && mime.starts_with("image/") {
+        let heif = real == "image/heic" && mime.starts_with("image/hei")
+        if !heif {
+            let ext = match real { "image/jpeg" => "jpg", "image/png" => "png", "image/gif" => "gif", "image/webp" => "webp", "image/bmp" => "bmp", "image/tiff" => "tif", "image/avif" => "avif", "image/heic" => "heic", _ => "" }
+            if ext.len() == 0 { fail refused }
+            name = "${split_name(name).0}.$ext"
+            mime = real.clone()
+        }
+    }
+    if !may_upload(x, mime) { fail refused }
+    if mime.starts_with("image/") != (real.len() > 0) { fail refused }
+    if mime != "text/html" && looks_like_page(sent.1) { fail refused }
+    Arrived { name, mime, bytes: sent.1, folder: folder.clone() }
+}
+
+/// Whether a browser or a PHP server could take the file for a page or a program.
+priv fn looks_like_page(d: [u8]) -> bool {
+    let head = std.text.lower(std.text.from_utf8_lossy(d[0..std.num.min(d.len(), 1024)])).trim()
+    for t in ["<?php", "<!doctype html", "<html", "<script", "<body", "<iframe", "#!/"] { if head.starts_with(t) || (t != "#!/" && t != "<body" && !head.contains("\u{fffd}") && head.contains(t)) { return true } }
+    false
+}
+
+/// The month's folder, of the post a file is for or of today.
+priv fn month_folder(x: Cx, r: Req) -> str needs { RestIo } fails { bp.core.BpError } {
+    if to_int(bp.db.get_option(x.env.db, "uploads_use_yearmonth_folders")? ?? "1") == 0 { return "" }
+    let when = site_time(x, "${bp.core.unix_to_iso(x.now)}Z")?
+    if p_int(r, "post") > 0 { if bp.db.get_post(x.env.db, p_int(r, "post"))? is .Some(p) { if p.post_type != "page" && p.post_date.len() >= 10 { when = p.post_date.clone() } } }
+    let day = cut(when, 0, 7)
+    if day.len() != 7 || !is_digits(cut(day, 0, 4)) || !is_digits(cut(day, 5, 7)) { "" } else { "${cut(day, 0, 4)}/${cut(day, 5, 7)}" }
+}
+
+priv fn stored_file(x: Cx, a: Arrived) -> str needs { RestIo } fails { RestErr } {
+    if x.env.config.uploads_dir.len() > 0 { if save_new(if a.folder.len() > 0 { "${x.env.config.uploads_dir}/${a.folder}" } else { x.env.config.uploads_dir }, a.name, a.bytes) is .Some(name) { return name } }
+    fail err("rest_upload_sideload_error", "The uploaded file could not be moved to wp-content/uploads${if a.folder.len() > 0 { "/${a.folder}" } else { "" }}.", 500)
+}
+
+/// The post of a new file.
+priv fn new_attachment(x: Cx, r: Req, move blank: bp.core.Post, title: str, file: str, mime: str) -> bp.core.Post needs { RestIo } fails { RestErr, bp.core.BpError } {
+    let pt = post_type(r.route)
+    let base = bp.core.Post { post_author: uid(x), post_type: "attachment", post_status: "inherit", post_mime_type: mime.clone(), guid: "${uploads_url(x)}/$file", ..blank }
+    base.comment_status = default_reply_status(x, pt, "comments", "default_comment_status")?
+    base.ping_status = default_reply_status(x, pt, "trackbacks", "default_ping_status")?
+    let p = apply_request(x, r, pt, base)?
+    if p.post_title.len() == 0 { p.post_title = clean_line(x, title) }
+    apply_dates(x, r, base, mut p)?
+    if p.post_name.len() == 0 { p.post_name = bp.core.sanitize_title(p.post_title) }
+    apply_slug(x, r, pt, mut p)?
+    if p.post_name.len() > 0 { p.post_name = unique_slug(x, p.post_name, p)? }
+    let made = bp.db.create_post(x.env.db, p)?
+    settle_identity(x, mut made)?
+    made
+}
+
+/// The answer to a new file, whose id the editor also reads from a header.
+priv fn media_created(x: Cx, mut r: Req, p: bp.core.Post) -> Out needs { RestIo } fails { bp.core.BpError } {
+    set_context(x, mut r, "edit")
+    let out = created(x, r, p)?
+    out.headers.push(("X-WP-Upload-Attachment-ID", "${p.id}"))
+    out
+}
+
+priv fn create_media(x: Cx, mut r: Req) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+    check_media_parent(x, r)?
+    let a = checked_file(x, r, month_folder(x, r)?)?
+    let name = stored_file(x, a)?
+    let photo = photo_meta(a.bytes)
+    let from_photo = photo.str_at(["title"])
+    let title = if from_photo.len() > 0 && !is_digits(bp.core.sanitize_title(from_photo)) { from_photo } else { "" }
+    if title.len() == 0 { for f in r.files { if f.field == "file" { title = split_name(base_name(f.name.replace("\\", "/"))).0 } } }
+    if title.len() == 0 { title = split_name(name).0 }
+    let blank = bp.core.Post { post_excerpt: clean_content(x, photo.str_at(["caption"])) }
+    let made = try { new_attachment(x, r, move blank, title, below(a.folder, name), a.mime)? } catch {
+        e => {
+            // Nothing points at the file, so it does not stay behind.
+            std.sys.Fs.remove(upload_path(x, below(a.folder, name))) catch { std.sys.IoError { .. } => {} }
+            fail e
+        }
+    }
+    save_alt(x, r, made.id)?
+    save_terms(x, r, post_type(r.route), made)?
+    let sizes = !given(r, "generate_sub_sizes") || p_flag(r, "generate_sub_sizes")
+    let done = describe_file_on_disk(x, a.folder, name, a.mime, a.bytes, sizes)?
+    save_info(x, made.id, done.1, done.0)?
+    posts_changed(x)
+    media_created(x, mut r, made)?
+}
+
+/// `/post-process`: makes the sizes an interrupted upload did not get to.
+priv fn finish_media(x: Cx, mut r: Req, p: bp.core.Post) -> Out needs { RestIo } fails { bp.core.BpError } {
+    let info = media_info(x, p.id)?
+    let source = original_file(info)
+    if info.file.len() > 0 && is_editable(p.post_mime_type) {
+        let bytes = read_bytes(upload_path(x, source))
+        let n = split_name(base_name(source))
+        if as_int(info.meta.copy_at(["width"])) == 0 {
+            let done = describe_file_on_disk(x, folder_of(source), base_name(source), p.post_mime_type, bytes, true)?
+            save_info(x, p.id, done.1, done.0)?
+        } else if picture_size(bytes) is .Some(d) {
+            if pixels_of(bytes, BIG.to_u64()) is .Some(raw) {
+                let turn = to_int(photo_meta(bytes).str_at(["orientation"]))
+                let side = turn >= 5 && turn <= 8
+                let sizes = info.meta.copy_at(["sizes"])
+                if sizes.kind != .Obj { sizes = bp.blocks.J.obj() }
+                make_sizes("${x.env.config.uploads_dir}/${folder_of(source)}", n.0, n.1, p.post_mime_type, upright(raw, turn), if side { d.1 } else { d.0 }, if side { d.0 } else { d.1 }, image_sizes(x)?, mut sizes)
+                info.meta.set("sizes", sizes)
+                save_info(x, p.id, "", info.meta)?
+            }
+        }
+        posts_changed(x)
+    }
+    set_context(x, mut r, "edit")
+    Out { body: post_json(x, r, p)? }
+}
+
+// Editing.
+
+priv fn percent(size: u32, j: bp.blocks.J) -> u64 { std.num.clamp(rounded(size.to_f64() * as_num(j) / 100.0), 0, size.to_i64()).to_u64() }
+
+/// The changes asked for, as `modifiers` or as the older flat parameters.
+priv fn image_changes(r: Req) -> Vec<bp.blocks.J> {
+    let given_list = r.p.copy_at(["modifiers"])
+    if given_list.kind == .List { return given_list.items.clone() }
+    let out: Vec<bp.blocks.J> = []
+    let flip = r.p.copy_at(["flip"])
+    if flip.kind == .Obj {
+        let j = bp.blocks.J.obj()
+        j.set("type", bp.blocks.J.str("flip"))
+        j.set_at(["args", "flip"], flip)
+        out.push(j)
+    }
+    if p_int(r, "rotation") != 0 {
+        let j = bp.blocks.J.obj()
+        j.set("type", bp.blocks.J.str("rotate"))
+        j.set_at(["args", "angle"], bp.blocks.J.int(p_int(r, "rotation")))
+        out.push(j)
+    }
+    if given(r, "x") && given(r, "y") && given(r, "width") && given(r, "height") {
+        let j = bp.blocks.J.obj()
+        j.set("type", bp.blocks.J.str("crop"))
+        for e in [("left", "x"), ("top", "y"), ("width", "width"), ("height", "height")] { j.set_at(["args", e.0.clone()], r.p.copy_at([e.1.clone()])) }
+        out.push(j)
+    }
+    out
+}
+
+priv fn changed_image(move im: image.Image, changes: Vec<bp.blocks.J>) -> image.Image {
+    let now = im
+    for c in changes {
+        let a = c.copy_at(["args"])
+        match c.str_at(["type"]) {
+            "flip" => {
+                let f = a.copy_at(["flip"])
+                if as_bool(f.copy_at(["vertical"])) { now = upright(now, 4) }
+                if as_bool(f.copy_at(["horizontal"])) { now = upright(now, 2) }
+            }
+            "rotate" => { now = rotated(now, as_int(a.copy_at(["angle"]))) }
+            "crop" => {
+                let w = percent(now.w, a.copy_at(["width"]))
+                let h = percent(now.h, a.copy_at(["height"]))
+                if w != now.w.to_u64() || h != now.h.to_u64() { now = cropped(now, percent(now.w, a.copy_at(["left"])), percent(now.h, a.copy_at(["top"])), w, h) }
+            }
+            _ => {}
+        }
+    }
+    now
+}
+
+/// `wp_image_file_matches_image_meta()`
+priv fn is_file_of(src: str, info: MediaInfo) -> bool {
+    let name = base_name(before(before(src, "?"), "#"))
+    if name.len() == 0 { return false }
+    if name == base_name(info.file) || name == info.meta.str_at(["original_image"]) { return true }
+    for s in info.meta.copy_at(["sizes"]).items { if s.str_at(["file"]) == name { return true } }
+    false
+}
+
+/// `photo-edited.jpg`, and again the same when an edited picture is edited.
+priv fn edited_name(file: str) -> str {
+    let n = split_name(base_name(file))
+    let stem = n.0
+    let last = suffix_of(stem)
+    if is_digits(last) && cut(stem, 0, stem.len() - last.len() - 1).ends_with("-edited") { stem = cut(stem, 0, stem.len() - last.len() - 1) }
+    "${if stem.ends_with("-edited") { stem } else { "$stem-edited" }}.${n.1}"
+}
+
+priv fn edit_media(x: Cx, mut r: Req, p: bp.core.Post) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+    let info = media_info(x, p.id)?
+    if info.file.len() == 0 || info.meta.items.len() == 0 || !is_file_of(p_text(r, "src"), info) { fail err("rest_unknown_attachment", "Unable to get meta information for file.", 404) }
+    if !is_editable(p.post_mime_type) { fail err("rest_cannot_edit_file_type", "This type of file cannot be edited.", 400) }
+    let changes = image_changes(r)
+    if changes.len() == 0 { fail err("rest_image_not_edited", "The image was not edited. Edit the image before applying the changes.", 400) }
+    let source = original_file(info)
+    let bytes = read_bytes(upload_path(x, source))
+    let failed = err("rest_unknown_image_file_type", "Unable to edit this image.", 500)
+    let raw = pixels_of(bytes, 0) ?? fail failed
+    let turned = upright(raw, to_int(photo_meta(bytes).str_at(["orientation"])))
+    let out = encoded(changed_image(turned, changes), p.post_mime_type) ?? fail failed
+    let a = Arrived { name: edited_name(source), mime: p.post_mime_type.clone(), bytes: out, folder: month_folder(x, r)? }
+    let name = stored_file(x, a)?
+    let blank = bp.core.Post { post_title: p.post_title.clone(), post_excerpt: p.post_excerpt.clone(), post_content: p.post_content.clone() }
+    let made = new_attachment(x, r, move blank, split_name(name).0, below(a.folder, name), a.mime)?
+    let alt = if given(r, "alt_text") { p_text(r, "alt_text") } else { info.alt.clone() }
+    if alt.len() > 0 { bp.db.set_postmeta(x.env.db, made.id, "_wp_attachment_image_alt", alt)? }
+    let done = describe_file_on_disk(x, a.folder, name, a.mime, a.bytes, true)?
+    // What the camera wrote is lost in editing and comes from the picture edited.
+    let photo = done.0.copy_at(["image_meta"])
+    let old = info.meta.copy_at(["image_meta"])
+    for i in 0..old.keys.len() { if photo.kind == .Obj && !old.items[i].is_empty() && photo.copy_at([old.keys[i].clone()]).is_empty() { photo.set(old.keys[i], old.items[i].clone()) } }
+    if photo.kind == .Obj {
+        if as_int(photo.copy_at(["orientation"])) > 0 { photo.set("orientation", bp.blocks.J.int(1)) }
+        done.0.set("image_meta", photo)
+    }
+    done.0.set_at(["parent_image", "attachment_id"], bp.blocks.J.int(p.id))
+    done.0.set_at(["parent_image", "file"], bp.blocks.J.str(source))
+    bp.db.set_postmeta(x.env.db, made.id, "_wp_attachment_edit_root_id", "${if info.root > 0 { info.root } else { p.id }}")?
+    save_info(x, made.id, done.1, done.0)?
+    posts_changed(x)
+    media_created(x, mut r, made)?
+}
+
+// Editors that make the sizes themselves upload them one by one and then say what they are.
+
+priv const SIDELOADED: str = "_wp_sideloaded_file"
+priv const SPECIAL_SIZES: [str; 5] = ["original", "scaled", "source_original", "animated_video", "animated_video_poster"]
+
+priv fn is_special_size(name: str) -> bool {
+    for s in SPECIAL_SIZES { if s == name { return true } }
+    false
+}
+
+/// Size names of `image_size`; more than one may only be regular sizes.
+priv fn size_names(v: bp.blocks.J, param: str, defs: Vec<SizeDef>) -> Vec<str> fails { RestErr } {
+    let names = if v.kind == .List { as_strs(v) } else { [v.scalar()].to_vec() }
+    for n in names {
+        let known = n == "full" || (v.kind != .List && is_special_size(n))
+        for d in defs { if d.name == n { known = true } }
+        if !known { fail invalid_param(before(param, "["), "rest_not_in_enum", "$param contains an invalid image size.") }
+    }
+    names
+}
+
+priv fn mismatch(text: str) -> RestErr { err("rest_upload_dimension_mismatch", text, 400) }
+
+/// `validate_image_dimensions()`
+priv fn check_dimensions(w: i64, h: i64, name: str, info: MediaInfo, defs: Vec<SizeDef>) fails { RestErr } {
+    if name == "original" {
+        let ew = as_int(info.meta.copy_at(["width"]))
+        let eh = as_int(info.meta.copy_at(["height"]))
+        if ew > 0 && eh > 0 && !(w == ew && h == eh) && !(w == eh && h == ew) { fail mismatch("Uploaded image dimensions (${w}x$h) do not match original image dimensions (${ew}x$eh).") }
+        return
+    }
+    for d in defs {
+        if d.name != name { continue }
+        if d.w > 0 && w > d.w + 1 { fail mismatch("Uploaded image width ($w) exceeds maximum for \"$name\" size (${d.w}).") }
+        if d.h > 0 && h > d.h + 1 { fail mismatch("Uploaded image height ($h) exceeds maximum for \"$name\" size (${d.h}).") }
+    }
+}
+
+priv fn sideload_media(x: Cx, r: Req, p: bp.core.Post) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+    if !p.post_mime_type.starts_with("image/") && p.post_mime_type != "application/pdf" { fail err("rest_post_invalid_id", "Invalid post ID. Only images and PDFs can be sideloaded.", 400) }
+    let info = media_info(x, p.id)?
+    if upload_path(x, info.file).len() == 0 { fail err("rest_sideload_attachment_not_in_uploads", "The attachment is not stored in the uploads directory, so a file cannot be sideloaded for it.", 403) }
+    let defs = image_sizes(x)?
+    let asked = r.p.copy_at(["image_size"])
+    let names = size_names(asked, "image_size", defs)?
+    let one = if asked.kind == .List { "" } else { names[0].clone() }
+    let a = checked_file(x, r, folder_of(info.file))?
+    let size = picture_size(a.bytes)
+    if one != "source_original" && one != "animated_video" {
+        let .Some(d) = size else { fail err("rest_upload_invalid_image", "Could not read image dimensions. The file may be corrupted or an unsupported format.", 400) }
+        for n in names { check_dimensions(d.0, d.1, n, info, defs)? }
+    }
+    // A size of this very picture keeps its name; anything else gets a number.
+    let n = split_name(a.name)
+    let own = suffix_of(n.0)
+    let dir = "${x.env.config.uploads_dir}/${a.folder}"
+    let exact = is_size_suffix(own) && cut(n.0, 0, n.0.len() - own.len() - 1) == split_name(base_name(info.file)).0 && !file_exists("$dir/${a.name}")
+    let name = if exact {
+        std.sys.Fs.write("$dir/${a.name}", a.bytes.clone()) catch { std.sys.IoError { .. } => fail err("rest_upload_sideload_error", "The uploaded file could not be moved to wp-content/uploads.", 500) }
+        a.name.clone()
+    } else { stored_file(x, a)? }
+    let dims = size ?? (0, 0)
+    let j = bp.blocks.J.obj()
+    j.set("image_size", asked)
+    let whole = one == "scaled" || one == "original"
+    if whole {
+        let rel = below(a.folder, name)
+        bp.db.set_postmeta(x.env.db, p.id, "_wp_attached_file", rel)?
+        j.set("original_image", bp.blocks.J.str(base_name(info.file)))
+        j.set("width", bp.blocks.J.int(dims.0))
+        j.set("height", bp.blocks.J.int(dims.1))
+        j.set("filesize", bp.blocks.J.int(a.bytes.len().to_i64()))
+        j.set("file", bp.blocks.J.str(rel))
+    } else if is_special_size(one) {
+        j.set("file", bp.blocks.J.str(name))
+    } else {
+        j.set("width", bp.blocks.J.int(dims.0))
+        j.set("height", bp.blocks.J.int(dims.1))
+        j.set("file", bp.blocks.J.str(name))
+        j.set("mime_type", bp.blocks.J.str(a.mime))
+        j.set("filesize", bp.blocks.J.int(a.bytes.len().to_i64()))
+    }
+    for key in ["file", "original_image"] { if j.str_at([key.clone()]).len() > 0 { let _ = bp.db.add_postmeta(x.env.db, p.id, SIDELOADED, j.str_at([key.clone()]))? } }
+    answer(x, r, j)
+}
+
+/// Every file name of an attachment: those it has, those in its metadata and those sideloaded.
+priv fn known_files(x: Cx, id: i64, info: MediaInfo) -> Vec<str> needs { RestIo } fails { bp.core.BpError } {
+    let out = bp.db.get_postmeta(x.env.db, id, SIDELOADED)?
+    let stored: Vec<str> = [info.file.clone()]
+    for key in ["file", "original_image", "source_image", "animated_video", "animated_video_poster"] { stored.push(info.meta.str_at([key.clone()])) }
+    for s in info.meta.copy_at(["sizes"]).items { stored.push(s.str_at(["file"])) }
+    for s in stored {
+        if s.len() == 0 { continue }
+        out.push(s.clone())
+        out.push(base_name(s))
+    }
+    out
+}
+
+priv fn finalize_media(x: Cx, mut r: Req, p: bp.core.Post) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+    let info = media_info(x, p.id)?
+    let known = known_files(x, p.id, info)?
+    let defs = image_sizes(x)?
+    let subs = r.p.copy_at(["sub_sizes"]).items
+    for i in 0..subs.len() {
+        let _ = size_names(subs[i].copy_at(["image_size"]), "sub_sizes[$i][image_size]", defs)?
+        for key in ["file", "original_image"] { if subs[i].has(key) && !known.contains(subs[i].str_at([key.clone()])) { fail err("rest_invalid_sub_size_file", "Invalid sub-size file name. File names must have been produced by a prior sideload for this attachment.", 400) } }
+    }
+    let meta = info.meta.clone()
+    for s in subs {
+        let file = s.str_at(["file"])
+        if file.len() == 0 { continue }
+        let v = s.copy_at(["image_size"])
+        let name = v.scalar()
+        if v.kind != .List && (name == "original" || name == "scaled") {
+            for key in ["width", "height", "filesize"] { meta.set(key, bp.blocks.J.int(as_int(s.copy_at([key.clone()])))) }
+            meta.set("file", bp.blocks.J.str(file))
+            if s.str_at(["original_image"]).len() > 0 { meta.set("original_image", s.copy_at(["original_image"])) }
+            if as_int(meta.copy_at(["image_meta", "orientation"])) > 0 { meta.set_at(["image_meta", "orientation"], bp.blocks.J.int(1)) }
+            continue
+        }
+        if v.kind != .List && is_special_size(name) {
+            meta.set(if name == "source_original" { "source_image" } else { name }, bp.blocks.J.str(file))
+            continue
+        }
+        let one = bp.blocks.J.obj()
+        one.set("width", bp.blocks.J.int(as_int(s.copy_at(["width"]))))
+        one.set("height", bp.blocks.J.int(as_int(s.copy_at(["height"]))))
+        one.set("file", bp.blocks.J.str(file))
+        one.set("mime-type", bp.blocks.J.str(s.str_at(["mime_type"])))
+        one.set("filesize", bp.blocks.J.int(as_int(s.copy_at(["filesize"]))))
+        if meta.copy_at(["sizes"]).kind != .Obj { meta.set("sizes", bp.blocks.J.obj()) }
+        for n in if v.kind == .List { as_strs(v) } else { [name].to_vec() } { meta.set_at(["sizes", n.clone()], one.clone()) }
+    }
+    save_info(x, p.id, "", meta)?
+    // What the metadata names now needs no note any more.
+    let _ = x.env.db.exec("DELETE FROM bp_postmeta WHERE post_id = $1 AND meta_key = $2 AND meta_value = ANY($3::text[])", [bp.db.p_i64(p.id), bp.db.p_str(SIDELOADED), bp.db.p_strs([s.str_at(["file"]) for s in subs])], 0)?
+    posts_changed(x)
+    set_context(x, mut r, "edit")
+    Out { body: post_json(x, r, p)? }
+}

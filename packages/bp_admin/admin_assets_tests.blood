@@ -1,0 +1,473 @@
+namespace bp.admin
+
+// Live tests against the reference WordPress trees. The GOLDEN_* orders were printed by WordPress's
+// own `WP_Dependencies::all_deps()` over the same files (`handle:1` is a footer script).
+
+const REF: str = "data/test"
+const BASE: str = "http://127.0.0.1:8472"
+
+const EDITOR_HANDLES: [str; 4] = ["wp-edit-post", "wp-format-library", "heartbeat", "wp-core-commands"]
+
+const GOLDEN_EDITOR_SCRIPTS: str = "underscore:1 jquery-core:0 jquery-migrate:0 jquery:0 backbone:1 wp-util:1 wp-backbone:1 media-models:1 utils:0 moxiejs:0 plupload:0 wp-plupload:1 jquery-ui-core:1 jquery-ui-mouse:1 jquery-ui-sortable:1 mediaelement-core:1 mediaelement-migrate:1 mediaelement:1 wp-mediaelement:1 wp-api-request:1 wp-dom-ready:1 wp-hooks:1 wp-i18n:1 wp-a11y:1 clipboard:1 media-views:1 wp-tooltip:1 postbox:1 react:1 react-dom:1 react-jsx-runtime:1 wp-private-apis:1 wp-url:1 wp-api-fetch:1 wp-blob:1 wp-block-serialization-default-parser:1 wp-autop:1 wp-deprecated:1 wp-dom:1 wp-escape-html:1 wp-element:1 wp-is-shallow-equal:1 wp-keycodes:1 wp-priority-queue:1 wp-undo-manager:1 wp-compose:1 wp-redux-routine:1 wp-data:1 wp-html-entities:1 wp-rich-text:1 wp-shortcode:1 wp-warning:1 wp-blocks:1 moment:1 wp-date:1 wp-primitives:1 wp-theme:1 wp-components:1 wp-keyboard-shortcuts:1 wp-preferences-persistence:1 wp-preferences:1 wp-commands:1 wp-notices:1 wp-style-engine:1 wp-token-list:1 wp-upload-media:1 wp-block-editor:1 wp-core-data:1 wp-patterns:1 wp-server-side-render:1 wp-wordcount:1 editor:1 wp-block-library:1 wp-media-utils:1 wp-plugins:1 wp-viewport:1 wp-editor:1 wp-widgets:1 wp-edit-post:1 wp-format-library:1 heartbeat:1 wp-router:1 wp-core-commands:1"
+
+const GOLDEN_EDITOR_STYLES: str = "dashicons common forms admin-menu dashboard list-tables edit revisions media themes about nav-menus wp-pointer widgets site-icon l10n wp-base-styles wp-tooltip wp-admin buttons colors admin-bar wp-theme wp-components wp-preferences wp-block-editor wp-reusable-blocks wp-patterns wp-media-utils wp-editor wp-reset-editor-styles wp-block-library wp-block-editor-content wp-edit-blocks wp-commands wp-edit-post wp-format-library wp-block-directory"
+
+/// Handles the admin screens rely on.
+const CORE_SCRIPTS: str = "jquery jquery-core jquery-migrate utils common hoverintent-js admin-bar svg-painter heartbeat autosave wp-api-request wp-api-fetch wp-block-library wp-edit-post wp-edit-site wp-preferences wp-core-commands backbone underscore wp-util wp-backbone media-models plupload moxiejs wp-plupload jquery-ui-core jquery-ui-sortable jquery-ui-draggable jquery-ui-droppable jquery-ui-autocomplete jquery-ui-menu jquery-ui-mouse jquery-ui-controlgroup jquery-ui-checkboxradio jquery-ui-button media-views media-editor media-audiovideo media-grid mce-view imgareaselect image-edit plupload-handlers postbox post editor quicktags wplink wp-lists inline-edit-post inline-edit-tax tags-box tags-suggest admin-tags admin-comments user-profile password-strength-meter zxcvbn-async dashboard updates plugin-install theme customize-base revisions site-health wp-ajax-response jquery-color wp-sanitize clipboard moment wp-polyfill regenerator-runtime react react-dom react-jsx-runtime lodash wp-tinymce"
+
+const CORE_STYLES: str = "common forms admin-menu dashboard list-tables edit revisions media themes about nav-menus widgets site-icon l10n login install wp-admin dashicons admin-bar buttons media-views imgareaselect wp-components wp-block-editor wp-block-library wp-edit-blocks wp-edit-post wp-edit-site wp-format-library wp-editor wp-nux wp-reusable-blocks wp-patterns wp-preferences wp-commands wp-widgets editor-buttons wp-jquery-ui-dialog colors-modern colors-fresh"
+
+priv fn ref_dir(version: str) -> str { "$REF/wp-$version" }
+
+priv fn ref_registry(version: str) -> AssetRegistry needs { std.sys.Fs } fails { bp.core.BpError } {
+    AssetRegistry.load(ref_dir(version))?
+}
+
+priv fn empty_registry() -> AssetRegistry {
+    AssetRegistry {
+        version: WpVersionInfo.parse("7.2")
+        script_index: Map.new()
+        style_index: Map.new()
+        module_index: Map.new()
+    }
+}
+
+priv fn has_all_deps(deps: Vec<str>, wanted: str) -> bool {
+    std.text.join(deps, " ") == wanted
+}
+
+priv fn position(scripts: Vec<ScriptDef>, handle: str) -> Option<u64> {
+    for i in 0..scripts.len() {
+        if scripts[i].handle == handle { return .Some(i) }
+    }
+    .None
+}
+
+priv fn index_text(h: str, needle: str) -> u64 { h.find(needle) ?? std.u64.MAX }
+
+test "versions: 7.1.5 still concatenates and 7.2 does not" {
+    provide { std.sys.SystemFs } {
+        let old = detect_wp_version(ref_dir("7.1.5"))?
+        assert old.version == "7.1.5" && old.major == 7 && old.minor == 1
+        assert old.has_load_scripts && !old.is_7_2_or_newer
+        let new = detect_wp_version(ref_dir("7.2"))?
+        assert new.version == "7.2" && new.major == 7 && new.minor == 2
+        assert !new.has_load_scripts && new.is_7_2_or_newer
+        assert (try detect_wp_version("/nonexistent")).is_err()
+        assert (try AssetRegistry.load("/nonexistent")).is_err()
+    }
+}
+
+test "versions: parsing compares numbers, not text" {
+    assert WpVersionInfo.parse("6.9.1").has_load_scripts
+    assert WpVersionInfo.parse("7.2-beta1").is_7_2_or_newer
+    assert WpVersionInfo.parse("7.10").is_7_2_or_newer
+    assert WpVersionInfo.parse("8.0").is_7_2_or_newer
+    assert WpVersionInfo.parse("99999999999999999999.1").is_7_2_or_newer
+    assert !WpVersionInfo.parse("").is_7_2_or_newer
+}
+
+// Both manifests list 65 packages; with the vendor and hand-wired ones there are over 90 `wp-*` scripts.
+test "packages: every wp-* package is read with its dependencies and version" {
+    provide { std.sys.SystemFs } {
+        for version in ["7.1.5", "7.2"] {
+            let reg = ref_registry(version)?
+            let packages: u64 = 0
+            for s in reg.scripts {
+                if !s.src.starts_with("/wp-includes/js/dist/") || s.src.starts_with("/wp-includes/js/dist/vendor/") { continue }
+                packages += 1
+                assert s.handle.starts_with("wp-") && s.in_footer
+                // Build hashes are 20 hex digits.
+                assert s.ver.len() == 20
+            }
+            assert packages == 65
+            let all: u64 = 0
+            for s in reg.scripts {
+                if s.handle.starts_with("wp-") { all += 1 }
+            }
+            assert all == 95
+        }
+    }
+}
+
+test "packages: exact 7.2 definitions, including dependencies PHP adds" {
+    provide { std.sys.SystemFs } {
+        let reg = ref_registry("7.2")?
+        let a11y = reg.script("wp-a11y") ?? ScriptDef { handle: "" }
+        assert a11y.src == "/wp-includes/js/dist/a11y.min.js" && a11y.ver == "31c6cec5a4ff7aff483d"
+        assert has_all_deps(a11y.deps, "wp-dom-ready wp-i18n")
+        let fetch = reg.script("wp-api-fetch") ?? ScriptDef { handle: "" }
+        assert fetch.ver == "6cf932e67c46d9f2e92d"
+        assert has_all_deps(fetch.deps, "wp-i18n wp-private-apis wp-url wp-hooks")
+        let library = reg.script("wp-block-library") ?? ScriptDef { handle: "" }
+        assert library.deps.contains("editor") && library.module_deps.contains("@wordpress/latex-to-mathml")
+        let edit_post = reg.script("wp-edit-post") ?? ScriptDef { handle: "" }
+        for d in ["media-models", "media-views", "postbox", "wp-dom-ready"] { assert edit_post.deps.contains(d) }
+        let prefs = reg.script("wp-preferences") ?? ScriptDef { handle: "" }
+        assert prefs.deps.contains("wp-preferences-persistence")
+    }
+}
+
+test "hand-wired scripts and styles are all registered in both releases" {
+    provide { std.sys.SystemFs } {
+        for version in ["7.1.5", "7.2"] {
+            let reg = ref_registry(version)?
+            for h in CORE_SCRIPTS.split(" ") { assert (reg.script(h) ?? ScriptDef { handle: "missing $h" }).handle == h }
+            for h in CORE_STYLES.split(" ") { assert (reg.style(h) ?? StyleDef { handle: "missing $h" }).handle == h }
+        }
+    }
+}
+
+test "hand-wired definitions follow the release they were read from" {
+    provide { std.sys.SystemFs } {
+        let new = ref_registry("7.2")?
+        let old = ref_registry("7.1.5")?
+        assert (new.script("jquery-migrate") ?? ScriptDef { handle: "" }).ver == "3.6.0"
+        assert (old.script("jquery-migrate") ?? ScriptDef { handle: "" }).ver == "3.4.1"
+        assert new.script("media-upload-pipeline").is_some() && old.script("media-upload-pipeline").is_none()
+        let jquery = new.script("jquery") ?? ScriptDef { handle: "" }
+        assert jquery.src == "" && has_all_deps(jquery.deps, "jquery-core jquery-migrate")
+        // set_translations() makes a script depend on wp-i18n.
+        let common = new.script("common") ?? ScriptDef { handle: "" }
+        assert common.ver == "7.2" && common.in_footer && has_all_deps(common.deps, "jquery hoverIntent utils wp-a11y wp-i18n")
+        assert (new.script("plupload-html5") ?? ScriptDef { handle: "" }).deps.contains("plupload")
+        for reg in [new, old] {
+            let mce = reg.script("wp-tinymce") ?? ScriptDef { handle: "" }
+            assert mce.src == "/wp-includes/js/tinymce/plugins/compat3x/plugin.min.js" && mce.ver == "49110-20250317"
+            assert has_all_deps(mce.deps, "wp-tinymce-root")
+        }
+    }
+}
+
+test "styles: package paths and dependencies" {
+    provide { std.sys.SystemFs } {
+        let reg = ref_registry("7.2")?
+        let theme = reg.style("wp-theme") ?? StyleDef { handle: "" }
+        assert theme.src == "/wp-includes/css/dist/theme/design-tokens.min.css"
+        let library = reg.style("wp-block-library") ?? StyleDef { handle: "" }
+        assert library.src == "/wp-includes/css/dist/block-library/style.min.css"
+        let blocks = reg.style("wp-edit-blocks") ?? StyleDef { handle: "" }
+        assert has_all_deps(blocks.deps, "wp-theme wp-base-styles wp-components wp-reset-editor-styles wp-block-library wp-block-editor-content")
+        assert reg.add_style_deps("wp-edit-blocks", ["wp-block-library-theme"])
+        let resolved = [s.handle.clone() for s in reg.resolve_styles(["wp-edit-blocks"])]
+        assert std.text.join(resolved, " ") == "wp-theme wp-base-styles wp-components common forms wp-reset-editor-styles wp-block-library wp-block-editor-content wp-block-library-theme wp-edit-blocks"
+        assert !reg.add_style_deps("nope", ["common"])
+    }
+}
+
+test "every registered local file exists on disk" {
+    provide { std.sys.SystemFs } {
+        for version in ["7.1.5", "7.2"] {
+            let reg = ref_registry(version)?
+            let srcs = [s.src.clone() for s in reg.scripts]
+            for s in reg.styles { srcs.push(s.src.clone()) }
+            for m in reg.modules { srcs.push(m.src.clone()) }
+            let checked: u64 = 0
+            for src in srcs {
+                if !src.starts_with("/") { continue }
+                checked += 1
+                let file = resolve_wp_asset_path(ref_dir(version), src) ?? "missing"
+                assert file == "${ref_dir(version)}$src"
+            }
+            assert checked > 300
+        }
+    }
+}
+
+test "resolve: the editor's scripts come out in WordPress's order" {
+    provide { std.sys.SystemFs } {
+        let reg = ref_registry("7.2")?
+        let scripts = reg.resolve_scripts(EDITOR_HANDLES)
+        let got: Vec<str> = []
+        for s in scripts { got.push("${s.handle}:${if s.in_footer { 1u64 } else { 0u64 }}") }
+        assert std.text.join(got, " ") == GOLDEN_EDITOR_SCRIPTS
+        let styles = reg.resolve_styles(["colors", "admin-bar", "wp-edit-post", "wp-format-library", "wp-block-directory"])
+        assert std.text.join([s.handle.clone() for s in styles], " ") == GOLDEN_EDITOR_STYLES
+    }
+}
+
+test "resolve: editor dependencies load strictly before wp-edit-post" {
+    provide { std.sys.SystemFs } {
+        for version in ["7.1.5", "7.2"] {
+            let reg = ref_registry(version)?
+            let scripts = reg.resolve_scripts(EDITOR_HANDLES)
+            let edit = position(scripts, "wp-edit-post") ?? 0
+            assert edit > 0
+            for h in ["react", "react-dom", "wp-hooks", "wp-i18n", "wp-api-fetch", "wp-data", "wp-blocks", "wp-block-editor"] {
+                assert (position(scripts, h) ?? std.u64.MAX) < edit
+            }
+            // Everything prints once, after all of its dependencies.
+            for i in 0..scripts.len() {
+                assert (position(scripts, scripts[i].handle) ?? std.u64.MAX) == i
+                for d in scripts[i].deps { assert (position(scripts, d) ?? std.u64.MAX) < i }
+            }
+            let report = reg.audit_scripts(EDITOR_HANDLES)
+            assert report.missing.is_empty() && report.cycles.is_empty()
+        }
+    }
+}
+
+test "resolve: no core asset has a missing dependency or a cycle" {
+    provide { std.sys.SystemFs } {
+        for version in ["7.1.5", "7.2"] {
+            let reg = ref_registry(version)?
+            let scripts = [s.handle.clone() for s in reg.scripts]
+            let styles = [s.handle.clone() for s in reg.styles]
+            assert reg.resolve_scripts(scripts).len() == scripts.len()
+            assert reg.resolve_styles(styles).len() == styles.len()
+            let a = reg.audit_scripts(scripts)
+            let b = reg.audit_styles(styles)
+            assert std.text.join(a.missing, ",") == "" && std.text.join(a.cycles, ",") == ""
+            assert std.text.join(b.missing, ",") == "" && std.text.join(b.cycles, ",") == ""
+            for m in reg.modules {
+                for d in m.deps { assert reg.module(d).is_some() }
+                for d in m.script_deps { assert reg.script(d).is_some() }
+            }
+        }
+    }
+}
+
+test "resolve: a cycle ends and is reported" {
+    let reg = empty_registry()
+    assert reg.add_script(ScriptDef { handle: "a", deps: ["b"] })
+    assert reg.add_script(ScriptDef { handle: "b", deps: ["c"] })
+    assert reg.add_script(ScriptDef { handle: "c", deps: ["a"] })
+    assert reg.add_script(ScriptDef { handle: "self", deps: ["self"] })
+    let got = reg.resolve_scripts(["a", "self"])
+    assert std.text.join([s.handle.clone() for s in got], " ") == "c b a self"
+    let report = reg.audit_scripts(["a", "self"])
+    assert std.text.join(report.cycles, ",") == "c -> a,self -> self" && report.missing.is_empty()
+}
+
+test "resolve: a missing dependency drops everything that needs it" {
+    let reg = empty_registry()
+    assert reg.add_script(ScriptDef { handle: "ok" })
+    assert !reg.add_script(ScriptDef { handle: "ok", src: "/other.js" })
+    assert reg.add_script(ScriptDef { handle: "broken", deps: ["ok", "gone"] })
+    assert reg.add_script(ScriptDef { handle: "top", deps: ["ok", "broken"] })
+    let got = reg.resolve_scripts(["top", "unknown"])
+    assert got.len() == 1 && got[0].handle == "ok" && got[0].src == ""
+    assert std.text.join(reg.audit_scripts(["top", "unknown"]).missing, ",") == "broken -> gone,unknown"
+}
+
+test "resolve: a footer script moves up when the head needs it" {
+    let reg = empty_registry()
+    assert reg.add_script(ScriptDef { handle: "base", in_footer: true })
+    assert reg.add_script(ScriptDef { handle: "lib", deps: ["base"], in_footer: true })
+    assert reg.add_script(ScriptDef { handle: "head", deps: ["lib"] })
+    assert reg.add_script(ScriptDef { handle: "foot", deps: ["base"], in_footer: true })
+    let got = reg.resolve_scripts(["lib", "foot", "head"])
+    let head = scripts_in_group(got, false)
+    assert std.text.join([s.handle.clone() for s in head], " ") == "base lib head"
+    let foot = scripts_in_group(got, true)
+    assert foot.len() == 1 && foot[0].handle == "foot"
+}
+
+test "html: the login stylesheets match the reference site" {
+    provide { std.sys.SystemFs } {
+        let reg = ref_registry("7.2")?
+        let html = render_styles_html(reg.resolve_styles(["login"]), [], BASE)
+        let lines = html.trim().lines()
+        assert lines.len() == 7
+        assert lines[0] == "<link rel='stylesheet' id='dashicons-css' href='http://127.0.0.1:8472/wp-includes/css/dashicons.min.css?ver=7.2' media='all' />"
+        assert lines[6] == "<link rel='stylesheet' id='login-css' href='http://127.0.0.1:8472/wp-admin/css/login.min.css?ver=7.2' media='all' />"
+    }
+}
+
+test "html: scripts carry core and added inline code in order" {
+    provide { std.sys.SystemFs } {
+        let reg = ref_registry("7.2")?
+        let extra = InlineScript { handle: "jquery-ui-core", before: ["var a = 1;", "var b = 2;"], after: ["done();"] }
+        let html = render_scripts_html(reg, reg.resolve_scripts(["jquery-ui-core"]), [extra], BASE)
+        let want = """
+            <script id="jquery-core-js" src="http://127.0.0.1:8472/wp-includes/js/jquery/jquery.min.js?ver=3.7.1"></script>
+            <script id="jquery-migrate-js" src="http://127.0.0.1:8472/wp-includes/js/jquery/jquery-migrate.min.js?ver=3.6.0"></script>
+            <script id="jquery-ui-core-js-before">
+            jQuery.uiBackCompat = true;
+            var a = 1;
+            var b = 2;
+            //# sourceURL=jquery-ui-core-js-before
+            </script>
+            <script id="jquery-ui-core-js" src="http://127.0.0.1:8472/wp-includes/js/jquery/ui/core.min.js?ver=1.14.2"></script>
+            <script id="jquery-ui-core-js-after">
+            done();
+            //# sourceURL=jquery-ui-core-js-after
+            </script>
+            """
+        assert html.trim() == want.trim()
+    }
+}
+
+test "html: core inline scripts keep the classic editor working" {
+    provide { std.sys.SystemFs } {
+        let reg = ref_registry("7.2")?
+        let html = render_scripts_html(reg, reg.resolve_scripts(["wp-edit-post"]), [], BASE)
+        assert render_scripts_html(reg, reg.resolve_scripts(["lodash"]), [], BASE).contains("window.lodash = _.noConflict();")
+        assert html.contains("window.wp.oldEditor = window.wp.editor;")
+        assert index_text(html, "Object.assign( window.wp.editor, window.wp.oldEditor );") < index_text(html, "id=\"wp-edit-post-js\"")
+    }
+}
+
+test "html: inline code cannot close its element and attributes are escaped" {
+    let reg = empty_registry()
+    assert reg.add_script(ScriptDef { handle: "x", src: "https://cdn.test/x.js?a=1&b=\"2\"", ver: "1 2" })
+    let inline = InlineScript { handle: "x", after: ["var s = '</script><SCRIPT>';"] }
+    let html = render_scripts_html(reg, reg.resolve_scripts(["x"]), [inline], BASE)
+    assert html.contains("src=\"https://cdn.test/x.js?a=1&amp;b=&quot;2&quot;&amp;ver=1%202\"")
+    assert html.contains("'</\\u0073cript><\\u0053CRIPT>'")
+    let css = render_styles_html([StyleDef { handle: "y" }], [InlineScript { handle: "y", after: ["a{} </style>"] }], BASE)
+    assert css == "<style id=\"y-inline-css\">\na{} \\3c\\2fstyle>\n/*# sourceURL=y-inline-css */\n</style>\n"
+}
+
+test "html: the colour scheme replaces the colors source" {
+    provide { std.sys.SystemFs } {
+        let reg = ref_registry("7.2")?
+        let styles = reg.resolve_styles(["colors"])
+        assert render_styles_html(styles, [], "").contains("/wp-admin/css/colors/modern/colors.min.css?ver=7.2")
+        set_admin_color(mut styles, "ocean")
+        assert render_styles_html(styles, [], "").contains("id='colors-css' href='/wp-admin/css/colors/ocean/colors.min.css?ver=7.2'")
+        set_admin_color(mut styles, "fresh")
+        assert !render_styles_html(styles, [], "").contains("id='colors-css'")
+        assert admin_color_src("../../x") == admin_color_src("modern")
+    }
+}
+
+test "import map: all modules produce valid JSON with exact URLs" {
+    provide { std.sys.SystemFs } {
+        for version in ["7.1.5", "7.2"] {
+            let reg = ref_registry(version)?
+            assert reg.modules.len() >= 30
+            let html = render_import_map_html(reg.modules, BASE)
+            let open = "<script id=\"wp-importmap\" type=\"importmap\">\n"
+            assert html.starts_with(open) && html.ends_with("\n</script>\n")
+            let json = html.replace(open, "").replace("\n</script>\n", "")
+            let imports = std.json.Cursor.new(std.bytes.of_str(json)).field("imports")?
+            for m in reg.modules {
+                assert m.id.starts_with("@wordpress/") && m.ver.len() == 20
+                assert imports.field(m.id)?.as_str()? == "$BASE${m.src}?ver=${m.ver}"
+            }
+        }
+        assert render_import_map_html([], BASE) == ""
+    }
+}
+
+test "import map: a page lists what its scripts and modules import" {
+    provide { std.sys.SystemFs } {
+        let reg = ref_registry("7.2")?
+        let router = reg.module("@wordpress/interactivity-router") ?? ModuleDef { id: "" }
+        assert router.ver == "4555574d1243e79178f5" && has_all_deps(router.deps, "@wordpress/a11y @wordpress/interactivity")
+        let page = [m.id.clone() for m in reg.resolve_import_map(["wp-edit-post"], ["@wordpress/latex-to-mathml/loader", "@wordpress/unknown"])]
+        assert page.contains("@wordpress/route") && page.contains("@wordpress/latex-to-mathml")
+        // The enqueued module itself is printed as a script tag.
+        assert !page.contains("@wordpress/latex-to-mathml/loader")
+        let query = [m.id.clone() for m in reg.resolve_import_map([], ["@wordpress/block-library/query/view"])]
+        assert std.text.join(query, " ") == "@wordpress/interactivity @wordpress/interactivity-router @wordpress/a11y"
+    }
+}
+
+test "6.9 layout: .min manifests, module dependencies and unkeyed vendor scripts" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/wp/wp-includes/assets")?
+        let put = "/wp/wp-includes"
+        std.sys.write_text("$put/version.php", "<?php\n// it's a comment\n$$wp_version = '6.9.1';\n$$tinymce_version = '1-2';\n")?
+        std.sys.write_text("$put/assets/script-loader-packages.min.php", "<?php return array('a11y.min.js' => array('dependencies' => array('react'), 'version' => 'min'));")?
+        std.sys.write_text("$put/assets/script-loader-packages.php", "<?php return array('a11y.js' => array('dependencies' => array(), 'version' => 'dev'));")?
+        std.sys.write_text("$put/assets/script-modules-packages.min.php", "<?php return ['a/index.min.js' => ['dependencies' => [], 'version' => '1'], 'b/view.min.js' => ['dependencies' => [['id' => '@wordpress/a', 'import' => 'dynamic']], 'version' => '2']];")?
+        std.sys.write_text("$put/script-loader.php", """
+            <?php
+            function wp_default_packages_vendor( $$scripts ) {
+            	$$vendor_scripts = array( 'react', 'react-dom' => array( 'react' ) );
+            	$$vendor_scripts_versions = array( 'react' => '18', 'react-dom' => '18.1' );
+            }
+            function wp_default_scripts( $$scripts ) {
+            	$$scripts->add( 'x', "/wp-includes/js/x$$suffix.js", array( 'react-dom' ), null, 1 );
+            }
+            function wp_default_styles( $$styles ) {
+            	$$styles->add( 'y', '/y.css', array(), '3', 'print' );
+            }
+            """)?
+        let reg = AssetRegistry.load("/wp")?
+        assert reg.version.has_load_scripts && reg.version.minor == 9
+        let a11y = reg.script("wp-a11y") ?? ScriptDef { handle: "" }
+        assert a11y.ver == "min" && a11y.src == "/wp-includes/js/dist/a11y.min.js"
+        let dom = reg.script("react-dom") ?? ScriptDef { handle: "" }
+        assert dom.ver == "18.1" && has_all_deps(dom.deps, "react")
+        assert reg.resolve_scripts(["x"]).len() == 3
+        let x = reg.script("x") ?? ScriptDef { handle: "" }
+        assert x.src == "/wp-includes/js/x.min.js" && x.ver == "" && x.in_footer
+        assert (reg.style("y") ?? StyleDef { handle: "" }).media == "print"
+        let b = reg.module("@wordpress/b/view") ?? ModuleDef { id: "" }
+        assert has_all_deps(b.deps, "@wordpress/a") && b.src == "/wp-includes/js/dist/script-modules/b/view.min.js"
+        assert reg.module("@wordpress/a").is_some()
+    }
+}
+
+test "paths: static files resolve and everything else is refused" {
+    provide { std.sys.SystemFs } {
+        let dir = ref_dir("7.2")
+        assert (resolve_wp_asset_path(dir, "/wp-includes/js/jquery/jquery.min.js?ver=3.7.1") ?? "") == "$dir/wp-includes/js/jquery/jquery.min.js"
+        assert (resolve_wp_asset_path("$dir/", "/wp-admin/css/common.min.css") ?? "") == "$dir/wp-admin/css/common.min.css"
+        assert resolve_wp_asset_path(dir, "/wp-admin/images/wordpress-logo.svg").is_some()
+        // custom-header only ships unminified, imagesloaded only minified.
+        assert (resolve_wp_asset_path(dir, "/wp-admin/js/custom-header.min.js") ?? "") == "$dir/wp-admin/js/custom-header.js"
+        assert (resolve_wp_asset_path(dir, "/wp-includes/js/imagesloaded.js") ?? "") == "$dir/wp-includes/js/imagesloaded.min.js"
+        for bad in [
+            "/wp-includes/../wp-config.php"
+            "/wp-includes/js/../../wp-admin/css/common.css"
+            "/wp-includes/js/%2e%2e/%2e%2e/wp-admin/css/common.css"
+            "/wp-includes/js/..\\\\..\\\\x.js"
+            "/wp-includes//js/jquery/jquery.js"
+            "/wp-includes/./js/jquery/jquery.js"
+            "/wp-includes/.hidden.js"
+            "/wp-includes/version.php"
+            "/wp-includes/js/jquery/jquery.js\0.png"
+            "/wp-admin/includes/noop.js"
+            "/wp-admin/css"
+            "/wp-includes/"
+            "/wp-includes/js/none.js"
+            "/wp-includes/js/é.js"
+            "wp-includes/js/jquery/jquery.js"
+            "/etc/passwd"
+            "?"
+            ""
+        ] {
+            assert resolve_wp_asset_path(dir, bad).is_none()
+        }
+    }
+}
+
+test "load endpoints: gone in 7.2" {
+    provide { std.sys.SystemFs } {
+        let reg = ref_registry("7.2")?
+        let css = handle_load_styles(reg, ref_dir("7.2"), "common,forms")
+        assert css.0 == 410 && css.1 == "text/plain; charset=UTF-8" && css.2.to_str()? == "Styles are no longer concatenated."
+        let js = handle_load_scripts(reg, ref_dir("7.2"), "utils")
+        assert js.0 == 410 && js.2.to_str()? == "Scripts are no longer concatenated."
+    }
+}
+
+test "load endpoints: 7.1.5 concatenates each known handle once" {
+    provide { std.sys.SystemFs } {
+        let dir = ref_dir("7.1.5")
+        let reg = ref_registry("7.1.5")?
+        let js = handle_load_scripts(reg, dir, "utils,nope,../../wp-config,utils,jquery-core,ut<>ils")
+        assert js.0 == 200 && js.1 == "application/javascript; charset=UTF-8"
+        let utils = std.sys.Fs.read_text("$dir/wp-includes/js/utils.min.js")?
+        let jquery = std.sys.Fs.read_text("$dir/wp-includes/js/jquery/jquery.min.js")?
+        assert js.2.to_str()? == "$utils\n$jquery\n"
+        let css = handle_load_styles(reg, dir, "wp-admin,common,media-views,colors")
+        assert css.0 == 200 && css.1 == "text/css; charset=UTF-8"
+        let body = css.2.to_str()?
+        assert body.contains("url(images/") && body.contains("url(../wp-includes/images/") && !body.contains("url(../images/")
+        let none = handle_load_scripts(reg, dir, "")
+        assert none.0 == 200 && none.2.is_empty()
+    }
+}
+
+test "mime types" {
+    assert mime_type_for_path("/a/b.min.js") == "application/javascript; charset=UTF-8"
+    assert mime_type_for_path("/a/b.CSS") == "text/css; charset=UTF-8"
+    assert mime_type_for_path("x.woff2") == "font/woff2" && mime_type_for_path("x.svg") == "image/svg+xml"
+    assert mime_type_for_path("x.php") == "application/octet-stream"
+    assert mime_type_for_path("noext") == "application/octet-stream" && mime_type_for_path("") == "application/octet-stream"
+}

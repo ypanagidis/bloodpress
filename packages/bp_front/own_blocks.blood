@@ -1,0 +1,473 @@
+namespace bp.front
+
+// The HTML of blocks that need more than a page's posts: titles of archives, pagination, avatars,
+// menus made of pages, archives, tag clouds. Each gives what the `render_block_core_*()` of its name
+// gives in WordPress 7.2.
+
+/// Blocks whose HTML depends on the post around them.
+const POST_BLOCKS: [str; 6] = ["core/avatar", "core/post-author-biography", "core/post-comments-count", "core/post-comments-link", "core/post-time-to-read", "bp/comments-cta"]
+
+priv fn own_block(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Block, a: bp.blocks.J, pl: Place) -> bp.blocks.Block needs { bp.db.Io } fails { bp.core.BpError } {
+    let by_comment = pl.comment.is_some() && x.name == "core/avatar"
+    if in_list(POST_BLOCKS, x.name) && !by_comment && !a.has("userId") {
+        let class = if x.name == "core/avatar" { "" } else { text_class(a) }
+        let wrap = wrapper_attrs(env.theme, x.name, a, class)
+        if pl.in_loop {
+            let (before, link, after) = slot_parts(mut b, x.name, a, wrap)
+            return bp.blocks.Block { name: x.name.clone(), attrs_json: x.attrs_json.clone(), inner_blocks: [link], inner_content: [.Some(before), .None, .Some(after)] }
+        }
+        if pl.post is .Some(p) { return finished(x, post_block_html(env, info, x.name, a, wrap, p, load_facts(env.db, env.registry, [p.to_owned()], false)?)) }
+        if x.name == "core/avatar" { if info.author is .Some(u) { return finished(x, avatar_block(env, a, wrap, u.display_name, u.user_email, author_url(u.user_nicename, u.id, env.config))) } }
+        return finished(x, "")
+    }
+    if pl.comment is .Some(c) { if x.name == "core/avatar" || x.name.starts_with("core/comment-") { return finished(x, comment_block_html(env, info, b, x.name, a, c, pl)) } }
+    let html = match x.name {
+        "core/avatar" => {
+            let users = load_authors(env.db, [a.i64_or("userId", 0)])?
+            if users.lookup(a.i64_or("userId", 0)) is .Some(u) { avatar_block(env, a, wrapper_attrs(env.theme, x.name, a, ""), u.name, u.email, author_url(u.slug, u.id, env.config)) } else { "" }
+        }
+        "core/social-link" => social_link(env, a, pl)
+        "core/query-title" => query_title(env, info, a)
+        "core/query-total" => query_total(env, a, pl.query)
+        "core/query-pagination-previous" | "core/query-pagination-next" => page_step(env, info, x.name, a, pl.query)
+        "core/query-pagination-numbers" => page_numbers(env, info, a, pl.query)
+        "core/term-description" | "core/term-name" | "core/term-count" => term_block(env, info, x.name, a)
+        "core/post-navigation-link" => neighbour_link(env, a, pl)?
+        "core/post-comments-form" => {
+            b.comment_script = true
+            comment_form(env, info, a, pl)
+        }
+        "core/comments-title" => comments_title(env, a, pl)
+        "core/page-list" => page_list(env, info, mut b, a, pl)?
+        "core/home-link" => home_link(env, info, a, pl)
+        "core/loginout" => loginout(env, info, a)
+        "core/archives" => archives(env, a)?
+        "core/tag-cloud" => tag_cloud(env, a)?
+        "core/latest-comments" => latest_comments(env, a)?
+        _ => ""
+    }
+    finished(x, html)
+}
+
+/// A block that depends on one post.
+priv fn post_block_html(env: FrontEnv, info: PageInfo, name: str, a: bp.blocks.J, wrap: str, p: bp.core.Post, facts: PostFacts) -> str {
+    let url = post_url(p, facts, env.config, env.registry)
+    let title = title_of(p)
+    let open = p.comment_status == "open"
+    match name {
+        "core/avatar" => {
+            let .Some(u) = facts.authors.lookup(p.post_author) else { return "" }
+            avatar_block(env, a, wrap, u.name, u.email, author_url(u.slug, u.id, env.config))
+        }
+        "core/post-author-biography" => {
+            let .Some(u) = facts.authors.lookup(p.post_author) else { return "" }
+            if u.bio.len() == 0 { "" } else { "<div $wrap>${bp.core.kses_post(u.bio)}</div>" }
+        }
+        "core/post-comments-count" => "<div $wrap>${p.comment_count}</div>"
+        "core/post-comments-link" => {
+            if !open { return "" }
+            let text = if p.comment_count == 0 { "No comments<span class=\"screen-reader-text\"> on $title</span>" } else { "${thousands(p.comment_count)} comment${if p.comment_count == 1 { "" } else { "s" }}<span class=\"screen-reader-text\"> on $title</span>" }
+            "<div $wrap><a href=${esc_url(comments_url(url, p))}>$text</a></div>"
+        }
+        "bp/comments-cta" => {
+            if !open { return "" }
+            let plain = esc(bp.core.strip_all_tags(title))
+            let on = if plain.len() > 0 { "<span class=\"screen-reader-text\"> on $plain</span>" } else { "" }
+            "<a href=\"${esc_url(comments_url(url, p))}\">${if p.comment_count > 0 { "Join the conversation" } else { "Be the first to comment" }}$on</a>"
+        }
+        "core/post-time-to-read" => "<div $wrap>${reading_text(p, a)}</div>"
+        _ => ""
+    }
+}
+
+/// `get_comments_link()`.
+priv fn comments_url(url: str, p: bp.core.Post) -> str { "$url#${if p.comment_count > 0 { "comments" } else { "respond" }}" }
+
+priv fn word_count(html: str) -> i64 {
+    let words: i64 = 0
+    for w in bp.core.decode_entities(bp.core.strip_all_tags(html.replace(">", "> "))).split_whitespace() {
+        let real = false
+        for c in w.chars() { if std.text.is_alphanumeric(c) { real = true } }
+        if real { words += 1 }
+    }
+    words
+}
+
+priv fn reading_text(p: bp.core.Post, a: bp.blocks.J) -> str {
+    let words = if p.post_password.len() > 0 { 0 } else { word_count(p.post_content) }
+    if a.s("displayMode") == "words" { return "${thousands(words)} word${if words == 1 { "" } else { "s" }}" }
+    let rate = std.num.max(1, a.i64_or("averageReadingSpeed", 189))
+    if a.truthy("displayAsRange") || !a.has("displayAsRange") {
+        let low = std.num.max(1, (words * 8 + rate * 5) / (rate * 10))
+        let high = std.num.max(1, (words * 12 + rate * 5) / (rate * 10))
+        return "$low–${if low == high { low + 1 } else { high }} minutes"
+    }
+    let n = std.num.max(1, (words * 2 + rate) / (rate * 2))
+    "$n minute${if n == 1 { "" } else { "s" }}"
+}
+
+priv fn avatar_block(env: FrontEnv, a: bp.blocks.J, wrap: str, name: str, email: str, url: str) -> str {
+    let size = std.num.clamp(a.i64_or("size", 96), 1, 1024)
+    let img = avatar_img(email, size, "$name Avatar", "wp-block-avatar__image", avatar_style(a))
+    if a.truthy("isLink") && url.len() > 0 {
+        let target = if a.has("linkTarget") { a.s("linkTarget") } else { "_self" }
+        let label = if target == "_blank" { "aria-label=\"${esc("($name author archive, opens in a new tab)")}\"" } else { "" }
+        img = "<a href=\"${esc_url(url)}\" target=\"${esc(target)}\" $label class=\"wp-block-avatar__link\">$img</a>"
+    }
+    "<div $wrap>$img</div>"
+}
+
+/// The corners of an avatar; it is what the block's border controls are used for.
+priv fn avatar_style(a: bp.blocks.J) -> str {
+    let r = a.copy_at(["style", "border", "radius"])
+    let css = ""
+    if r.kind == .Obj {
+        for c in [("topLeft", "top-left"), ("topRight", "top-right"), ("bottomLeft", "bottom-left"), ("bottomRight", "bottom-right")] { if r.s(c.0).len() > 0 { css.push("border-${c.1}-radius:${css_value(r.s(c.0))};") } }
+    } else if r.scalar().len() > 0 {
+        css = "border-radius:${css_value(r.scalar())}${if r.kind == .Num { "px" } else { "" }};"
+    }
+    if css.len() > 0 { " style=\"${esc(css)}\"" } else { "" }
+}
+
+priv fn social_link(env: FrontEnv, a: bp.blocks.J, pl: Place) -> str {
+    let url = a.s("url")
+    if url.len() == 0 { return "" }
+    let service = if a.s("service").len() > 0 { a.s("service") } else { "Icon" }
+    let known = env.theme.social.lookup(service) ?? (env.theme.social.lookup("share") ?? ("Share Icon", ""))
+    let text = if a.s("label").trim_view().len() > 0 { a.s("label").trim() } else { known.0.clone() }
+    if url.contains("@") && !url.contains("/") && !url.contains(":") { url = "mailto:$url" }
+    if !url.contains(":") && !url.starts_with("//") && !url.starts_with("#") { url = "https://$url" }
+    let s = pl.social
+    let class = "wp-social-link wp-social-link-$service"
+    if s.has("iconColor") { class.push(" has-${s.s("iconColor")}-color") }
+    if s.has("iconBackgroundColor") { class.push(" has-${s.s("iconBackgroundColor")}-background-color") }
+    let css = ""
+    if s.has("iconColorValue") { css.push("color:${css_value(s.s("iconColorValue"))};") }
+    if s.has("iconBackgroundColorValue") { css.push("background-color:${css_value(s.s("iconBackgroundColorValue"))};") }
+    let wrap = wrapper_attrs(env.theme, "core/social-link", a, class)
+    if css.len() > 0 { wrap = "style=\"${esc(css)}\" $wrap" }
+    let rel = a.s("rel")
+    let more = if s.truthy("openInNewTab") { " target=\"_blank\" rel=\"${esc("$rel noopener nofollow".trim())}\"" } else if rel.len() > 0 { " rel=\"${esc(rel.trim())}\"" } else { "" }
+    "<li $wrap><a$more href=\"${esc_url(url)}\" class=\"wp-block-social-link-anchor\">${known.1}<span class=\"wp-block-social-link-label${if s.truthy("showLabels") { "" } else { " screen-reader-text" }}\">${esc(text)}</span></a></li>"
+}
+
+/// `get_the_archive_title()`, with or without "Category: ".
+priv fn archive_title(info: PageInfo, prefixed: bool) -> str {
+    if info.prefix.len() == 0 { return if info.name.len() > 0 { info.name.clone() } else { "Archives" } }
+    if prefixed { "${info.prefix}: <span>${info.name}</span>" } else { info.name.clone() }
+}
+
+pub fn is_archive(info: PageInfo) -> bool { in_list(["category", "tag", "taxonomy", "author", "date", "type"], info.kind) }
+
+/// Text from a visitor cannot be a shortcode.
+priv fn no_shortcodes(s: str) -> str { s.replace("[", "&#091;") }
+
+priv fn query_title(env: FrontEnv, info: PageInfo, a: bp.blocks.J) -> str {
+    let kind = a.s("type")
+    let title = ""
+    if kind == "archive" && is_archive(info) { title = archive_title(info, !a.has("showPrefix") || a.truthy("showPrefix")) }
+    if kind == "search" && info.kind == "search" { title = if !a.has("showSearchTerm") || a.truthy("showSearchTerm") { "Search results for: &#8220;${no_shortcodes(esc(info.search))}&#8221;" } else { "Search results" } }
+    if title.len() == 0 { return "" }
+    let level = std.num.clamp(a.i64_or("level", 1), 0, 6)
+    let tag = if level == 0 { "p" } else { "h$level" }
+    let align = a.s("textAlign")
+    "<$tag ${wrapper_attrs(env.theme, "core/query-title", a, if align.len() > 0 { "has-text-align-$align" } else { "" })}>$title</$tag>"
+}
+
+priv fn query_total(env: FrontEnv, a: bp.blocks.J, q: LoopInfo) -> str {
+    let start = if q.total == 0 { 0 } else { (q.page - 1) * q.per_page + 1 }
+    let end = std.num.min(start + q.per_page - 1, q.total)
+    let text = if a.s("displayType") != "range-display" { "${q.total} result${if q.total == 1 { "" } else { "s" }} found" } else if start == end { "Displaying $start of ${q.total}" } else { "Displaying $start – $end of ${q.total}" }
+    "<div ${wrapper_attrs(env.theme, "core/query-total", a, "")}>$text</div>"
+}
+
+/// The address of a page of a loop.
+priv fn loop_url(env: FrontEnv, info: PageInfo, q: LoopInfo, page: i64) -> str { if q.inherit { paged_url(info.url, page, env.config) } else { bp.core.add_query_arg(paged_url(info.url, info.listing.page, env.config), q.key, "$page") } }
+
+priv fn page_step(env: FrontEnv, info: PageInfo, name: str, a: bp.blocks.J, q: LoopInfo) -> str {
+    let next = name == "core/query-pagination-next"
+    if (next && q.page >= q.pages) || (!next && (q.page <= 1 || (!q.inherit && q.page > q.pages))) { return "" }
+    let kind = if next { "next" } else { "previous" }
+    let text = if a.s("label").len() > 0 { esc(a.s("label")) } else if next { "Next Page" } else { "Previous Page" }
+    let sign = match q.arrow {
+        "arrow" => if next { "→" } else { "←" }
+        "chevron" => if next { "»" } else { "«" }
+        _ => ""
+    }
+    let arrow = if sign.len() > 0 { "<span class='wp-block-query-pagination-$kind-arrow is-arrow-${q.arrow}' aria-hidden='true'>$sign</span>" } else { "" }
+    let wrap = wrapper_attrs(env.theme, name, a, "")
+    if !q.show_label { wrap.push(" aria-label=\"$text\"") }
+    let label = if q.show_label { text } else { "" }
+    "<a href=\"${esc_url(loop_url(env, info, q, if next { q.page + 1 } else { q.page - 1 }))}\" $wrap>${if next { "$label$arrow" } else { "$arrow$label" }}</a>"
+}
+
+/// `paginate_links()`.
+priv fn number_links(env: FrontEnv, info: PageInfo, q: LoopInfo, mid: i64) -> str {
+    if q.pages < 2 { return "" }
+    let out: Vec<str> = []
+    let dots = false
+    // Only pages near the first, the last and this one show, so there is no need to visit them all.
+    let shown: Vec<i64> = [1]
+    let from = std.num.max(2, q.page - mid)
+    let to = std.num.min(q.pages - 1, q.page + mid)
+    let n = from
+    while n <= to {
+        shown.push(n)
+        n += 1
+    }
+    shown.push(q.pages)
+    let last: i64 = 0
+    for i in shown {
+        if i > last + 1 && !dots { out.push("<span class=\"page-numbers dots\">&hellip;</span>") }
+        out.push(if i == q.page { "<span aria-current=\"page\" class=\"page-numbers current\">${thousands(i)}</span>" } else { "<a class=\"page-numbers\" href=\"${esc_url(loop_url(env, info, q, i))}\">${thousands(i)}</a>" })
+        last = i
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn page_numbers(env: FrontEnv, info: PageInfo, a: bp.blocks.J, q: LoopInfo) -> str {
+    let links = number_links(env, info, q, std.num.clamp(a.i64_or("midSize", 2), 0, 10))
+    if links.len() == 0 { "" } else { "<div ${wrapper_attrs(env.theme, "core/query-pagination-numbers", a, "")}>$links</div>" }
+}
+
+priv fn term_block(env: FrontEnv, info: PageInfo, name: str, a: bp.blocks.J) -> str {
+    let .Some(t) = info.term else { return "" }
+    let wrap = wrapper_attrs(env.theme, name, a, text_class(a))
+    match name {
+        "core/term-description" => if t.description.trim_view().len() == 0 { "" } else { "<div $wrap>${bp.core.wpautop(bp.core.wptexturize(bp.core.kses_post(t.description)))}</div>" }
+        "core/term-count" => {
+            let (l, r) = match a.s("bracketType") {
+                "none" => ("", "")
+                "square" => ("[", "]")
+                "curly" => ("{", "}")
+                "angle" => ("&lt;", "&gt;")
+                _ => ("(", ")")
+            }
+            "<div $wrap>$l${t.count}$r</div>"
+        }
+        _ => {
+            let level = std.num.clamp(a.i64_or("level", 0), 0, 6)
+            let tag = if level == 0 { "p" } else { "h$level" }
+            let text = esc(t.name)
+            if a.truthy("isLink") { text = "<a href=\"${esc_url(info.url)}\">$text</a>" }
+            "<$tag $wrap>$text</$tag>"
+        }
+    }
+}
+
+/// The post before or after this one, by date.
+priv fn neighbour(db: bp.db.Db, p: bp.core.Post, next: bool) -> Option<bp.core.Post> needs { bp.db.Io } fails { bp.core.BpError } { if neighbour_id(db, p, next)? is .Some(id) { bp.db.get_post(db, id)? } else { .None } }
+pub fn neighbour_id(db: bp.db.Db, p: bp.core.Post, next: bool) -> Option<i64> needs { bp.db.Io } fails { bp.core.BpError } {
+    let sql = if next { "SELECT id FROM bp_posts WHERE post_type = $1 AND post_status = 'publish' AND (post_date, id) > (SELECT post_date, id FROM bp_posts WHERE id = $2) ORDER BY post_date, id LIMIT 1" } else { "SELECT id FROM bp_posts WHERE post_type = $1 AND post_status = 'publish' AND (post_date, id) < (SELECT post_date, id FROM bp_posts WHERE id = $2) ORDER BY post_date DESC, id DESC LIMIT 1" }
+    let res = db.query(sql, [bp.db.p_str(p.post_type), bp.db.p_i64(p.id)], 0)?
+    if res.rows.len() == 0 { .None } else { .Some(bp.db.col_i64(res.rows[0], 0)) }
+}
+
+priv fn neighbour_link(env: FrontEnv, a: bp.blocks.J, pl: Place) -> str needs { bp.db.Io } fails { bp.core.BpError } {
+    let .Some(here) = pl.post else { return "" }
+    if pl.in_loop { return "" }
+    let next = a.s("type") != "previous"
+    let kind = if next { "next" } else { "previous" }
+    let align = a.s("textAlign")
+    let wrap = wrapper_attrs(env.theme, "core/post-navigation-link", a, "post-navigation-link-$kind${if align.len() > 0 { " has-text-align-$align" } else { "" }}")
+    let .Some(p) = neighbour(env.db, here, next)? else { return "<div $wrap></div>" }
+    let facts = load_facts(env.db, env.registry, [p.clone()], false)?
+    let own = bp.core.kses_post(a.s("label"))
+    let title = title_of(p)
+    let link = if own.len() > 0 { own.clone() } else if next { "Next" } else { "Previous" }
+    let before = ""
+    if a.truthy("showTitle") {
+        if a.truthy("linkLabel") {
+            let label = if own.len() > 0 { own } else if next { "Next:" } else { "Previous:" }
+            link = "<span class=\"post-navigation-link__label\">$label</span> <span class=\"post-navigation-link__title\">$title</span>"
+        } else {
+            if own.len() > 0 { before = "<span class=\"post-navigation-link__label\">$own</span> " }
+            link = title
+        }
+    }
+    let html = "$before<a href=\"${esc_url(post_url(p, facts, env.config, env.registry))}\" rel=\"${if next { "next" } else { "prev" }}\">$link</a>"
+    let arrow = a.s("arrow")
+    if arrow == "arrow" || arrow == "chevron" {
+        let sign = if arrow == "arrow" { if next { "→" } else { "←" } } else if next { "»" } else { "«" }
+        let span = "<span class=\"wp-block-post-navigation-link__arrow-$kind is-arrow-$arrow\" aria-hidden=\"true\">$sign</span>"
+        html = if next { "$html$span" } else { "$span$html" }
+    }
+    "<div $wrap>$html</div>"
+}
+
+// Menus.
+
+const DOWN_ICON: str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true" focusable="false"><path d="M1.50002 4L6.00002 8L10.5 4" stroke-width="1.5"></path></svg>"#
+
+/// More pages than this in a menu help nobody.
+priv const MAX_MENU_PAGES: i64 = 500
+
+priv fn menu_pages(env: FrontEnv, mut b: Build) -> Vec<PageRow> needs { bp.db.Io } fails { bp.core.BpError } {
+    if b.pages is .Some(rows) { return rows.clone() }
+    let sql = "WITH RECURSIVE p AS (SELECT id, post_parent, post_title, post_name::text AS path, menu_order, 1 AS depth FROM bp_posts WHERE post_type = 'page' AND post_status = 'publish' AND post_parent = 0 UNION ALL SELECT c.id, c.post_parent, c.post_title, p.path || '/' || c.post_name, c.menu_order, p.depth + 1 FROM p JOIN bp_posts c ON c.post_parent = p.id AND c.post_type = 'page' AND c.post_status = 'publish' WHERE p.depth < 12) SELECT id, post_parent, post_title, path FROM p ORDER BY menu_order, post_title, id LIMIT $MAX_MENU_PAGES"
+    let res = env.db.query(sql, [], 0)?
+    let rows: Vec<PageRow> = []
+    for r in res.rows { rows.push(PageRow { id: bp.db.col_i64(r, 0), parent: bp.db.col_i64(r, 1), title: bp.db.col_str(r, 2), path: bp.db.col_str(r, 3) }) }
+    b.pages = .Some(rows.clone())
+    rows
+}
+
+struct MenuStyle {
+    in_nav: bool
+    visibility: str
+    icons: bool
+    current: i64
+    ancestors: Vec<i64>
+    /// Classes for the menus below the first level.
+    overlay: str
+}
+
+priv fn page_list(env: FrontEnv, info: PageInfo, mut b: Build, a: bp.blocks.J, pl: Place) -> str needs { bp.db.Io } fails { bp.core.BpError } {
+    let rows = menu_pages(env, mut b)?
+    if rows.len() == 0 { return "" }
+    let nav = pl.nav
+    let in_nav = nav.has("showSubmenuIcon")
+    let m = MenuStyle { in_nav, visibility: "hover", icons: in_nav && nav.truthy("showSubmenuIcon"), current: 0, ancestors: [], overlay: "" }
+    if nav.has("openSubmenusOnClick") { m.visibility = if nav.truthy("openSubmenusOnClick") { "click" } else { "hover" } } else if nav.truthy("submenuVisibility") { m.visibility = nav.s("submenuVisibility") }
+    if info.post is .Some(p) { if p.post_type == "page" { m.current = p.id } }
+    let up = m.current
+    for _ in 0..12 {
+        let parent: i64 = 0
+        for r in rows { if r.id == up { parent = r.parent } }
+        if parent == 0 { break }
+        m.ancestors.push(parent)
+        up = parent
+    }
+    if nav.has("overlayTextColor") { m.overlay.push(" has-text-color has-${nav.s("overlayTextColor")}-color") }
+    if nav.has("overlayBackgroundColor") { m.overlay.push(" has-background has-${nav.s("overlayBackgroundColor")}-background-color") }
+    let class = ""
+    if nav.has("textColor") { class.push("has-text-color has-${nav.s("textColor")}-color ") }
+    if nav.has("backgroundColor") { class.push("has-background has-${nav.s("backgroundColor")}-background-color") }
+    let items = page_items(env, rows, a.i64_or("parentPageID", 0), 0, m)
+    if items.len() == 0 { return "" }
+    "<ul ${wrapper_attrs(env.theme, "core/page-list", a, class.trim())}>$items</ul>"
+}
+
+priv fn page_items(env: FrontEnv, rows: [PageRow], parent: i64, depth: u64, m: MenuStyle) -> str {
+    if depth > 12 { return "" }
+    let out = ""
+    for r in rows {
+        if r.parent != parent { continue }
+        let below = page_items(env, rows, r.id, depth + 1, m)
+        let class = "wp-block-pages-list__item"
+        let active = r.id == m.current && m.current != 0
+        if active { class.push(" current-menu-item") }
+        if m.ancestors.contains(r.id) { class.push(" current-menu-ancestor") }
+        if below.len() > 0 { class.push(" has-child") }
+        if m.in_nav { class.push(" wp-block-navigation-item${if m.visibility == "click" { " open-on-click" } else if m.visibility == "hover" && m.icons { " open-on-hover-click" } else if m.visibility == "always" { " open-always" } else { "" }}") }
+        if depth > 0 { class.push(m.overlay) }
+        let front = env.config.show_on_front == "page" && env.config.page_on_front == r.id
+        if front { class.push(" menu-item-home") }
+        let title = if r.title.len() > 0 { bp.core.kses_post(r.title) } else { "(no title)" }
+        let label = esc("${bp.core.strip_all_tags(title)} submenu")
+        let url = if front { "${home_of(env.config)}/" } else if env.config.permalink_structure.len() == 0 { "${home_of(env.config)}/?page_id=${r.id}" } else { slashed(env.config, "${home_of(env.config)}/${r.path}") }
+        out.push("<li class=\"${esc(class)}\">")
+        if below.len() > 0 && m.in_nav && m.visibility == "click" {
+            out.push("<button aria-label=\"$label\" class=\" wp-block-navigation-item__content wp-block-navigation-submenu__toggle\" aria-expanded=\"false\">$title</button><span class=\"wp-block-page-list__submenu-icon wp-block-navigation__submenu-icon\">$DOWN_ICON</span>")
+        } else {
+            out.push("<a class=\"wp-block-pages-list__item__link${if m.in_nav { " wp-block-navigation-item__content" } else { "" }}\" href=\"${esc_url(url)}\"${if active { " aria-current=\"page\"" } else { "" }}>$title</a>")
+        }
+        if below.len() > 0 {
+            if m.in_nav && m.icons && m.visibility != "click" { out.push("<button aria-label=\"$label\" class=\"wp-block-navigation__submenu-icon wp-block-navigation-submenu__toggle\" aria-expanded=\"false\">$DOWN_ICON</button>") }
+            out.push("<ul class=\"wp-block-navigation__submenu-container\">$below</ul>")
+        }
+        out.push("</li>")
+    }
+    out
+}
+
+priv fn home_link(env: FrontEnv, info: PageInfo, a: bp.blocks.J, pl: Place) -> str {
+    let class = "wp-block-home-link wp-block-navigation-item"
+    if pl.nav.has("fontSize") { class.push(" has-${pl.nav.s("fontSize")}-font-size") }
+    let label = if a.s("label").len() > 0 { bp.core.kses_post(a.s("label")) } else { "Home" }
+    let more = if a.s("description").len() > 0 { "<span class=\"wp-block-navigation-item__description\">${bp.core.kses_post(a.s("description"))}</span>" } else { "" }
+    "<li class=\"${esc(class)}\"><a class=\"wp-block-home-link__content wp-block-navigation-item__content\" href=\"${esc_url(home_of(env.config))}\" rel=\"home\" ${if a.truthy("opensInNewTab") { " target=\"_blank\"" } else { "" }}${if info.kind == "home" { " aria-current=\"page\"" } else { "" }}>$label$more</a></li>"
+}
+
+pub fn login_url(env: FrontEnv, back: str) -> str { "${site_of(env.config)}/wp-login.php${if back.len() > 0 { "?redirect_to=${bp.core.url_encode(back)}" } else { "" }}" }
+
+priv fn logout_url(env: FrontEnv, info: PageInfo, back: str) -> str {
+    let id = if info.user is .Some(u) { u.id } else { 0 }
+    "${site_of(env.config)}/wp-login.php?action=logout${if back.len() > 0 { "&redirect_to=${bp.core.url_encode(back)}" } else { "" }}&_wpnonce=${bp.core.wp_create_nonce(env.config, "log-out", id, info.token, info.now)}"
+}
+
+priv fn loginout(env: FrontEnv, info: PageInfo, a: bp.blocks.J) -> str {
+    let back = if a.truthy("redirectToCurrent") || !a.has("redirectToCurrent") { info.url.clone() } else { "" }
+    let inside = info.user.is_some()
+    let link = if inside { "<a rel=\"nofollow\" href=\"${esc_url(logout_url(env, info, back))}\">Log out</a>" } else { "<a rel=\"nofollow\" href=\"${esc_url(login_url(env, back))}\">Log in</a>" }
+    "<div ${wrapper_attrs(env.theme, "core/loginout", a, if inside { "logged-in" } else { "logged-out" })}>$link</div>"
+}
+
+// Lists.
+
+/// `wp_get_archives()` by month or year.
+priv fn archives(env: FrontEnv, a: bp.blocks.J) -> str needs { bp.db.Io } fails { bp.core.BpError } {
+    let yearly = a.s("type") == "yearly"
+    let rows: Vec<(str, str, i64)> = []
+    for m in bp.db.get_month_counts(env.db, "post")? {
+        if m.total <= 0 { continue }
+        if yearly {
+            let n = rows.len()
+            if n > 0 && rows[n - 1].0 == "${m.year}" { rows[n - 1].2 += m.total } else { rows.push(("${m.year}", slashed(env.config, "${home_of(env.config)}/${m.year}"), m.total)) }
+            continue
+        }
+        if m.month < 1 || m.month > 12 { continue }
+        rows.push(("${MONTH_NAMES[(m.month - 1).to_u64()]} ${m.year}", if env.config.permalink_structure.len() == 0 { "${home_of(env.config)}/?m=${m.year}${two(m.month)}" } else { slashed(env.config, "${home_of(env.config)}/${m.year}/${two(m.month)}") }, m.total))
+    }
+    let counts = a.truthy("showPostCounts")
+    if a.truthy("displayAsDropdown") {
+        let options = ""
+        for r in rows { options.push("\t<option value='${esc_url(r.1)}'> ${r.0} ${if counts { "&nbsp;(${r.2})" } else { "" }}</option>\n") }
+        let hidden = if a.truthy("showLabel") || !a.has("showLabel") { "" } else { " screen-reader-text" }
+        return "<div ${wrapper_attrs(env.theme, "core/archives", a, "wp-block-archives-dropdown")}><label for=\"wp-block-archives-1\" class=\"wp-block-archives__label$hidden\">Archives</label>\n\t\t<select id=\"wp-block-archives-1\" name=\"archive-dropdown\" onchange=\"if(this.value)location.href=this.value\">\n\t\t<option value=\"\">Select ${if yearly { "Year" } else { "Month" }}</option>$options</select></div>"
+    }
+    if rows.len() == 0 { return "<div ${wrapper_attrs(env.theme, "core/archives", a, "wp-block-archives-list")}>No archives to show.</div>" }
+    let items = ""
+    for r in rows { items.push("\t<li><a href='${esc_url(r.1)}'>${r.0}</a>${if counts { "&nbsp;(${r.2})" } else { "" }}</li>\n") }
+    "<ul ${wrapper_attrs(env.theme, "core/archives", a, "wp-block-archives-list")}>$items</ul>"
+}
+
+/// `wp_tag_cloud()`: the most used terms by name, larger ones for more posts.
+priv fn tag_cloud(env: FrontEnv, a: bp.blocks.J) -> str needs { bp.db.Io } fails { bp.core.BpError } {
+    let taxonomy = if a.s("taxonomy").len() > 0 { a.s("taxonomy") } else { "post_tag" }
+    let .Some(d) = env.registry.get_taxonomy(taxonomy) else { return "" }
+    if !d.public { return "" }
+    let found = bp.db.list_terms(env.db, taxonomy, .None, .None, true, "count", "desc", 1, std.num.clamp(a.i64_or("numberOfTags", 45), 1, 100))?.items
+    if found.len() == 0 { return "" }
+    let least = found[0].count
+    let most = found[0].count
+    for t in found {
+        least = std.num.min(least, t.count)
+        most = std.num.max(most, t.count)
+    }
+    found.sort_by { x, y => std.text.cmp(std.text.lower(x.name), std.text.lower(y.name)) }
+    let small = number_of(a.s("smallestFontSize"), 8.0)
+    let large = number_of(a.s("largestFontSize"), 22.0)
+    let unit = a.s("smallestFontSize").trim_matches("0123456789. ")
+    if !in_list(["px", "em", "rem", "vw", "vh", "%", "pt"], unit) { unit = "pt" }
+    // WordPress spreads the sizes over the logarithm of the counts.
+    let low = log_count(least)
+    let spread = std.f64.max(log_count(most) - low, 1.0)
+    let links: Vec<str> = []
+    for i in 0..found.len() {
+        let t = found[i]
+        let size = small + (log_count(t.count) - low) * ((large - small) / spread)
+        let up = term_ancestors(env.db, [t.parent])?
+        links.push("<a href=\"${esc_url(term_url(t, up, env.config, env.registry))}\" class=\"tag-cloud-link tag-link-${t.term_id} tag-link-position-${i + 1}\" style=\"font-size: $size$unit;\" aria-label=\"${esc(t.name)} (${thousands(t.count)} item${if t.count == 1 { "" } else { "s" }})\">${esc(t.name)}${if a.truthy("showTagCounts") { "<span class=\"tag-link-count\"> (${t.count})</span>" } else { "" }}</a>")
+    }
+    "<p ${wrapper_attrs(env.theme, "core/tag-cloud", a, "")}>${std.text.join(links, "\n")}</p>"
+}
+
+/// `default_topic_count_scale()`, which rounds to whole steps.
+priv fn log_count(n: i64) -> f64 { std.f64.round(std.f64.ln((n + 1).to_f64()) / std.f64.ln(10.0) * 100.0) }
+
+priv fn number_of(s: str, fallback: f64) -> f64 {
+    let end: u64 = 0
+    while end < s.len() && (std.text.is_ascii_digit(s.byte(end)) || s.byte(end) == '.') { end += 1 }
+    std.num.parse_f64(part(s, 0, end)) catch { std.Malformed { .. } => fallback }
+}

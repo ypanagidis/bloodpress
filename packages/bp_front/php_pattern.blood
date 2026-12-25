@@ -1,0 +1,402 @@
+namespace bp.front
+
+// Block patterns of a theme are PHP files that print block markup with translated texts in it. This
+// runs the small part of PHP they use: text outside tags, `echo`, `printf`, variables, `.`, `?:`,
+// arrays and the WordPress functions for texts, escaping and theme addresses. Everything else gives
+// nothing, and no PHP is ever executed.
+
+enum PhpToken { Str(str), Num(str), Id(str), Var(str), Op(str), End }
+
+struct PhpRun {
+    tokens: Vec<PhpToken> = []
+    at: u64 = 0
+    vars: Map<str, bp.blocks.J> = Map.new()
+    out: str = ""
+    theme_uri: str = ""
+    home: str = ""
+    depth: u64 = 0
+}
+
+/// Deeper nesting than this is no pattern anyone wrote.
+priv const PHP_MAX_DEPTH: u64 = 60
+
+/// What a pattern file prints.
+priv fn run_php(source: str, theme_uri: str, home: str) -> str {
+    let r = PhpRun { theme_uri: theme_uri.clone(), home: home.clone() }
+    let at: u64 = 0
+    while at < source.len() {
+        let open = source.find_from("<?", at) ?? source.len()
+        r.out.push(source[at..open])
+        if open >= source.len() { break }
+        let echo = std.text.matches_at(source, open, "<?=")
+        let from = open + (if echo { 3 } else if std.text.matches_at(source, open, "<?php") { 5 } else { 2 })
+        let close = php_end(source, from)
+        r.tokens = php_tokens(part(source, from, close))
+        r.at = 0
+        if echo {
+            let v = php_expr(mut r)
+            r.out.push(v.scalar())
+        } else {
+            php_statements(mut r)
+        }
+        at = std.num.min(close + 2, source.len())
+        if at < source.len() && source.byte(at) == '\n' { at += 1 }
+    }
+    r.out
+}
+
+/// Where the code ends: a `?>` outside strings and block comments.
+priv fn php_end(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '\'' || c == '"' {
+            i = string_end(s, i)
+            continue
+        }
+        if std.text.matches_at(s, i, "/*") {
+            i = (s.find_from("*/", i + 2) ?? s.len()) + 2
+            continue
+        }
+        if std.text.matches_at(s, i, "?>") { return i }
+        // A `//` comment ends with its line or with the tag.
+        if c == '#' || std.text.matches_at(s, i, "//") {
+            while i < s.len() && s.byte(i) != '\n' && !std.text.matches_at(s, i, "?>") { i += 1 }
+            continue
+        }
+        i += 1
+    }
+    s.len()
+}
+
+/// The offset after a quoted string that starts at `at`.
+priv fn string_end(s: str, at: u64) -> u64 {
+    let quote = s.byte(at)
+    let i = at + 1
+    while i < s.len() && s.byte(i) != quote { i += if s.byte(i) == '\\' { 2 } else { 1 } }
+    std.num.min(i + 1, s.len())
+}
+
+priv fn is_name_byte(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' || c == '\\' }
+
+priv fn php_tokens(s: str) -> Vec<PhpToken> {
+    let out: Vec<PhpToken> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if std.text.is_ascii_space(c) || c >= 128 {
+            i += 1
+            continue
+        }
+        if std.text.matches_at(s, i, "/*") {
+            i = std.num.min((s.find_from("*/", i + 2) ?? s.len()) + 2, s.len())
+            continue
+        }
+        if c == '#' || std.text.matches_at(s, i, "//") {
+            while i < s.len() && s.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if c == '\'' || c == '"' {
+            let end = string_end(s, i)
+            out.push(.Str(unquote(part(s, i + 1, if end > i + 1 { end - 1 } else { end }), c == '"')))
+            i = end
+            continue
+        }
+        let from = i
+        if c == '$' || is_name_byte(c) {
+            i += 1
+            while i < s.len() && is_name_byte(s.byte(i)) { i += 1 }
+            let name = part(s, from, i)
+            out.push(if c == '$' { .Var(name) } else if std.text.is_ascii_digit(c) { .Num(name) } else { .Id(name) })
+            continue
+        }
+        let two_bytes = ["=>", "==", "!=", "&&", "||", "??"]
+        let op = part(s, i, i + 1)
+        for t in two_bytes { if std.text.matches_at(s, i, t) { op = t.clone() } }
+        i += op.len()
+        out.push(.Op(op))
+    }
+    out
+}
+
+priv fn unquote(s: str, double: bool) -> str {
+    if !s.contains("\\") { return s.clone() }
+    let out = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    while i + 1 < s.len() {
+        if s.byte(i) != '\\' {
+            i += 1
+            continue
+        }
+        let n = s.byte(i + 1)
+        let rep = match n {
+            '\\' => "\\"
+            '\'' if !double => "'"
+            '"' if double => "\""
+            '$' if double => "$"
+            'n' if double => "\n"
+            't' if double => "\t"
+            'r' if double => "\r"
+            _ => ""
+        }
+        if rep.len() > 0 {
+            out.push(s[start..i])
+            out.push(rep)
+            start = i + 2
+        }
+        i += 2
+    }
+    out.push(s[start..])
+    out
+}
+
+priv fn php_peek(r: PhpRun) -> PhpToken { r.tokens.get_cloned(r.at) ?? .End }
+
+priv fn php_is(r: PhpRun, op: str) -> bool {
+    match r.tokens.get_view(r.at) {
+        .Some(t) => t is .Op(x) && x == op
+        .None => false
+    }
+}
+
+priv fn php_eat(mut r: PhpRun, op: str) -> bool {
+    if !php_is(r, op) { return false }
+    r.at += 1
+    true
+}
+
+/// Skips a bracketed group that starts here.
+priv fn php_skip_group(mut r: PhpRun) {
+    let depth: u64 = 0
+    while r.at < r.tokens.len() {
+        if php_is(r, "(") || php_is(r, "{") || php_is(r, "[") { depth += 1 }
+        if php_is(r, ")") || php_is(r, "}") || php_is(r, "]") {
+            r.at += 1
+            if depth <= 1 { return }
+            depth -= 1
+            continue
+        }
+        r.at += 1
+    }
+}
+
+priv fn php_statements(mut r: PhpRun) {
+    while r.at < r.tokens.len() {
+        let before = r.at
+        php_statement(mut r)
+        if r.at == before { r.at += 1 }
+    }
+}
+
+priv fn php_statement(mut r: PhpRun) {
+    let token = php_peek(r)
+    match token {
+        .Id(name) if name == "echo" || name == "print" => {
+            r.at += 1
+            while true {
+                let v = php_expr(mut r)
+                r.out.push(v.scalar())
+                if !php_eat(mut r, ",") { break }
+            }
+        }
+        // Conditions guard against direct access. None of them is about what a pattern shows.
+        .Id(name) if name == "if" || name == "foreach" || name == "function" || name == "while" || name == "for" => {
+            while r.at < r.tokens.len() && !php_is(r, "(") { r.at += 1 }
+            php_skip_group(mut r)
+            if php_is(r, "{") { php_skip_group(mut r) }
+            return
+        }
+        .Var(name) => {
+            r.at += 1
+            if php_eat(mut r, "=") {
+                let v = php_expr(mut r)
+                r.vars.insert(name.clone(), v)
+            }
+        }
+        _ => { let _ = php_expr(mut r) }
+    }
+    while r.at < r.tokens.len() && !php_is(r, ";") { r.at += 1 }
+    let _ = php_eat(mut r, ";")
+}
+
+priv fn php_expr(mut r: PhpRun) -> bp.blocks.J {
+    if r.depth >= PHP_MAX_DEPTH {
+        r.at = r.tokens.len()
+        return bp.blocks.J.null()
+    }
+    r.depth += 1
+    let v = php_concat(mut r)
+    if php_eat(mut r, "?") {
+        let yes = php_expr(mut r)
+        let _ = php_eat(mut r, ":")
+        let no = php_expr(mut r)
+        v = if v.is_empty() { no } else { yes }
+    }
+    r.depth -= 1
+    v
+}
+
+priv fn php_concat(mut r: PhpRun) -> bp.blocks.J {
+    let v = php_value(mut r)
+    while php_eat(mut r, ".") {
+        let next = php_value(mut r)
+        v = bp.blocks.J.str("${v.scalar()}${next.scalar()}")
+    }
+    v
+}
+
+priv fn php_value(mut r: PhpRun) -> bp.blocks.J {
+    let t = php_peek(r)
+    r.at += 1
+    match t {
+        .Str(s) => bp.blocks.J.str(s)
+        .Num(s) => bp.blocks.J.num(s)
+        .Var(name) => r.vars.lookup(name) ?? bp.blocks.J.null()
+        .Op(op) if op == "(" => {
+            let v = php_expr(mut r)
+            let _ = php_eat(mut r, ")")
+            v
+        }
+        .Op(op) if op == "[" => php_array(mut r, "]")
+        .Op(op) if op == "!" => {
+            let v = php_value(mut r)
+            bp.blocks.J.bool(v.is_empty())
+        }
+        .Id(name) => {
+            if !php_eat(mut r, "(") { return if name == "true" { bp.blocks.J.bool(true) } else { bp.blocks.J.null() } }
+            if name == "array" { return php_array(mut r, ")") }
+            let args = php_array(mut r, ")")
+            php_call(mut r, name, args.items)
+        }
+        _ => bp.blocks.J.null()
+    }
+}
+
+/// The items up to a closing bracket: a list, or an object when they have keys.
+priv fn php_array(mut r: PhpRun, close: str) -> bp.blocks.J {
+    let list = bp.blocks.J.list()
+    let object = bp.blocks.J.obj()
+    if r.depth >= PHP_MAX_DEPTH {
+        r.at = r.tokens.len()
+        return list
+    }
+    r.depth += 1
+    while r.at < r.tokens.len() && !php_is(r, close) {
+        let before = r.at
+        let v = php_expr(mut r)
+        if php_eat(mut r, "=>") {
+            let item = php_expr(mut r)
+            object.set(v.scalar(), item)
+        } else {
+            list.items.push(v)
+        }
+        let _ = php_eat(mut r, ",")
+        if r.at == before { r.at += 1 }
+    }
+    let _ = php_eat(mut r, close)
+    r.depth -= 1
+    if object.items.len() > 0 { object } else { list }
+}
+
+priv fn php_call(mut r: PhpRun, name: str, args: [bp.blocks.J]) -> bp.blocks.J {
+    let first = if args.len() > 0 { args[0].scalar() } else { "" }
+    let text = match name {
+        "__" | "_x" | "wp_kses_post" | "wp_kses" | "esc_textarea" => first
+        "esc_html__" | "esc_html_x" | "esc_attr__" | "esc_attr_x" | "esc_html" | "esc_attr" => esc(first)
+        "esc_url" | "esc_url_raw" => esc_url(first)
+        "_e" | "_ex" => {
+            r.out.push(first)
+            ""
+        }
+        "esc_html_e" | "esc_attr_e" => {
+            r.out.push(esc(first))
+            ""
+        }
+        "printf" => {
+            r.out.push(php_format(first, args))
+            ""
+        }
+        "sprintf" => php_format(first, args)
+        "trim" => first.trim()
+        "home_url" | "site_url" => "${r.home}$first"
+        "get_template_directory_uri" | "get_stylesheet_directory_uri" => r.theme_uri.clone()
+        "get_theme_file_uri" | "get_parent_theme_file_uri" => "${r.theme_uri}/${first.trim_matches("/")}"
+        "serialize_block_attributes" => if args.len() > 0 { args[0].encode().replace("--", "\\u002d\\u002d").replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026").replace("\\\"", "\\u0022") } else { "" }
+        "is_rtl" => return bp.blocks.J.bool(false)
+        _ => return bp.blocks.J.null()
+    }
+    bp.blocks.J.str(text)
+}
+
+/// `sprintf()` with `%s`, `%d`, `%1$s` and `%%`.
+priv fn php_format(format: str, args: [bp.blocks.J]) -> str {
+    let out = ""
+    let next: u64 = 1
+    let i: u64 = 0
+    while i < format.len() {
+        let at = format.find_from("%", i) ?? format.len()
+        out.push(format[i..at])
+        if at + 1 >= format.len() { break }
+        let j = at + 1
+        while j < format.len() && std.text.is_ascii_digit(format.byte(j)) { j += 1 }
+        let index = next
+        if j > at + 1 && j < format.len() && format.byte(j) == '$' {
+            index = to_i64(part(format, at + 1, j)).to_u64()
+            j += 1
+        } else if format.byte(at + 1) != '%' {
+            next += 1
+        }
+        i = std.num.min(j + 1, format.len())
+        while i < format.len() && !format.is_char_boundary(i) { i += 1 }
+        if j < format.len() && format.byte(j) == '%' { out.push("%") } else if index < args.len() { out.push(args[index].scalar()) }
+    }
+    out
+}
+
+/// The arguments of every call of one function in a PHP file, such as `register_block_style`.
+priv fn php_calls(source: str, name: str) -> Vec<bp.blocks.J> {
+    let out: Vec<bp.blocks.J> = []
+    let at: u64 = 0
+    while (try source.find_from("$name(", at)).ok() is .Some(found) {
+        at = found + name.len() + 1
+        let r = PhpRun { tokens: php_tokens(part(source, at, call_end(source, at))) }
+        out.push(php_array(mut r, ")"))
+    }
+    out
+}
+
+/// The offset after the bracket that closes a call whose arguments start at `from`.
+priv fn call_end(s: str, from: u64) -> u64 {
+    let depth: u64 = 1
+    let i = from
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '\'' || c == '"' {
+            i = string_end(s, i)
+            continue
+        }
+        if std.text.matches_at(s, i, "/*") {
+            i = (s.find_from("*/", i + 2) ?? s.len()) + 2
+            continue
+        }
+        if c == '(' { depth += 1 }
+        i += 1
+        if c == ')' {
+            depth -= 1
+            if depth == 0 { return i }
+        }
+    }
+    s.len()
+}
+
+/// A field of the comment at the top of a pattern or a theme's stylesheet, such as "Slug".
+priv fn file_header(source: str, name: str) -> str {
+    let head = part(source, 0, source.floor_char_boundary(std.num.min(source.len(), 8192)))
+    for line in head.split("\n") {
+        let l = line.trim_matches(" \t\r*#@/")
+        if !std.text.ascii_lower_str(l).starts_with("${std.text.ascii_lower_str(name)}:") { continue }
+        return part(l, name.len() + 1, l.len()).trim()
+    }
+    ""
+}

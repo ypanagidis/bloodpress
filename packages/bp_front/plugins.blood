@@ -1,0 +1,148 @@
+namespace bp.front
+
+// What a site can add to its public pages without a change to this package: pages and redirects of its
+// own, a theme written in Blood, the head of a page, HTML around the content, and blocks.
+//
+// A site writes a layer of `FrontPlugins` with the operations it wants, and one of `BlockPlugins` when it
+// has blocks that are rendered on the server. `FrontPlugins.None` and `BlockPlugins.None` are plain
+// WordPress. The two are apart so that a theme in `FrontPlugins` can call `render_article_html()`, which
+// needs the blocks.
+
+/// Hooks of the public side.
+pub shareable service FrontPlugins default FrontPlugins.None {
+    /// Answers an address before BloodPress looks for what it shows: redirects, `ads.txt`, sitemaps and
+    /// feeds of its own, or every page of a theme written in Blood. `.None` leaves it to BloodPress. Pages
+    /// that are in the page cache are answered without this hook.
+    fn handle_front(_env: FrontEnv, _req: FrontReq) -> Option<FrontAnswer> fails { bp.core.BpError } { .None }
+
+    /// Answers `GET /wp-json/bp/v1/route` with a JSON document of its own, for headless frontends that need
+    /// more than docs/ASTRO_API.md has. `.None` leaves it to BloodPress. The document is kept until
+    /// something is published, unless its `kind` is `redirect` or `not_found`. With `bypass_cache` a plugin
+    /// should not use what it has kept itself either. Redirects of `handle_front()` are not known here:
+    /// answer those addresses with `redirect_document()`.
+    fn handle_route_api(_env: FrontEnv, _path: str, _query: str, _bypass_cache: bool) -> Option<str> fails { bp.core.BpError } { .None }
+
+    /// The title, robots, description, canonical link, Open Graph and JSON-LD of a page, in place of those
+    /// WordPress writes. `page_kind` is `info.kind`: home, single, page, category, tag, taxonomy, author,
+    /// date, search, type or 404. `info` has the rest, such as the author and the page number.
+    fn render_seo_head(_env: FrontEnv, _page_kind: str, _post: Option<bp.core.Post>, _term: Option<bp.core.Term>, _info: PageInfo) -> Option<str> fails { bp.core.BpError } { .None }
+
+    /// HTML for places around the content, in the themes BloodPress renders.
+    fn page_slots(_env: FrontEnv, _info: PageInfo) -> PageSlots fails { bp.core.BpError } { PageSlots {} }
+}
+
+/// Plain WordPress.
+pub layer FrontPlugins.None: FrontPlugins {}
+
+/// Blocks that a plugin renders on the server: `render_callback`.
+pub shareable service BlockPlugins default BlockPlugins.None {
+    /// The HTML of a block, `.None` when it is not this plugin's.
+    fn render_block(_env: FrontEnv, _info: PageInfo, _block: bp.blocks.Block) -> Option<str> fails { bp.core.BpError } { .None }
+}
+
+/// The blocks of WordPress alone.
+pub layer BlockPlugins.None: BlockPlugins {}
+
+/// A request for a public page.
+pub struct FrontReq {
+    pub method: str = "GET"
+    /// As it was sent, without the query.
+    pub path: str = "/"
+    pub query: str = ""
+    pub headers: Vec<(str, str)> = []
+    /// The body of a form, empty for other requests.
+    pub form: Vec<(str, str)> = []
+    pub auth: bp.core.AuthContext = bp.core.AuthContext {}
+}
+
+/// An answer before it is packed for one visitor.
+pub struct FrontAnswer {
+    pub status: u16 = 200
+    pub content_type: str = "text/html; charset=UTF-8"
+    /// More header lines, each with `\r\n` at its end.
+    pub headers: str = ""
+    pub body: str = ""
+    /// What the page shows, for the page cache: `post:5`, `term:3`, `user:1`, `home`, `list`, `feed`,
+    /// `sitemap`. The page is made anew once one of them changes; every change of a setting drops all.
+    pub tags: Vec<str> = []
+    /// Whether the page cache may keep it for visitors who are not logged in. Its key has the path and
+    /// only the parameters WordPress knows, so a page that depends on others must not be kept.
+    pub keep: bool = true
+}
+
+/// A redirect, which is not kept, so that a plugin can count it. Without a location, such as for 410, the
+/// status is the whole answer.
+pub fn FrontAnswer.redirect(location: str, status: u16) -> FrontAnswer { redirect_answer(location, status) }
+
+/// HTML around the content of a page.
+pub struct PageSlots {
+    /// At the end of `<head>`.
+    pub head: str = ""
+    pub after_header: str = ""
+    /// Before and after the text of a post or page.
+    pub before_content: str = ""
+    pub after_content: str = ""
+    pub before_footer: str = ""
+    /// Stands in the place of WordPress's comments; "" shows none at all.
+    pub comments: Option<str> = .None
+}
+
+// ---- In the pages of BloodPress ----
+
+/// Robots and title: a plugin's whole head, or WordPress's two lines.
+priv fn head_start(info: PageInfo, cfg: bp.core.SiteConfig) -> str {
+    if info.seo.len() > 0 { info.seo.clone() } else { "${robots_meta(info)}<title>${document_title(info, cfg)}</title>\n" }
+}
+
+/// Asks the plugins about a page.
+priv fn ask_plugins(env: FrontEnv, mut info: PageInfo) needs { FrontPlugins } fails { bp.core.BpError } {
+    info.seo = FrontPlugins.render_seo_head(env, info.kind, info.post, info.term, info)? ?? ""
+    info.slots = FrontPlugins.page_slots(env, info)?
+}
+
+/// Stands for a plugin's comments where the template has WordPress's.
+const COMMENTS_MARK: str = "<div class=\"bp-plugin-comments\"></div>"
+
+/// Puts HTML before and after what is inside the post content block of a finished page. Without one, for a
+/// template that shows no content, the page stays as it is.
+priv fn around_content(html: str, before: str, after: str) -> str {
+    if before.len() == 0 && after.len() == 0 { return html.clone() }
+    let at: u64 = 0
+    while bp.blocks.next_tag(html, at) is .Some(t) {
+        at = t.resume
+        if t.closer || !(t.attr(html, "class") ?? "").split(" ").contains("wp-block-post-content") { continue }
+        let depth: u64 = 1
+        while bp.blocks.next_tag(html, at) is .Some(x) {
+            at = x.resume
+            if x.name != t.name { continue }
+            depth = if x.closer { depth - 1 } else { depth + 1 }
+            if depth == 0 { return "${part(html, 0, t.end)}$before${part(html, t.end, x.start)}$after${part(html, x.start, html.len())}" }
+        }
+        return html.clone()
+    }
+    html.clone()
+}
+
+/// A page of a block theme with what the plugins put around its parts.
+priv fn with_slots(info: PageInfo, html: str) -> str {
+    let s = info.slots
+    let out = if info.post is .Some(_) { around_content(html, s.before_content, s.after_content) } else { html.clone() }
+    if s.comments is .Some(own) { out = out.replace(COMMENTS_MARK, own) }
+    if s.after_header.len() > 0 { if (try out.find("</header>")).ok() is .Some(at) { out = "${part(out, 0, at + 9)}${s.after_header}${part(out, at + 9, out.len())}" } }
+    if s.before_footer.len() > 0 { if (try out.rfind("<footer")).ok() is .Some(at) { out = "${part(out, 0, at)}${s.before_footer}${part(out, at, out.len())}" } }
+    out
+}
+
+/// The text of a post as its page shows it, with the styles its blocks need: for a theme written in Blood.
+pub fn render_article_html(env: FrontEnv, info: PageInfo, post: bp.core.Post) -> (str, str) needs { bp.db.Io, BlockPlugins } fails { bp.core.BpError } {
+    let own = info.clone()
+    own.post = .Some(post.clone())
+    let b = Build {}
+    article_body(env, own, mut b, post)?
+}
+
+/// Everything BloodPress knows about the page at an address, for a theme written in Blood: the post, or the
+/// archive with its articles. `kind` is `404` when there is nothing. `found` comes from `resolve()`.
+pub fn load_page(env: FrontEnv, auth: bp.core.AuthContext, found: RouteMatch, query: str) -> PageInfo needs { bp.db.Io, std.sys.Clock } fails { bp.core.BpError } {
+    page_info(env, auth, found, query, load_options(env.db)?)?
+}

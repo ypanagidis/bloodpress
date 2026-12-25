@@ -1,0 +1,218 @@
+namespace bp.search
+
+// Search on PostgreSQL alone, in any language and with care for Greek. A site that runs Elasticsearch
+// goes through `search_articles_with_es`, which falls back to this.
+//
+// Both sides of every comparison go through `bp_norm_text`, which drops case, the Greek tonos and
+// dialytika, and the difference between σ and final ς: "Ελλάδα", "ΕΛΛΑΔΑ" and "ελλαδα" are one word.
+//
+// A search first collects the articles whose headline or excerpt has all the words, through the
+// full-text index. Only when there are none does it look for headlines that resemble the query,
+// through the trigram index, which forgives typing errors. All matches are collected once and then
+// serve the page, the total and the facets.
+//
+// A common word matches a good part of the archive, so every match gets only a cheap score, and
+// the costly comparisons are made for the best few hundred alone.
+
+/// Longest query taken into account, in bytes.
+priv const SEARCH_MAX_TEXT: u64 = 256
+/// How deep one can page, as in Elasticsearch: nobody reads the ten-thousandth result, and a
+/// crawler asking for it should not cost anything.
+priv const SEARCH_MAX_WINDOW: i64 = 10_000
+priv const SEARCH_MAX_PER_PAGE: i64 = 100
+/// How many of the best matches get the second, finer score.
+priv const SEARCH_REFINED: i64 = 300
+/// Values listed per facet.
+priv const SEARCH_FACET_SIZE: i64 = 20
+
+pub struct SearchQuery {
+    pub text: str = ""
+    /// Empty searches every type that is content.
+    pub post_types: Vec<str> = ["post"]
+    /// Term id of a category; its subcategories count as well.
+    pub category: Option<i64> = .None
+    pub author: Option<i64> = .None
+    /// Bounds of the publish date, `YYYY-MM-DD` with an optional time. `after` is part of the
+    /// range and `before` is not.
+    pub after: Option<str> = .None
+    pub before: Option<str> = .None
+    /// `relevance`, or `date` for the newest first.
+    pub orderby: str = "relevance"
+    pub page: i64 = 1
+    pub per_page: i64 = 10
+    pub facets: bool = true
+    /// Whether to look for similar headlines when no article has all the words.
+    pub fuzzy: bool = true
+}
+
+pub struct SearchHit {
+    pub post: bp.core.Post
+    pub score: f64 = 0.0
+}
+
+pub struct FacetValue {
+    /// What to filter by: a term id, an author id, a post type, or a month as `2026-12`.
+    pub key: str = ""
+    pub label: str = ""
+    pub count: i64 = 0
+}
+
+/// How the matches are spread, most frequent first; months are newest first.
+pub struct SearchFacets {
+    pub categories: Vec<FacetValue> = []
+    pub authors: Vec<FacetValue> = []
+    pub post_types: Vec<FacetValue> = []
+    pub months: Vec<FacetValue> = []
+}
+
+pub struct SearchResult {
+    pub hits: Vec<SearchHit> = []
+    pub total: i64 = 0
+    pub total_pages: i64 = 0
+    /// True when nothing had all the words and these are similar headlines.
+    pub fuzzy: bool = false
+    pub facets: SearchFacets = SearchFacets {}
+}
+
+/// The words of a query, cut to a sane length.
+priv fn srch_text(raw: str) -> str {
+    let words = std.text.join(std.text.split_whitespace(raw.replace("\0", " ")), " ")
+    if words.len() <= SEARCH_MAX_TEXT { return words }
+    words[0..words.floor_char_boundary(SEARCH_MAX_TEXT)].clone()
+}
+
+/// PostgreSQL would also accept `tomorrow` or `infinity`; only plain dates pass.
+priv fn srch_date(d: Option<str>) -> Option<str> fails { bp.core.BpError } {
+    let .Some(s) = d else { return .None }
+    let day = if s.len() == 10 { "${s}T00:00:00" } else { s.clone() }
+    if bp.core.iso_to_unix(day).is_none() { fail .BadRequest("a search date is written as YYYY-MM-DD") }
+    let flat = day.replace("T", " ")
+    .Some(flat[0..19].clone())
+}
+
+/// Searches published articles. An empty query finds nothing.
+pub fn search_articles(db: bp.db.Db, q: SearchQuery) -> SearchResult needs { bp.db.Io } fails { bp.core.BpError } {
+    let text = srch_text(q.text)
+    if text.is_empty() { return SearchResult {} }
+    let words = "p.search_vec @@ plainto_tsquery('simple', bp_norm_text($1))"
+    let found = srch_run(db, q, text, words, SEARCH_WORD_SCORE)?
+    if found.total > 0 || !q.fuzzy { return found }
+    // `<%` holds the query against the closest stretch of a headline, which finds one mistyped
+    // word in a long headline. `%` compares them as a whole and is looser. Both use the trigram
+    // index.
+    let near = srch_run(db, q, text, "bp_norm_text($1) <% p.title_norm", "2 * word_similarity(bp_norm_text($1), p.title_norm)")?
+    if near.total == 0 { near = srch_run(db, q, text, "p.title_norm % bp_norm_text($1)", "2 * similarity(p.title_norm, bp_norm_text($1))")? }
+    near.fuzzy = near.total > 0
+    near
+}
+
+/// `search_articles` through Elasticsearch when the site has one. Whenever Elasticsearch is away,
+/// slow or refuses, PostgreSQL answers in its place; a mistake in the query itself, such as a bad
+/// date, fails as it does there.
+pub fn search_articles_with_es(db: bp.db.Db, es: EsConfig, q: SearchQuery) -> SearchResult needs { bp.db.Io } fails { bp.core.BpError } {
+    if !es.is_enabled() { return search_articles(db, q)? }
+    try { es_search_articles(db, es, q)? } catch {
+        bp.core.BpError.Io(_) => search_articles(db, q)?
+        e => fail e
+    }
+}
+
+/// Words in the headline (full-text weight A) count about three times as much as words in the
+/// excerpt (B), and more in a short headline than in a long one.
+priv const SEARCH_WORD_SCORE: str = "8 * ts_rank('{0.05, 0.1, 0.3, 1.0}', p.search_vec, plainto_tsquery('simple', bp_norm_text($1)), 1)"
+/// Up to half a point for being recent, falling to a third of it in a month.
+priv const SEARCH_RECENT: str = "0.5 * exp(GREATEST(0, EXTRACT(EPOCH FROM now() - p.post_date))::float8 / -2592000)"
+/// The finer score: words close to each other, the likeness of the whole headline, and the query
+/// standing in it as it was typed.
+priv const SEARCH_FINE: str = "2 * ts_rank_cd('{0.05, 0.1, 0.3, 1.0}', p.search_vec, plainto_tsquery('simple', bp_norm_text($1)), 1) + similarity(p.title_norm, bp_norm_text($1)) + CASE WHEN position(bp_norm_text($1) IN p.title_norm) > 0 THEN 1 ELSE 0 END"
+
+/// `$1` text, `$2` types, `$3` category, `$4` author, `$5` and `$6` dates, `$7` limit, `$8` offset.
+priv fn srch_sql(matches: str, base: str, q: SearchQuery) -> str {
+    let types = if q.post_types.len() == 0 { "p.post_type <> ALL($INTERNAL_TYPES) AND $2::text[] IS NOT NULL" } else { "p.post_type = ANY($2::text[])" }
+    let tree = "WITH RECURSIVE down AS (SELECT $3::bigint AS term_id, 0 AS depth UNION ALL SELECT tt.term_id, down.depth + 1 FROM down JOIN bp_term_taxonomy tt ON tt.parent = down.term_id AND tt.taxonomy = 'category' WHERE down.depth < 10) SELECT tt.term_taxonomy_id FROM down JOIN bp_term_taxonomy tt ON tt.term_id = down.term_id AND tt.taxonomy = 'category'"
+    let cond = "p.post_status = 'publish' AND $types AND $matches AND ($4::bigint IS NULL OR p.post_author = $4::bigint) AND ($5::text IS NULL OR p.post_date >= $5::text::timestamp AT TIME ZONE 'UTC') AND ($6::text IS NULL OR p.post_date < $6::text::timestamp AT TIME ZONE 'UTC') AND ($3::bigint IS NULL OR EXISTS (SELECT 1 FROM bp_term_relationships r WHERE r.object_id = p.id AND r.term_taxonomy_id IN ($tree)))"
+    let by_date = q.orderby == "date"
+    let score = if by_date { "0" } else { "$base + $SEARCH_RECENT" }
+    let m = "SELECT p.id, p.post_date, p.post_author, p.post_type, ($score)::float8 AS score FROM bp_posts p WHERE $cond"
+    // The best matches as far as the page reaches, then the finer score for the first of them.
+    // The others stay behind them (`tail`), so that pages never overlap.
+    let best = "SELECT id, post_date, score FROM m ORDER BY score DESC, post_date DESC, id DESC LIMIT GREATEST($SEARCH_REFINED, $7::bigint + $8::bigint)"
+    let fine = if by_date { "0" } else { SEARCH_FINE }
+    let ranked = "SELECT b.id, b.post_date, b.n > $SEARCH_REFINED AS tail, b.score + CASE WHEN b.n > $SEARCH_REFINED THEN 0 ELSE COALESCE((SELECT ($fine)::float8 FROM bp_posts p WHERE p.id = b.id), 0) END AS score FROM (SELECT x.*, row_number() OVER (ORDER BY score DESC, post_date DESC, id DESC) AS n FROM ($best) x) b"
+    let order = "tail, score DESC, post_date DESC, id DESC"
+    // One row per hit, then the total, then the facets: (kind, key, label, count, score, rank).
+    let sql = "WITH m AS MATERIALIZED ($m) (SELECT 'hit' AS kind, id::text AS key, '' AS label, 0::bigint AS n, score, row_number() OVER (ORDER BY $order) AS rank FROM ($ranked) r ORDER BY $order LIMIT $7::bigint OFFSET $8::bigint) UNION ALL SELECT 'total', '', '', count(*), 0, 0 FROM m"
+    if q.facets {
+        let top = "GROUP BY 2, 3 ORDER BY 4 DESC, 2 LIMIT $SEARCH_FACET_SIZE"
+        sql.push(" UNION ALL (SELECT 'type', post_type, post_type, count(*), 0, 0 FROM m $top)")
+        sql.push(" UNION ALL (SELECT 'author', u.id::text, u.display_name, count(*), 0, 0 FROM m JOIN bp_users u ON u.id = m.post_author $top)")
+        sql.push(" UNION ALL (SELECT 'category', t.term_id::text, t.name, count(*), 0, 0 FROM m JOIN bp_term_relationships r ON r.object_id = m.id JOIN bp_term_taxonomy tt ON tt.term_taxonomy_id = r.term_taxonomy_id AND tt.taxonomy = 'category' JOIN bp_terms t ON t.term_id = tt.term_id $top)")
+        sql.push(" UNION ALL (SELECT 'month', to_char(post_date AT TIME ZONE 'UTC', 'YYYY-MM'), '', count(*), 0, 0 FROM m GROUP BY 2 ORDER BY 2 DESC LIMIT $SEARCH_FACET_SIZE)")
+    }
+    sql
+}
+
+priv fn srch_run(db: bp.db.Db, q: SearchQuery, text: str, matches: str, base: str) -> SearchResult needs { bp.db.Io } fails { bp.core.BpError } {
+    let limit = std.num.clamp(q.per_page, 1, SEARCH_MAX_PER_PAGE)
+    let offset = std.i64.saturating_mul(std.num.max(q.page, 1) - 1, limit)
+    // Past the window the total and the facets are still right; there are just no hits.
+    let past = offset > SEARCH_MAX_WINDOW - limit
+    let shown = if past { 0 } else { limit }
+    if past { offset = 0 }
+    // Unprepared: a plan made for a rare word would be wrong for a common one.
+    let res = db.query_unprepared(srch_sql(matches, base, q), [
+        bp.db.p_str(text), bp.db.p_strs(q.post_types), bp.db.p_opt_i64(q.category), bp.db.p_opt_i64(q.author),
+        bp.db.p_opt_str(srch_date(q.after)?), bp.db.p_opt_str(srch_date(q.before)?), bp.db.p_i64(shown), bp.db.p_i64(offset),
+    ])?
+    let out = SearchResult {}
+    let ids: Vec<i64> = []
+    let scores: Map<i64, f64> = Map.new()
+    // The rows of a UNION come in no promised order: the hits are put back by their rank, and
+    // the facets are sorted again.
+    let ranked: Vec<(i64, i64)> = []
+    for r in res.rows {
+        let key = bp.db.col_str(r, 1)
+        let value = FacetValue { label: bp.db.col_str(r, 2), count: bp.db.col_i64(r, 3), key: key.clone() }
+        match bp.db.col_str(r, 0) {
+            "hit" => {
+                let id = srch_id(key)
+                ranked.push((bp.db.col_i64(r, 5), id))
+                scores.insert(id, srch_f64(bp.db.col_str(r, 4)))
+            }
+            "total" => out.total = value.count
+            "type" => out.facets.post_types.push(value)
+            "author" => out.facets.authors.push(value)
+            "category" => out.facets.categories.push(value)
+            _ => out.facets.months.push(FacetValue { label: key, ..value })
+        }
+    }
+    ranked.sort_by { a, b => a.0.cmp(b.0) }
+    srch_sort_facet(mut out.facets.categories)
+    srch_sort_facet(mut out.facets.authors)
+    srch_sort_facet(mut out.facets.post_types)
+    out.facets.months.sort_by { a, b => b.key.cmp(a.key) }
+    for x in ranked { ids.push(x.1) }
+    for p in bp.db.get_posts_by_ids(db, ids)? {
+        let score = scores.lookup(p.id) ?? 0.0
+        out.hits.push(SearchHit { post: p.clone(), score })
+    }
+    out.total_pages = (std.num.min(out.total, SEARCH_MAX_WINDOW) + limit - 1) / limit
+    out
+}
+
+priv fn srch_sort_facet(mut values: Vec<FacetValue>) {
+    values.sort_by { a, b => if a.count != b.count { b.count.cmp(a.count) } else { a.label.cmp(b.label) } }
+}
+
+/// Post types that hold no content for readers: files, menus, templates and WordPress's own records.
+priv const INTERNAL_TYPES: str = "'{attachment,revision,nav_menu_item,customize_changeset,oembed_cache,user_request,custom_css,wp_block,wp_template,wp_template_part,wp_global_styles,wp_navigation,wp_font_family,wp_font_face}'::text[]"
+
+/// An id written in decimal, 0 for anything else.
+priv fn srch_id(s: str) -> i64 {
+    let n = try { std.num.parse_i64(s)? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+    std.num.max(n, 0)
+}
+
+priv fn srch_f64(s: str) -> f64 {
+    try { std.num.parse_f64(s)? } catch { std.Malformed { .. } => 0.0 }
+}

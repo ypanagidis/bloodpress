@@ -1,0 +1,422 @@
+namespace bp.core
+
+// Canonical shared domain types for native BloodPress.
+// Keep structs flat, value-owned, and zero-overhead.
+
+/// Structured error returned across core/db/rest/admin layers.
+pub enum BpError {
+    NotFound(str)
+    Forbidden(str)
+    Unauthorized(str)
+    BadRequest(str)
+    Conflict(str)
+    Db(str)
+    Io(str)
+    Internal(str)
+}
+
+pub fn BpError.status_code(e: BpError) -> u16 {
+    match e {
+        .NotFound(_) => 404
+        .Forbidden(_) => 403
+        .Unauthorized(_) => 401
+        .BadRequest(_) => 400
+        .Conflict(_) => 409
+        .Db(_) | .Io(_) | .Internal(_) => 500
+    }
+}
+
+pub fn BpError.wp_code(e: BpError) -> str {
+    match e {
+        .NotFound(_) => "rest_not_found"
+        .Forbidden(_) => "rest_forbidden"
+        .Unauthorized(_) => "rest_not_logged_in"
+        .BadRequest(_) => "rest_invalid_param"
+        .Conflict(_) => "rest_conflict"
+        .Db(_) => "bp_db_error"
+        .Io(_) => "bp_io_error"
+        .Internal(_) => "internal_server_error"
+    }
+}
+
+pub fn BpError.message(e: BpError) -> str {
+    match e {
+        .NotFound(m) | .Forbidden(m) | .Unauthorized(m) | .BadRequest(m) | .Conflict(m) | .Db(m) | .Io(m) | .Internal(m) => m.clone()
+    }
+}
+
+/// Site runtime configuration loaded from env + bp_options.
+pub struct SiteConfig {
+    pub site_url: str = "http://127.0.0.1:8080"
+    pub home_url: str = "http://127.0.0.1:8080"
+    pub blog_name: str = "BloodPress"
+    pub blog_description: str = "Just another BloodPress site"
+    pub wp_version: str = "7.2"
+    pub wp_assets_dir: str = ""
+    pub uploads_dir: str = ""
+    pub theme_dir: str = ""
+    pub active_theme: str = "ipsum"
+    pub permalink_structure: str = "/%year%/%monthnum%/%day%/%postname%/"
+    pub timezone_string: str = "UTC"
+    pub gmt_offset: str = "0"
+    pub date_format: str = "F j, Y"
+    pub time_format: str = "g:i a"
+    pub posts_per_page: i64 = 10
+    pub show_on_front: str = "posts"
+    pub page_on_front: i64 = 0
+    pub page_for_posts: i64 = 0
+    pub auth_key: str = "bloodpress-auth-key-change-me"
+    pub auth_salt: str = "bloodpress-auth-salt-change-me"
+    pub secure_auth_key: str = "bloodpress-secure-auth-key-change-me"
+    pub secure_auth_salt: str = "bloodpress-secure-auth-salt-change-me"
+    pub logged_in_key: str = "bloodpress-logged-in-key-change-me"
+    pub logged_in_salt: str = "bloodpress-logged-in-salt-change-me"
+    pub nonce_key: str = "bloodpress-nonce-key-change-me"
+    pub nonce_salt: str = "bloodpress-nonce-salt-change-me"
+    pub jwt_secret: str = "bloodpress-jwt-secret-change-me"
+    /// Secrets of plugins by name, such as the key of a webhook. BloodPress itself reads none of them.
+    pub plugin_secrets: Map<str, str> = Map.new()
+    pub table_prefix: str = "wp_"
+}
+
+/// Core WordPress Post (lean — revisions live in Revision, locks in PostLock).
+pub struct Post {
+    pub id: i64 = 0
+    pub post_author: i64 = 1
+    pub post_date: str = ""          // ISO-8601 local e.g. "2026-12-24T22:00:00"
+    pub post_date_gmt: str = ""      // ISO-8601 UTC
+    pub post_content: str = ""
+    pub post_title: str = ""
+    pub post_excerpt: str = ""
+    pub post_status: str = "publish"
+    pub comment_status: str = "open"
+    pub ping_status: str = "open"
+    pub post_password: str = ""
+    pub post_name: str = ""
+    pub to_ping: str = ""
+    pub pinged: str = ""
+    pub post_modified: str = ""
+    pub post_modified_gmt: str = ""
+    pub post_content_filtered: str = ""
+    pub post_parent: i64 = 0
+    pub guid: str = ""
+    pub menu_order: i64 = 0
+    pub post_type: str = "post"
+    pub post_mime_type: str = ""
+    pub comment_count: i64 = 0
+    pub featured_media: i64 = 0
+    pub is_sticky: bool = false
+    pub post_format: str = "standard"
+    pub page_template: str = ""
+    pub primary_category_id: i64 = 0
+    pub meta_json: str = "{}"
+}
+
+pub struct Revision {
+    pub id: i64 = 0
+    pub post_id: i64 = 0
+    pub author_id: i64 = 1
+    pub is_autosave: bool = false
+    pub post_title: str = ""
+    pub post_content: str = ""
+    pub post_excerpt: str = ""
+    pub post_name: str = ""
+    pub meta_json: str = "{}"
+    pub created_at: str = ""
+}
+
+pub struct PostLock {
+    pub post_id: i64 = 0
+    pub user_id: i64 = 0
+    pub locked_at: i64 = 0
+    pub last_user_id: i64 = 0
+}
+
+pub struct User {
+    pub id: i64 = 0
+    pub user_login: str = ""
+    pub user_pass: str = ""
+    pub user_nicename: str = ""
+    pub user_email: str = ""
+    pub user_url: str = ""
+    pub user_registered: str = ""
+    pub user_status: i64 = 0
+    pub display_name: str = ""
+    pub first_name: str = ""
+    pub last_name: str = ""
+    pub nickname: str = ""
+    pub description: str = ""
+    pub locale: str = ""
+    pub roles: Vec<str> = []
+    pub extra_caps_json: str = "{}"
+    /// What plugins let the user's roles do; `SiteRegistry.grant_role_caps()` fills it.
+    pub plugin_caps: Vec<str> = []
+    pub admin_color: str = "modern"
+    pub rich_editing: bool = true
+    pub syntax_highlighting: bool = true
+    pub show_admin_bar_front: bool = true
+    pub meta_json: str = "{}"
+}
+
+pub struct UserSession {
+    pub token_hash: str = ""
+    pub user_id: i64 = 0
+    pub ip: str = ""
+    pub user_agent: str = ""
+    pub login_at: i64 = 0
+    pub expires_at: i64 = 0
+}
+
+pub struct ApplicationPassword {
+    pub uuid: str = ""
+    pub user_id: i64 = 0
+    pub app_id: str = ""
+    pub name: str = ""
+    pub password_hash: str = ""
+    pub created_at: i64 = 0
+    pub last_used: Option<i64> = .None
+    pub last_ip: Option<str> = .None
+}
+
+pub struct Term {
+    pub term_id: i64 = 0
+    pub term_taxonomy_id: i64 = 0
+    pub taxonomy: str = ""
+    pub name: str = ""
+    pub slug: str = ""
+    pub description: str = ""
+    pub parent: i64 = 0
+    pub count: i64 = 0
+    pub term_group: i64 = 0
+    pub term_order: i64 = 0
+}
+
+pub struct Comment {
+    pub comment_id: i64 = 0
+    pub comment_post_id: i64 = 0
+    pub comment_author: str = ""
+    pub comment_author_email: str = ""
+    pub comment_author_url: str = ""
+    pub comment_author_ip: str = ""
+    pub comment_date: str = ""
+    pub comment_date_gmt: str = ""
+    pub comment_content: str = ""
+    pub comment_karma: i64 = 0
+    pub comment_approved: str = "1"
+    pub comment_agent: str = ""
+    pub comment_type: str = "comment"
+    pub comment_parent: i64 = 0
+    pub user_id: i64 = 0
+    pub meta_json: str = "{}"
+}
+
+pub struct MetaEntry {
+    pub meta_id: i64 = 0
+    pub object_id: i64 = 0
+    pub meta_key: str = ""
+    pub meta_value: str = ""
+}
+
+pub struct OptionEntry {
+    pub name: str = ""
+    pub value: str = ""
+    pub autoload: bool = false
+}
+
+/// Authenticated request principal.
+pub struct AuthContext {
+    pub user: Option<User> = .None
+    pub token: str = ""
+    pub auth_method: str = "none" // "cookie" | "jwt" | "app_password" | "none"
+    pub nonce_valid: bool = false
+}
+
+pub fn AuthContext.user_id(ctx: AuthContext) -> i64 {
+    match ctx.user {
+        .Some(u) => u.id
+        .None => 0
+    }
+}
+
+pub fn AuthContext.is_logged_in(ctx: AuthContext) -> bool {
+    ctx.user.is_some()
+}
+
+/// High-scale post listing query (maps to indexed PG plans + bp_term_feed + O(1) counters).
+pub struct PostQuery {
+    pub post_type: str = "post"
+    pub post_types: Vec<str> = []
+    pub statuses: Vec<str> = ["publish"]
+    pub author: Option<i64> = .None
+    pub author_exclude: Vec<i64> = []
+    pub parent: Option<i64> = .None
+    pub slug: Option<str> = .None
+    pub search: Option<str> = .None
+    pub categories: Vec<i64> = []
+    pub categories_exclude: Vec<i64> = []
+    pub tags: Vec<i64> = []
+    pub tags_exclude: Vec<i64> = []
+    pub term_taxonomy_ids: Vec<i64> = []
+    pub include: Vec<i64> = []
+    pub exclude: Vec<i64> = []
+    pub sticky: Option<bool> = .None
+    pub after: Option<str> = .None
+    pub before: Option<str> = .None
+    pub modified_after: Option<str> = .None
+    pub modified_before: Option<str> = .None
+    pub year: Option<i64> = .None
+    pub month: Option<i64> = .None
+    pub mime_type: Option<str> = .None
+    pub orderby: str = "date"      // date | id | modified | title | slug | menu_order | include | relevance
+    pub order: str = "desc"        // desc | asc
+    pub page: i64 = 1
+    pub per_page: i64 = 10
+    pub offset: Option<i64> = .None
+    pub no_found_rows: bool = false
+}
+
+pub struct PageResult<T> {
+    pub items: Vec<T> = []
+    pub total: i64 = 0
+    pub total_pages: i64 = 0
+}
+
+pub struct StatusCount {
+    pub status: str = ""
+    pub total: i64 = 0
+}
+
+pub struct MonthCount {
+    pub year: i64 = 0
+    pub month: i64 = 0
+    pub total: i64 = 0
+}
+
+/// Registered Post Type definition (core + plugins).
+pub struct PostTypeDef {
+    pub slug: str
+    pub name: str
+    pub singular_name: str
+    pub description: str = ""
+    pub public: bool = true
+    pub show_ui: bool = true
+    pub show_in_rest: bool = true
+    pub rest_base: str = ""
+    pub rest_namespace: str = "wp/v2"
+    pub hierarchical: bool = false
+    pub has_archive: bool = false
+    pub archive_slug: str = ""
+    pub rewrite_slug: str = ""
+    pub menu_icon: str = "dashicons-admin-post"
+    pub menu_position: i64 = 5
+    pub supports: Vec<str> = []
+    pub taxonomies: Vec<str> = []
+    pub capability_type: str = "post"
+    pub viewable: bool = true
+}
+
+/// Registered Taxonomy definition (core + plugins).
+pub struct TaxonomyDef {
+    pub slug: str
+    pub name: str
+    pub singular_name: str
+    pub description: str = ""
+    pub public: bool = true
+    pub show_ui: bool = true
+    pub show_in_rest: bool = true
+    pub rest_base: str = ""
+    pub rest_namespace: str = "wp/v2"
+    pub hierarchical: bool = false
+    pub rewrite_slug: str = ""
+    pub object_types: Vec<str> = []
+}
+
+/// Registered Post Status definition.
+pub struct PostStatusDef {
+    pub slug: str
+    pub name: str
+    pub public: bool = false
+    pub private: bool = false
+    pub protected: bool = false
+    pub queryable: bool = false
+    pub show_in_list: bool = true
+}
+
+/// Zero-copy-friendly HTML builder buffer (escapes text/attributes safely).
+pub struct HtmlBuf {
+    pub buf: std.bytes.Bytes
+}
+
+pub fn HtmlBuf.new() -> HtmlBuf {
+    HtmlBuf { buf: std.bytes.Bytes.new() }
+}
+
+pub fn HtmlBuf.with_capacity(cap: u64) -> HtmlBuf {
+    HtmlBuf { buf: std.bytes.Bytes.with_capacity(cap) }
+}
+
+pub fn HtmlBuf.raw(mut b: HtmlBuf, s: str) {
+    b.buf.push_str(s)
+}
+
+pub fn HtmlBuf.raw_bytes(mut b: HtmlBuf, s: [u8]) {
+    b.buf.push_bytes(s)
+}
+
+pub fn HtmlBuf.i64(mut b: HtmlBuf, n: i64) {
+    b.buf.push_i64(n)
+}
+
+pub fn HtmlBuf.u64(mut b: HtmlBuf, n: u64) {
+    b.buf.push_u64(n)
+}
+
+pub fn HtmlBuf.text(mut b: HtmlBuf, s: str) {
+    let bytes = std.bytes.of_str(s)
+    let start: u64 = 0
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        let esc = match c {
+            '&' => "&amp;"
+            '<' => "&lt;"
+            '>' => "&gt;"
+            _ => ""
+        }
+        if esc.len() > 0 {
+            if i > start { b.buf.push_bytes(bytes.view_of()[start..i]) }
+            b.buf.push_str(esc)
+            start = i + 1
+        }
+    }
+    if start < bytes.len() { b.buf.push_bytes(bytes.view_of()[start..bytes.len()]) }
+}
+
+pub fn HtmlBuf.attr(mut b: HtmlBuf, s: str) {
+    let bytes = std.bytes.of_str(s)
+    let start: u64 = 0
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        let esc = match c {
+            '&' => "&amp;"
+            '<' => "&lt;"
+            '>' => "&gt;"
+            '"' => "&quot;"
+            '\'' => "&#039;"
+            _ => ""
+        }
+        if esc.len() > 0 {
+            if i > start { b.buf.push_bytes(bytes.view_of()[start..i]) }
+            b.buf.push_str(esc)
+            start = i + 1
+        }
+    }
+    if start < bytes.len() { b.buf.push_bytes(bytes.view_of()[start..bytes.len()]) }
+}
+
+pub fn HtmlBuf.into_str(move b: HtmlBuf) -> str {
+    std.text.from_utf8_lossy(b.buf.view_of())
+}
+
+pub fn HtmlBuf.into_vec(move b: HtmlBuf) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move b.buf)
+}

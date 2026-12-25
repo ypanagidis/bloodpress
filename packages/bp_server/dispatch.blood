@@ -1,0 +1,786 @@
+namespace bp.server
+
+// Who answers a request, and what a change makes stale.
+//
+// Any number of workers use one `AppState` at once and none of them holds a lock while it works: the
+// database pools, the object cache and the page cache each guard only their own bookkeeping.
+
+/// Host services the handlers use.
+pub bundle SiteIo = {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Fs,
+}
+
+/// One loaded site. It never changes; after a change of settings or theme a new one takes its place.
+pub struct AppState {
+    pub config: ServerConfig
+    pub admin: bp.admin.AdminEnv
+    pub front: bp.front.FrontEnv
+}
+
+/// The settings of the loaded site.
+pub fn AppState.site(s: AppState) -> view bp.core.SiteConfig from { s } { s.admin.rest.config }
+
+/// Opens the database, reads the options and loads the WordPress and theme files.
+pub fn AppState.load(c: ServerConfig) -> AppState needs { SiteIo, SitePlugins } fails { bp.core.BpError } {
+    let assets = bp.admin.AssetRegistry.load(c.wp_assets_dir)?
+    let version = assets.version.version.clone()
+    let db = open_db(c)?
+    errdefer db.close()
+    need_schema(db, c.db.schema)?
+    let own = c.clone()
+    own.secrets = fill_secrets(db, c.secrets)?
+    let options = bp.db.load_autoload_options(db)?
+    own.content = find_content(c, theme_name(c, options))
+    // Uploads are beside the themes, unless they were said to be elsewhere.
+    if own.content.on && c.uploads_dir == "${c.wp_assets_dir}/wp-content/uploads" && !own.content.themes.starts_with("${c.wp_assets_dir}/") { own.uploads_dir = "${above(own.content.themes)}/uploads" }
+    let site = site_config(own, own.secrets, version, options)
+    let registry = bp.core.SiteRegistry.wp_default(version)
+    SitePlugins.register_types(mut registry)
+    let render = bp.blocks.RenderEnv.load(c.wp_assets_dir, site.theme_dir)
+    let cache = bp.db.BpCache.open(bp.db.CacheConfig.from_db(c.db))?
+    errdefer cache.close()
+    let front = open_front(c, site, registry, render.clone())?
+    front.es = c.es.clone()
+    bp.front.start_route_epoch(front)
+    let rest = bp.rest.RestEnv { db: move db, cache: move cache, config: site, registry, render_env: render }
+    AppState { config: own, admin: bp.admin.AdminEnv { rest: move rest, assets }, front: move front }
+}
+
+/// Creates what the tables of the plugins lack. The site itself must be there: `init-db` makes it.
+priv fn update_plugin_schemas(c: ServerConfig) needs { SiteIo, SitePlugins } fails { bp.core.BpError } {
+    let extra = SitePlugins.extra_schemas()
+    if extra.is_empty() { return }
+    let db = open_db(c)?
+    defer db.close()
+    need_schema(db, c.db.schema)?
+    let _ = db.query("SELECT 1 FROM bp_options LIMIT 1", [], 0)?
+    bp.db.apply_schema(db, "", extra)?
+}
+
+/// PostgreSQL passes over a schema that does not exist, and would then read and write the site in
+/// `public`.
+priv fn need_schema(db: bp.db.Db, name: str) needs { bp.db.Io } fails { bp.core.BpError } {
+    if name.is_empty() { return }
+    let res = db.query("SELECT count(*) FROM pg_namespace WHERE nspname = $1", [bp.db.p_str(name)], 0)?
+    if bp.db.first_i64(res) == 0 { fail .NotFound(NO_SCHEMA) }
+}
+
+pub const NO_SCHEMA: str = "there is no such schema"
+
+/// The front end and the admin side each own a pool, because their environments own a `Db`. Half of
+/// `DB_MAX_CONNS` each keeps the sum at what was asked for.
+priv fn open_db(c: ServerConfig) -> bp.db.Db needs { bp.db.Io } fails { bp.core.BpError } {
+    let cfg = c.db.clone()
+    cfg.max_conns = std.num.max(c.db.max_conns / 2, 1)
+    bp.db.Db.open(cfg)?
+}
+
+priv fn open_front(c: ServerConfig, site: bp.core.SiteConfig, registry: bp.core.SiteRegistry, move render: bp.blocks.RenderEnv) -> bp.front.FrontEnv needs { SiteIo } fails { bp.core.BpError } {
+    let pages = bp.front.PageCache.open(bp.front.PageCacheConfig {})?
+    errdefer pages.close()
+    // Pages are cached whole, so little is left for this one.
+    let cache = bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 10_000, max_bytes: 16_777_216, ..bp.db.CacheConfig.from_db(c.db) })?
+    errdefer cache.close()
+    let db = open_db(c)?
+    bp.front.FrontEnv.load(move db, move cache, site, registry, render, move pages)
+}
+
+pub fn AppState.close(move s: AppState) needs { std.sys.Net, std.sys.Poll } {
+    let AppState { admin, front, .. } = move s
+    front.close()
+    let bp.admin.AdminEnv { rest, .. } = move admin
+    let bp.rest.RestEnv { db, cache, .. } = move rest
+    cache.close()
+    db.close()
+}
+
+// ---------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------
+
+/// The parts of a request that decide where it goes.
+priv struct Incoming {
+    method: str
+    path: str
+    query: str
+    headers: Vec<(str, str)>
+    secure: bool
+}
+
+/// Every header in the order it was sent, repeated ones included.
+pub fn headers_of(req: http.Request) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.with_capacity(req.head.header_count.to_u64())
+    let rx = req.rx.view_of()
+    let from = req.head.headers.off.to_u64()
+    let to = from + req.head.headers.len.to_u64()
+    if to > rx.len() { return out }
+    for line in std.text.from_utf8_lossy(rx[from..to]).split("\n") {
+        let colon = line.find(":") ?? 0
+        if colon == 0 { continue }
+        out.push((line[..colon].clone(), line[colon + 1..].trim()))
+    }
+    out
+}
+
+/// The first header with this name.
+priv fn header_of(headers: [(str, str)], name: str) -> str {
+    for h in headers { if std.text.eq_ignore_ascii_case(h.0, name) { return h.1.clone() } }
+    ""
+}
+
+priv fn incoming(req: http.Request) -> Incoming {
+    let headers = headers_of(req)
+    Incoming {
+        method: http.method_name(req.method()),
+        path: std.text.from_utf8_lossy(req.path()),
+        query: std.text.from_utf8_lossy(req.query()),
+        secure: is_secure(headers),
+        headers,
+    }
+}
+
+priv fn reads_only(method: str) -> bool { method == "GET" || method == "HEAD" || method == "OPTIONS" }
+
+/// The answer to a request, and whether it may have changed the site's settings.
+pub struct Answer {
+    pub response: http.Response
+    pub settings_changed: bool = false
+}
+
+/// The answers that need neither the database nor a file: the health check, and pages in the cache
+/// for visitors who are not logged in. The server gives them without waiting for a worker.
+pub fn quick_answer(state: AppState, req: http.Request) -> Option<http.Response> needs { std.sys.Clock } {
+    if !(req.method() is .Get | .Head) { return .None }
+    let r = incoming(req)
+    r.path = plain_path(state.config.content, r.path)
+    if r.path == "/healthz" { return .Some(health()) }
+    if is_static_path(r.path) || bp.admin.is_admin_path(r.path) { return .None }
+    if rest_route(r.path, r.query) is .Some(route) {
+        if route != ROUTE_API { return .None }
+        let (path, query) = route_params(r)
+        let hit = bp.front.cached_route_api(state.front, path, query, r.headers) ?? return .None
+        return .Some(for_method(r.method, move hit))
+    }
+    let key = bp.front.page_key(r.method, r.path, r.query, r.headers)?
+    state.front.page_cache.get(key, bp.front.PageRequest.from_headers(r.method, r.headers), std.sys.Clock.now())
+}
+
+/// Answers any request.
+pub fn dispatch(state: AppState, req: http.Request) -> Answer needs { SiteIo, std.sys.Stdio, Plugins } {
+    let r = incoming(req)
+    r.path = plain_path(state.config.content, r.path)
+    if r.path == "/healthz" { return Answer { response: health() } }
+    if is_static_path(r.path) { return Answer { response: serve_static(state, req, r.path, r.query) } }
+    if rest_route(r.path, r.query) is .Some(route) {
+        if route == ROUTE_API && (r.method == "GET" || r.method == "HEAD") { return Answer { response: for_method(r.method, answer_route_api(state, r)) } }
+        if route == STATUS_API && (r.method == "GET" || r.method == "HEAD") { return Answer { response: for_method(r.method, status_answer(state)) } }
+        return answer_rest(state, r, route, req.body_bytes())
+    }
+    if bp.admin.is_admin_path(r.path) { return answer_admin(state, r, req.body_bytes()) }
+    Answer { response: answer_page(state, r, req.body_bytes()) }
+}
+
+priv fn health() -> http.Response {
+    http.Response.text(200, "{\"status\":\"ok\",\"version\":\"${bp.core.VERSION}\"}").with_content_type("application/json").with_header("Cache-Control", "no-store")
+}
+
+// ---------------------------------------------------------------------------
+// REST
+// ---------------------------------------------------------------------------
+
+/// The REST route a request names, by `/wp-json/...` or by `?rest_route=`.
+pub fn rest_route(path: str, query: str) -> Option<str> {
+    if path == "/wp-json" { return .Some("/") }
+    if path.starts_with("/wp-json/") { return .Some(path[8..].clone()) }
+    if path != "/" && path != "/index.php" { return .None }
+    if !query.contains("rest_route=") { return .None }
+    let route = bp.core.query_get(query, "rest_route")?
+    if route.is_empty() { return .None }
+    .Some(if route.starts_with("/") { route } else { "/$route" })
+}
+
+/// The method a client means: browsers and proxies that know only POST send the real one beside it.
+priv fn meant_method(r: Incoming) -> str {
+    if r.method != "POST" { return r.method.clone() }
+    let real = bp.core.query_get(r.query, "_method") ?? header_of(r.headers, "x-http-method-override")
+    let name = std.text.ascii_upper_str(real.trim())
+    if name == "PUT" || name == "PATCH" || name == "DELETE" || name == "GET" || name == "HEAD" { name } else { "POST" }
+}
+
+priv fn answer_rest(state: AppState, r: Incoming, route: str, body: [u8]) -> Answer needs { SiteIo, std.sys.Stdio, SitePlugins } {
+    let method = meant_method(r)
+    if SitePlugins.handle_rest(state, method, route, r.query, r.headers, body) is .Some(own) {
+        let response = own
+        let change = take_change(mut response) ?? (if reads_only(method) { Change.Nothing } else { Change.Everything })
+        if response.status < 400 { apply_change(state, change) }
+        return Answer { response }
+    }
+    // A batch names the posts it changes; new ones are known only afterwards.
+    let batch = method == "POST" && route == BATCH_API
+    let batched = if batch { posts_now(state, batch_ids(state.admin.rest.registry, body, [])) } else { Map.new() }
+    let target = if reads_only(method) { RestTarget.Nothing } else { rest_target(state.admin.rest.registry, method, route) }
+    let before = if target is .Post { id } { post_facts(state, id) } else { PostFacts {} }
+    let answer = bp.rest.handle_rest(state.admin.rest, bp.rest.RestRequest {
+        method: r.method.clone(),
+        path: route.clone(),
+        query: r.query.clone(),
+        headers: r.headers.clone(),
+        body: body.to_vec(),
+        content_type: header_of(r.headers, "content-type"),
+        is_secure: r.secure,
+    })
+    let changed = answer.status < 400 && after_rest_write(state, target, before, answer.body)
+    if answer.status < 400 && batch { posts_changed(state, batched, batch_ids(state.admin.rest.registry, body, std.bytes.of_str(answer.body))) }
+    Answer { response: answer.into_http(), settings_changed: changed }
+}
+
+// ---- How the server is ----
+
+/// For whoever runs the site: which services answer, and what the caches do.
+priv const STATUS_API: str = "/bp/v1/status"
+/// Anyone may ask, so a silent Elasticsearch must not keep a worker for as long as a search may.
+priv const STATUS_ES_MS: u64 = 1_000
+
+/// Anyone can read this: it holds no address, user name, password or error text.
+priv fn status_answer(state: AppState) -> http.Response needs { bp.db.Io } {
+    let db: view bp.db.Db = state.admin.rest.db
+    let es: view bp.search.EsConfig = state.config.es
+    // The front end and the admin side each have a pool with a cache.
+    let (one, two) = (db.cache_stats(), state.front.db.cache_stats())
+    let pages = state.front.page_cache.stats()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("version", bp.core.VERSION)
+    w.field_str("theme", state.site().active_theme)
+    w.field_u64("workers", state.config.workers)
+    w.key("redis")
+    w.begin_object()
+    w.field_bool("enabled", db.redis_enabled())
+    w.field_bool("ok", db.redis_ping())
+    w.field_u64("db_cache_hits", one.hits + two.hits)
+    w.field_u64("db_cache_misses", one.misses + two.misses)
+    w.end_object()
+    w.key("elasticsearch")
+    w.begin_object()
+    w.field_bool("enabled", es.is_enabled())
+    if es.is_enabled() {
+        let h = bp.search.es_health(bp.search.EsConfig { timeout_ms: std.num.min(es.timeout_ms, STATUS_ES_MS), ..state.config.es.clone() })
+        w.field_bool("ok", h.ok)
+        w.field_str("status", h.status)
+        w.field_str("index", h.index)
+        w.field_i64("doc_count", h.doc_count)
+    } else {
+        w.field_bool("ok", false)
+        w.field_str("engine", "postgresql")
+    }
+    w.end_object()
+    w.key("page_cache")
+    w.begin_object()
+    w.field_u64("hits", pages.hits)
+    w.field_u64("misses", pages.misses)
+    w.end_object()
+    w.end_object()
+    http.Response.text(200, w.finish()).with_content_type("application/json; charset=UTF-8").with_header("Cache-Control", "no-store")
+}
+
+// ---- Whole pages as JSON ----
+
+/// The one route that frontends of their own ask for a page: `docs/ASTRO_API.md`.
+priv const ROUTE_API: str = "/bp/v1/route"
+
+/// The path and query of the page that is asked for.
+priv fn route_params(r: Incoming) -> (str, str) { (bp.core.query_get(r.query, "path") ?? "/", bp.core.query_get(r.query, "query") ?? "") }
+
+priv fn answer_route_api(state: AppState, r: Incoming) -> http.Response needs { SiteIo, bp.front.FrontPlugins, bp.front.BlockPlugins } {
+    let (path, query) = route_params(r)
+    bp.front.handle_route_api(state.front, path, query, r.headers)
+}
+
+/// A HEAD request gets the headers alone.
+priv fn for_method(method: str, move r: http.Response) -> http.Response {
+    let out = move r
+    if method == "HEAD" && !out.body.is_empty() { out.body = .SizedEmpty(out.body.len()) }
+    out
+}
+
+/// The number called `name` in a JSON body or the query string.
+priv fn id_in(query: str, body: [u8], name: str) -> i64 {
+    let found: Option<i64> = try {
+        let v = std.json.Cursor.new(body).field(name)?
+        let n = try v.as_i64()
+        match n {
+            .Ok(x) => .Some(x)
+            .Err(_) => .Some(std.num.parse_i64(v.as_str()?)?)
+        }
+    } catch { _ => .None }
+    std.num.max(found ?? std.num.parse_i64(bp.core.query_get(query, name) ?? "") ?? 0, 0)
+}
+
+/// Makes stale what a plugin says it changed.
+priv fn apply_change(state: AppState, change: Change) needs { bp.db.Io } {
+    let pages: view bp.front.PageCache = state.front.page_cache
+    match change {
+        .Nothing => {}
+        .Comments { post } => if post > 0 { pages.invalidate_comments(post) } else { pages.purge() }
+        .Posts { ids } => {
+            pages.purge()
+            if state.config.es.is_enabled() { sync_posts(state, ids) }
+        }
+        .Everything => pages.purge()
+    }
+}
+
+/// These posts as they are in the database now. Empty when it cannot say.
+priv fn posts_now(state: AppState, ids: [i64]) -> Map<i64, bp.core.Post> needs { bp.db.Io } {
+    let out: Map<i64, bp.core.Post> = Map.new()
+    if ids.is_empty() { return out }
+    let found: Option<Vec<bp.core.Post>> = try bp.db.get_posts_by_ids(state.admin.rest.db, ids)
+    for p in found ?? [] { out.insert(p.id, p.clone()) }
+    out
+}
+
+/// Tells the search and the plugins about posts that a request may have changed.
+priv fn posts_changed(state: AppState, before: Map<i64, bp.core.Post>, ids: [i64]) needs { bp.db.Io, std.sys.Stdio, SitePlugins } {
+    if state.config.es.is_enabled() { sync_posts(state, ids) }
+    let after = posts_now(state, ids)
+    for id in ids { post_written(state, before.lookup(id), after.lookup(id)) }
+}
+
+priv fn post_written(state: AppState, before: Option<bp.core.Post>, after: Option<bp.core.Post>) needs { std.sys.Stdio, SitePlugins } {
+    if before.is_none() && after.is_none() { return }
+    let done = try SitePlugins.on_post_write(state.admin.rest.db, before, after)
+    if done is .Err(e) { report("a plugin failed after a post was saved", e) }
+}
+
+/// What a writing request to the WordPress API is about.
+@derive(Copy)
+priv enum RestTarget {
+    /// Nothing a visitor sees.
+    Nothing
+    /// One post; `0` for a new one.
+    Post { id: i64 }
+    Comment
+    /// Anything that may show on every page: menus, templates, terms, settings, authors.
+    Site
+}
+
+priv fn rest_target(registry: bp.core.SiteRegistry, method: str, route: str) -> RestTarget {
+    let s = [p.clone() for p in route.split("/") if !p.is_empty()]
+    let first = s.get_cloned(0) ?? ""
+    if first == "jwt-auth" || first == "oembed" || first == "wp-site-health" { return .Nothing }
+    if first != "wp" || s.len() < 3 { return .Site }
+    let creates = s.len() == 3 && method == "POST"
+    match s[2] {
+        "block-renderer" | "search" => return .Nothing
+        // The editor saves its own preferences here all the time.
+        "users" => return if s.len() > 4 || (s.get_cloned(3) ?? "") == "me" { .Nothing } else { .Site }
+        "comments" => return .Comment
+        // A new file is on no page yet.
+        "media" => return if creates { .Nothing } else { .Site }
+        _ => {}
+    }
+    if creates && registry.get_taxonomy_by_rest_base(s[2]).is_some() { return .Nothing }
+    let .Some(def) = registry.get_post_type_by_rest_base(s[2]) else { return .Site }
+    // Reusable blocks, menus and the like are part of other pages.
+    if !def.public { return .Site }
+    // Autosaves and revisions.
+    if s.len() > 4 { return .Nothing }
+    if s.len() == 3 { return .Post { id: 0 } }
+    .Post { id: std.num.parse_i64(s[3]) ?? 0 }
+}
+
+/// A post as it stands, with its terms and the ones above them.
+priv struct PostFacts {
+    post: Option<bp.core.Post> = .None
+    terms: Vec<i64> = []
+    /// The database could not say.
+    unknown: bool = false
+}
+
+priv fn post_facts(state: AppState, id: i64) -> PostFacts needs { bp.db.Io } {
+    if id <= 0 { return PostFacts {} }
+    try { read_post_facts(state.admin.rest.db, id)? } catch { _ => PostFacts { unknown: true } }
+}
+
+priv fn read_post_facts(db: bp.db.Db, id: i64) -> PostFacts needs { bp.db.Io } fails { bp.core.BpError } {
+    let post = bp.db.get_post(db, id)?
+    if post.is_none() { return PostFacts {} }
+    let sql = "WITH RECURSIVE up AS (SELECT tt.term_id, tt.parent, tt.taxonomy, 1 AS depth FROM bp_term_relationships r JOIN bp_term_taxonomy tt ON tt.term_taxonomy_id = r.term_taxonomy_id WHERE r.object_id = $1 UNION ALL SELECT p.term_id, p.parent, p.taxonomy, up.depth + 1 FROM up JOIN bp_term_taxonomy p ON p.term_id = up.parent AND p.taxonomy = up.taxonomy WHERE up.depth < 12) SELECT DISTINCT term_id FROM up LIMIT 500"
+    let res = db.query(sql, [bp.db.p_i64(id)], 0)?
+    PostFacts { post, terms: [bp.db.col_i64(x, 0) for x in res.rows] }
+}
+
+priv fn is_live(f: PostFacts) -> bool {
+    match f.post {
+        .Some(p) => p.post_status == "publish"
+        .None => false
+    }
+}
+
+/// Makes the pages stale that a successful write changed. Returns whether it may have been a setting.
+priv fn after_rest_write(state: AppState, target: RestTarget, before: PostFacts, answer: str) -> bool needs { bp.db.Io, std.sys.Stdio, SitePlugins } {
+    let pages: view bp.front.PageCache = state.front.page_cache
+    match target {
+        .Nothing => return false
+        .Site => {
+            pages.purge()
+            return true
+        }
+        .Comment => {
+            let post = id_in("", std.bytes.of_str(answer), "post")
+            if post > 0 { pages.invalidate_comments(post) } else { pages.purge() }
+            return false
+        }
+        .Post { id } => {
+            let after = post_facts(state, if id > 0 { id } else { id_in("", std.bytes.of_str(answer), "id") })
+            forget_pages(pages, before, after)
+            sync_article(state, before, after)
+            post_written(state, before.post, after.post)
+            false
+        }
+    }
+}
+
+/// Makes the pages stale that show a post, by what it was and by what it is.
+priv fn forget_pages(pages: bp.front.PageCache, before: PostFacts, after: PostFacts) {
+    if before.unknown || after.unknown {
+        pages.purge()
+        return
+    }
+    // Saving a draft changes no page.
+    if !is_live(before) && !is_live(after) { return }
+    if before.post is .Some(p) { pages.invalidate_post(p, before.terms) }
+    if after.post is .Some(p) { pages.invalidate_post(p, after.terms) }
+}
+
+// ---------------------------------------------------------------------------
+// Elasticsearch
+// ---------------------------------------------------------------------------
+//
+// The index follows every write of an article. A failure is nobody's error: the article is saved,
+// PostgreSQL has the truth, and `bloodpress es-reindex` brings the index back in line.
+
+/// Several posts of one batch request.
+priv const BATCH_API: str = "/batch/v1"
+/// No list on the admin screens shows more posts at once.
+priv const MAX_SYNC: u64 = 1_000
+/// After this many failures in a row the rest of a list is left out, so that saving never waits long
+/// for a server that is gone.
+priv const MAX_SYNC_LOST: u64 = 3
+
+priv fn sync_article(state: AppState, before: PostFacts, after: PostFacts) needs { bp.db.Io } {
+    let es: view bp.search.EsConfig = state.config.es
+    if !es.is_enabled() { return }
+    if after.post is .Some(p) {
+        // This takes out what is no longer published.
+        let _ = bp.search.es_index_post(state.admin.rest.db, es, p.id)
+    } else if before.post is .Some(p) {
+        // When the database could not say, it is asked again.
+        let _ = if after.unknown { bp.search.es_index_post(state.admin.rest.db, es, p.id) } else { bp.search.es_delete_post(es, p.id) }
+    }
+}
+
+/// Brings posts up to date by what the database says now: published, or gone from the index.
+priv fn sync_posts(state: AppState, ids: [i64]) needs { bp.db.Io } {
+    let lost: u64 = 0
+    for id in ids {
+        if bp.search.es_index_post(state.admin.rest.db, state.config.es, id) { lost = 0 } else { lost += 1 }
+        if lost >= MAX_SYNC_LOST { return }
+    }
+}
+
+priv fn add_id(mut ids: Vec<i64>, id: i64) { if id > 0 && ids.len() < MAX_SYNC && !ids.contains(id) { ids.push(id) } }
+
+/// The posts a batch request writes. New ones have their ids only in the answer; without one they are left
+/// out.
+priv fn batch_ids(registry: bp.core.SiteRegistry, body: [u8], answer: [u8]) -> Vec<i64> {
+    let ids: Vec<i64> = []
+    let asked = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => return ids }
+    let told = std.json.Value.parse_bytes(answer) catch { std.json.Bad { .. } => std.json.Value.Null }
+    let .Some(requests) = asked.get_view("requests") else { return ids }
+    for i in 0..requests.len() {
+        let .Some(one) = requests.at_view(i) else { continue }
+        let path = if one.get_view("path") is .Some(p) { p.as_str() ?? "" } else { "" }
+        let method = if one.get_view("method") is .Some(m) { std.text.ascii_upper_str(m.as_str() ?? "") } else { "POST" }
+        let .Post { id } = rest_target(registry, method, path[..path.find("?") ?? path.len()].clone()) else { continue }
+        add_id(mut ids, if id > 0 { id } else { answered_id(told, i) ?? 0 })
+    }
+    ids
+}
+
+/// The id in answer number `i` of a batch, `.None` when that request was refused.
+priv fn answered_id(told: std.json.Value, i: u64) -> Option<i64> { told.get_view("responses")?.at_view(i)?.get_view("body")?.get_view("id")?.as_i64() }
+
+/// The posts that a form or link of the admin side names. Restoring a revision names only that; its
+/// post is in the address `to` that the screen leads to, "" before it has answered.
+priv fn admin_ids(fields: [(str, str)], to: str) -> Vec<i64> {
+    let ids: Vec<i64> = []
+    for f in fields {
+        if f.0 == "post" || f.0 == "post_ID" || f.0.starts_with("post[") { add_id(mut ids, std.num.parse_i64(f.1.trim()) ?? 0) }
+        if f.0 == "ids" { for one in f.1.split(",") { add_id(mut ids, std.num.parse_i64(one.trim()) ?? 0) } }
+    }
+    if to.contains("/post.php?") { add_id(mut ids, std.num.parse_i64(bp.core.query_get(to[(to.find("?") ?? 0) + 1..].clone(), "post") ?? "") ?? 0) }
+    ids
+}
+
+/// Actions of `admin-ajax.php` that call their post `id`, as others call a comment or a term.
+priv fn names_post(action: str) -> bool {
+    action == "trash-post" || action == "untrash-post" || action == "delete-post" || action == "delete-page"
+}
+
+// ---------------------------------------------------------------------------
+// Admin
+// ---------------------------------------------------------------------------
+
+priv const AJAX_PATH: str = "/wp-admin/admin-ajax.php"
+
+/// Screens and actions that may change posts.
+priv fn may_write_posts(r: Incoming, action: str) -> bool {
+    if r.path == AJAX_PATH { return ajax_writes(action) }
+    if r.path != "/wp-admin/post.php" && r.path != "/wp-admin/edit.php" && r.path != "/wp-admin/revision.php" && r.path != "/wp-admin/admin.php" && r.path != "/wp-admin/upload.php" { return false }
+    r.method == "POST" || r.query.contains("_wpnonce=")
+}
+
+priv fn answer_admin(state: AppState, r: Incoming, body: [u8]) -> Answer needs { SiteIo, std.sys.Stdio, SitePlugins, bp.admin.AdminPlugins } {
+    // Like `$_REQUEST`: the form comes before the address. The forms that carry files are not read here.
+    let fields = if r.method == "POST" && r.path != "/wp-admin/async-upload.php" { form_fields(header_of(r.headers, "content-type"), body) } else { [] }
+    for q in bp.core.parse_query(r.query) { fields.push(q.clone()) }
+    let action = field(fields, "action")
+    let ids = if may_write_posts(r, action) { admin_ids(fields, "") } else { [] }
+    if r.path == AJAX_PATH && names_post(action) { add_id(mut ids, std.num.parse_i64(field(fields, "id").trim()) ?? 0) }
+    let before = posts_now(state, ids)
+
+    let response = bp.admin.handle_admin(state.admin, r.method, r.path, r.query, r.headers, body, r.secure)
+    let said = take_change(mut response)
+    if r.path == AJAX_PATH {
+        if response.status >= 400 { return Answer { response } }
+        if said is .Some(change) {
+            apply_change(state, change)
+            return Answer { response }
+        }
+        if ajax_writes(action) && !is_refusal(response) {
+            state.front.page_cache.purge()
+            posts_changed(state, before, ids)
+        }
+        return Answer { response }
+    }
+    let changed = screen_wrote(r, response)
+    if changed {
+        state.front.page_cache.purge()
+        for id in admin_ids([], response.header("Location") ?? "") { add_id(mut ids, id) }
+        if may_write_posts(r, action) { posts_changed(state, before, ids) }
+    }
+    Answer { response, settings_changed: changed }
+}
+
+priv fn field(fields: [(str, str)], name: str) -> str {
+    for f in fields { if f.0 == name { return f.1.clone() } }
+    ""
+}
+
+/// The text fields of a form body, `[]` when it is no form.
+priv fn form_fields(kind: str, body: [u8]) -> Vec<(str, str)> {
+    let low = std.text.ascii_lower_str(kind)
+    if low.starts_with("application/x-www-form-urlencoded") { return bp.core.parse_query(std.text.from_utf8_lossy(body)) }
+    let mark = low.find("boundary=") ?? low.len()
+    if !low.starts_with("multipart/form-data") || mark == low.len() { return [] }
+    let named = kind[mark + 9..].clone()
+    let boundary = named[..named.find(";") ?? named.len()].clone().replace("\"", "").trim()
+    if boundary.is_empty() || boundary.len() > 200 { return [] }
+    multipart_fields(boundary, body)
+}
+
+priv const MAX_FORM_FIELDS: u64 = 1000
+
+/// Files are left to the handlers that want them.
+priv fn multipart_fields(boundary: str, body: [u8]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let mark = std.bytes.of_str("--$boundary")
+    let n = body.len()
+    let at = std.bytes.find(body, 0, n, mark)
+    while at < n && out.len() < MAX_FORM_FIELDS {
+        let from = at + mark.len()
+        let next = std.bytes.find(body, from, n, mark)
+        // The part after the last boundary is no field.
+        if next >= n { break }
+        at = next
+        let head_end = std.bytes.find(body, from, next, b"\r\n\r\n")
+        if head_end + 6 > next || head_end - from > 8192 { continue }
+        let name = part_name(std.text.from_utf8_lossy(body[from..head_end]))
+        // Its data ends with the line break before the next boundary.
+        if !name.is_empty() { out.push((name, std.text.from_utf8_lossy(body[head_end + 4..next - 2]))) }
+    }
+    out
+}
+
+/// The field a part belongs to, empty for a file.
+priv fn part_name(head: str) -> str {
+    for line in head.split("\r\n") {
+        if !std.text.ascii_lower_str(line).starts_with("content-disposition:") || line.contains("filename") { continue }
+        let from = line.find("name=\"") ?? line.len()
+        if from + 6 > line.len() { return "" }
+        let rest = line[from + 6..].clone()
+        return rest[..rest.find("\"") ?? rest.len()].clone()
+    }
+    ""
+}
+
+/// Whether an action may change what visitors see. Those listed do not, and open editors and the
+/// media library send them all day; an unknown action counts as a change.
+priv fn ajax_writes(action: str) -> bool {
+    match action {
+        "" | "heartbeat" | "rest-nonce" | "wp-remove-post-lock" | "sample-permalink" | "wp-link-ajax" | "get-revision-diffs" => false
+        "query-attachments" | "get-attachment" | "upload-attachment" | "find_posts" | "ajax-tag-search" | "get-post-thumbnail-html" => false
+        "hidden-columns" | "closed-postboxes" | "meta-box-order" | "meta-box-reordering" | "logged-in" | "generate-password" => false
+        "destroy-sessions" | "send-password-reset" | "save-user-color-scheme" | "update-welcome-panel" | "date_format" | "time_format" => false
+        "dismiss-wp-pointer" | "health-check-site-status-result" | "get-community-events" => false
+        _ => true
+    }
+}
+
+/// WordPress answers `0` or `-1` to an action it refuses, often with status 200. Without this check
+/// anyone could empty the page cache.
+priv fn is_refusal(r: http.Response) -> bool {
+    let body = r.body.as_bytes()
+    if body.len() > 40 { return false }
+    let text = std.text.from_utf8_lossy(body).trim()
+    text == "0" || text == "-1" || text.is_empty()
+}
+
+/// Whether a screen changed something. Links such as "Trash" change things by GET, with a nonce, and
+/// then lead away. A refusal is a page, or leads to the login form.
+priv fn screen_wrote(r: Incoming, answer: http.Response) -> bool {
+    if r.path == "/wp-login.php" || r.path == "/wp-admin/async-upload.php" || answer.status >= 400 { return false }
+    let target = answer.header("Location") ?? ""
+    if target.contains("/wp-login.php") { return false }
+    if r.method == "POST" { return true }
+    !target.is_empty() && r.query.contains("_wpnonce=")
+}
+
+// ---------------------------------------------------------------------------
+// Pages
+// ---------------------------------------------------------------------------
+
+/// Whether the browser says that its user is logged in. The name alone proves nothing, but without
+/// it there is no reason to ask the database.
+priv fn has_login_cookie(headers: [(str, str)]) -> bool {
+    for h in headers {
+        if !std.text.eq_ignore_ascii_case(h.0, "cookie") { continue }
+        for c in h.1.split(";") { if c.trim().starts_with("wordpress_logged_in_") { return true } }
+    }
+    false
+}
+
+priv fn answer_page(state: AppState, r: Incoming, body: [u8]) -> http.Response needs { SiteIo, bp.front.FrontPlugins, bp.front.BlockPlugins } {
+    let auth = if has_login_cookie(r.headers) { bp.rest.authenticate(state.admin.rest, r.headers, r.query, r.secure, false) } else { bp.core.AuthContext {} }
+    let form = if r.method == "POST" { form_fields(header_of(r.headers, "content-type"), body) } else { [] }
+    bp.front.handle_front(state.front, bp.front.FrontReq { method: r.method.clone(), path: r.path.clone(), query: r.query.clone(), headers: r.headers.clone(), form, auth })
+}
+
+// ---------------------------------------------------------------------------
+// The live site
+// ---------------------------------------------------------------------------
+
+/// The site being served. `AppState` is shared by handle, so a request keeps the one it started
+/// with; the lock is held only to copy or replace that handle.
+pub struct Live {
+    priv current: Mutex<Shared<AppState>>
+    /// Held while the options are compared and a new state is loaded, so that of two changes the
+    /// later one stays. Requests never wait for it unless they change settings themselves.
+    priv loading: Mutex<u64>
+}
+
+pub fn Live.open(config: ServerConfig) -> Live needs { SiteIo, SitePlugins } fails { bp.core.BpError } {
+    update_plugin_schemas(config)?
+    let state = AppState.load(config)?
+    Live { current: Mutex.new(Shared.new(move state)), loading: Mutex.new<u64>(0) }
+}
+
+/// Call this when no request is running any more.
+pub fn Live.close(move live: Live) needs { SiteIo, std.sys.Stdio, SitePlugins } {
+    live.tick_plugins()
+    let Live { current, loading } = move live
+    drop_state(Mutex.into_inner(move current))
+    let _ = Mutex.into_inner(move loading)
+}
+
+/// A handle on the state of now; give it to `drop_state` afterwards.
+pub fn Live.state(live: Live) -> Shared<AppState> { Mutex.with(live.current, { mut s => s.share() }) }
+
+pub fn drop_state(move s: Shared<AppState>) needs { std.sys.Net, std.sys.Poll } { Shared.release_with(move s, { move state => AppState.close(move state) }) }
+
+/// See `quick_answer`.
+pub fn Live.quick(live: Live, req: http.Request) -> Option<http.Response> needs { SiteIo } {
+    let s = live.state()
+    let out = Shared.with(s, { state => quick_answer(state, req) })
+    drop_state(move s)
+    out
+}
+
+/// Answers a request. After a change of settings the new ones are in place before the answer goes
+/// out, since the browser asks for the next page at once.
+pub fn Live.handle(live: Live, req: http.Request) -> http.Response needs { SiteIo, std.sys.Stdio, Plugins } {
+    let s = live.state()
+    let answer = Shared.with(s, { state => dispatch(state, req) })
+    drop_state(move s)
+    if answer.settings_changed { live.refresh_or_report() }
+    answer.response
+}
+
+/// Loads the site again if its options no longer match, and returns whether it did.
+pub fn Live.refresh(live: Live) -> bool needs { SiteIo, SitePlugins } fails { bp.core.BpError } {
+    Mutex.with(live.loading, { mut count =>
+        let fresh = live.reload_if_stale()?
+        if fresh { count += 1 }
+        fresh
+    })
+}
+
+/// Without the new settings the site goes on with the old ones, and tries again at the next tick.
+priv fn Live.refresh_or_report(live: Live) needs { SiteIo, std.sys.Stdio, SitePlugins } {
+    let done = try live.refresh()
+    if done is .Err(e) { report("cannot load the changed settings", e) }
+}
+
+priv fn report(what: str, e: bp.core.BpError) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("bloodpress: $what: ${e.message()}") }
+
+priv fn Live.reload_if_stale(live: Live) -> bool needs { SiteIo, SitePlugins } fails { bp.core.BpError } {
+    let s = live.state()
+    defer drop_state(move s)
+    let config = Shared.with(s, { state => state.config.clone() })
+    let have = Shared.with(s, { state => site_fingerprint(state.site()) })
+    let version = Shared.with(s, { state => state.site().wp_version.clone() })
+    let options = Shared.with(s, { state => try bp.db.load_autoload_options(state.admin.rest.db) })?
+    if site_fingerprint(site_config(config, config.secrets, version, options)) == have { return false }
+    let fresh = Shared.new(AppState.load(config)?)
+    let old = Mutex.with(live.current, { mut now => std.mem.replace(mut now, move fresh) })
+    // Requests that still use it keep it open.
+    drop_state(move old)
+    true
+}
+
+/// Gives the plugins their turn.
+priv fn Live.tick_plugins(live: Live) needs { SiteIo, std.sys.Stdio, SitePlugins } {
+    let s = live.state()
+    let done = Shared.with(s, { state => try SitePlugins.on_tick(state.admin.rest.db, state.site()) })
+    drop_state(move s)
+    if done is .Err(e) { report("the regular work of a plugin failed", e) }
+}
+
+/// Work that belongs to no request; call it every few seconds. `slow` adds what is needed once a
+/// minute. Settings are compared here too, for changes made through another server.
+pub fn Live.tick(live: Live, slow: bool) needs { SiteIo, std.sys.Stdio, SitePlugins } {
+    live.refresh_or_report()
+    live.tick_plugins()
+    if !slow { return }
+    let s = live.state()
+    let purged = Shared.with(s, { state => try bp.db.purge_expired_transients(state.admin.rest.db) })
+    drop_state(move s)
+    if purged is .Err(e) { report("cannot remove expired transients", e) }
+}

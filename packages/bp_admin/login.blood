@@ -1,0 +1,466 @@
+namespace bp.admin
+
+// `wp-login.php`: logging in and out, resetting a password, and passwords of single posts.
+
+priv const DAY_SEC: i64 = 86400
+priv const ERROR: str = "<strong>Error:</strong>"
+
+/// What the login screen shows above its form.
+priv struct LoginView {
+    action: str = "login"
+    title: str = "Log In"
+    /// Markup of a notice, already complete.
+    message: str = ""
+    /// Markup, one entry per error.
+    errors: Vec<str> = []
+    /// Whether the form shakes, as it does for a wrong password.
+    shake: bool = false
+    interim: str = ""
+    focus: str = "user_login"
+    scripts: Vec<str> = []
+}
+
+priv fn handle_login(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestIo } fails { bp.core.BpError } {
+    let action = any_arg(c, "action")
+    if has_field(c.req.get, "key") && action.is_empty() { action = "resetpass" }
+    match action {
+        "logout" => logout(env, c)?
+        "lostpassword" | "retrievepassword" => lost_password(env, c)?
+        "rp" | "resetpass" => reset_password(env, c)?
+        "postpass" => post_password(env, c)?
+        "register" => redirect("${site_url(env)}/wp-login.php?registration=disabled")
+        _ => login(env, c)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The page
+// ---------------------------------------------------------------------------
+
+/// `login_header()`, `form` and `login_footer()`.
+priv fn login_page(env: AdminEnv, c: AdminCtx, v: LoginView, form: str) -> str {
+    let site = site_url(env)
+    let blog = esc(blog_name(c, env))
+    let h = bp.core.HtmlBuf.with_capacity(16384)
+    h.raw("<!DOCTYPE html>\n\t<html lang=\"en-US\">\n\t<head>\n\t<meta http-equiv=\"Content-Type\" content=\"text/html; charset=UTF-8\" />\n\t<title>${v.title} &lsaquo; $blog &#8212; WordPress</title>\n\t<meta name='robots' content='max-image-preview:large, noindex, noarchive' />\n")
+    h.raw(render_styles_html(env.assets.resolve_styles(["login"]), [], site))
+    let interim = ""
+    if !v.interim.is_empty() {
+        interim = if v.interim == "success" { " interim-login interim-login-success" } else { " interim-login" }
+        h.raw("\t<style>html{background-color: transparent;}</style>\n")
+    }
+    h.raw("\t<meta name='referrer' content='strict-origin-when-cross-origin' />\n\t\t<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\" />\n\t\t</head>\n\t<body class=\"login no-js login-action-${v.action} wp-core-ui admin-color-modern$interim locale-en-us\">\n\t<script>\ndocument.body.className = document.body.className.replace('no-js','js');\n</script>\n\n\t\t\t\t<h1 class=\"screen-reader-text\">${v.title}</h1>\n\t\t\t<div id=\"login\">\n\t\t<h1 role=\"presentation\" class=\"wp-login-logo\"><a href=\"https://wordpress.org/\">Powered by WordPress</a></h1>\n\t")
+    h.raw(v.message)
+    h.raw(login_errors(v.errors))
+    h.raw("\n")
+    h.raw(form)
+    if v.interim.is_empty() {
+        h.raw("\t\t<p id=\"backtoblog\">\n\t\t\t<a href=\"${esc_url("${home_url(env)}/")}\">&larr; Go to $blog</a>\t\t</p>\n\t\t\t")
+    }
+    h.raw("</div>\n\t\t\n\t")
+    if !v.focus.is_empty() && v.action != "login" {
+        h.raw("<script>\n\t\ttry{document.getElementById('${v.focus}').focus();}catch(e){}\n\t\tif(typeof wpOnload==='function')wpOnload();\n\t\t\n</script>\n")
+    }
+    h.raw(scripts_html(env, c, env.assets.resolve_scripts(v.scripts), [], login_inlines()))
+    if v.shake { h.raw("<script>\ndocument.querySelector('form').classList.add('shake');\n</script>\n") }
+    // Whoever logs in will need the dashboard's files next.
+    if has_icons(env) && v.interim.is_empty() && login_target(env, c, bp.core.User { roles: ["administrator"] }).starts_with(admin_url(env, "")) {
+        let links = ""
+        for s in env.assets.resolve_scripts(["jquery", "utils"]) {
+            let loaded = v.scripts.contains("user-profile") && s.handle.starts_with("jquery")
+            if !s.src.is_empty() && !loaded { links.push("<link rel='prefetch' href='${esc_url(asset_url(site, s.src, s.ver))}' as='script' />\n") }
+        }
+        h.raw(prefetch_links(env, links, ["admin-bar", "wp-auth-check", "wp-commands", "wp-admin", "buttons"], env.assets.resolve_styles(["login"])))
+    }
+    h.raw("\t</body>\n\t</html>\n\t")
+    h.into_str()
+}
+
+priv fn login_inlines() -> Vec<InlineScript> {
+    [InlineScript { handle: "wp-i18n", after: ["wp.i18n.setLocaleData( { 'text direction\\u0004ltr': [ 'ltr' ] } );"] }]
+}
+
+priv fn login_errors(errors: [str]) -> str {
+    if errors.len() == 0 { return "" }
+    if errors.len() == 1 { return "<div class=\"notice notice-error\" id=\"login_error\"><p>${errors[0]}</p></div>" }
+    let list = ""
+    for e in errors { list.push("<li>$e</li>") }
+    "<div class=\"notice notice-error\" id=\"login_error\"><ul class=\"login-error-list\">$list</ul></div>"
+}
+
+priv fn login_response(env: AdminEnv, c: AdminCtx, v: LoginView, form: str, cookies: str) -> http.Response {
+    let r = html_page(200, login_page(env, c, v, form))
+    r.headers = "$ADMIN_HEADERS${set_cookie(c, "wordpress_test_cookie", "WP Cookie check", 0, site_path(env))}$cookies"
+    r
+}
+
+/// The login form with the links under it.
+priv fn login_form(env: AdminEnv, c: AdminCtx, v: LoginView, login_name: str) -> http.Response {
+    let vals: Map<str, str> = Map.new()
+    let described = ""
+    if !v.errors.is_empty() { described = " aria-describedby=\"login_error\"" } else if !v.message.is_empty() { described = " aria-describedby=\"login-message\"" }
+    vals.insert("described", described)
+    vals.insert("log", login_name.clone())
+    vals.insert("rememberme", any_arg(c, "rememberme"))
+    let target = any_arg(c, "redirect_to")
+    vals.insert("redirect_to", if target.is_empty() { admin_url(env, "") } else { target })
+    let form = fill(env, c, LOGIN_FORM, vals)
+    if !v.interim.is_empty() {
+        form = form.replace("<input type=\"hidden\" name=\"testcookie\" value=\"1\" />", "<input type=\"hidden\" name=\"interim-login\" value=\"1\" />\n\t\t\t\t\t\t\t\t\t<input type=\"hidden\" name=\"testcookie\" value=\"1\" />")
+    } else {
+        form.push("\n\t\t\t\t\t<p id=\"nav\">\n\t\t\t\t<a class=\"wp-login-lost-password\" href=\"${site_url(env)}/wp-login.php?action=lostpassword\">Lost your password?</a>\t\t\t</p>\n\t\t\t")
+    }
+    let focus = if login_name.is_empty() { "user_login" } else { "user_pass" }
+    form.push("<script>\nfunction wp_attempt_focus() {setTimeout( function() {try {d = document.getElementById( \"$focus\" );d.focus(); d.select();} catch( er ) {}}, 200);}\nwp_attempt_focus();\nif ( typeof wpOnload === 'function' ) { wpOnload() }\n</script>\n")
+    let page = v.clone()
+    page.scripts = ["user-profile"]
+    if has_icons(env) { page.scripts.push("wp-tooltip") }
+    let cookies = if any_arg(c, "reauth").is_empty() { "" } else { cleared_cookies(env, c) }
+    login_response(env, c, page, form, cookies)
+}
+
+// ---------------------------------------------------------------------------
+// Cookies
+// ---------------------------------------------------------------------------
+
+/// A `Set-Cookie` line. `expires` 0 lasts until the browser closes, as in WordPress.
+priv fn set_cookie(c: AdminCtx, name: str, value: str, expires: i64, path: str) -> str {
+    let out = "Set-Cookie: $name=${bp.core.url_encode(value).replace("+", "%20")}; "
+    if expires != 0 {
+        let age = if expires > c.now { expires - c.now } else { 0 }
+        out.push("expires=${bp.core.unix_to_rfc2822(expires).replace("+0000", "GMT")}; Max-Age=$age; ")
+    }
+    out.push("path=$path; ${if c.req.is_secure { "secure; " } else { "" }}HttpOnly\r\n")
+    out
+}
+
+/// The three cookies of a login: the admin and plugin directories, and the whole site.
+priv fn auth_cookies(env: AdminEnv, c: AdminCtx, user: bp.core.User, token: str, expiration: i64, expires: i64) -> str {
+    let cfg = env.rest.config.clone()
+    let (name, scheme) = if c.req.is_secure { (bp.core.secure_auth_cookie_name(cfg.site_url), "secure_auth") } else { (bp.core.auth_cookie_name(cfg.site_url), "auth") }
+    let admin = bp.core.build_auth_cookie(cfg, user, expiration, token, scheme)
+    let base = site_path(env)
+    let out = set_cookie(c, name, admin, expires, "${base}wp-content/plugins")
+    out.push(set_cookie(c, name, admin, expires, "${base}wp-admin"))
+    if c.req.path.starts_with("/wp/") && !base.ends_with("/wp/") {
+        out.push(set_cookie(c, name, admin, expires, "${base}wp/wp-admin"))
+    }
+    out.push(set_cookie(c, bp.core.logged_in_cookie_name(cfg.site_url), bp.core.build_auth_cookie(cfg, user, expiration, token, "logged_in"), expires, base))
+    out
+}
+
+/// `wp_clear_auth_cookie()`.
+priv fn cleared_cookies(env: AdminEnv, c: AdminCtx) -> str {
+    let site = env.rest.config.site_url.clone()
+    let past = c.now - 365 * DAY_SEC
+    let base = site_path(env)
+    let out = ""
+    for name in [bp.core.auth_cookie_name(site), bp.core.secure_auth_cookie_name(site)] {
+        out.push(set_cookie(c, name, " ", past, "${base}wp-admin"))
+        if c.req.path.starts_with("/wp/") && !base.ends_with("/wp/") {
+            out.push(set_cookie(c, name, " ", past, "${base}wp/wp-admin"))
+        }
+        out.push(set_cookie(c, name, " ", past, "${base}wp-content/plugins"))
+    }
+    out.push(set_cookie(c, bp.core.logged_in_cookie_name(site), " ", past, base))
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Log in, log out
+// ---------------------------------------------------------------------------
+
+priv fn login(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestIo } fails { bp.core.BpError } {
+    let v = LoginView {}
+    if has_field(c.req.get, "interim-login") || has_field(c.req.post, "interim-login") { v.interim = "1" }
+    if is_post(c) && has_field(c.req.post, "log") { return try_login(env, c, move v)? }
+    let note = ""
+    if !get_arg(c, "loggedout").is_empty() { note = "You are now logged out." }
+    if get_arg(c, "registration") == "disabled" { v.errors.push("$ERROR User registration is currently not allowed.") }
+    if get_arg(c, "checkemail") == "confirm" { note = "Check your email for the confirmation link, then visit the <a href=\"${site_url(env)}/wp-login.php\">login page</a>." }
+    if !v.interim.is_empty() { note = "Your session has expired. Please log in to continue where you left off." }
+    if !note.is_empty() { v.message = "<div class=\"notice notice-info message\" id=\"login-message\"><p>$note</p></div>" }
+    login_form(env, c, v, get_arg(c, "log"))
+}
+
+/// The user a login name or email address stands for.
+priv fn find_login(env: AdminEnv, name: str) -> Option<bp.core.User> needs { bp.rest.RestIo } fails { bp.core.BpError } {
+    if bp.db.get_user_by_login(env.rest.db, name)? is .Some(u) { return .Some(u) }
+    if name.contains("@") { bp.db.get_user_by_email(env.rest.db, name)? } else { .None }
+}
+
+priv fn try_login(env: AdminEnv, c: AdminCtx, move v: LoginView) -> http.Response needs { bp.rest.RestIo } fails { bp.core.BpError } {
+    let name = post_arg(c, "log").trim()
+    let password = post_arg(c, "pwd").trim()
+    if name.is_empty() { v.errors.push("$ERROR The username field is empty.") }
+    if password.is_empty() { v.errors.push("$ERROR The password field is empty.") }
+    v.shake = true
+    if !v.errors.is_empty() { return login_form(env, c, v, name) }
+    let lost = "<a href=\"${site_url(env)}/wp-login.php?action=lostpassword\">Lost your password?</a>"
+    let .Some(user) = find_login(env, name)? else {
+        v.errors.push(if name.contains("@") { "Unknown email address. Check again or try your username." } else { "$ERROR The username <strong>${esc(name)}</strong> is not registered on this site. If you are unsure of your username, try your email address instead." })
+        return login_form(env, c, v, "")
+    }
+    if !bp.core.verify_wp_password(password, user.user_pass) {
+        let who = if user.user_login == name { "username" } else { "email address" }
+        v.errors.push("$ERROR The password you entered for the $who <strong>${esc(name)}</strong> is incorrect. $lost")
+        return login_form(env, c, v, name)
+    }
+    if has_field(c.req.post, "testcookie") && cookie_of(c.req, "wordpress_test_cookie").is_none() {
+        v.shake = false
+        v.errors.push("<strong>Error:</strong> Cookies are blocked or not supported by your browser. You must <a href=\"https://developer.wordpress.org/advanced-administration/wordpress/cookies/#enable-cookies-in-your-browser\">enable cookies</a> to use WordPress.")
+        return login_form(env, c, v, name)
+    }
+    if bp.core.wp_password_needs_rehash(user.user_pass) {
+        user.user_pass = hash_password(password)?
+        user = bp.db.update_user(env.rest.db, user)?
+    }
+    let cookies = start_session(env, c, user, post_arg(c, "rememberme") == "forever")?
+    if !v.interim.is_empty() { return interim_done(env, c, cookies) }
+    redirect_with(login_target(env, c, user), cookies)
+}
+
+/// The page that tells the dialog around it that the login worked.
+priv fn interim_done(env: AdminEnv, c: AdminCtx, cookies: str) -> http.Response {
+    let v = LoginView { interim: "success", message: "<p class=\"message\">You have logged in successfully.</p>", focus: "" }
+    login_response(env, c, v, "", cookies)
+}
+
+/// Opens a session for two days, or fourteen with "Remember Me", and answers with its cookies.
+priv fn start_session(env: AdminEnv, c: AdminCtx, user: bp.core.User, remember: bool) -> str needs { bp.rest.RestIo } fails { bp.core.BpError } {
+    let token = random_password(43, false)?
+    let expiration = c.now + (if remember { 14 } else { 2 }) * DAY_SEC
+    let agent = header_of(c.req, "user-agent")
+    bp.db.create_session(env.rest.db, bp.core.UserSession {
+        token_hash: bp.core.sha256_hex(std.bytes.of_str(token))
+        user_id: user.id
+        ip: header_of(c.req, "x-real-ip")
+        user_agent: cut(agent, 512)
+        login_at: c.now
+        expires_at: expiration
+    })?
+    // The cookie outlives the session by twelve hours, so a late request still finds its login name.
+    auth_cookies(env, c, user, token, expiration, if remember { expiration + DAY_SEC / 2 } else { 0 })
+}
+
+priv fn login_target(env: AdminEnv, c: AdminCtx, user: bp.core.User) -> str {
+    let asked = any_arg(c, "redirect_to")
+    let admin = admin_url(env, "")
+    let target = safe_target(env, asked, admin)
+    if target == admin || target == "wp-admin/" || target.is_empty() {
+        if !bp.core.user_has_cap(user, "edit_posts") {
+            return if bp.core.user_has_cap(user, "read") { admin_url(env, "profile.php") } else { "${home_url(env)}/" }
+        }
+        return admin
+    }
+    target
+}
+
+/// The path `/wp-login.php` only gets the site-wide cookie, so that is what names the session.
+priv fn logout(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestIo } fails { bp.core.BpError } {
+    let done = safe_target(env, any_arg(c, "redirect_to"), "${site_url(env)}/wp-login.php?loggedout=true")
+    let .Some(found) = find_user(env, c.req, c.now, true)? else { return redirect_with(done, cleared_cookies(env, c)) }
+    let mine = c.clone()
+    mine.user = found.0.clone()
+    mine.token = found.1.clone()
+    if !nonce_ok(env, mine, any_arg(c, "_wpnonce"), "log-out") {
+        // WordPress asks instead of failing: the link may simply be old.
+        let link = esc_url(logout_url(env, mine))
+        return die_page(403, "WordPress Failure Notice.", "<p>You are attempting to log out of ${esc(blog_name(c, env))}</p><p>Do you really want to <a href=\"$link\">log out</a>?</p>")
+    }
+    let _ = bp.db.delete_session(env.rest.db, bp.core.sha256_hex(std.bytes.of_str(mine.token)))?
+    redirect_with(done, cleared_cookies(env, c))
+}
+
+// ---------------------------------------------------------------------------
+// Passwords
+// ---------------------------------------------------------------------------
+
+priv fn hash_password(password: str) -> str needs { std.sys.Random } fails { bp.core.BpError } {
+    bp.core.hash_wp_password(password) catch { std.os.Errno { .. } => fail .Internal("no random numbers") }
+}
+
+/// `wp_generate_password()`.
+priv fn random_password(len: u64, special: bool) -> str needs { std.sys.Random } fails { bp.core.BpError } {
+    let chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    if special { chars.push("!@#$%^&*()") }
+    let n = chars.len()
+    let out = std.bytes.Bytes.new()
+    while out.len() < len {
+        let bytes = std.sys.Random.bytes(64) catch { std.os.Errno { .. } => fail .Internal("no random numbers") }
+        for b in bytes {
+            // Values past the last whole multiple would make some characters more likely.
+            if b.to_u64() < 256 / n * n && out.len() < len { out.push_byte(chars.byte(b.to_u64() % n)) }
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Hands a message to the background jobs, which send it.
+priv fn queue_mail(env: AdminEnv, to: str, subject: str, message: str) needs { bp.rest.RestIo } fails { bp.core.BpError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("to", to)
+    w.field_str("subject", subject)
+    w.field_str("message", message)
+    w.end_object()
+    let _ = env.rest.db.exec("INSERT INTO bp_cron_jobs (hook, args) VALUES ('bp_send_mail', $1::text::jsonb)", [bp.db.p_str(w.finish())], 0)?
+}
+
+/// Stores the hash of a new key and mails the link to choose a password with it.
+priv fn send_reset_link(env: AdminEnv, c: AdminCtx, user: bp.core.User) needs { bp.rest.RestIo } fails { bp.core.BpError } {
+    let key = random_password(20, false)?
+    let stored = "${c.now}:${bp.core.sha256_hex(std.bytes.of_str(key))}"
+    let _ = env.rest.db.exec("UPDATE bp_users SET user_activation_key = $2 WHERE id = $1", [bp.db.p_i64(user.id), bp.db.p_str(stored)], 0)?
+    let blog = bp.core.decode_entities(blog_name(c, env))
+    let link = "${site_url(env)}/wp-login.php?login=${bp.core.url_encode(user.user_login)}&key=$key&action=rp&wp_lang=en_US"
+    let text = "Someone has requested a password reset for the following account:\r\n\r\nSite Name: $blog\r\n\r\nUsername: ${user.user_login}\r\n\r\nIf this was a mistake, ignore this email and nothing will happen.\r\n\r\nTo reset your password, visit the following address:\r\n\r\n$link\r\n\r\n"
+    queue_mail(env, user.user_email, "[$blog] Password Reset", text)?
+}
+
+priv fn lost_password(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestIo } fails { bp.core.BpError } {
+    let v = LoginView { action: "lostpassword", title: "Lost Password" }
+    let name = post_arg(c, "user_login").trim()
+    if is_post(c) {
+        if name.is_empty() {
+            v.errors.push("$ERROR Please enter a username or email address.")
+        } else if find_login(env, name)? is .Some(user) {
+            send_reset_link(env, c, user)?
+            return redirect(safe_target(env, post_arg(c, "redirect_to"), "${site_url(env)}/wp-login.php?checkemail=confirm"))
+        } else {
+            v.errors.push("$ERROR There is no account with that username or email address.")
+        }
+        v.shake = true
+    }
+    match get_arg(c, "error") {
+        "invalidkey" => v.errors.push("$ERROR Your password reset link appears to be invalid. Please request a new link below.")
+        "expiredkey" => v.errors.push("$ERROR Your password reset link has expired. Please request a new link below.")
+        _ => {}
+    }
+    v.message = "<div class=\"notice notice-info message\"><p>Please enter your username or email address. You will receive an email message with instructions on how to reset your password.</p></div>"
+    let vals: Map<str, str> = Map.new()
+    vals.insert("described", if v.errors.is_empty() { "" } else { " aria-describedby=\"login_error\"" })
+    vals.insert("user_login", name)
+    vals.insert("redirect_to", any_arg(c, "redirect_to"))
+    let form = "${fill(env, c, LOST_FORM, vals)}\n\t\t<p id=\"nav\">\n\t\t\t<a class=\"wp-login-log-in\" href=\"${site_url(env)}/wp-login.php\">Log in</a>\n\t\t\t\t\t</p>\n\t\t"
+    login_response(env, c, v, form, "")
+}
+
+/// The user whose stored key matches: `Ok(None)` for a wrong key, `Err` for one older than a day.
+priv fn user_for_key(env: AdminEnv, c: AdminCtx, login_name: str, key: str) -> Option<bp.core.User> needs { bp.rest.RestIo } fails { bp.core.BpError } {
+    let .Some(user) = bp.db.get_user_by_login(env.rest.db, login_name)? else { return .None }
+    let res = env.rest.db.query("SELECT user_activation_key FROM bp_users WHERE id = $1", [bp.db.p_i64(user.id)], 0)?
+    if res.rows.len() == 0 { return .None }
+    let stored = bp.db.col_str(res.rows[0], 0)
+    let colon = stored.find(":") ?? return .None
+    let want = std.bytes.of_str(stored[colon + 1..].clone())
+    if key.is_empty() || !std.crypto.ct_eq(std.bytes.of_str(bp.core.sha256_hex(std.bytes.of_str(key))), want) { return .None }
+    if to_id(stored[..colon].clone()) + DAY_SEC < c.now { fail .Conflict("expired") }
+    .Some(user)
+}
+
+/// The key travels in the link once and is kept in a cookie after that, so that it does not stay
+/// in the address bar.
+priv fn reset_password(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestIo } fails { bp.core.BpError } {
+    let base = "${site_url(env)}/wp-login.php"
+    let path = "${site_path(env)}wp-login.php"
+    let cookie = "wp-resetpass-${bp.core.cookie_hash(env.rest.config.site_url)}"
+    if has_field(c.req.get, "key") && has_field(c.req.get, "login") {
+        return redirect_with("$base?action=rp", set_cookie(c, cookie, "${get_arg(c, "login")}:${get_arg(c, "key")}", 0, path))
+    }
+    let gone = set_cookie(c, cookie, " ", c.now - 365 * DAY_SEC, path)
+    let raw = bp.core.url_decode(cookie_of(c.req, cookie) ?? "")
+    let colon = raw.find(":") ?? 0
+    let bad = redirect_with("$base?action=lostpassword&error=invalidkey", gone)
+    if colon == 0 { return bad }
+    let login_name = raw[..colon].clone()
+    let key = raw[colon + 1..].clone()
+    let found = user_for_key(env, c, login_name, key) catch {
+        bp.core.BpError.Conflict(_) => return redirect_with("$base?action=lostpassword&error=expiredkey", gone)
+        e => fail e
+    }
+    let .Some(user) = found else { return bad }
+    let v = LoginView { action: "resetpass", title: "Reset Password", focus: "pass1", scripts: ["utils", "user-profile"] }
+    let sent = has_field(c.req.post, "pass1")
+    if sent && !std.crypto.ct_eq(std.bytes.of_str(post_arg(c, "rp_key")), std.bytes.of_str(key)) { return bad }
+    let pass = post_arg(c, "pass1").trim()
+    if sent && pass.is_empty() && !post_arg(c, "pass1").is_empty() { v.errors.push("The password cannot be a space or all spaces.") }
+    if !pass.is_empty() && post_arg(c, "pass2").trim() != pass { v.errors.push("$ERROR The passwords do not match.") }
+    if !pass.is_empty() && v.errors.is_empty() {
+        change_password(env, user, pass)?
+        v.title = "Password Reset"
+        v.focus = ""
+        v.message = "<div class=\"notice notice-info message reset-pass\"><p>Your password has been reset. <a href=\"$base\">Log in</a></p></div>"
+        return login_response(env, c, v, "", gone)
+    }
+    v.message = "<div class=\"notice notice-info message reset-pass\"><p>Enter your new password below or generate one.</p></div>"
+    login_response(env, c, v, reset_form(env, login_name, key)?, "")
+}
+
+/// Saves a new password, ends every session and makes the reset link worthless.
+priv fn change_password(env: AdminEnv, user: bp.core.User, password: str) needs { bp.rest.RestIo } fails { bp.core.BpError } {
+    let u = user.clone()
+    u.user_pass = hash_password(password)?
+    let _ = bp.db.update_user(env.rest.db, u)?
+    let _ = env.rest.db.exec("UPDATE bp_users SET user_activation_key = '' WHERE id = $1", [bp.db.p_i64(u.id)], 0)?
+    let _ = bp.db.delete_all_user_sessions(env.rest.db, u.id)?
+}
+
+priv fn reset_form(env: AdminEnv, login_name: str, key: str) -> str needs { std.sys.Random } fails { bp.core.BpError } {
+    let base = "${site_url(env)}/wp-login.php"
+    let suggested = esc(random_password(16, true)?)
+    "\t\t<form name=\"resetpassform\" id=\"resetpassform\" action=\"$base?action=resetpass\" method=\"post\" autocomplete=\"off\">\n\t\t\t<input type=\"hidden\" id=\"user_login\" value=\"${esc(login_name)}\" autocomplete=\"off\" />\n\n\t\t\t<div class=\"user-pass1-wrap\">\n\t\t\t\t<p>\n\t\t\t\t\t<label for=\"pass1\">New password</label>\n\t\t\t\t</p>\n\n\t\t\t\t<div class=\"wp-pwd\">\n\t\t\t\t\t<input type=\"password\" name=\"pass1\" id=\"pass1\" class=\"input password-input ltr\" size=\"24\" value=\"\" autocomplete=\"new-password\" spellcheck=\"false\" data-reveal=\"1\" data-pw=\"$suggested\" aria-describedby=\"pass-strength-result\" />\n\n\t\t\t\t\t<button type=\"button\" class=\"button button-secondary wp-hide-pw hide-if-no-js\" data-toggle=\"0\" aria-label=\"Hide password\">\n\t\t\t\t\t\t<span class=\"dashicons dashicons-hidden\" aria-hidden=\"true\"></span>\n\t\t\t\t\t</button>\n\t\t\t\t\t<div id=\"pass-strength-result\" class=\"hide-if-no-js\" aria-live=\"polite\">Strength indicator</div>\n\t\t\t\t</div>\n\t\t\t\t<div class=\"pw-weak\">\n\t\t\t\t\t<input type=\"checkbox\" name=\"pw_weak\" id=\"pw-weak\" class=\"pw-checkbox\" />\n\t\t\t\t\t<label for=\"pw-weak\">Confirm use of weak password</label>\n\t\t\t\t</div>\n\t\t\t</div>\n\n\t\t\t<p class=\"user-pass2-wrap\">\n\t\t\t\t<label for=\"pass2\">Confirm new password</label>\n\t\t\t\t<input type=\"password\" name=\"pass2\" id=\"pass2\" class=\"input\" size=\"20\" value=\"\" autocomplete=\"new-password\" spellcheck=\"false\" />\n\t\t\t</p>\n\n\t\t\t<p class=\"description indicator-hint\">Hint: The password should be at least twelve characters long. To make it stronger, use upper and lower case letters, numbers, and symbols like ! &quot; ? $ % ^ &amp; ).</p>\n\n\t\t\t<input type=\"hidden\" name=\"rp_key\" value=\"${esc(key)}\" />\n\t\t\t<p class=\"submit reset-pass-submit\">\n\t\t\t\t<button type=\"button\" class=\"button wp-generate-pw hide-if-no-js skip-aria-expanded\">Generate Password</button>\n\t\t\t\t<input type=\"submit\" name=\"wp-submit\" id=\"wp-submit\" class=\"button button-primary button-large\" value=\"Save Password\" />\n\t\t\t</p>\n\t\t</form>\n\n\t\t<p id=\"nav\">\n\t\t\t<a class=\"wp-login-log-in\" href=\"$base\">Log in</a>\n\t\t\t\t\t</p>\n\t\t"
+}
+
+/// The password of a protected post, remembered for ten days as a hash.
+priv fn post_password(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestIo } fails { bp.core.BpError } {
+    let ref = if has_field(c.req.post, "redirect_to") { post_arg(c, "redirect_to") } else { header_of(c.req, "referer") }
+    let target = safe_target(env, ref, "${home_url(env)}/")
+    let given = post_arg(c, "post_password")
+    if !has_field(c.req.post, "post_password") || given.len() > 4096 { return redirect(target) }
+    let name = "wp-postpass_${bp.core.cookie_hash(env.rest.config.site_url)}"
+    redirect_with(target, set_cookie(c, name, hash_password(given)?, c.now + 10 * DAY_SEC, site_path(env)))
+}
+
+// ---- Markup of WordPress 7.2 (GPL-2.0-or-later) ----
+
+priv const LOGIN_FORM: str = r#"		<form name="loginform" id="loginform" action="[[site]]/wp-login.php" method="post">
+			<p>
+				<label for="user_login">Username or Email Address</label>
+				<input type="text" name="log" id="user_login"[[raw:described]] class="input ltr" value="[[attr:log]]" size="20" autocapitalize="off" autocomplete="username" required="required" />
+			</p>
+
+			<div class="user-pass-wrap">
+				<label for="user_pass">Password</label>
+				<div class="wp-pwd">
+					<input type="password" name="pwd" id="user_pass"[[raw:described]] class="input password-input ltr" value="" size="20" autocomplete="current-password" spellcheck="false" required="required" />
+					<button type="button" class="button button-secondary wp-hide-pw hide-if-no-js" data-toggle="0" aria-label="Show password">
+						<span class="dashicons dashicons-visibility" aria-hidden="true"></span>
+					</button>
+				</div>
+			</div>
+									<p class="forgetmenot">
+				<input name="rememberme" type="checkbox" id="rememberme" value="forever"[[checked:rememberme=forever]]  />
+				<label for="rememberme">Remember Me</label>
+				<span class="wp-tooltip wp-is-toggletip">
+				<button aria-haspopup="dialog" aria-label="Help" class="wp-tooltip__toggle" popovertarget="rememberme-help-toggletip" type="button"><span aria-hidden="true" class="dashicons dashicons-editor-help"></span></button>
+				<span popover="hint" id="rememberme-help-toggletip-hint" class="wp-tooltip__bubble wp-tooltip__hint" aria-hidden="true"><span class="wp-tooltip__text">Help</span></span><span popover="auto" id="rememberme-help-toggletip" class="wp-tooltip__bubble" role="dialog" aria-label="Help" tabindex="-1" autofocus><span id="rememberme-help-toggletip-text" class="wp-tooltip__text">Selecting &quot;Remember Me&quot; increases the length of time until you&#8217;re asked to log in again on this device. To keep your account secure, use this option only on your personal devices.</span><button type="button" class="wp-tooltip__close" popovertarget="rememberme-help-toggletip" popovertargetaction="hide" aria-label="Close"><span class="dashicons dashicons-no-alt" aria-hidden="true"></span></button></span></span>			</p>
+			<p class="submit">
+				<input type="submit" name="wp-submit" id="wp-submit" class="button button-primary button-large" value="Log In" />
+									<input type="hidden" name="redirect_to" value="[[attr:redirect_to]]" />
+									<input type="hidden" name="testcookie" value="1" />
+			</p>
+		</form>
+"#
+
+priv const LOST_FORM: str = r#"		<form name="lostpasswordform" id="lostpasswordform" action="[[site]]/wp-login.php?action=lostpassword" method="post">
+			<p>
+				<label for="user_login">Username or Email Address</label>
+				<input type="text" name="user_login" id="user_login"[[raw:described]] class="input ltr" value="[[attr:user_login]]" size="20" autocapitalize="off" autocomplete="username" required="required" />
+			</p>
+						<input type="hidden" name="redirect_to" value="[[attr:redirect_to]]" />
+			<p class="submit">
+				<input type="submit" name="wp-submit" id="wp-submit" class="button button-primary button-large" value="Get New Password" />
+			</p>
+		</form>
+"#

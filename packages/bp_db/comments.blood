@@ -1,0 +1,265 @@
+namespace bp.db
+
+// Comments. WordPress 6.9 and 7.2 keep editorial notes and reactions in the same table; they are
+// not public comments, so listings and every count leave them out unless asked for by type.
+
+priv const EDITORIAL_TYPES: str = "('note', 'reaction')"
+
+priv fn comment_cols() -> str {
+    "c.comment_id, c.comment_post_id, c.comment_author, c.comment_author_email, c.comment_author_url, c.comment_author_ip, ${ts_col("c.comment_date")}, ${ts_col("c.comment_date_gmt")}, c.comment_content, c.comment_karma, c.comment_approved, c.comment_agent, c.comment_type, c.comment_parent, c.user_id, c.meta::text"
+}
+
+priv fn comment_from_row(r: [Option<Vec<u8>>]) -> bp.core.Comment {
+    bp.core.Comment {
+        comment_id: col_i64(r, 0),
+        comment_post_id: col_i64(r, 1),
+        comment_author: col_str(r, 2),
+        comment_author_email: col_str(r, 3),
+        comment_author_url: col_str(r, 4),
+        comment_author_ip: col_str(r, 5),
+        comment_date: col_str(r, 6),
+        comment_date_gmt: col_str(r, 7),
+        comment_content: col_str(r, 8),
+        comment_karma: col_i64(r, 9),
+        comment_approved: col_str(r, 10),
+        comment_agent: col_str(r, 11),
+        comment_type: col_str(r, 12),
+        comment_parent: col_i64(r, 13),
+        user_id: col_i64(r, 14),
+        meta_json: col_str(r, 15),
+    }
+}
+
+priv fn one_comment(res: pg.QueryResult, id: i64) -> bp.core.Comment fails { bp.core.BpError } {
+    if res.rows.len() == 0 { fail .NotFound("no such comment: $id") }
+    comment_from_row(res.rows[0])
+}
+
+/// `approve` and `hold` are the names the API uses for the stored `1` and `0`.
+priv fn stored_status(s: str) -> str {
+    match s {
+        "approve" | "approved" => "1"
+        "hold" | "unapproved" => "0"
+        _ => s.clone()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reads
+// ---------------------------------------------------------------------------
+
+/// Any comment by id, notes and reactions included.
+pub fn get_comment(db: Db, id: i64) -> Option<bp.core.Comment> needs { Io } fails { bp.core.BpError } {
+    let res = db.query("SELECT ${comment_cols()} FROM bp_comments c WHERE c.comment_id = $1", [p_i64(id)], 0)?
+    if res.rows.len() == 0 { .None } else { .Some(comment_from_row(res.rows[0])) }
+}
+
+pub struct CommentQuery {
+    pub post_id: Option<i64> = .None
+    /// `approve`, `hold`, `spam`, `trash`, `any`, or `all` (approved and held).
+    pub status: str = "all"
+    /// Empty: every type but notes and reactions. `all`: every type. `pings`: pingbacks and
+    /// trackbacks. Otherwise one type.
+    pub comment_type: str = ""
+    pub parent: Option<i64> = .None
+    pub user_id: Option<i64> = .None
+    /// Part of the author's name, email, URL or IP address, or of the text.
+    pub search: Option<str> = .None
+    pub include: Vec<i64> = []
+    pub exclude: Vec<i64> = []
+    pub after: Option<str> = .None
+    pub before: Option<str> = .None
+    pub orderby: str = "date"      // date | id | parent | post
+    pub order: str = "desc"
+    pub page: i64 = 1
+    pub per_page: i64 = 10
+    pub no_found_rows: bool = false
+}
+
+priv fn comment_conds(mut ps: Vec<pg.Param>, q: CommentQuery) -> str {
+    let out = "true"
+    if q.post_id is .Some(id) { out.push(" AND c.comment_post_id = ${bind(mut ps, p_i64(id))}::bigint") }
+    match q.status {
+        "all" | "" => out.push(" AND c.comment_approved IN ('0', '1')")
+        "any" => {}
+        s => out.push(" AND c.comment_approved = ${bind(mut ps, p_str(stored_status(s)))}")
+    }
+    match q.comment_type {
+        "" => out.push(" AND c.comment_type NOT IN $EDITORIAL_TYPES")
+        "all" => {}
+        "pings" => out.push(" AND c.comment_type IN ('pingback', 'trackback')")
+        // Comments from before WordPress 5.5 have an empty type.
+        "comment" => out.push(" AND c.comment_type IN ('comment', '')")
+        t => out.push(" AND c.comment_type = ${bind(mut ps, p_str(t))}")
+    }
+    if q.parent is .Some(id) { out.push(" AND c.comment_parent = ${bind(mut ps, p_i64(id))}::bigint") }
+    if q.user_id is .Some(id) { out.push(" AND c.user_id = ${bind(mut ps, p_i64(id))}::bigint") }
+    if q.search is .Some(text) {
+        let t = text.trim()
+        if t.len() > 0 {
+            let n = bind(mut ps, p_str(like_escape(t)))
+            let like = "LIKE '%' || bp_norm_text($n) || '%'"
+            out.push(" AND (bp_norm_text(c.comment_author) $like OR bp_norm_text(c.comment_content) $like OR lower(c.comment_author_email) $like OR lower(c.comment_author_url) $like OR c.comment_author_ip $like)")
+        }
+    }
+    if q.include.len() > 0 { out.push(cond_ids(mut ps, "c.comment_id", q.include)) }
+    if q.exclude.len() > 0 { out.push(" AND c.comment_id <> ALL(${bind(mut ps, p_ids(q.exclude))}::bigint[])") }
+    if q.after is .Some(v) { out.push(cond_ts(mut ps, "c.comment_date", ">", v)) }
+    if q.before is .Some(v) { out.push(cond_ts(mut ps, "c.comment_date", "<", v)) }
+    out
+}
+
+/// Lists comments. With `no_found_rows` both totals are `0`.
+pub fn list_comments(db: Db, q: CommentQuery) -> bp.core.PageResult<bp.core.Comment> needs { Io } fails { bp.core.BpError } {
+    let ps: Vec<pg.Param> = []
+    let cond = comment_conds(mut ps, q)
+    let count_params = ps.clone()
+    let dir = if q.order == "asc" || q.order == "ASC" { "ASC" } else { "DESC" }
+    let key = match q.orderby {
+        "id" | "comment_ID" => "c.comment_id"
+        "parent" => "c.comment_parent"
+        "post" => "c.comment_post_id"
+        _ => "c.comment_date_gmt"
+    }
+    let w = window_of(bp.core.PostQuery { page: q.page, per_page: q.per_page })
+    let sql = "SELECT ${comment_cols()} FROM bp_comments c WHERE $cond ORDER BY $key $dir, c.comment_id $dir${limit_sql(mut ps, w)}"
+    let res = db.query(sql, ps, 0)?
+    let items = [comment_from_row(r) for r in res.rows]
+    if q.no_found_rows { return bp.core.PageResult<bp.core.Comment> { items, total: 0, total_pages: 0 } }
+    let got = items.len().to_i64()
+    let total = std.i64.saturating_add(w.offset, got)
+    if got == w.limit || (got == 0 && w.offset > 0) {
+        total = first_i64(db.query("SELECT count(*) FROM bp_comments c WHERE $cond", count_params, 0)?)
+    }
+    bp.core.PageResult<bp.core.Comment> { items, total, total_pages: page_count(total, w.limit) }
+}
+
+/// Comments per status, without notes and reactions.
+@derive(Copy, Eq, Show)
+pub struct CommentCounts {
+    pub approved: i64 = 0
+    pub awaiting_moderation: i64 = 0
+    pub spam: i64 = 0
+    pub trash: i64 = 0
+    pub post_trashed: i64 = 0
+    /// Approved and awaiting moderation.
+    pub all: i64 = 0
+    /// `all` and spam.
+    pub total_comments: i64 = 0
+}
+
+/// Counts the comments of one post, or of the whole site when `post_id` is `0`.
+pub fn get_comment_counts(db: Db, post_id: i64) -> CommentCounts needs { Io } fails { bp.core.BpError } {
+    let ps: Vec<pg.Param> = []
+    let on_post = if post_id > 0 { " AND comment_post_id = ${bind(mut ps, p_i64(post_id))}::bigint" } else { "" }
+    let res = db.query("SELECT comment_approved, count(*) FROM bp_comments WHERE comment_type NOT IN $EDITORIAL_TYPES$on_post GROUP BY comment_approved", ps, 0)?
+    let out = CommentCounts {}
+    for r in res.rows {
+        let n = col_i64(r, 1)
+        match col_str(r, 0) {
+            "1" => { out.approved = n }
+            "0" => { out.awaiting_moderation = n }
+            "spam" => { out.spam = n }
+            "trash" => { out.trash = n }
+            "post-trashed" => { out.post_trashed = n }
+            _ => {}
+        }
+    }
+    out.all = out.approved + out.awaiting_moderation
+    out.total_comments = out.all + out.spam
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Writes
+// ---------------------------------------------------------------------------
+
+/// Whether a comment counts towards its post's `comment_count`.
+priv fn is_counted(c: bp.core.Comment) -> bool {
+    c.comment_approved == "1" && c.comment_type != "note" && c.comment_type != "reaction"
+}
+
+priv fn bump_comment_count(mut c: pg.Conn, post_id: i64, delta: i64) needs { std.sys.Net, std.sys.Poll } fails { bp.core.BpError } {
+    if delta == 0 { return }
+    let _ = conn_exec(mut c, "UPDATE bp_posts SET comment_count = GREATEST(0, comment_count + $2::bigint) WHERE id = $1", [p_i64(post_id), p_i64(delta)], 0)?
+}
+
+/// Parameters `$1`..`$12` shared by INSERT and UPDATE.
+priv fn comment_params(m: bp.core.Comment) -> Vec<pg.Param> {
+    [
+        p_str(m.comment_author), p_str(m.comment_author_email), p_str(m.comment_author_url), p_str(m.comment_author_ip),
+        p_str(m.comment_content), p_i64(m.comment_karma), p_str(stored_status(m.comment_approved)), p_str(m.comment_agent),
+        p_str(m.comment_type), p_i64(m.comment_parent), p_i64(m.user_id), p_str(m.meta_json),
+    ]
+}
+
+priv const COMMENT_WRITE_COLS: str = "comment_author, comment_author_email, comment_author_url, comment_author_ip, comment_content, comment_karma, comment_approved, comment_agent, comment_type, comment_parent, user_id, meta"
+priv const COMMENT_WRITE_VALS: str = "$1, $2, $3, $4, $5, $6::int, $7, $8, $9, $10::bigint, $11::bigint, COALESCE(NULLIF($12::text, ''), '{}')::jsonb"
+
+/// Adds a comment and, if it is approved, counts it on its post. Empty dates default to now.
+pub fn create_comment(db: Db, comment: bp.core.Comment) -> bp.core.Comment needs { Io } fails { bp.core.BpError } {
+    // Held and spam comments, the bulk of what arrives, change nothing that is cached.
+    let groups: Vec<str> = if stored_status(comment.comment_approved) == "1" { comment_groups() } else { [] }
+    tx_on(db, groups, { c => conn_create_comment(mut c, comment)? })?
+}
+
+priv fn conn_create_comment(mut c: pg.Conn, m: bp.core.Comment) -> bp.core.Comment needs { std.sys.Net, std.sys.Poll } fails { bp.core.BpError } {
+    let params = comment_params(m)
+    params.push(p_i64(m.comment_post_id))
+    params.push(p_date(m.comment_date)?)
+    params.push(p_date(m.comment_date_gmt)?)
+    params.push(pg.Param.text(""))
+    params.push(pg.Param.text(""))
+    let sql = "${sql_dates(14, "z.dl")} INSERT INTO bp_comments AS c ($COMMENT_WRITE_COLS, comment_post_id, comment_date, comment_date_gmt) SELECT $COMMENT_WRITE_VALS, $13::bigint, v.dl AT TIME ZONE 'UTC', v.dg AT TIME ZONE 'UTC' FROM v RETURNING ${comment_cols()}"
+    let made = one_comment(conn_query(mut c, sql, params, 0)?, 0)?
+    if is_counted(made) { bump_comment_count(mut c, made.comment_post_id, 1)? }
+    made
+}
+
+priv fn lock_comment(mut c: pg.Conn, id: i64) -> bp.core.Comment needs { std.sys.Net, std.sys.Poll } fails { bp.core.BpError } {
+    // The post first, as everywhere else, then the comment.
+    let _ = conn_query(mut c, "SELECT 1 FROM bp_posts WHERE id = (SELECT comment_post_id FROM bp_comments WHERE comment_id = $1) FOR NO KEY UPDATE", [p_i64(id)], 0)?
+    one_comment(conn_query(mut c, "SELECT ${comment_cols()} FROM bp_comments c WHERE c.comment_id = $1 FOR UPDATE", [p_i64(id)], 0)?, id)?
+}
+
+/// Saves a comment, moderation status included, and keeps its post's count right. A comment stays
+/// on its post, and empty dates keep the stored ones.
+pub fn update_comment(db: Db, comment: bp.core.Comment) -> bp.core.Comment needs { Io } fails { bp.core.BpError } {
+    tx_on(db, comment_groups(), { c => conn_update_comment(mut c, comment)? })?
+}
+
+priv fn conn_update_comment(mut c: pg.Conn, m: bp.core.Comment) -> bp.core.Comment needs { std.sys.Net, std.sys.Poll } fails { bp.core.BpError } {
+    let before = lock_comment(mut c, m.comment_id)?
+    let params = comment_params(m)
+    let (dl, dg) = date_pair(before.comment_date, before.comment_date_gmt, m.comment_date, m.comment_date_gmt)?
+    params.push(p_i64(m.comment_id))
+    params.push(dl)
+    params.push(dg)
+    params.push(pg.Param.text(""))
+    params.push(pg.Param.text(""))
+    let sql = "${sql_dates(14, "z.dl")} UPDATE bp_comments AS c SET ($COMMENT_WRITE_COLS, comment_date, comment_date_gmt) = ROW($COMMENT_WRITE_VALS, v.dl AT TIME ZONE 'UTC', v.dg AT TIME ZONE 'UTC') FROM v WHERE c.comment_id = $13::bigint RETURNING ${comment_cols()}"
+    let after = one_comment(conn_query(mut c, sql, params, 0)?, m.comment_id)?
+    let delta: i64 = (if is_counted(after) { 1 } else { 0 }) - (if is_counted(before) { 1 } else { 0 })
+    bump_comment_count(mut c, after.comment_post_id, delta)?
+    after
+}
+
+/// Deletes a comment for good. Replies move up to its parent, except that a note takes its replies
+/// and reactions with it.
+pub fn delete_comment(db: Db, id: i64) needs { Io } fails { bp.core.BpError } {
+    tx_on(db, comment_groups(), { c => conn_delete_comment(mut c, id)? })?
+}
+
+priv fn conn_delete_comment(mut c: pg.Conn, id: i64) needs { std.sys.Net, std.sys.Poll } fails { bp.core.BpError } {
+    let m = lock_comment(mut c, id)?
+    // Only the post is indexed, not the parent, so every query here names the post.
+    let post = p_i64(m.comment_post_id)
+    if m.comment_type == "note" {
+        let sql = "WITH RECURSIVE below AS (SELECT comment_id FROM bp_comments WHERE comment_post_id = $2 AND comment_parent = $1 AND comment_type IN $EDITORIAL_TYPES UNION SELECT k.comment_id FROM bp_comments k JOIN below b ON k.comment_parent = b.comment_id WHERE k.comment_post_id = $2 AND k.comment_type IN $EDITORIAL_TYPES) DELETE FROM bp_comments WHERE comment_id IN (SELECT comment_id FROM below)"
+        let _ = conn_exec(mut c, sql, [p_i64(id), post], 0)?
+    } else {
+        let _ = conn_exec(mut c, "UPDATE bp_comments SET comment_parent = $3 WHERE comment_post_id = $2 AND comment_parent = $1", [p_i64(id), post, p_i64(m.comment_parent)], 0)?
+    }
+    let _ = conn_exec(mut c, "DELETE FROM bp_comments WHERE comment_id = $1", [p_i64(id)], 0)?
+    if is_counted(m) { bump_comment_count(mut c, m.comment_post_id, -1)? }
+}

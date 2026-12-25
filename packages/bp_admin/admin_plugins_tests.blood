@@ -1,0 +1,234 @@
+namespace bp.admin
+
+// The editor with classic themes and Classic blocks, and what plugins add to the admin side.
+
+test "classic themes: headers of PHP templates" {
+    assert php_header("<?php\n/**\n * Template Name: Longform\n * Template Post Type: post, page\n */", "Template Name") == "Longform"
+    assert php_header("<?php /* Template Name: Wide */", "Template Name") == "Wide"
+    assert php_header("<?php\n$$x = 'Template Name: no';", "Template Name") == ""
+    assert php_header("", "Template Name") == ""
+}
+
+/// Switches a site to another theme.
+priv fn use_theme(mut f: Fixture, dir: str) needs { bp.rest.RestIo } fails { bp.core.BpError } {
+    bp.db.set_option(f.env.rest.db, "stylesheet", dir[(std.text.rfind(dir, "/") ?? 0) + 1..].clone(), true)?
+    f.env.rest.config.theme_dir = dir.clone()
+    f.env.rest.config.active_theme = dir[(std.text.rfind(dir, "/") ?? 0) + 1..].clone()
+    f.env.rest.render_env = bp.blocks.RenderEnv.load(WP, dir)
+}
+
+/// The settings a post's editor starts with.
+priv fn settings_in(html: str) -> bp.blocks.J {
+    let mark = html.find("wp.editPost.initializeEditor( 'editor', ") ?? return bp.blocks.J.null()
+    let from = html.find_from("{", mark) ?? return bp.blocks.J.null()
+    let end = html.find_from(" ) );\n\t\t} );", from) ?? return bp.blocks.J.null()
+    let args = html[from..end].clone()
+    bp.blocks.J.parse(args[..std.text.rfind(args, ", ") ?? args.len()].clone()) ?? bp.blocks.J.null()
+}
+
+test "editor layout: classic themes get WordPress's column and their own styles, block themes get neither" {
+    provide { std.sys.Host, AdminPlugins.None } {
+        let f = open_site()?
+        defer close_site(move f)
+        let cookie = log_in(f, "admin", "s3cret-Pass")
+        let block = body_of(send(f, "GET", "/wp-admin/post.php?post=1&action=edit", cookie, ""))
+        for name in ["wp-editor-classic-layout-styles", "classic-theme-styles", "wp-block-library-theme-css"] { assert "$name ${block.contains(name)}" == "$name false" }
+        assert block.contains("<html class=\"wp-toolbar\"\n\tlang=\"en-US\">")
+        // Its own stylesheet stays with the editor.
+        assert "${settings_in(block).copy_at(["styles"]).encode().contains("/themes/ipsum/style.css")}" == "true"
+
+        use_theme(mut f, "$WP/wp-content/themes/twentytwentyone")?
+        let html = body_of(send(f, "GET", "/wp-admin/post.php?post=1&action=edit", cookie, ""))
+        assert misplaced(html, ["id='wp-editor-classic-layout-styles-css'", "id='wp-edit-blocks-css'", "id='colors-css'", "id='classic-theme-styles-css'"]) == ""
+        let s = settings_in(html)
+        let frame = s.str_at(["__unstableResolvedAssets", "styles"])
+        assert misplaced(frame, ["id='common-css'", "id='wp-reset-editor-styles-css'", "id='wp-editor-classic-layout-styles-css'", "id='wp-edit-blocks-css'", "id='wp-block-library-theme-css'", "id='classic-theme-styles-css'"]) == ""
+        let sheets = [x.str_at(["baseURL"]) for x in s.copy_at(["styles"]).items if !x.str_at(["baseURL"]).is_empty()]
+        assert std.text.join(sheets, " ") == "$SITE/wp-content/themes/twentytwentyone/assets/css/style-editor.css"
+        assert !s.copy_at(["disablePostFormats"]).is_true()
+        assert !html.contains("/app/") && s.copy_at(["allowedBlockTypes"]).is_true() && s.copy_at(["imageEditing"]).is_true()
+    }
+}
+
+test "Classic blocks: TinyMCE is on the page, unless the user writes plain text" {
+    provide { std.sys.Host, AdminPlugins.None } {
+        let f = open_site()?
+        defer close_site(move f)
+        let cookie = log_in(f, "admin", "s3cret-Pass")
+        let html = body_of(send(f, "GET", "/wp-admin/post.php?post=1&action=edit", cookie, ""))
+        assert misplaced(html, ["window.wp.editor.getDefaultSettings", "tinymce: {theme:\"modern\"", "var tinyMCEPreInit = {", "id=\"wp-tinymce-root-js\"", "tinymce.addI18n( 'en'"]) == ""
+        assert !html.contains("[[") && html.contains("wp_lang_attr:\"en-US\"")
+        let _ = f.env.rest.db.simple_query("UPDATE bp_users SET rich_editing = false WHERE id = 1")?
+        let plain = body_of(send(f, "GET", "/wp-admin/post.php?post=1&action=edit", cookie, ""))
+        assert plain.contains("tinymce: {},") && !plain.contains("tinyMCEPreInit = {")
+    }
+}
+
+// ---- A plugin ----
+
+/// A newsroom checklist: a box in the editor, a screen, an Ajax action and a script.
+priv layer AdminPlugins.Checklist: AdminPlugins needs { bp.rest.RestIo } {
+    fn plugins_list() -> Vec<PluginDescriptor> {
+        [
+            PluginDescriptor { file: "checklist/checklist.php", aliases: ["old-checklist/index.php"], name: "Check & list", description: "What is <left> to do.", version: "2.5" },
+            PluginDescriptor { file: "types/types.php", name: "Types", always_on: true },
+        ]
+    }
+
+    fn admin_menu_items(_env: AdminEnv, _c: AdminCtx) -> Vec<AdminMenuItem> {
+        [
+            AdminMenuItem { slug: "checklist", title: "Check & list", capability: "edit_posts", icon: "dashicons-yes", position: 26, count: 3 },
+            AdminMenuItem { slug: "checklist-rules", title: "Rules", parent: "checklist" },
+            AdminMenuItem { slug: "checklist-settings", title: "Checklist", parent: "options-general.php" },
+            AdminMenuItem { slug: "nobody", title: "Nobody", capability: "fly" },
+        ]
+    }
+
+    fn handle_admin_page(env: AdminEnv, c: AdminCtx, page: str) -> Option<http.Response> fails { bp.core.BpError } {
+        if !page.starts_with("checklist") && page != "nobody" { return .None }
+        if is_post(c) {
+            need_nonce(env, c, "checklist")?
+            bp.db.set_option(env.rest.db, "checklist", post_arg(c, "text"), true)?
+            return .Some(redirect(admin_url(env, "admin.php?page=$page&saved=1")))
+        }
+        .Some(render_admin_page(env, c, plugin_page(c, "Check & list", "<form method=\"post\">${nonce_field(env, c, "checklist", "_wpnonce")}<p>${esc(option(c, "checklist"))}</p></form>")))
+    }
+
+    fn handle_ajax(_env: AdminEnv, c: AdminCtx, action: str) -> Option<http.Response> fails { bp.core.BpError } {
+        match action {
+            "checklist_ping" => .Some(send_json("{\"user\":${c.user.id}}"))
+            "checklist_fail" => fail .Forbidden("no")
+            // A plugin may take an action of WordPress over.
+            "logged-in" => .Some(send_json("\"mine\""))
+            _ => .None
+        }
+    }
+
+    fn editor_assets(_env: AdminEnv, _c: AdminCtx, post: bp.core.Post) -> EditorPluginAssets fails { bp.core.BpError } {
+        if post.post_type != "post" { return EditorPluginAssets {} }
+        EditorPluginAssets {
+            scripts: [ScriptDef { handle: "checklist-media", src: "/app/plugins/checklist/media.js", deps: ["wp-data"], ver: "1", in_footer: true }]
+            late_scripts: [ScriptDef { handle: "checklist", src: "/app/plugins/checklist/editor.js", deps: ["wp-blocks", "checklist-media"], ver: "2", in_footer: true }]
+            styles: [StyleDef { handle: "checklist", src: "/app/plugins/checklist/editor.css", ver: "2" }]
+            frame_styles: [StyleDef { handle: "checklist-frame", src: "/app/plugins/checklist/frame.css", ver: "2" }]
+            script_data: [("checklist", "var checklist = {\"post\":${post.id}};")]
+            inline_scripts: [InlineScript { handle: "checklist", after: ["checklist.start();"] }]
+            block_definitions_json: "{\"acme/check\":{\"apiVersion\":3,\"title\":\"Check </script>\"}}"
+            settings_json: "{\"allowedBlockTypes\":[\"core/paragraph\",\"acme/check\"]}"
+            classic_layout: true
+            classic_toolbar_js: "toolbar1:\"bold,check\",toolbar2:\"\""
+            language: "el"
+            hides_custom_fields: true
+        }
+    }
+
+    fn editor_metaboxes(_env: AdminEnv, _c: AdminCtx, post: bp.core.Post) -> Vec<EditorMetaBox> fails { bp.core.BpError } {
+        if post.post_type != "post" { return [] }
+        [
+            EditorMetaBox { id: "late", title: "Later", html: "<p>two</p>" },
+            EditorMetaBox { id: "checks", title: "Checks", priority: "high", class: "wide", html: "<input name=\"checked\">" },
+            EditorMetaBox { id: "aside", title: "\"Aside\"", context: "side", html: "<p>one</p>" },
+        ]
+    }
+
+    fn save_metaboxes(env: AdminEnv, c: AdminCtx, post: bp.core.Post) fails { bp.core.BpError } { bp.db.set_postmeta(env.rest.db, post.id, "checked", post_arg(c, "checked"))? }
+}
+
+priv fn switch_url(env: AdminEnv, c: AdminCtx, verb: str) -> str { "/wp-admin/plugins.php?action=$verb&plugin=checklist%2Fchecklist.php&_wpnonce=${nonce(env, c, "$verb-plugin_checklist/checklist.php")}" }
+
+test "plugins: they are listed, found under older names and switched" {
+    provide { std.sys.Host } { provide { AdminPlugins.Checklist } {
+        let f = open_site()?
+        defer close_site(move f)
+        let cookie = log_in(f, "admin", "s3cret-Pass")
+        let c = ctx_of(f, cookie)?
+        let html = body_of(send(f, "GET", "/wp-admin/plugins.php", cookie, ""))
+        assert misplaced(html, ["All <span class=\"count\">(2)</span>", "class=\"inactive\" data-slug=\"checklist\" data-plugin=\"checklist/checklist.php\"", "<strong>Check &amp; list</strong>", "What is &lt;left&gt; to do.", "Version 2.5 |", "class=\"active\" data-slug=\"types\""]) == ""
+        // One that is always on has no switch.
+        assert !html.contains("deactivate-types")
+        bp.db.set_option(f.env.rest.db, "active_plugins", "[\"old-checklist/index.php\"]", true)?
+        assert body_of(send(f, "GET", "/wp-admin/plugins.php", cookie, "")).contains("class=\"active\" data-slug=\"checklist\"")
+        assert send(f, "GET", switch_url(f.env, c, "deactivate"), cookie, "").headers.contains("deactivate=true")
+        assert (bp.db.get_option(f.env.rest.db, "active_plugins")? ?? "") == "[]"
+        assert send(f, "GET", switch_url(f.env, c, "activate"), cookie, "").headers.contains("activate=true")
+        assert (bp.db.get_option(f.env.rest.db, "active_plugins")? ?? "") == "[\"checklist/checklist.php\"]"
+        let unknown = send(f, "GET", "/wp-admin/plugins.php?action=activate&plugin=x%2Fx.php&_wpnonce=${nonce(f.env, c, "activate-plugin_x/x.php")}", cookie, "")
+        assert unknown.status == 404
+    } }
+}
+
+test "plugins: screens in the menu, for those who may see them" {
+    provide { std.sys.Host } { provide { AdminPlugins.Checklist } {
+        let f = open_site()?
+        defer close_site(move f)
+        let cookie = log_in(f, "admin", "s3cret-Pass")
+        let html = body_of(send(f, "GET", "/wp-admin/admin.php?page=checklist-rules", cookie, ""))
+        assert misplaced(html, ["id=\"menu-comments\"", "id=\"toplevel_page_checklist\"", "Check &amp; list <span class=\"awaiting-mod count-3\">", "<a href='admin.php?page=checklist' class=\"wp-first-item\">", "<a href='admin.php?page=checklist-rules' class=\"current\" aria-current=\"page\">Rules</a>", "options-general.php?page=checklist-settings'>Checklist</a>", "<h1>Check &amp; list</h1>"]) == ""
+        assert !html.contains("page=nobody") && send(f, "GET", "/wp-admin/admin.php?page=nobody", cookie, "").status == 403
+        assert send(f, "GET", "/wp-admin/options-general.php?page=checklist-settings", cookie, "").status == 200
+        assert send(f, "GET", "/wp-admin/admin.php?page=other", cookie, "").status == 404 && send(f, "GET", "/wp-admin/admin.php", cookie, "").status == 404
+
+        // Its form.
+        assert send(f, "POST", "/wp-admin/admin.php?page=checklist", cookie, "text=x&_wpnonce=wrong").status == 403
+        let saved = send(f, "POST", "/wp-admin/admin.php?page=checklist", cookie, "text=%3Cb%3Edone&_wpnonce=${nonce_in(html, "_wpnonce")}")
+        assert saved.status == 302 && saved.headers.contains("page=checklist&saved=1")
+        assert body_of(send(f, "GET", "/wp-admin/admin.php?page=checklist", cookie, "")).contains("<p>&lt;b&gt;done</p>")
+
+        // A contributor has one of them, and a visitor is sent to log in.
+        let writer = log_in(f, "writer", "writer-Pass")
+        let less = body_of(send(f, "GET", "/wp-admin/admin.php?page=checklist", writer, ""))
+        assert less.contains("toplevel_page_checklist") && !less.contains("page=checklist-rules")
+        assert send(f, "GET", "/wp-admin/admin.php?page=checklist-rules", writer, "").status == 403
+        assert send(f, "GET", "/wp-admin/admin.php?page=checklist", "", "").headers.contains("/wp-login.php?redirect_to=")
+    } }
+}
+
+test "plugins: Ajax actions, for visitors as well" {
+    provide { std.sys.Host } { provide { AdminPlugins.Checklist } {
+        let f = open_site()?
+        defer close_site(move f)
+        let cookie = log_in(f, "admin", "s3cret-Pass")
+        let ajax = "/wp-admin/admin-ajax.php?action="
+        assert body_of(send(f, "GET", "${ajax}checklist_ping", cookie, "")) == "{\"user\":1}" && body_of(send(f, "GET", "${ajax}checklist_ping", "", "")) == "{\"user\":0}"
+        let refused = send(f, "GET", "${ajax}checklist_fail", cookie, "")
+        assert refused.status == 403 && body_of(refused) == "-1"
+        assert body_of(send(f, "GET", "${ajax}logged-in", cookie, "")) == "\"mine\"" && send(f, "GET", "${ajax}unknown", cookie, "").status == 400
+    } }
+}
+
+test "plugins: scripts, styles, blocks, settings and boxes of the editor" {
+    provide { std.sys.Host } { provide { AdminPlugins.Checklist } {
+        let f = open_site()?
+        defer close_site(move f)
+        let cookie = log_in(f, "admin", "s3cret-Pass")
+        let html = body_of(send(f, "GET", "/wp-admin/post.php?post=1&action=edit", cookie, ""))
+        assert html.contains("<html class=\"wp-toolbar\"\n\tlang=\"el\">") && html.contains("wp_lang_attr:\"el\"")
+        assert misplaced(html, ["$SITE/app/plugins/checklist/editor.css?ver=2", "id=\"checks\" class=\"postbox wide ", "id=\"late\" class=\"postbox ", "$SITE/app/plugins/checklist/media.js?ver=1", "var checklist = {\"post\":1};", "$SITE/app/plugins/checklist/editor.js?ver=2", "checklist.start();"]) == ""
+        assert html.contains("toolbar1:\"bold,check\",toolbar2:\"\"},\n") && html.contains("unstable__bootstrapServerSideBlockDefinitions({\"acme/check\":{") && !html.contains("Check </script>")
+        assert html.contains("{\"side\":[{\"id\":\"aside\",\"title\":\"\\\"Aside\\\"\"}],\"normal\":[{\"id\":\"checks\",\"title\":\"Checks\"},{\"id\":\"late\",\"title\":\"Later\"}],\"advanced\":[]}")
+        let s = settings_in(html)
+        assert s.copy_at(["allowedBlockTypes"]).encode().contains("[\"core/paragraph\",\"acme/check\"]") && !s.has("enableCustomFields")
+        let frame = s.str_at(["__unstableResolvedAssets", "styles"])
+        assert frame.contains("/app/plugins/checklist/frame.css?ver=2") && frame.contains("wp-editor-classic-layout-styles-css")
+
+        // Another type is as WordPress has it, though the pages share a cache.
+        let page = body_of(send(f, "GET", "/wp-admin/post-new.php?post_type=page", cookie, ""))
+        assert !page.contains("checklist/") && !page.contains("checklist.start") && !page.contains("wp-editor-classic-layout-styles") && page.contains("lang=\"en-US\"") && page.contains("setAvailableMetaBoxesPerLocation( {\"side\":[],\"normal\":[],\"advanced\":[]} )")
+
+        // Saving needs the nonce of the form and the right to edit.
+        let form = "action=editpost&post_ID=1&checked=yes&_wpnonce="
+        assert send(f, "POST", "/wp-admin/post.php?meta-box-loader=1", cookie, "${form}wrong").status == 403
+        let own = nonce_in(html[(html.find("metabox-base-form") ?? 0)..].clone(), "_wpnonce")
+        let saved = send(f, "POST", "/wp-admin/post.php?meta-box-loader=1", cookie, "$form$own")
+        assert saved.status == 302 && saved.headers.contains("meta-box-loader-nonce=") && bp.db.get_postmeta(f.env.rest.db, 1, "checked")? == ["yes"]
+    } }
+}
+
+test "plugins: the facts that wp-scripts writes beside a bundle" {
+    provide { std.sys.Host } {
+        let file = "/tmp/bpa-${bp.core.random_hex(6) catch { std.os.Errno { .. } => "x" }}.asset.php"
+        std.sys.write_text(file, "<?php return array('dependencies' => array('wp-hooks', 'wp-i18n'), 'version' => 'v1');")?
+        defer { let _ = try std.sys.Fs.remove(file) }
+        assert bundle_facts(file) == (["wp-hooks", "wp-i18n"], "v1") && bundle_facts("$file.missing").1 == ""
+    }
+}

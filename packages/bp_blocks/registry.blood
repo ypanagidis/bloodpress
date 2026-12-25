@@ -1,0 +1,420 @@
+namespace bp.blocks
+
+// The server-side block registry. Definitions come from the block.json files of whichever WordPress
+// provides the assets, so that the editor's scripts and the server always agree.
+
+pub struct BlockCategory {
+    pub slug: str
+    pub title: str
+    pub icon: Option<str> = .None
+}
+
+pub struct BlockTypeDef {
+    pub name: str
+    pub title: str = ""
+    pub description: str = ""
+    pub category: str = ""
+    pub icon: str = ""
+    pub api_version: i64 = 1
+    /// With the attributes that core and the block's supports add.
+    pub attributes_json: str = "{}"
+    pub supports_json: str = "{}"
+    pub provides_context_json: str = "{}"
+    pub uses_context: Vec<str> = []
+    pub editor_script_handles: Vec<str> = []
+    pub style_handles: Vec<str> = []
+    pub view_script_handles: Vec<str> = []
+    pub is_dynamic: bool = false
+    pub raw_block_json: str = "{}"
+    pub editor_style_handles: Vec<str> = []
+    pub script_handles: Vec<str> = []
+    pub view_script_module_ids: Vec<str> = []
+    /// `variations`, when they are not in block.json.
+    pub variations_json: str = ""
+    /// Decoded once so that rendering does not parse JSON. Filled in on registration.
+    pub attributes: J = J {}
+    pub supports: J = J {}
+    pub selectors: J = J {}
+    pub provides_context: J = J {}
+}
+
+pub struct BlockRegistry {
+    pub blocks: Vec<BlockTypeDef> = []
+    pub categories: Vec<BlockCategory> = []
+    priv index: Map<str, u64> = Map.new()
+}
+
+/// `get_default_block_categories()`.
+priv fn default_categories() -> Vec<BlockCategory> {
+    [
+        BlockCategory { slug: "text", title: "Text" },
+        BlockCategory { slug: "media", title: "Media" },
+        BlockCategory { slug: "design", title: "Design" },
+        BlockCategory { slug: "widgets", title: "Widgets" },
+        BlockCategory { slug: "theme", title: "Theme" },
+        BlockCategory { slug: "embed", title: "Embeds" },
+        BlockCategory { slug: "reusable", title: "Patterns" },
+    ]
+}
+
+pub fn BlockRegistry.new() -> BlockRegistry { BlockRegistry { categories: default_categories() } }
+
+/// The core blocks of WordPress 7.2 that are compiled in, for when its files are not there.
+pub fn BlockRegistry.builtin() -> BlockRegistry {
+    let reg = BlockRegistry.new()
+    for b in BUILTIN_BLOCKS {
+        if def_from_block_json(b.0, b.1) is .Some(def) { reg.register(def) }
+    }
+    register_legacy(mut reg)
+    reg
+}
+
+/// Reads every `wp-includes/blocks/*/block.json` under a WordPress directory. A file that is missing
+/// or broken is skipped; with none at all the compiled-in definitions are used.
+pub fn BlockRegistry.load_from_wp_dir(wp_assets_dir: str) -> BlockRegistry needs { std.sys.Fs } {
+    let root = "$wp_assets_dir/wp-includes/blocks"
+    let names: Vec<str> = []
+    if wp_assets_dir.len() > 0 {
+        for e in std.sys.Fs.list(root) catch { std.sys.IoError { .. } => return BlockRegistry.builtin() } { names.push(e.name.clone()) }
+    }
+    names.sort()
+    let dynamic: Vec<BlockTypeDef> = []
+    let fixed: Vec<BlockTypeDef> = []
+    for n in names {
+        if n.contains(".") { continue }
+        let raw = read_or_empty("$root/$n/block.json")
+        if raw.len() == 0 { continue }
+        // Blocks with a PHP file beside them are the ones WordPress registers one by one.
+        let php = read_or_empty("$root/$n.php")
+        if def_from_block_json(raw, php.contains("'render_callback'")) is .Some(def) {
+            if php.len() > 0 { dynamic.push(def) } else { fixed.push(def) }
+        }
+    }
+    if dynamic.len() + fixed.len() == 0 { return BlockRegistry.builtin() }
+    let reg = BlockRegistry.new()
+    for d in move dynamic { reg.register(move d) }
+    for d in move fixed { reg.register(move d) }
+    register_legacy(mut reg)
+    reg
+}
+
+priv fn read_or_empty(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => ""
+        std.Malformed { .. } => ""
+    }
+}
+
+/// `core/post-comments`, which WordPress registers in code, and the variations it computes.
+priv fn register_legacy(mut reg: BlockRegistry) {
+    let legacy = """
+    {"name":"core/post-comments","category":"theme","attributes":{"textAlign":{"type":"string"}},"usesContext":["postId","postType"],"supports":{"html":false,"align":["wide","full"],"typography":{"fontSize":true,"lineHeight":true,"__experimentalFontStyle":true,"__experimentalFontWeight":true,"__experimentalLetterSpacing":true,"__experimentalTextTransform":true,"__experimentalDefaultControls":{"fontSize":true}},"color":{"gradients":true,"link":true,"__experimentalDefaultControls":{"background":true,"text":true}},"inserter":false},"style":["wp-block-post-comments","wp-block-buttons","wp-block-button"]}
+    """
+    if def_from_block_json(legacy, true) is .Some(def) { reg.register(def) }
+    reg.set_variations("core/post-terms", POST_TERMS_VARIATIONS)
+    reg.set_variations("core/navigation-link", NAVIGATION_LINK_VARIATIONS)
+    reg.set_variations("core/template-part", TEMPLATE_PART_VARIATIONS)
+}
+
+const POST_TERMS_VARIATIONS: str = r#"[{"name":"category","title":"Categories","description":"Display a list of assigned terms from the taxonomy: Categories","attributes":{"term":"category"},"isActive":["term"],"scope":["inserter","transform"],"isDefault":true},{"name":"post_tag","title":"Tags","description":"Display a list of assigned terms from the taxonomy: Tags","attributes":{"term":"post_tag"},"isActive":["term"],"scope":["inserter","transform"]}]"#
+const NAVIGATION_LINK_VARIATIONS: str = r#"[{"name":"post","title":"Post link","description":" ","attributes":{"type":"post","kind":"post-type"}},{"name":"page","title":"Page link","description":" ","attributes":{"type":"page","kind":"post-type"}},{"name":"category","title":"Category link","description":" ","attributes":{"type":"category","kind":"taxonomy"}},{"name":"tag","title":"Tag link","description":" ","attributes":{"type":"tag","kind":"taxonomy"}}]"#
+const TEMPLATE_PART_VARIATIONS: str = r#"[{"name":"area_header","title":"Header","description":"The Header template defines a page area that typically contains a title, logo, and main navigation.","attributes":{"area":"header"},"scope":["inserter"],"icon":"header"},{"name":"area_footer","title":"Footer","description":"The Footer template defines a page area that typically contains site credits, social links, or any other combination of blocks.","attributes":{"area":"footer"},"scope":["inserter"],"icon":"footer"}]"#
+
+priv fn register(mut reg: BlockRegistry, move def: BlockTypeDef) {
+    match reg.index.lookup(def.name) {
+        .Some(i) => { reg.blocks[i] = def }
+        .None => {
+            reg.index.insert(def.name.clone(), reg.blocks.len())
+            reg.blocks.push(def)
+        }
+    }
+}
+
+/// Adds a definition, replacing one with the same name.
+pub fn BlockRegistry.register(mut reg: BlockRegistry, move def: BlockTypeDef) { register(mut reg, move def) }
+
+/// Registers a plugin's block, such as `acme-notes/article-summary`. `raw_block_json` is optional:
+/// without it the other fields stand for block.json. Core's attributes are added either way.
+pub fn BlockRegistry.register_custom_block(mut reg: BlockRegistry, move def: BlockTypeDef) {
+    let raw = J.parse(def.raw_block_json) ?? J.obj()
+    raw.set("name", J.str(def.name))
+    if def.title.len() > 0 { raw.set("title", J.str(def.title)) }
+    if def.description.len() > 0 { raw.set("description", J.str(def.description)) }
+    if def.category.len() > 0 { raw.set("category", J.str(def.category)) }
+    if def.icon.len() > 0 { raw.set("icon", J.str(def.icon)) }
+    if def.api_version > 1 || !raw.has("apiVersion") { raw.set("apiVersion", J.int(def.api_version)) }
+    set_parsed(mut raw, "attributes", def.attributes_json)
+    set_parsed(mut raw, "supports", def.supports_json)
+    set_parsed(mut raw, "providesContext", def.provides_context_json)
+    if def.uses_context.len() > 0 { raw.set("usesContext", str_list(def.uses_context)) }
+    let out = def_from_json(move raw, def.is_dynamic)
+    if def.editor_script_handles.len() > 0 { out.editor_script_handles = def.editor_script_handles.clone() }
+    if def.style_handles.len() > 0 { out.style_handles = def.style_handles.clone() }
+    if def.view_script_handles.len() > 0 { out.view_script_handles = def.view_script_handles.clone() }
+    if def.variations_json.len() > 0 { out.variations_json = def.variations_json.clone() }
+    register(mut reg, move out)
+}
+
+priv fn set_parsed(mut raw: J, key: str, json: str) {
+    if J.parse(json) is .Some(v) { if v.items.len() > 0 { raw.set(key, v.clone()) } }
+}
+
+priv fn str_list(items: [str]) -> J {
+    let out = J.list()
+    for s in items { out.items.push(J.str(s)) }
+    out
+}
+
+/// Variations WordPress works out at run time, such as those for a site's own taxonomies. `json` is
+/// the whole list; malformed JSON is ignored.
+pub fn BlockRegistry.set_variations(mut reg: BlockRegistry, name: str, json: str) {
+    let .Some(i) = reg.index.lookup(name) else { return }
+    if J.parse(json) is .Some(_) { reg.blocks[i].variations_json = json.clone() }
+}
+
+pub fn BlockRegistry.find(reg: BlockRegistry, name: str) -> Option<view BlockTypeDef> {
+    let .Some(i) = reg.index.lookup(name) else { return .None }
+    reg.blocks.get_view(i)
+}
+
+pub fn BlockRegistry.has(reg: BlockRegistry, name: str) -> bool { reg.index.contains(name) }
+pub fn BlockRegistry.len(reg: BlockRegistry) -> u64 { reg.blocks.len() }
+
+/// Builds a definition from the text of a block.json, `.None` when it has no name.
+pub fn def_from_block_json(raw: str, is_dynamic: bool) -> Option<BlockTypeDef> {
+    let .Some(j) = J.parse(raw) else { return .None }
+    if j.str_at(["name"]).len() == 0 { return .None }
+    .Some(def_from_json(j, is_dynamic))
+}
+
+priv fn def_from_json(move j: J, is_dynamic: bool) -> BlockTypeDef {
+    let supports = j.copy_at(["supports"])
+    // The older name of the duotone support, which core moves while it registers a block.
+    if supports.at(["color", "__experimentalDuotone"]) is .Some(_) {
+        if supports.at(["filter", "duotone"]) is .None { supports.set_at(["filter", "duotone"], J.bool(true)) }
+    }
+    let attributes = j.copy_at(["attributes"])
+    if !attributes.is_arr() { attributes = J.obj() }
+    add_core_attributes(mut attributes, supports)
+    let name = j.str_at(["name"])
+    BlockTypeDef {
+        title: j.str_at(["title"])
+        description: j.str_at(["description"])
+        category: j.str_at(["category"])
+        icon: j.str_at(["icon"])
+        api_version: j.i64_or("apiVersion", 1)
+        attributes_json: attributes.encode()
+        supports_json: if supports.is_arr() { supports.encode() } else { "{}" }
+        provides_context_json: if j.get("providesContext") is .Some(p) { p.encode() } else { "{}" }
+        uses_context: strings(j, "usesContext")
+        editor_script_handles: handles(j, name, "editorScript")
+        style_handles: handles(j, name, "style")
+        view_script_handles: handles(j, name, "viewScript")
+        is_dynamic: is_dynamic
+        raw_block_json: j.encode()
+        editor_style_handles: handles(j, name, "editorStyle")
+        script_handles: handles(j, name, "script")
+        view_script_module_ids: handles(j, name, "viewScriptModule")
+        attributes: attributes
+        supports: supports
+        selectors: j.copy_at(["selectors"])
+        provides_context: j.copy_at(["providesContext"])
+        name: name
+    }
+}
+
+/// A string, or a list of them, as a list.
+priv fn strings(j: J, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if j.get(key) is .Some(v) {
+        if v.kind == .Str && v.text.len() > 0 { out.push(v.text.clone()) }
+        for x in v.items { if x.kind == .Str { out.push(x.text.clone()) } }
+    }
+    out
+}
+
+/// The handles of an asset field. A "file:" entry gets the handle WordPress generates for it.
+priv fn handles(j: J, name: str, field: str) -> Vec<str> {
+    let given = strings(j, field)
+    let core = name.starts_with("core/")
+    if given.len() == 0 && core {
+        if field == "style" { given.push("wp-block-${sub(name, 5, name.len())}") }
+        if field == "editorStyle" { given.push("wp-block-${sub(name, 5, name.len())}-editor") }
+    }
+    for i in 0..given.len() {
+        if !given[i].starts_with("file:") { continue }
+        let h = if core {
+            let base = "wp-block-${sub(name, 5, name.len())}"
+            if field.starts_with("editor") { base.push("-editor") }
+            if field.starts_with("view") { base.push("-view") }
+            if field == "viewScriptModule" { base.push("-script-module") }
+            base
+        } else {
+            "${name.replace("/", "-")}-${kebab(field)}"
+        }
+        if i > 0 { h.push("-${i + 1}") }
+        given[i] = h
+    }
+    given
+}
+
+/// PHP's `block_has_support()`: only `true` or an array counts.
+priv fn has_support(supports: J, path: [str]) -> bool {
+    let .Some(v) = supports.at(path) else { return false }
+    v.is_true() || v.is_arr()
+}
+
+/// The same for a support that is on unless the block turns it off.
+priv fn has_support_by_default(supports: J, key: str) -> bool {
+    !supports.has(key) || has_support(supports, [key.clone()])
+}
+
+priv fn add_attr(mut a: J, name: str, kind: str) {
+    if a.has(name) { return }
+    let t = J.obj()
+    t.set("type", J.str(kind))
+    a.set(name, t)
+}
+
+/// The attributes `WP_Block_Type` and each block support register, in the order they do.
+priv fn add_core_attributes(mut a: J, s: J) {
+    add_attr(mut a, "lock", "object")
+    add_attr(mut a, "metadata", "object")
+    if has_support(s, ["align"]) && !a.has("align") {
+        add_attr(mut a, "align", "string")
+        a.set_at(["align", "enum"], str_list(["left", "center", "right", "wide", "full", ""]))
+    }
+    if has_support_by_default(s, "customClassName") { add_attr(mut a, "className", "string") }
+    let c = color_support(s)
+    if c.any { add_attr(mut a, "style", "object") }
+    if c.background { add_attr(mut a, "backgroundColor", "string") }
+    if c.text { add_attr(mut a, "textColor", "string") }
+    if c.gradients { add_attr(mut a, "gradient", "string") }
+    if s.get("typography") is .Some(t) {
+        let on = false
+        for f in TYPOGRAPHY_FEATURES { if t.truthy(f) { on = true } }
+        if on { add_attr(mut a, "style", "object") }
+        if t.truthy("fontSize") { add_attr(mut a, "fontSize", "string") }
+        if t.truthy("__experimentalFontFamily") { add_attr(mut a, "fontFamily", "string") }
+        if t.truthy("textShadow") { add_attr(mut a, "textShadow", "string") }
+    }
+    if has_support(s, ["__experimentalBorder"]) { add_attr(mut a, "style", "object") }
+    if has_border_support(s, "color") { add_attr(mut a, "borderColor", "string") }
+    if has_support(s, ["layout"]) || has_support(s, ["__experimentalLayout"]) { add_attr(mut a, "layout", "object") }
+    for k in ["position", "spacing", "dimensions"] { if has_support(s, [k.clone()]) { add_attr(mut a, "style", "object") } }
+    if has_support(s, ["filter", "duotone"]) { add_attr(mut a, "style", "object") }
+    if has_support(s, ["shadow"]) {
+        add_attr(mut a, "style", "object")
+        add_attr(mut a, "shadow", "string")
+    }
+    if has_support(s, ["background"]) { add_attr(mut a, "style", "object") }
+    if has_support(s, ["ariaLabel"]) { add_attr(mut a, "ariaLabel", "string") }
+    if has_support(s, ["anchor"]) { add_attr(mut a, "anchor", "string") }
+    if has_support_by_default(s, "customCSS") { add_attr(mut a, "style", "object") }
+}
+
+const TYPOGRAPHY_FEATURES: [str; 13] = [
+    "__experimentalFontFamily", "fontSize", "__experimentalFontStyle", "__experimentalFontWeight",
+    "__experimentalLetterSpacing", "lineHeight", "textAlign", "textColumns", "__experimentalTextDecoration",
+    "__experimentalTextTransform", "textIndent", "textShadow", "__experimentalWritingMode",
+]
+
+@derive(Copy)
+struct ColorSupport {
+    text: bool = false
+    background: bool = false
+    gradients: bool = false
+    any: bool = false
+}
+
+/// Text and background colors are on for any `color` support that does not turn them off.
+priv fn color_support(s: J) -> ColorSupport {
+    let .Some(c) = s.get("color") else { return ColorSupport {} }
+    if !c.is_arr() {
+        let on = c.is_true()
+        return ColorSupport { text: on, background: on, any: on }
+    }
+    let text = c.truthy("text") || c.get("text") is .None
+    let background = c.truthy("background") || c.get("background") is .None
+    let gradients = c.truthy("gradients")
+    ColorSupport { text: text, background: background, gradients: gradients, any: text || background || gradients || c.truthy("link") || c.truthy("button") || c.truthy("heading") }
+}
+
+priv fn has_border_support(s: J, feature: str) -> bool {
+    if s.get("__experimentalBorder") is .Some(b) { if b.is_true() { return true } }
+    has_support(s, ["__experimentalBorder", feature.clone()])
+}
+
+/// block.json keys that go to the editor, in WordPress's order. The flag marks those that are an
+/// empty list when a block does not set them.
+const EDITOR_FIELDS: [(str, bool); 18] = [
+    ("apiVersion", false), ("title", false), ("description", false), ("icon", false), ("attributes", false),
+    ("providesContext", false), ("usesContext", true), ("blockHooks", true), ("selectors", true), ("supports", false),
+    ("category", false), ("styles", true), ("parent", false), ("ancestor", false), ("keywords", true), ("example", false),
+    ("variations", true), ("allowedBlocks", false),
+]
+
+priv fn write_definition(d: BlockTypeDef, mut w: std.json.Writer) {
+    let raw = J.parse(d.raw_block_json) ?? J.obj()
+    w.begin_object()
+    for f in EDITOR_FIELDS {
+        match f.0 {
+            "apiVersion" => w.field_i64("apiVersion", d.api_version)
+            "title" => w.field_str("title", d.title)
+            "description" => w.field_str("description", d.description)
+            "attributes" => {
+                w.key("attributes")
+                d.attributes.write(mut w)
+            }
+            "variations" if d.variations_json.len() > 0 => {
+                w.key("variations")
+                (J.parse(d.variations_json) ?? J.list()).write(mut w)
+            }
+            _ => {
+                if raw.get(f.0) is .Some(v) {
+                    w.key(f.0)
+                    v.write(mut w)
+                } else if f.1 {
+                    w.key(f.0)
+                    w.begin_array()
+                    w.end_array()
+                }
+            }
+        }
+    }
+    w.end_object()
+}
+
+/// The argument of `wp.blocks.unstable__bootstrapServerSideBlockDefinitions()`: every definition by
+/// block name. It is safe inside a `<script>` element.
+pub fn bootstrap_definitions_json(reg: BlockRegistry) -> str {
+    let w = std.json.Writer.with_capacity(262144)
+    w.begin_object()
+    for d in reg.blocks {
+        w.key(d.name)
+        write_definition(d, mut w)
+    }
+    w.end_object()
+    script_safe(w.finish())
+}
+
+/// JSON with `<` and `>` escaped, as with PHP's JSON_HEX_TAG.
+priv fn script_safe(json: str) -> str { json.replace("<", "\\u003C").replace(">", "\\u003E") }
+
+/// The editor's `blockCategories` setting.
+pub fn categories_json(reg: BlockRegistry) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for c in reg.categories {
+        w.begin_object()
+        w.field_str("slug", c.slug)
+        w.field_str("title", c.title)
+        match c.icon {
+            .Some(i) => w.field_str("icon", i)
+            .None => w.field_null("icon")
+        }
+        w.end_object()
+    }
+    w.end_array()
+    script_safe(w.finish())
+}

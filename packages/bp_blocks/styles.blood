@@ -1,0 +1,193 @@
+namespace bp.blocks
+
+// Port of WordPress's style engine: turns the `style` object of a block into class names and CSS.
+
+struct StyleOut {
+    classes: Vec<str> = []
+    decls: Vec<(str, str)> = []
+}
+
+/// How one property of the `style` object becomes CSS.
+struct StyleDef {
+    group: str
+    /// "" for a group that is the value itself, as `shadow` is.
+    key: str
+    prop: str
+    /// What surrounds the name of a side or corner in the property for just that one.
+    before: str = ""
+    after: str = ""
+    /// The kind of preset a value may name.
+    preset: str = ""
+    /// A class any value gives, and what surrounds the slug in the class a preset gives.
+    class: str = ""
+    slug_class: str = ""
+    /// The preset gives only a class, never a variable.
+    class_only: bool = false
+}
+
+const STYLE_DEFS: [StyleDef; 38] = [
+    StyleDef { group: "background", key: "backgroundImage", prop: "background-image" },
+    StyleDef { group: "background", key: "backgroundPosition", prop: "background-position" },
+    StyleDef { group: "background", key: "backgroundRepeat", prop: "background-repeat" },
+    StyleDef { group: "background", key: "backgroundSize", prop: "background-size" },
+    StyleDef { group: "background", key: "backgroundAttachment", prop: "background-attachment" },
+    StyleDef { group: "background", key: "gradient", prop: "background-image", preset: "gradient", class: "has-background" },
+    StyleDef { group: "background", key: "backgroundClip", prop: "background-clip" },
+    StyleDef { group: "color", key: "text", prop: "color", preset: "color", class: "has-text-color", slug_class: "-color" },
+    StyleDef { group: "color", key: "background", prop: "background-color", preset: "color", class: "has-background", slug_class: "-background-color" },
+    StyleDef { group: "color", key: "gradient", prop: "background", preset: "gradient", class: "has-background", slug_class: "-gradient-background" },
+    StyleDef { group: "border", key: "color", prop: "border-color", before: "border-", after: "-color", preset: "color", class: "has-border-color", slug_class: "-border-color", class_only: true },
+    StyleDef { group: "border", key: "radius", prop: "border-radius", before: "border-", after: "-radius", preset: "border-radius" },
+    StyleDef { group: "border", key: "style", prop: "border-style", before: "border-", after: "-style" },
+    StyleDef { group: "border", key: "width", prop: "border-width", before: "border-", after: "-width" },
+    StyleDef { group: "border", key: "top", prop: "" },
+    StyleDef { group: "border", key: "right", prop: "" },
+    StyleDef { group: "border", key: "bottom", prop: "" },
+    StyleDef { group: "border", key: "left", prop: "" },
+    StyleDef { group: "shadow", key: "", prop: "box-shadow", preset: "shadow" },
+    StyleDef { group: "dimensions", key: "aspectRatio", prop: "aspect-ratio", class: "has-aspect-ratio" },
+    StyleDef { group: "dimensions", key: "height", prop: "height", preset: "dimension" },
+    StyleDef { group: "dimensions", key: "minHeight", prop: "min-height", preset: "dimension" },
+    StyleDef { group: "dimensions", key: "minWidth", prop: "min-width", preset: "dimension" },
+    StyleDef { group: "dimensions", key: "width", prop: "width", preset: "dimension" },
+    StyleDef { group: "spacing", key: "padding", prop: "padding", before: "padding-", preset: "spacing" },
+    StyleDef { group: "spacing", key: "margin", prop: "margin", before: "margin-", preset: "spacing" },
+    StyleDef { group: "typography", key: "fontSize", prop: "font-size", preset: "font-size", slug_class: "-font-size" },
+    StyleDef { group: "typography", key: "fontFamily", prop: "font-family", preset: "font-family", slug_class: "-font-family" },
+    StyleDef { group: "typography", key: "fontStyle", prop: "font-style" },
+    StyleDef { group: "typography", key: "fontWeight", prop: "font-weight" },
+    StyleDef { group: "typography", key: "lineHeight", prop: "line-height" },
+    StyleDef { group: "typography", key: "textColumns", prop: "column-count" },
+    StyleDef { group: "typography", key: "textDecoration", prop: "text-decoration" },
+    StyleDef { group: "typography", key: "textIndent", prop: "text-indent" },
+    StyleDef { group: "typography", key: "textShadow", prop: "text-shadow", preset: "text-shadow", slug_class: "-text-shadow" },
+    StyleDef { group: "typography", key: "textTransform", prop: "text-transform" },
+    StyleDef { group: "typography", key: "letterSpacing", prop: "letter-spacing" },
+    StyleDef { group: "typography", key: "writingMode", prop: "writing-mode" },
+]
+
+/// `wp_style_engine_get_styles()`. With `to_classes`, presets become class names instead of variables.
+priv fn style_engine(styles: J, to_classes: bool) -> StyleOut {
+    let out = StyleOut {}
+    for d in STYLE_DEFS { apply_style(d, styles, to_classes, mut out) }
+    out
+}
+
+priv fn put_decl(mut decls: Vec<(str, str)>, prop: str, value: str) {
+    for i in 0..decls.len() {
+        if decls[i].0 == prop {
+            decls[i] = (prop.clone(), value.clone())
+            return
+        }
+    }
+    decls.push((prop.clone(), value.clone()))
+}
+
+priv fn apply_style(d: StyleDef, styles: J, to_classes: bool, mut out: StyleOut) {
+    let .Some(group) = styles.get(d.group) else { return }
+    if d.key.len() == 0 {
+        apply_value(d, group, to_classes, mut out)
+        return
+    }
+    if group.get(d.key) is .Some(v) { apply_value(d, v, to_classes, mut out) }
+}
+
+priv fn apply_value(d: StyleDef, v: J, to_classes: bool, mut out: StyleOut) {
+    if v.is_empty() && !(v.kind == .Str && v.text == "0") { return }
+    if d.class.len() > 0 && !v.is_empty() && !out.classes.contains(d.class) { out.classes.push(d.class.clone()) }
+    if d.slug_class.len() > 0 && v.kind == .Str {
+        let slug = preset_slug(v.text, d.preset)
+        if slug.len() > 0 { out.classes.push("has-$slug${d.slug_class}") }
+    }
+    if d.prop.len() == 0 {
+        for i in 0..v.keys.len() {
+            let x = v.items[i]
+            if x.kind != .Str || x.is_empty() { continue }
+            let k = v.keys[i]
+            if k != "color" && k != "style" && k != "width" && k != "radius" { continue }
+            let value = if to_classes { x.text.clone() } else { preset_var(x.text, "color") }
+            put_decl(mut out.decls, "border-${d.key}-$k", value)
+        }
+        return
+    }
+    if d.key == "backgroundImage" {
+        let url = v.str_at(["url"])
+        if url.len() > 0 { put_decl(mut out.decls, d.prop, "url('$url')") } else if v.kind == .Str { put_decl(mut out.decls, d.prop, v.text) }
+        return
+    }
+    if v.kind == .Str {
+        let value = v.text.clone()
+        if value.contains("var:") {
+            if to_classes || d.class_only || d.preset.len() == 0 { return }
+            value = preset_var(value, d.preset)
+            if value.contains("var:") { return }
+        }
+        if d.prop == "background-image" {
+            for x in out.decls { if x.0 == "background-image" { value = "$value, ${x.1}" } }
+        }
+        put_decl(mut out.decls, d.prop, value)
+        if d.prop == "background-clip" {
+            if value == "text" { put_decl(mut out.decls, "-webkit-background-clip", "text") }
+            put_decl(mut out.decls, "-webkit-text-fill-color", if value == "text" { "transparent" } else { "currentColor" })
+        }
+        return
+    }
+    if v.kind == .Obj && d.before.len() > 0 {
+        for i in 0..v.keys.len() {
+            let x = v.items[i]
+            if x.kind != .Str { continue }
+            let value = if to_classes { x.text.clone() } else { preset_var(x.text, d.preset) }
+            if value.len() > 0 { put_decl(mut out.decls, "${d.before}${kebab(v.keys[i])}${d.after}", value) }
+        }
+    }
+}
+
+/// "prop:value;" for each declaration that `safe_css()` lets through.
+priv fn css_text(decls: [(str, str)]) -> str {
+    let out = ""
+    for d in decls {
+        let value = strip_tags(d.1)
+        if value.len() == 0 { continue }
+        let item = safe_css("${d.0}:$value")
+        if item.len() == 0 { continue }
+        out.push(item)
+        out.push(";")
+    }
+    out
+}
+
+/// CSS that rendering a page produced, one rule per selector, for the page's `<style>` element.
+pub struct CssRules {
+    priv rules: Vec<CssRule> = []
+}
+
+struct CssRule {
+    /// An at-rule around the rule, or "".
+    group: str
+    selector: str
+    decls: Vec<(str, str)>
+}
+
+priv fn add_rule(mut c: CssRules, group: str, selector: str, decls: [(str, str)]) {
+    if decls.len() == 0 { return }
+    for i in 0..c.rules.len() {
+        if c.rules[i].selector == selector && c.rules[i].group == group {
+            for d in decls { put_decl(mut c.rules[i].decls, d.0, d.1) }
+            return
+        }
+    }
+    c.rules.push(CssRule { group: group.clone(), selector: selector.clone(), decls: decls.to_vec() })
+}
+
+pub fn CssRules.is_empty(c: CssRules) -> bool { c.rules.len() == 0 }
+
+/// The stylesheet. It cannot close the `<style>` element it is put in.
+pub fn CssRules.to_css(c: CssRules) -> str {
+    let out = ""
+    for r in c.rules {
+        let body = css_text(r.decls)
+        if body.len() == 0 { continue }
+        if r.group.len() > 0 { out.push("${r.group}{${r.selector}{$body}}") } else { out.push("${r.selector}{$body}") }
+    }
+    out.replace("</", "<\\/")
+}

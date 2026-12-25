@@ -1,0 +1,509 @@
+namespace bp.db
+
+// Post listings at news scale.
+//
+// The cost of a page must depend on the page, not on the size of the archive:
+//
+// * A listing by date is an ordered index scan. With several statuses, types or terms, one scan
+//   per combination ("branch") is merged, because a single scan over `status IN (...)` loses the
+//   date order and would have to sort the whole archive.
+// * Term archives scan `bp_term_feed`, which holds type, status and date next to the term.
+// * The inner query picks ids only; post bodies are fetched for the rows of the page alone.
+// * Totals come from the maintained counters whenever the filters allow it.
+// * A search collects its matches through the text indexes before anything else. Left alone, the
+//   planner may walk the archive by date hoping to fill the page early, which reads every post when
+//   there is nothing to find. The same pass counts the matches.
+
+/// More combinations than this fall back to one scan with `= ANY(...)`.
+priv const MAX_BRANCHES: u64 = 64
+priv const MAX_PER_PAGE: i64 = 10_000
+
+/// Post types `any` leaves out: internal ones that are never content to list or search.
+priv const HIDDEN_TYPES: str = "'{revision,nav_menu_item,customize_changeset,oembed_cache,user_request,custom_css,wp_block,wp_template,wp_template_part,wp_global_styles,wp_navigation,wp_font_family,wp_font_face}'::text[]"
+
+/// A `PostQuery` with everything that needs a lookup resolved.
+priv struct Scope {
+    types: Vec<str>
+    statuses: Vec<str>
+    /// Term taxonomy ids; a post must be in at least one of every group. The smallest comes first.
+    groups: Vec<Vec<i64>>
+    excluded: Vec<i64>
+    search: str
+}
+
+@derive(Copy)
+priv enum SortBy { Date, Modified, Id, Title, Slug, MenuOrder, Include, Relevance }
+
+priv fn sort_of(q: bp.core.PostQuery, s: Scope) -> SortBy {
+    let by = q.orderby
+    if by == "modified" { return .Modified }
+    if by == "id" || by == "ID" { return .Id }
+    if by == "title" { return .Title }
+    if by == "slug" || by == "name" { return .Slug }
+    if by == "menu_order" { return .MenuOrder }
+    if by == "include" || by == "post__in" { return if q.include.len() > 0 { .Include } else { .Date } }
+    if by == "relevance" { return if s.search.len() > 0 { .Relevance } else { .Date } }
+    .Date
+}
+
+priv fn bind(mut ps: Vec<pg.Param>, move p: pg.Param) -> str {
+    ps.push(move p)
+    "$$${ps.len()}"
+}
+
+/// Common type and status names go into the SQL as literals: the planner then knows how frequent
+/// they are, and can match the partial index on sticky posts.
+priv fn bind_word(mut ps: Vec<pg.Param>, s: str) -> str {
+    match s {
+        "post" | "page" | "attachment" | "publish" | "future" | "draft" | "pending" | "private" | "trash" | "inherit" | "auto-draft" => "'$s'"
+        _ => bind(mut ps, p_str(s))
+    }
+}
+
+priv fn cond_words(mut ps: Vec<pg.Param>, col: str, words: Vec<str>) -> str {
+    if words.len() == 1 { return " AND $col = ${bind_word(mut ps, words[0])}" }
+    " AND $col = ANY(${bind(mut ps, p_strs(words))}::text[])"
+}
+
+priv fn cond_ids(mut ps: Vec<pg.Param>, col: str, ids: Vec<i64>) -> str {
+    if ids.len() == 1 { return " AND $col = ${bind(mut ps, p_i64(ids[0]))}::bigint" }
+    " AND $col = ANY(${bind(mut ps, p_ids(ids))}::bigint[])"
+}
+
+// ---------------------------------------------------------------------------
+// Resolving
+// ---------------------------------------------------------------------------
+
+/// `.None` means that nothing can match.
+priv fn resolve_scope(db: Db, q: bp.core.PostQuery) -> Option<Scope> needs { Io } fails { bp.core.BpError } {
+    let types = q.post_types.clone()
+    if types.len() == 0 { types.push(q.post_type.clone()) }
+    if types.contains("any") {
+        types = query_words(db, "SELECT DISTINCT post_type FROM bp_post_status_counts WHERE total > 0 AND post_type <> ALL($HIDDEN_TYPES)", [])?
+    }
+    let statuses = q.statuses.clone()
+    if statuses.contains("any") {
+        statuses = query_words(db, "SELECT DISTINCT post_status FROM bp_post_status_counts WHERE total > 0 AND post_type = ANY($1::text[]) AND post_status NOT IN ('trash', 'auto-draft')", [p_strs(types)])?
+    }
+    if types.len() == 0 || statuses.len() == 0 { return .None }
+    let scope = Scope { types: dedup(types), statuses: dedup(statuses), groups: [], excluded: [], search: (q.search ?? "").trim() }
+    if !resolve_terms(db, q, mut scope)? { return .None }
+    .Some(scope)
+}
+
+priv fn query_words(db: Db, sql: str, params: [pg.Param]) -> Vec<str> needs { Io } fails { bp.core.BpError } {
+    let res = db.query(sql, params, 0)?
+    [col_str(r, 0) for r in res.rows]
+}
+
+priv fn dedup(words: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in words {
+        if !out.contains(w) { out.push(w.clone()) }
+    }
+    out
+}
+
+/// Turns category and tag ids into term taxonomy ids. Returns false when a group is empty.
+priv fn resolve_terms(db: Db, q: bp.core.PostQuery, mut s: Scope) -> bool needs { Io } fails { bp.core.BpError } {
+    let n = q.categories.len() + q.tags.len() + q.categories_exclude.len() + q.tags_exclude.len()
+    if n == 0 {
+        if q.term_taxonomy_ids.len() > 0 { s.groups.push(q.term_taxonomy_ids.clone()) }
+        return true
+    }
+    let sql = "SELECT term_taxonomy_id, term_id, taxonomy, count FROM bp_term_taxonomy WHERE (taxonomy = 'category' AND term_id = ANY($1::bigint[])) OR (taxonomy = 'post_tag' AND term_id = ANY($2::bigint[])) OR term_taxonomy_id = ANY($3::bigint[])"
+    let cat_ids = concat_ids(q.categories, q.categories_exclude)
+    let tag_ids = concat_ids(q.tags, q.tags_exclude)
+    let res = db.query(sql, [p_ids(cat_ids), p_ids(tag_ids), p_ids(q.term_taxonomy_ids)], 0)?
+    let cats: Vec<i64> = []
+    let tags: Vec<i64> = []
+    let direct: Vec<i64> = []
+    let cat_total: i64 = 0
+    let tag_total: i64 = 0
+    let direct_total: i64 = 0
+    for r in res.rows {
+        let ttid = col_i64(r, 0)
+        let term = col_i64(r, 1)
+        let tax = col_str(r, 2)
+        let count = col_i64(r, 3)
+        if q.term_taxonomy_ids.contains(ttid) {
+            direct.push(ttid)
+            direct_total = std.i64.saturating_add(direct_total, count)
+        }
+        if tax == "category" {
+            if q.categories.contains(term) {
+                cats.push(ttid)
+                cat_total = std.i64.saturating_add(cat_total, count)
+            }
+            if q.categories_exclude.contains(term) { s.excluded.push(ttid) }
+        }
+        if tax == "post_tag" {
+            if q.tags.contains(term) {
+                tags.push(ttid)
+                tag_total = std.i64.saturating_add(tag_total, count)
+            }
+            if q.tags_exclude.contains(term) { s.excluded.push(ttid) }
+        }
+    }
+    let empty = (q.categories.len() > 0 && cats.len() == 0) || (q.tags.len() > 0 && tags.len() == 0) || (q.term_taxonomy_ids.len() > 0 && direct.len() == 0)
+    if empty { return false }
+    let sized: Vec<(i64, Vec<i64>)> = []
+    if cats.len() > 0 { sized.push((cat_total, cats)) }
+    if tags.len() > 0 { sized.push((tag_total, tags)) }
+    if direct.len() > 0 { sized.push((direct_total, direct)) }
+    sized.sort_by { a, b => a.0.cmp(b.0) }
+    for g in sized { s.groups.push(g.1.clone()) }
+    true
+}
+
+priv fn concat_ids(a: Vec<i64>, b: Vec<i64>) -> Vec<i64> {
+    let out = a.clone()
+    for x in b { out.push(x) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Conditions
+// ---------------------------------------------------------------------------
+
+/// Start and end of the asked year or month, or `.None` when there is no such filter. An
+/// impossible date gives an empty range.
+priv fn date_range(q: bp.core.PostQuery) -> Option<(str, str)> {
+    let .Some(y) = q.year else { return .None }
+    if y < 1 || y > 9998 { return .Some(("9999-01-01", "0001-01-01")) }
+    match q.month {
+        .None => .Some(("${pad4(y)}-01-01", "${pad4(y + 1)}-01-01"))
+        .Some(m) => {
+            if m < 1 || m > 12 { return .Some(("9999-01-01", "0001-01-01")) }
+            let next = if m == 12 { "${pad4(y + 1)}-01-01" } else { "${pad4(y)}-${pad2(m + 1)}-01" }
+            .Some(("${pad4(y)}-${pad2(m)}-01", next))
+        }
+    }
+}
+
+priv fn pad2(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv fn pad4(n: i64) -> str {
+    if n < 10 { "000$n" } else if n < 100 { "00$n" } else if n < 1000 { "0$n" } else { "$n" }
+}
+
+priv fn cond_ts(mut ps: Vec<pg.Param>, col: str, op: str, v: str) -> str {
+    " AND $col $op (${bind(mut ps, p_str(v))}::text::timestamp AT TIME ZONE 'UTC')"
+}
+
+/// Filters that `bp_term_feed` can answer by itself. `id` and `date` name the columns to use.
+priv fn conds_shared(mut ps: Vec<pg.Param>, q: bp.core.PostQuery, s: Scope, groups_from: u64, id: str, date: str) -> str {
+    let out = ""
+    if q.include.len() > 0 { out.push(cond_ids(mut ps, id, q.include)) }
+    if q.exclude.len() > 0 { out.push(" AND $id <> ALL(${bind(mut ps, p_ids(q.exclude))}::bigint[])") }
+    if q.after is .Some(v) { out.push(cond_ts(mut ps, date, ">", v)) }
+    if q.before is .Some(v) { out.push(cond_ts(mut ps, date, "<", v)) }
+    match date_range(q) {
+        .Some(r) => {
+            out.push(cond_ts(mut ps, date, ">=", r.0))
+            out.push(cond_ts(mut ps, date, "<", r.1))
+        }
+        .None => {
+            if q.month is .Some(m) { out.push(" AND EXTRACT(MONTH FROM $date AT TIME ZONE 'UTC') = ${bind(mut ps, p_i64(m))}::int") }
+        }
+    }
+    for i in groups_from..s.groups.len() {
+        out.push(" AND EXISTS (SELECT 1 FROM bp_term_feed x WHERE x.post_id = $id${cond_ids(mut ps, "x.term_taxonomy_id", s.groups[i])})")
+    }
+    if s.excluded.len() > 0 {
+        out.push(" AND NOT EXISTS (SELECT 1 FROM bp_term_feed x WHERE x.post_id = $id${cond_ids(mut ps, "x.term_taxonomy_id", s.excluded)})")
+    }
+    out
+}
+
+/// Filters that need the post row, under the alias `p`.
+priv fn conds_post(mut ps: Vec<pg.Param>, q: bp.core.PostQuery, s: Scope) -> str {
+    let out = ""
+    if q.author is .Some(a) { out.push(" AND p.post_author = ${bind(mut ps, p_i64(a))}::bigint") }
+    if q.author_exclude.len() > 0 { out.push(" AND p.post_author <> ALL(${bind(mut ps, p_ids(q.author_exclude))}::bigint[])") }
+    if q.parent is .Some(id) {
+        out.push(" AND p.post_parent = ${bind(mut ps, p_i64(id))}::bigint")
+        if id > 0 { out.push(" AND p.post_parent > 0") }
+    }
+    if q.slug is .Some(v) { out.push(" AND p.post_name = ${bind(mut ps, p_str(v))}") }
+    if q.sticky is .Some(yes) { out.push(if yes { " AND p.is_sticky = true" } else { " AND p.is_sticky = false" }) }
+    if q.modified_after is .Some(v) { out.push(cond_ts(mut ps, "p.post_modified", ">", v)) }
+    if q.modified_before is .Some(v) { out.push(cond_ts(mut ps, "p.post_modified", "<", v)) }
+    if q.mime_type is .Some(v) { out.push(cond_mime(mut ps, v)) }
+    if s.search.len() > 0 { out.push(cond_search(mut ps, s.search)) }
+    out
+}
+
+/// `image`, `image/*`, `image/png`, or several of these separated by commas.
+priv fn cond_mime(mut ps: Vec<pg.Param>, v: str) -> str {
+    let any = ""
+    for part in v.split(",") {
+        let m = part.trim()
+        if m.len() == 0 { continue }
+        if any.len() > 0 { any.push(" OR ") }
+        if m.contains("/") && !m.ends_with("/*") {
+            any.push("p.post_mime_type = ${bind(mut ps, p_str(m))}")
+        } else {
+            any.push("p.post_mime_type LIKE ${bind(mut ps, p_str(like_escape(m.replace("/*", ""))))} || '/%'")
+        }
+    }
+    if any.len() == 0 { "" } else { " AND ($any)" }
+}
+
+/// Escapes the wildcards of LIKE.
+priv fn like_escape(s: str) -> str {
+    s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+}
+
+/// Matches headlines containing the text, or headline and excerpt containing all of its words,
+/// ignoring case and accents. Both sides are indexed.
+priv fn cond_search(mut ps: Vec<pg.Param>, text: str) -> str {
+    let n = bind(mut ps, p_str(text))
+    let words = "p.search_vec @@ plainto_tsquery('simple', bp_norm_text($n))"
+    // Trigrams cannot narrow down anything shorter than three characters.
+    if char_count(text) < 3 { return " AND $words" }
+    let like = bind(mut ps, p_str(like_escape(text)))
+    " AND (p.title_norm LIKE '%' || bp_norm_text($like) || '%' OR $words)"
+}
+
+priv fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+/// Whether any filter needs the post row, so that `bp_term_feed` alone is not enough.
+priv fn needs_post(q: bp.core.PostQuery, s: Scope) -> bool {
+    q.author.is_some() || needs_post_beyond_author(q, s)
+}
+
+priv fn needs_post_beyond_author(q: bp.core.PostQuery, s: Scope) -> bool {
+    q.author_exclude.len() > 0 || q.parent.is_some() || q.slug.is_some() || q.sticky.is_some() || q.modified_after.is_some() || q.modified_before.is_some() || q.mime_type.is_some() || s.search.len() > 0
+}
+
+/// Whether `conds_shared` would add anything besides the wanted terms.
+priv fn has_shared(q: bp.core.PostQuery, s: Scope) -> bool {
+    q.include.len() > 0 || q.exclude.len() > 0 || q.after.is_some() || q.before.is_some() || q.year.is_some() || q.month.is_some() || s.excluded.len() > 0
+}
+
+// ---------------------------------------------------------------------------
+// The page of ids
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct Window { limit: i64, offset: i64 }
+
+priv fn window_of(q: bp.core.PostQuery) -> Window {
+    // WordPress uses -1 for "all"; the cap keeps one request from loading the whole archive.
+    let limit = if q.per_page < 0 { MAX_PER_PAGE } else if q.per_page == 0 { 10 } else { std.num.min(q.per_page, MAX_PER_PAGE) }
+    let page = std.num.max(q.page, 1)
+    let offset = std.num.max(q.offset ?? std.i64.saturating_mul(page - 1, limit), 0)
+    Window { limit, offset }
+}
+
+/// First pages get literal limits, so that they share few statements and plan well; deeper pages
+/// use parameters.
+priv fn limit_sql(mut ps: Vec<pg.Param>, w: Window) -> str {
+    if w.offset == 0 { return " LIMIT ${w.limit}" }
+    " LIMIT ${bind(mut ps, p_i64(w.limit))}::bigint OFFSET ${bind(mut ps, p_i64(w.offset))}::bigint"
+}
+
+priv struct SortKey { expr: str, dir: str }
+
+priv fn sort_key(mut ps: Vec<pg.Param>, q: bp.core.PostQuery, s: Scope, by: SortBy) -> SortKey {
+    let dir = if q.order == "asc" || q.order == "ASC" { "ASC" } else { "DESC" }
+    match by {
+        .Date => SortKey { expr: "p.post_date", dir }
+        .Modified => SortKey { expr: "p.post_modified_gmt", dir }
+        .Id => SortKey { expr: "p.id", dir }
+        .Title => SortKey { expr: "p.post_title", dir }
+        .Slug => SortKey { expr: "p.post_name", dir }
+        .MenuOrder => SortKey { expr: "p.menu_order", dir }
+        .Include => SortKey { expr: "array_position(${bind(mut ps, p_ids(q.include))}::bigint[], p.id)", dir: "ASC" }
+        .Relevance => {
+            let n = bind(mut ps, p_str(s.search))
+            SortKey { expr: "ts_rank(p.search_vec, plainto_tsquery('simple', bp_norm_text($n))) + similarity(p.title_norm, bp_norm_text($n))", dir: "DESC" }
+        }
+    }
+}
+
+/// Whether an index can deliver this listing in order, one scan per term, type and status.
+priv fn is_ordered(q: bp.core.PostQuery, s: Scope, by: SortBy) -> bool {
+    let ordered = match by {
+        .Date => true
+        .Modified | .Id => s.groups.len() == 0
+        _ => false
+    }
+    // These filters leave few rows, which are cheaper to find by their own index and sort.
+    let selective = s.search.len() > 0 || q.slug.is_some() || q.include.len() > 0 || q.parent.is_some() || q.sticky == .Some(true)
+    let heads: u64 = if s.groups.len() > 0 { s.groups[0].len() } else { 1 }
+    let combos = std.u64.saturating_mul(heads, std.u64.saturating_mul(s.types.len(), s.statuses.len()))
+    ordered && !selective && combos <= MAX_BRANCHES
+}
+
+/// The scans that together hold the first ids of an ordered listing. `tail` limits each of them.
+priv fn branches(mut ps: Vec<pg.Param>, q: bp.core.PostQuery, s: Scope, key: SortKey, tail: str) -> Vec<str> {
+    let feed = s.groups.len() > 0
+    let out: Vec<str> = []
+    if !feed {
+        let conds = "${conds_shared(mut ps, q, s, 0, "p.id", "p.post_date")}${conds_post(mut ps, q, s)}"
+        for t in s.types {
+            for st in s.statuses {
+                out.push("SELECT p.id AS id, ${key.expr} AS k FROM bp_posts p WHERE p.post_type = ${bind_word(mut ps, t)} AND p.post_status = ${bind_word(mut ps, st)}$conds ORDER BY ${key.expr} ${key.dir}, p.id ${key.dir}$tail")
+            }
+        }
+        return out
+    }
+    let join = if needs_post(q, s) { " JOIN bp_posts p ON p.id = f.post_id" } else { "" }
+    let conds = "${conds_shared(mut ps, q, s, 1, "f.post_id", "f.post_date")}${conds_post(mut ps, q, s)}"
+    for tt in s.groups[0] {
+        for t in s.types {
+            for st in s.statuses {
+                out.push("SELECT f.post_id AS id, f.post_date AS k FROM bp_term_feed f$join WHERE f.term_taxonomy_id = ${bind(mut ps, p_i64(tt))}::bigint AND f.post_type = ${bind_word(mut ps, t)} AND f.post_status = ${bind_word(mut ps, st)}$conds ORDER BY f.post_date ${key.dir}, f.post_id ${key.dir}$tail")
+            }
+        }
+    }
+    out
+}
+
+/// The query for one page of posts, reading `cols`. A search adds the number of matches as a last
+/// column.
+priv fn page_sql(mut ps: Vec<pg.Param>, q: bp.core.PostQuery, s: Scope, w: Window, cols: str) -> str {
+    let by = sort_of(q, s)
+    let key = sort_key(mut ps, q, s, by)
+    let ids = ""
+    let count = ""
+    if s.search.len() > 0 {
+        count = ", i.n"
+        let n = if q.no_found_rows { "0" } else { "count(*) OVER ()" }
+        ids = "WITH m AS MATERIALIZED (SELECT p.id AS id, ${key.expr} AS k FROM bp_posts p WHERE ${where_all(mut ps, q, s)}) SELECT m.id, m.k, $n AS n FROM m ORDER BY m.k ${key.dir}, m.id ${key.dir}${limit_sql(mut ps, w)}"
+    } else if !is_ordered(q, s, by) {
+        ids = "SELECT p.id AS id, ${key.expr} AS k FROM bp_posts p WHERE ${where_all(mut ps, q, s)} ORDER BY k ${key.dir}, p.id ${key.dir}${limit_sql(mut ps, w)}"
+    } else if s.types.len() == 1 && s.statuses.len() == 1 && (s.groups.len() == 0 || s.groups[0].len() == 1) {
+        let tail = limit_sql(mut ps, w)
+        ids = std.text.join(branches(mut ps, q, s, key, tail), "")
+    } else {
+        let tail = " LIMIT ${bind(mut ps, p_i64(std.i64.saturating_add(w.limit, w.offset)))}::bigint"
+        let parts = std.text.join(branches(mut ps, q, s, key, tail), ") UNION ALL (")
+        // A post in two of the terms shows up in two branches with the same date.
+        let distinct = if s.groups.len() > 0 && s.groups[0].len() > 1 { "DISTINCT " } else { "" }
+        ids = "SELECT ${distinct}u.id, u.k FROM (($parts)) u ORDER BY u.k ${key.dir}, u.id ${key.dir}${limit_sql(mut ps, w)}"
+    }
+    "SELECT $cols$count FROM ($ids) i JOIN bp_posts p ON p.id = i.id ORDER BY i.k ${key.dir}, i.id ${key.dir}"
+}
+
+/// Every filter as one condition on `bp_posts p`.
+priv fn where_all(mut ps: Vec<pg.Param>, q: bp.core.PostQuery, s: Scope) -> str {
+    "true${cond_words(mut ps, "p.post_type", s.types)}${cond_words(mut ps, "p.post_status", s.statuses)}${conds_shared(mut ps, q, s, 0, "p.id", "p.post_date")}${conds_post(mut ps, q, s)}"
+}
+
+// ---------------------------------------------------------------------------
+// Totals
+// ---------------------------------------------------------------------------
+
+priv fn total_sql(mut ps: Vec<pg.Param>, q: bp.core.PostQuery, s: Scope) -> str {
+    if s.groups.len() == 0 && !has_shared(q, s) && !needs_post_beyond_author(q, s) {
+        // Maintained counters; at most one row per type and status.
+        let words = "${cond_words(mut ps, "post_type", s.types)}${cond_words(mut ps, "post_status", s.statuses)}"
+        return match q.author {
+            .Some(a) => "SELECT COALESCE(sum(total), 0)::bigint FROM bp_post_author_counts WHERE total > 0$words AND post_author = ${bind(mut ps, p_i64(a))}::bigint"
+            .None => "SELECT COALESCE(sum(total), 0)::bigint FROM bp_post_status_counts WHERE total > 0$words"
+        }
+    }
+    if s.groups.len() == 1 && !needs_post(q, s) {
+        if q.exclude.len() > 0 {
+            // Excluded posts are few: counting all and taking those off keeps the short ways open.
+            let all = bp.core.PostQuery { exclude: [], ..q.clone() }
+            let rest = "${cond_ids(mut ps, "f.term_taxonomy_id", s.groups[0])}${cond_words(mut ps, "f.post_type", s.types)}${cond_words(mut ps, "f.post_status", s.statuses)}${conds_shared(mut ps, all, s, 1, "f.post_id", "f.post_date")}"
+            let off = "SELECT count(DISTINCT f.post_id) FROM bp_term_feed f WHERE f.post_id = ANY(${bind(mut ps, p_ids(q.exclude))}::bigint[])$rest"
+            return "SELECT (${feed_total_sql(mut ps, all, s)}) - ($off)"
+        }
+        return feed_total_sql(mut ps, q, s)
+    }
+    "SELECT count(*) FROM bp_posts p WHERE ${where_all(mut ps, q, s)}"
+}
+
+priv fn feed_total_sql(mut ps: Vec<pg.Param>, q: bp.core.PostQuery, s: Scope) -> str {
+    let one_term = s.groups[0].len() == 1
+    let tt = cond_ids(mut ps, "f.term_taxonomy_id", s.groups[0])
+    let types = cond_words(mut ps, "f.post_type", s.types)
+    let statuses = cond_words(mut ps, "f.post_status", s.statuses)
+    let conds = conds_shared(mut ps, q, s, 1, "f.post_id", "f.post_date")
+    // Grouping hashes the ids, where `count(DISTINCT ...)` would sort them.
+    let scan = if one_term { "SELECT count(*) FROM bp_term_feed f WHERE true$tt$types$statuses$conds" } else { "SELECT count(*) FROM (SELECT 1 FROM bp_term_feed f WHERE true$tt$types$statuses$conds GROUP BY f.post_id) g" }
+    let simple = one_term && s.types.len() <= 4 && s.statuses.len() == 1 && s.statuses[0] == "publish" && !has_shared(q, s)
+    if !simple { return scan }
+    // A term's own count covers published posts of every type. An index probe before, between and
+    // after the wanted types tells whether the term has any other, and if not that count is the
+    // answer. Types the server sorts differently only make it count.
+    let wanted = s.types.clone()
+    wanted.sort()
+    let others: Vec<str> = []
+    let from = ""
+    for w in wanted {
+        let t = bind_word(mut ps, w)
+        others.push("EXISTS (SELECT 1 FROM bp_term_feed f WHERE true$tt$from AND f.post_type < $t)")
+        from = " AND f.post_type > $t"
+    }
+    others.push("EXISTS (SELECT 1 FROM bp_term_feed f WHERE true$tt$from)")
+    let id = bind(mut ps, p_i64(s.groups[0][0]))
+    "SELECT CASE WHEN ${std.text.join(others, " OR ")} THEN ($scan) ELSE (SELECT t.count FROM bp_term_taxonomy t WHERE t.term_taxonomy_id = $id::bigint) END"
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+priv fn run_built(db: Db, sql: str, ps: Vec<pg.Param>, s: Scope) -> pg.QueryResult needs { Io } fails { bp.core.BpError } {
+    // How many rows a search matches depends entirely on its text, so it is planned each time.
+    if s.search.len() > 0 { db.query_unprepared(sql, ps)? } else { db.query(sql, ps, 0)? }
+}
+
+/// Lists posts. `categories`, `tags` and `term_taxonomy_ids` each match any of their ids and are
+/// combined with AND. `any` works as a type and as a status, as in WordPress.
+///
+/// With `no_found_rows` both totals are `0`, as in `WP_Query`. `per_page = -1` returns up to
+/// 10,000 posts.
+pub fn query_posts(db: Db, q: bp.core.PostQuery) -> bp.core.PageResult<bp.core.Post> needs { Io } fails { bp.core.BpError } { query_cached(db, q, "full", post_cols())? }
+
+/// `query_posts` for cards and lists, with the fields `get_post_cards_by_ids` reads.
+pub fn query_post_cards(db: Db, q: bp.core.PostQuery) -> bp.core.PageResult<bp.core.Post> needs { Io } fails { bp.core.BpError } { query_cached(db, q, "cards", card_cols())? }
+
+/// Searches are not cached: what readers type rarely repeats.
+priv fn query_cached(db: Db, q: bp.core.PostQuery, kind: str, cols: str) -> bp.core.PageResult<bp.core.Post> needs { Io } fails { bp.core.BpError } {
+    if (q.search ?? "").trim().len() > 0 { return query_cols(db, q, cols)? }
+    cached(db, QUERIES, query_key(q, kind), QUERIES_TTL, put_post_page, take_post_page, { => query_cols(db, q, cols)? })?
+}
+
+/// How many posts a query finds on all its pages together. Not for searches, whose first page says so.
+pub fn count_posts(db: Db, q: bp.core.PostQuery) -> i64 needs { Io } fails { bp.core.BpError } {
+    let .Some(s) = resolve_scope(db, q)? else { return 0 }
+    let ps: Vec<pg.Param> = []
+    let sql = total_sql(mut ps, q, s)
+    first_i64(run_built(db, sql, ps, s)?)
+}
+
+priv fn query_cols(db: Db, q: bp.core.PostQuery, cols: str) -> bp.core.PageResult<bp.core.Post> needs { Io } fails { bp.core.BpError } {
+    let none = bp.core.PageResult<bp.core.Post> { items: [], total: 0, total_pages: 0 }
+    let .Some(s) = resolve_scope(db, q)? else { return none }
+    let w = window_of(q)
+    let ps: Vec<pg.Param> = []
+    let sql = page_sql(mut ps, q, s, w, cols)
+    let res = run_built(db, sql, ps, s)?
+    let items = posts_from(res)
+    if q.no_found_rows { return bp.core.PageResult<bp.core.Post> { items, total: 0, total_pages: 0 } }
+    let total = if s.search.len() > 0 && items.len() > 0 { col_i64(res.rows[0], POST_COL_COUNT) } else { post_total(db, q, s, w, items.len().to_i64())? }
+    bp.core.PageResult<bp.core.Post> { items, total, total_pages: page_count(total, w.limit) }
+}
+
+priv fn page_count(total: i64, per_page: i64) -> i64 {
+    if total <= 0 || per_page <= 0 { 0 } else { (total - 1) / per_page + 1 }
+}
+
+priv fn post_total(db: Db, q: bp.core.PostQuery, s: Scope, w: Window, got: i64) -> i64 needs { Io } fails { bp.core.BpError } {
+    // A short page is the last one, which gives the total away.
+    if got < w.limit && (got > 0 || w.offset == 0) { return std.i64.saturating_add(w.offset, got) }
+    let ps: Vec<pg.Param> = []
+    let sql = total_sql(mut ps, q, s)
+    first_i64(run_built(db, sql, ps, s)?)
+}

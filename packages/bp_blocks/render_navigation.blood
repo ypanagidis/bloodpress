@@ -1,0 +1,330 @@
+namespace bp.blocks
+
+// The navigation block and the links and submenus in it.
+
+const SUBMENU_ICON: str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true" focusable="false"><path d="M1.50002 4L6.00002 8L10.5 4" stroke-width="1.5"></path></svg>"#
+const OPEN_ICON: str = r#"<svg width="24" height="24" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 7.5h16v1.5H4z"></path><path d="M4 15h16v1.5H4z"></path></svg>"#
+const MENU_ICON: str = r#"<svg width="24" height="24" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M5 5v1.5h14V5H5z"></path><path d="M5 12.8h14v-1.5H5v1.5z"></path><path d="M5 19h14v-1.5H5V19z"></path></svg>"#
+const CLOSE_ICON: str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" focusable="false"><path d="m13.06 12 6.47-6.47-1.06-1.06L12 10.94 5.53 4.47 4.47 5.53 10.94 12l-6.47 6.47 1.06 1.06L12 13.06l6.47 6.47 1.06-1.06L13.06 12Z"></path></svg>"#
+
+/// The overlay's close block has an icon of its own.
+const OVERLAY_CLOSE_ICON: str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" focusable="false"><path d="M13 11.8l6.1-6.3-1.1-1-6.1 6.2-6.1-6.2-1.1 1 6.1 6.3-6.5 6.7 1.1 1 6.5-6.6 6.5 6.6 1.1-1z" /></svg>"#
+
+priv fn render_navigation_block(b: Block, d: BlockTypeDef, a: J, sc: Scope, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
+    match d.name {
+        "core/navigation" => navigation(b, d, a, sc, ctx, env, mut st)
+        "core/navigation-link" => navigation_link(b, d, a, sc, ctx, env, mut st)
+        "core/navigation-submenu" => navigation_submenu(b, d, a, sc, ctx, env, mut st)
+        "core/navigation-overlay-close" => {
+            let mode = a.s("displayMode")
+            let label = if a.truthy("text") { kses(a.s("text")) } else { "Close" }
+            let icon = if mode == "text" { "" } else { OVERLAY_CLOSE_ICON.clone() }
+            let text = if mode == "text" || mode == "both" { "<span class=\"wp-block-navigation-overlay-close__text\">$label</span>" } else { "" }
+            "<button ${wrapper(d, a, "", [("type", "button")], env)} ${if text.len() == 0 { "aria-label=\"Close\"" } else { "" }} >$icon$text</button>"
+        }
+        _ => inner_html(b, sc, ctx, env, mut st)
+    }
+}
+
+/// Classes and styles for a pair of text and background colors, named or custom.
+priv fn nav_colors(a: J, text: str, custom_text: str, background: str, custom_background: str) -> (str, str) {
+    let classes = ""
+    let css = ""
+    if a.has(text) { classes.push("has-text-color has-${a.s(text)}-color ") } else if a.has(custom_text) {
+        classes.push("has-text-color ")
+        css.push("color: ${a.s(custom_text)};")
+    }
+    if a.has(background) { classes.push("has-background has-${a.s(background)}-background-color ") } else if a.has(custom_background) {
+        classes.push("has-background ")
+        css.push("background-color: ${a.s(custom_background)};")
+    }
+    (classes, css)
+}
+
+/// The blocks of the menu: those inside the block, or those of the menu it refers to.
+priv fn menu_blocks(b: Block, a: J, ctx: RenderContext) -> Vec<Block> {
+    let ref = a.i64_or("ref", a.i64_or("navigationMenuId", 0))
+    let out: Vec<Block> = []
+    if ref != 0 || b.inner_blocks.len() == 0 {
+        if ctx.menus.lookup(ref) is .Some(markup) { out = parse_blocks(markup) }
+    } else {
+        for x in b.inner_blocks { out.push(x.clone()) }
+    }
+    out.retain { x => x.name.len() > 0 }
+    out
+}
+
+priv fn holds_navigation(blocks: [Block]) -> bool {
+    for x in blocks { if x.name == "core/navigation" || holds_navigation(x.inner_blocks) { return true } }
+    false
+}
+
+priv fn navigation(b: Block, d: BlockTypeDef, a: J, sc: Scope, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
+    let blocks = menu_blocks(b, a, ctx)
+    if holds_navigation(blocks) { return "" }
+    let responsive = a.s("overlayMenu") != "never" || a.truthy("isResponsive")
+    let submenus = blocks.any({ x => x.name == "core/navigation-submenu" })
+    let visibility = submenu_visibility(a)
+    let interactive = responsive || (submenus && (visibility == "click" || a.truthy("showSubmenuIcon")))
+    if interactive { need_module(mut st, "@wordpress/block-library/navigation/view") }
+
+    let (colors, css) = nav_colors(a, "textColor", "customTextColor", "backgroundColor", "customBackgroundColor")
+    let classes = colors
+    if a.has("fontSize") { classes.push("has-${a.s("fontSize")}-font-size ") } else if a.has("customFontSize") { css.push("font-size: ${a.s("customFontSize")}px;") }
+    if responsive { classes.push("is-responsive ") }
+    let justify = a.str_at(["layout", "justifyContent"])
+    if justification(justify, false).len() > 0 { classes.push("items-justified-$justify") }
+    if a.str_at(["layout", "orientation"]) == "vertical" { classes.push(" is-vertical") }
+    if a.str_at(["layout", "flexWrap"]) == "nowrap" { classes.push(" no-wrap") }
+    let decoration = a.str_at(["style", "typography", "textDecoration"])
+    if decoration.len() > 0 { classes.push(" has-text-decoration-$decoration") }
+
+    let list = wrapper(d, a, "wp-block-navigation__container $classes", [("style", css.clone())], env)
+    let items = nav_items(blocks, list, sc, ctx, env, mut st)
+    if submenus && interactive { items = submenu_directives(items, visibility) }
+    let name = a.s("ariaLabel")
+    if name.len() > 0 {
+        let n: u64 = 1
+        for m in st.menus { if m == name { n += 1 } }
+        st.menus.push(name.clone())
+        if n > 1 { name.push(" $n") }
+    }
+    let wrap = wrapper(d, a, classes, [("style", css), ("aria-label", name)], env)
+    if responsive {
+        wrap.push(" \n\t\t data-wp-interactive=\"core/navigation\" data-wp-context='{\"overlayOpenedBy\":{\"click\":false,\"hover\":false,\"focus\":false},\"type\":\"overlay\",\"roleAttribute\":\"\",\"ariaLabel\":\"Menu\"}'")
+        items = overlay(items, a, sc, ctx, env, mut st)
+    }
+    // Written in an overlay part itself, which is a navigation landmark already. One that a pattern
+    // brings into the part has the mark set to false by the caller, and stays a landmark.
+    let tag = if a.truthy("_isWithinOverlayTemplatePart") { "div" } else { "nav" }
+    "<$tag $wrap>$items</$tag>"
+}
+
+priv fn submenu_visibility(a: J) -> str {
+    if a.get("openSubmenusOnClick") is .Some(v) { return if v.is_empty() { "hover" } else { "click" } }
+    if a.truthy("submenuVisibility") { a.s("submenuVisibility") } else { "hover" }
+}
+
+/// The rendered items, with a list around each run of list items.
+priv fn nav_items(blocks: [Block], list: str, sc: Scope, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
+    let out = ""
+    let open = false
+    for x in blocks {
+        let html = render_one(x, sc, ctx, env, mut st)
+        if html.len() == 0 { continue }
+        if x.name == "core/site-title" || x.name == "core/site-logo" || x.name == "core/social-links" { html = "<li class=\"wp-block-navigation-item\">$html</li>" }
+        let item = find_tag(html, 0, ["li"]) is .Some(_)
+        if item && !open { out.push("<ul $list>") }
+        if !item && open { out.push("</ul>") }
+        open = item
+        out.push(html)
+    }
+    if open { out.push("</ul>") }
+    out
+}
+
+/// `block_core_navigation_add_directives_to_submenu()`.
+priv fn submenu_directives(html: str, visibility: str) -> str {
+    let out = html.clone()
+    let at: u64 = 0
+    while next_tag(out, at) is .Some(t) {
+        at = t.end
+        if t.closer { continue }
+        let class = " ${t.attr(out, "class") ?? ""} "
+        let attrs: Vec<(str, str)> = []
+        if t.name == "li" && class.contains(" has-child ") {
+            attrs = [
+                ("data-wp-interactive", "core/navigation"),
+                ("data-wp-context", r#"{ "submenuOpenedBy": { "click": false, "hover": false, "focus": false }, "type": "submenu", "modal": null, "previousFocus": null }"#),
+                ("data-wp-watch", "callbacks.initMenu"), ("data-wp-on--focusout", "actions.handleMenuFocusout"),
+                ("data-wp-on--keydown", "actions.handleMenuKeydown"), ("tabindex", "-1"),
+            ]
+            if visibility == "hover" { attrs.append_move([("data-wp-on--pointerenter", "actions.openMenuOnHover"), ("data-wp-on--pointerleave", "actions.closeMenuOnHover")]) }
+        } else if t.name == "button" && class.contains(" wp-block-navigation-submenu__toggle ") {
+            attrs = [("data-wp-on--click", "actions.toggleMenuOnClick"), ("data-wp-bind--aria-expanded", "state.isSubmenuOpen")]
+        } else if t.name == "ul" && class.contains(" wp-block-navigation__submenu-container ") {
+            attrs = [("data-wp-on--focus", "actions.openMenuOnFocus")]
+        }
+        if attrs.len() == 0 { continue }
+        let tail = out.len() - t.end
+        out = set_attrs(out, t, attrs)
+        // The server fills in this binding before the browser does, and it is empty then.
+        if t.name == "button" {
+            if next_tag(out, t.start) is .Some(b) {
+                for x in b.attrs { if x.name == "aria-expanded" { out = "${sub(out, 0, x.start)}${sub(out, x.end, out.len())}" } }
+            }
+        }
+        at = out.len() - tail
+    }
+    out
+}
+
+/// The button that opens the menu on small screens, and the dialog with the menu in it.
+priv fn overlay(items: str, a: J, sc: Scope, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
+    st.unique += 1
+    let id = "modal-${st.unique}"
+    let always = a.s("overlayMenu") == "always"
+    let custom = ""
+    let slug = a.s("overlay")
+    if slug.len() > 0 {
+        let parts = slug.split("//")
+        slug = parts[parts.len() - 1].clone()
+        if ctx.template_parts.lookup(slug) is .Some(markup) {
+            custom = part_html("part $slug", without_overlays(markup), Scope { post: sc.post, context: sc.context.clone() }, ctx, env, mut st)
+        }
+    }
+    let own_close = custom.contains("wp-block-navigation-overlay-close")
+    if own_close { custom = close_directives(custom) }
+    let (colors, css) = nav_colors(a, "overlayTextColor", "customOverlayTextColor", "overlayBackgroundColor", "customOverlayBackgroundColor")
+    let classes = "wp-block-navigation__responsive-container ${if always { "hidden-by-default" } else { "" }} ${if custom.len() > 0 { "disable-default-overlay" } else { colors }}"
+    let style = if custom.len() > 0 || css.len() == 0 { "" } else { "style=\"${esc(safe_css(css))}\"" }
+    let icon = a.truthy("hasIcon")
+    let opener = if !icon { "Menu" } else if a.s("icon") == "menu" { MENU_ICON.clone() } else { OPEN_ICON.clone() }
+    let context = if custom.len() > 0 { " data-wp-context='{\"hasCustomOverlay\":true}'" } else { "" }
+    let close = if own_close { "" } else { "<button ${if icon { "aria-label=\"Close menu\"" } else { "" }} class=\"wp-block-navigation__responsive-container-close\" \n\t\t\t\tdata-wp-on--click=\"actions.closeMenuOnClick\"\n\t\t\t>${if icon { CLOSE_ICON.clone() } else { "Close" }}</button>" }
+    let open_class = if always { "wp-block-navigation__responsive-container-open always-shown" } else { "wp-block-navigation__responsive-container-open" }
+    let extra = if custom.len() > 0 { "<div class=\"wp-block-navigation__overlay-container\">$custom</div>" } else { "" }
+    """
+    <button aria-haspopup="dialog" ${if icon { "aria-label=\"Open menu\"" } else { "" }} class="$open_class" 
+    				data-wp-on--click="actions.openMenuOnClick"
+    				data-wp-on--keydown="actions.handleMenuKeydown"
+    			>$opener</button>
+    				<div class="${esc(words(classes))}" $style id="$id" 
+    				data-wp-class--has-modal-open="state.isMenuOpen"
+    				data-wp-class--is-menu-open="state.isMenuOpen"
+    				data-wp-watch="callbacks.initMenu"
+    				data-wp-on--keydown="actions.handleMenuKeydown"
+    				data-wp-on--focusout="actions.handleMenuFocusout"
+    				tabindex="-1"
+    			$context>
+    					<div class="wp-block-navigation__responsive-close" tabindex="-1">
+    						<div class="wp-block-navigation__responsive-dialog" 
+    				data-wp-bind--aria-modal="state.ariaModal"
+    				data-wp-bind--aria-label="state.ariaLabel"
+    				data-wp-bind--role="state.roleAttribute"
+    			>
+    							$close
+    							<div class="wp-block-navigation__responsive-container-content" 
+    				data-wp-watch="callbacks.focusFirstElement"
+    			 id="$id-content">
+    								$items
+    								$extra
+    							</div>
+    						</div>
+    					</div>
+    				</div>
+    """
+}
+
+/// Navigation blocks inside an overlay have none of their own.
+priv fn without_overlays(markup: str) -> str {
+    let blocks = parse_blocks(markup)
+    for i in 0..blocks.len() { plain_navigation(mut blocks[i]) }
+    serialize_blocks(blocks)
+}
+
+priv fn plain_navigation(mut b: Block) {
+    if b.name == "core/navigation" {
+        let a = J.parse(b.attrs_json) ?? J.obj()
+        a.set("overlayMenu", J.str("never"))
+        if !a.has("_isWithinOverlayTemplatePart") { a.set("_isWithinOverlayTemplatePart", J.bool(true)) }
+        b.attrs_json = a.encode()
+    }
+    for i in 0..b.inner_blocks.len() { plain_navigation(mut b.inner_blocks[i]) }
+}
+
+priv fn close_directives(html: str) -> str {
+    let out = html.clone()
+    let at: u64 = 0
+    while find_tag(out, at, ["button"]) is .Some(t) {
+        at = t.end
+        if !(t.attr(out, "class") ?? "").contains("wp-block-navigation-overlay-close") { continue }
+        let before = out.len()
+        out = set_attrs(out, t, [("data-wp-on--click", "actions.closeMenuOnClick")])
+        at += out.len() - before
+    }
+    out
+}
+
+/// Whether a menu item is for the page that is being shown.
+priv fn is_current(a: J, ctx: RenderContext) -> bool {
+    let id = a.i64_or("id", 0)
+    if id == 0 { return false }
+    if a.s("kind") == "taxonomy" { id == ctx.queried_term_id } else { id == ctx.queried_post_id }
+}
+
+priv fn link_attrs(a: J, current: bool) -> str {
+    let out = ""
+    if current { out.push(" aria-current=\"page\"") }
+    if a.truthy("opensInNewTab") { out.push(" target=\"_blank\"  ") }
+    if a.has("rel") && !a.copy_at(["rel"]).is_null() { out.push(" rel=\"${esc(a.s("rel"))}\"") } else if a.truthy("nofollow") { out.push(" rel=\"nofollow\"") }
+    if a.has("title") && !a.copy_at(["title"]).is_null() { out.push(" title=\"${esc(a.s("title"))}\"") }
+    out
+}
+
+priv fn item_text(a: J) -> str {
+    let out = "<span class=\"wp-block-navigation-item__label\">${kses(a.s("label"))}</span>"
+    if a.truthy("description") { out.push("<span class=\"wp-block-navigation-item__description\">${kses(a.s("description"))}</span>") }
+    out
+}
+
+priv fn navigation_link(b: Block, d: BlockTypeDef, a: J, sc: Scope, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
+    if !a.truthy("label") { return "" }
+    let inner = render_list(b.inner_blocks, sc, ctx, env, mut st)
+    let children = inner.trim_view().len() > 0
+    let current = is_current(a, ctx)
+    let classes = "wp-block-navigation-item${if children { " has-child" } else { "" }}${if current { " current-menu-item" } else { "" }}"
+    let out = "<li ${wrapper(d, a, classes, [], env)}><a class=\"wp-block-navigation-item__content\" "
+    if a.has("url") { out.push(" href=\"${esc_url(a.s("url"))}\"") }
+    out.push(link_attrs(a, current))
+    out.push(">${item_text(a)}</a>")
+    if children {
+        if sc.context.truthy("showSubmenuIcon") { out.push("<span class=\"wp-block-navigation__submenu-icon\">$SUBMENU_ICON</span>") }
+        out.push("<ul class=\"wp-block-navigation__submenu-container\">$inner</ul>")
+    }
+    out.push("</li>")
+    out
+}
+
+priv fn navigation_submenu(b: Block, d: BlockTypeDef, a: J, sc: Scope, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
+    if !a.truthy("label") { return "" }
+    let inner = render_list(b.inner_blocks, sc, ctx, env, mut st)
+    let children = inner.trim_view().len() > 0
+    let current = is_current(a, ctx)
+    let icons = sc.context.truthy("showSubmenuIcon")
+    let visibility = submenu_visibility(sc.context)
+    let classes = "wp-block-navigation-item"
+    if children { classes.push(" has-child") }
+    if visibility == "click" { classes.push(" open-on-click") }
+    if visibility == "hover" && icons { classes.push(" open-on-hover-click") }
+    if visibility == "always" { classes.push(" open-always") }
+    if current { classes.push(" current-menu-item") }
+    if children && inner.contains("current-menu-item") { classes.push(" current-menu-ancestor") }
+    let out = "<li ${wrapper(d, a, classes, [], env)}>"
+    let label = esc("${strip_tags(kses(a.s("label")))} submenu")
+    if visibility != "click" {
+        out.push("<a class=\"wp-block-navigation-item__content\"")
+        if a.truthy("url") { out.push(" href=\"${esc_url(a.s("url"))}\"") }
+        out.push("${link_attrs(a, current)}>${item_text(a)}</a>")
+        if icons && children { out.push("<button aria-label=\"$label\" class=\"wp-block-navigation__submenu-icon wp-block-navigation-submenu__toggle\" aria-expanded=\"false\">$SUBMENU_ICON</button>") }
+    } else {
+        out.push("<button aria-label=\"$label\" class=\"wp-block-navigation-item__content wp-block-navigation-submenu__toggle\" aria-expanded=\"false\">${item_text(a)}</button>")
+        if children { out.push("<span class=\"wp-block-navigation__submenu-icon\">$SUBMENU_ICON</span>") }
+    }
+    if children {
+        let own = a.clone()
+        if sc.context.has("overlayTextColor") { own.set("textColor", sc.context.copy_at(["overlayTextColor"])) }
+        if sc.context.has("overlayBackgroundColor") { own.set("backgroundColor", sc.context.copy_at(["overlayBackgroundColor"])) }
+        if sc.context.has("customOverlayTextColor") { own.set_at(["style", "color", "text"], sc.context.copy_at(["customOverlayTextColor"])) }
+        if sc.context.has("customOverlayBackgroundColor") { own.set_at(["style", "color", "background"], sc.context.copy_at(["customOverlayBackgroundColor"])) }
+        let colors = J.obj()
+        colors.set("text", preset_or(own, "textColor", "color", ["style", "color", "text"]))
+        colors.set("background", preset_or(own, "backgroundColor", "color", ["style", "color", "background"]))
+        let styles = J.obj()
+        styles.set("color", colors)
+        let r = style_engine(styles, true)
+        out.push("<ul ${wrapper(d, a, "wp-block-navigation__submenu-container ${std.text.join(r.classes, " ")}", [("style", css_text(r.decls))], env)}>$inner</ul>")
+    }
+    out.push("</li>")
+    out
+}

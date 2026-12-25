@@ -1,0 +1,458 @@
+namespace bp.rest
+
+// A request after routing, the answer to it, and the parts every answer shares: which fields it
+// has, its links and the resources embedded through them.
+
+/// Who asks, and which site they ask.
+priv struct Cx {
+    env: view RestEnv
+    auth: view bp.core.AuthContext
+    now: i64
+    /// `rest_url()` without its final slash.
+    root: str
+    ip: str = "127.0.0.1"
+    agent: str = ""
+}
+
+priv fn new_cx(env: RestEnv, auth: bp.core.AuthContext) -> Cx needs { std.sys.Clock } {
+    let home = env.config.home_url.clone()
+    while home.ends_with("/") { home = cut(home, 0, home.len() - 1) }
+    Cx { env, auth, now: unix_now(), root: "$home/wp-json" }
+}
+
+priv fn unix_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+priv fn uid(x: Cx) -> i64 { x.auth.user_id() }
+
+/// `current_user_can()` for a capability that is not about one object.
+priv fn can(x: Cx, cap: str) -> bool {
+    if x.auth.user is .Some(u) { bp.core.user_has_cap(u, cap) } else { false }
+}
+
+/// `rest_authorization_required_code()`.
+priv fn denied(x: Cx) -> u16 { if x.auth.is_logged_in() { 403 } else { 401 } }
+
+priv fn refuse(x: Cx, code: str, message: str) -> RestErr { err(code, message, denied(x)) }
+
+/// The error of a permission check that only said no.
+priv fn forbidden(x: Cx) -> RestErr { refuse(x, "rest_forbidden", "Sorry, you are not allowed to do that.") }
+
+priv fn home_url(x: Cx) -> str { cut(x.root, 0, x.root.len() - 8) }
+
+@derive(Copy, Eq)
+priv enum Kind {
+    Index, Batch, NsIndex
+    Posts, Post, Revisions, Revision, Autosaves, Autosave
+    MediaPostProcess, MediaEdit, MediaSideload, MediaFinalize
+    Terms, Term
+    Users, User, Me, AppPasswords, AppPassword, AppPasswordIntrospect
+    Comments, Comment
+    Types, Type, Taxonomies, Taxonomy, Statuses, Status
+    Settings, Search, Themes, Theme, Plugins, Plugin
+    Templates, Template, TemplateLookup, TemplateRevisions, TemplateRevision, TemplateAutosaves, TemplateAutosave
+    GlobalStyles, GlobalStylesTheme, GlobalStylesVariations, GlobalStylesRevisions, GlobalStylesRevision
+    BlockTypes, BlockType, BlockRenderer, Patterns, PatternCategories, PatternDirectory, BlockDirectory
+    Sidebars, Sidebar, Widgets, Widget, WidgetTypes, WidgetType, WidgetEncode, WidgetRender
+    MenuLocations, MenuLocation
+    FontCollections, FontCollection, FontFamilies, FontFamily, FontFaces, FontFace
+    Icons, Icon, IconCollections, IconCollection
+    ViewConfig, EntityActions, EntityFields
+    UrlDetails, NavigationFallback, ThemeExport
+    OembedEmbed, OembedProxy
+    HealthTest, DirectorySizes
+    Abilities, Ability, AbilityRun, AbilityCategories, AbilityCategory
+    JwtToken, JwtValidate
+}
+
+/// The route a path matched.
+priv struct Route {
+    kind: Kind
+    /// Pattern in `ROUTES` that describes the route. A site's own post types and taxonomies borrow
+    /// the one of posts, categories or tags.
+    spec: str
+    /// What `spec` starts with, and what the real route has there instead.
+    family: str = ""
+    base: str = ""
+    vars: Vec<(str, str)> = []
+    pt: Option<bp.core.PostTypeDef> = .None
+    tax: Option<bp.core.TaxonomyDef> = .None
+}
+
+priv fn post_type(rt: Route) -> bp.core.PostTypeDef {
+    match rt.pt {
+        .Some(p) => p.clone()
+        .None => bp.core.PostTypeDef { slug: "", name: "", singular_name: "" }
+    }
+}
+
+priv fn taxonomy(rt: Route) -> bp.core.TaxonomyDef {
+    match rt.tax {
+        .Some(t) => t.clone()
+        .None => bp.core.TaxonomyDef { slug: "", name: "", singular_name: "" }
+    }
+}
+
+priv enum Embed { No, All, Only(Vec<str>) }
+
+/// A file from a multipart form.
+priv struct Upload { field: str, name: str, mime: str, bytes: Vec<u8> }
+
+priv struct Req {
+    method: str = "GET"
+    path: str = "/"
+    query: str = ""
+    headers: Vec<(str, str)> = []
+    body: Vec<u8> = []
+    content_type: str = ""
+    files: Vec<Upload> = []
+    route: Route
+    /// The query string's parameters, as links repeat them.
+    q: bp.blocks.J
+    /// Every parameter: JSON body over form over query over path over defaults.
+    p: bp.blocks.J
+    f: Fields = Fields {}
+    embed: Embed = .No
+}
+
+priv fn header_of(headers: [(str, str)], name: str) -> Option<str> {
+    for h in headers { if std.text.eq_ignore_ascii_case(h.0, name) { return .Some(h.1.clone()) } }
+    .None
+}
+
+/// PHP `isset( $request[ $name ] )`.
+priv fn given(r: Req, name: str) -> bool { r.p.get(name).is_some() }
+
+priv fn p_int(r: Req, name: str) -> i64 {
+    match r.p.get(name) {
+        .Some(v) => as_int(v)
+        .None => 0
+    }
+}
+
+priv fn p_text(r: Req, name: str) -> str {
+    match r.p.get(name) {
+        .Some(v) => v.scalar()
+        .None => ""
+    }
+}
+
+priv fn p_flag(r: Req, name: str) -> bool {
+    match r.p.get(name) {
+        .Some(v) => as_bool(v)
+        .None => false
+    }
+}
+
+priv fn p_ints(r: Req, name: str) -> Vec<i64> {
+    match r.p.get(name) {
+        .Some(v) => as_ints(v)
+        .None => []
+    }
+}
+
+priv fn p_strs(r: Req, name: str) -> Vec<str> {
+    match r.p.get(name) {
+        .Some(v) => as_strs(v)
+        .None => []
+    }
+}
+
+/// `context`, "view" unless asked otherwise.
+priv fn context(r: Req) -> str {
+    let c = p_text(r, "context")
+    if c.len() == 0 { "view" } else { c }
+}
+
+priv fn is_edit(r: Req) -> bool { context(r) == "edit" }
+
+// Which fields an answer has.
+
+priv struct Fields {
+    /// Names of the schema that the context allows, nested ones as "title.raw".
+    names: Vec<str> = []
+    /// `_fields`; empty asks for all of them.
+    want: Vec<str> = []
+    links: bool = true
+}
+
+/// `table` holds `name:mask` pairs: view 1, edit 2, embed 4.
+priv fn fields_for(table: str, ctx: str, want: Vec<str>) -> Fields {
+    let bit: i64 = match ctx {
+        "edit" => 2
+        "embed" => 4
+        _ => 1
+    }
+    let names: Vec<str> = []
+    for pair in table.split(" ") {
+        let mask = to_int(after(pair, ":"))
+        if mask & bit != 0 { names.push(before(pair, ":")) }
+    }
+    let links = want.len() == 0
+    for w in want { if w == "_links" || w.starts_with("_links.") || w == "_embedded" || w.starts_with("_embedded.") { links = true } }
+    Fields { names, want: want.clone(), links }
+}
+
+/// `rest_is_field_included()`.
+priv fn wanted(want: Vec<str>, name: str) -> bool {
+    if want.len() == 0 { return true }
+    for w in want {
+        if w == name { return true }
+        if w.len() > name.len() && w.byte(name.len()) == '.' && w.starts_with(name) { return true }
+        if name.len() > w.len() && name.byte(w.len()) == '.' && name.starts_with(w) { return true }
+    }
+    false
+}
+
+/// Whether the answer has this field: the schema and context have it and `_fields` asks for it.
+priv fn has(f: Fields, name: str) -> bool { f.names.contains(name) && wanted(f.want, name) }
+
+// Writing an answer.
+
+priv struct Out {
+    status: u16 = 200
+    headers: Vec<(str, str)> = []
+    body: str = ""
+    /// The object the request was about no longer exists, so nothing is allowed on it.
+    gone: bool = false
+}
+
+/// A JSON writer and the embedded resources already fetched for this answer, by link.
+priv struct Sink {
+    w: std.json.Writer
+    seen: Map<str, str> = Map.new()
+}
+
+priv fn new_sink() -> Sink { Sink { w: std.json.Writer.with_capacity(4096) } }
+
+priv fn put_str(mut s: Sink, f: Fields, name: str, v: str) { if has(f, name) { s.w.field_str(name, v) } }
+priv fn put_int(mut s: Sink, f: Fields, name: str, v: i64) { if has(f, name) { s.w.field_i64(name, v) } }
+priv fn put_bool(mut s: Sink, f: Fields, name: str, v: bool) { if has(f, name) { s.w.field_bool(name, v) } }
+
+priv fn put_j(mut s: Sink, f: Fields, name: str, v: bp.blocks.J) {
+    if has(f, name) {
+        s.w.key(name)
+        v.write(mut s.w)
+    }
+}
+
+priv struct Link {
+    rel: str
+    href: str
+    /// Other members, as JSON.
+    attrs: Vec<(str, str)> = []
+    embeddable: bool = false
+    /// Methods the user may use on a `self` link.
+    allow: Vec<str> = []
+}
+
+priv fn link(rel: str, href: str) -> Link { Link { rel: rel.clone(), href: href.clone() } }
+priv fn embeddable(rel: str, href: str) -> Link { Link { rel: rel.clone(), href: href.clone(), embeddable: true } }
+
+/// Distinct relations in the order WordPress gives them: its own `wp:` ones come last.
+priv fn relations(links: Vec<Link>) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in links { if !l.rel.starts_with("wp:") && !out.contains(l.rel) { out.push(l.rel.clone()) } }
+    for l in links { if l.rel.starts_with("wp:") && !out.contains(l.rel) { out.push(l.rel.clone()) } }
+    out
+}
+
+priv fn write_link(mut w: std.json.Writer, l: Link) {
+    w.begin_object()
+    let lead = l.embeddable && l.rel == "up"
+    if lead { w.field_bool("embeddable", true) }
+    for a in l.attrs { w.field_raw(a.0, a.1) catch { std.json.Bad { .. } => w.field_null(a.0) } }
+    if l.embeddable && !lead { w.field_bool("embeddable", true) }
+    w.field_str("href", l.href)
+    if l.allow.len() > 0 {
+        w.key("targetHints")
+        w.begin_object()
+        w.key("allow")
+        w.begin_array()
+        for m in l.allow { w.str(m) }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_object()
+}
+
+priv fn write_link_map(mut w: std.json.Writer, links: Vec<Link>) {
+    w.begin_object()
+    let curies = false
+    for rel in relations(links) {
+        if rel.starts_with("wp:") { curies = true }
+        w.key(rel)
+        w.begin_array()
+        for l in links { if l.rel == rel { write_link(mut w, l) } }
+        w.end_array()
+    }
+    if curies {
+        w.key("curies")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("name", "wp")
+        w.field_str("href", "https://api.w.org/{rel}")
+        w.field_bool("templated", true)
+        w.end_object()
+        w.end_array()
+    }
+    w.end_object()
+}
+
+/// Whether the answer lists items, each written with its links.
+priv fn is_listing(r: Req) -> bool { r.method == "GET" && (r.route.kind is .Posts | .Terms | .Users | .Comments | .Revisions | .Autosaves) }
+
+/// `_fields=_links.self` picks links in listings. A single item keeps all of its links, because
+/// WordPress adds them after it has picked the fields.
+priv fn asked_links(all: Vec<Link>, want: Vec<str>) -> Vec<Link> {
+    if want.len() == 0 || want.contains("_links") || want.contains("_embedded") { return all.clone() }
+    let out: Vec<Link> = []
+    for l in all { if want.contains("_links.${l.rel}") { out.push(l.clone()) } }
+    out
+}
+
+/// Writes `_links`, and `_embedded` when the request asks for it, into the object being written.
+priv fn write_links(mut s: Sink, x: Cx, r: Req, all: Vec<Link>) needs { RestIo } {
+    let links = if is_listing(r) { asked_links(all, r.f.want) } else { all.clone() }
+    if !r.f.links || links.len() == 0 { return }
+    s.w.key("_links")
+    write_link_map(mut s.w, links)
+    if r.embed is .No { return }
+    let open = false
+    for rel in relations(links) {
+        if r.embed is .Only(rels) { if !rels.contains(rel) { continue } }
+        let bodies: Vec<str> = []
+        let some = false
+        for l in links {
+            if l.rel != rel { continue }
+            let body = if l.embeddable { embedded(mut s, x, l.href) } else { "[]" }
+            if body != "[]" { some = true }
+            bodies.push(body)
+        }
+        if !some { continue }
+        if !open {
+            s.w.key("_embedded")
+            s.w.begin_object()
+            open = true
+        }
+        s.w.key(rel)
+        s.w.begin_array()
+        for b in bodies { s.w.raw(b) catch { std.json.Bad { .. } => s.w.null() } }
+        s.w.end_array()
+    }
+    if open { s.w.end_object() }
+}
+
+/// The resource behind a link, as `_embedded` shows it.
+priv fn embedded(mut s: Sink, x: Cx, href: str) -> str needs { RestIo } {
+    if s.seen.get_view(href) is .Some(b) { return b.to_owned() }
+    let body = inner_get(x, cut(href, x.root.len(), href.len()))
+    s.seen.insert(href.clone(), body.clone())
+    body
+}
+
+// Answers built as a tree, for everything that is small.
+
+priv fn with_links(move j: bp.blocks.J, links: Vec<Link>) -> bp.blocks.J {
+    let w = std.json.Writer.new()
+    write_link_map(mut w, links)
+    if bp.blocks.J.parse(w.finish()) is .Some(l) { j.set("_links", l) }
+    j
+}
+
+/// `rest_filter_response_fields()`.
+priv fn pick_fields(j: bp.blocks.J, want: Vec<str>) -> bp.blocks.J {
+    if want.len() == 0 { return j.clone() }
+    if j.kind == .List {
+        let out = bp.blocks.J.list()
+        for x in j.items { out.items.push(if x.is_arr() { pick_fields(x, want) } else { x.clone() }) }
+        return out
+    }
+    let out = bp.blocks.J.obj()
+    for i in 0..j.keys.len() {
+        let name = j.keys[i]
+        if want.contains(name) {
+            out.set(name, j.items[i].clone())
+            continue
+        }
+        let inner: Vec<str> = []
+        for w in want { if w.len() > name.len() && w.byte(name.len()) == '.' && w.starts_with(name) { inner.push(cut(w, name.len() + 1, w.len())) } }
+        if inner.len() > 0 && j.items[i].is_arr() { out.set(name, pick_fields(j.items[i], inner)) }
+    }
+    php_map(out)
+}
+
+/// Drops the members a context does not show; `table` as in `fields_for`.
+priv fn pick_context(move j: bp.blocks.J, f: Fields, table: str) -> bp.blocks.J {
+    if j.kind != .Obj { return j }
+    let out = bp.blocks.J.obj()
+    for i in 0..j.keys.len() {
+        let known = table.starts_with("${j.keys[i]}:") || table.contains(" ${j.keys[i]}:")
+        if !known || f.names.contains(j.keys[i]) { out.set(j.keys[i], j.items[i].clone()) }
+    }
+    out
+}
+
+/// Answers with a tree, reduced to `_fields` and with embedded resources added.
+priv fn answer(x: Cx, r: Req, move j: bp.blocks.J) -> Out needs { RestIo } {
+    let want = if j.kind == .List { r.f.want.clone() } else { [if w.starts_with("_links.") { "_links" } else { w.clone() } for w in r.f.want] }
+    let body = if want.len() == 0 { j } else { pick_fields(j, want) }
+    if !(r.embed is .No) {
+        let s = new_sink()
+        if body.kind == .List {
+            for one in mut body.items { embed_tree(mut s, x, r, mut one) }
+        } else {
+            embed_tree(mut s, x, r, mut body)
+        }
+    }
+    Out { body: body.encode() }
+}
+
+priv fn embed_tree(mut s: Sink, x: Cx, r: Req, mut j: bp.blocks.J) needs { RestIo } {
+    let links = j.copy_at(["_links"])
+    if links.kind != .Obj { return }
+    let out = bp.blocks.J.obj()
+    for i in 0..links.keys.len() {
+        if r.embed is .Only(rels) { if !rels.contains(links.keys[i]) { continue } }
+        let all = bp.blocks.J.list()
+        let some = false
+        for l in links.items[i].items {
+            let href = l.str_at(["href"])
+            if !l.truthy("embeddable") || !href.starts_with(x.root) {
+                all.items.push(bp.blocks.J.list())
+                continue
+            }
+            let b = bp.blocks.J.parse(embedded(mut s, x, href)) ?? bp.blocks.J.list()
+            if b.items.len() > 0 { some = true }
+            all.items.push(b)
+        }
+        if some { out.set(links.keys[i], all) }
+    }
+    if out.items.len() > 0 { j.set("_embedded", out) }
+}
+
+/// Pagination headers of a collection at `route`. `page` is 1 for the first page.
+priv fn page_headers(mut o: Out, x: Cx, r: Req, route: str, total: i64, pages: i64, page: i64) {
+    o.headers.push(("X-WP-Total", "$total"))
+    o.headers.push(("X-WP-TotalPages", "$pages"))
+    let links: Vec<str> = []
+    if page > 1 { links.push("<${page_url(x, r, route, std.num.min(page - 1, pages))}>; rel=\"prev\"") }
+    if pages > page { links.push("<${page_url(x, r, route, page + 1)}>; rel=\"next\"") }
+    if links.len() > 0 { o.headers.push(("Link", std.text.join(links, ", "))) }
+}
+
+priv fn page_url(x: Cx, r: Req, route: str, page: i64) -> str {
+    let out = "${x.root}$route"
+    let sep = "?"
+    let done = false
+    for pair in bp.core.parse_query(r.query) {
+        let v = pair.1.clone()
+        if pair.0 == "page" {
+            v = "$page"
+            done = true
+        }
+        out.push("$sep${bp.core.url_encode(pair.0)}=${bp.core.url_encode(v)}")
+        sep = "&"
+    }
+    if !done { out.push("${sep}page=$page") }
+    out
+}

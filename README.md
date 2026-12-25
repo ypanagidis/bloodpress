@@ -2,93 +2,94 @@
 
 # BloodPress
 
-WordPress as one native program, written in [Blood](https://blood-lang.org), with PostgreSQL as its database.
+WordPress 6.9 and 7.x, rewritten in [Blood](https://blood-lang.org) on PostgreSQL 18. It serves WordPress's own block editor, site editor and wp-admin scripts unchanged. Everything behind them is native code, and no PHP runs.
 
-BloodPress is a compiler from PHP to Blood, and the parts of PHP that WordPress needs, written in Blood. It converts WordPress and its plugins and themes, then builds them into a single server. No PHP runs. The block editor and the admin screens keep their original JavaScript and CSS, so they are the real ones. Only the PHP behind them is replaced.
+It is built for news sites with very large archives: a section of a million articles is one index range scan.
 
-It supports the last two major versions of WordPress, 7.1 and 7.2.
+> Blood 0.0.22 is pre-alpha, and its TLS and cryptography are unaudited. Put Caddy, nginx or a CDN in front for HTTPS.
 
-**Do not put it on the internet yet.** Blood is pre-alpha, and nobody has audited its TLS and cryptography.
+## What it does
 
-## Build a site
+- **Admin side:** login, dashboard, lists with Quick Edit, media library, block editor, site editor and settings. Classic blocks can be edited too.
+- **REST API:** `wp/v2`, batch requests, JWT, application passwords, oEmbed and Site Health.
+- **Public pages:** block themes rendered as WordPress renders them, a built-in news theme, feeds, sitemaps and a page cache.
+- **Headless:** one request returns everything a page shows, for Astro or any other frontend. See [docs/ASTRO_API.md](docs/ASTRO_API.md).
+- **Search:** PostgreSQL full-text search that ignores case and accents and forgives typing errors, with special care for Greek. Elasticsearch 8 is optional.
+- **Plugins in Blood:** a site adds tables, post types, routes, admin screens, editor blocks and whole themes from its own repository. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#plugins).
 
-You need:
+PHP plugins and themes do not run. An earlier attempt to compile PHP to Blood is on the branch `archive/php-compiler`.
 
-- Blood 0.0.22 and clang on your `PATH`
-- PostgreSQL 18
-- free memory for the build: about 13 GB for WordPress alone, 17 GB with WooCommerce
+## Packages
 
-Unpack WordPress from [wordpress.org](https://wordpress.org/download/releases/), put your plugins in `wp-content/plugins` and your themes in `wp-content/themes`, then run:
+| Package | What is in it |
+| --- | --- |
+| `bp_core` | Types, passwords, cookies, nonces, JWT, roles, text formatting, post type registry |
+| `bp_db` | PostgreSQL pool and queries, the cache in memory and in Redis, installer |
+| `bp_blocks` | Block parser, block registry, server-side rendering, `theme.json`, shortcodes |
+| `bp_rest` | The REST API |
+| `bp_search` | Search in PostgreSQL and Elasticsearch |
+| `bp_admin` | wp-admin, the editors, `admin-ajax.php`, uploads |
+| `bp_front` | Router, themes, route API, feeds, sitemaps, page cache |
+| `bp_server` | HTTP server and command line |
+
+## Try it with Docker
 
 ```sh
-tools/build-site.sh path/to/wordpress ./site-server
+cp .env.example .env      # then set DB_PASSWORD
+docker compose up -d --build
+docker compose logs bloodpress
 ```
 
-That takes about three minutes. For a faster build of a slower program, add `dev` to the end. Set `MEMORY=20G` to let it use more than 16 GB.
+The log shows the administrator's password. The site is at <http://localhost>. [docs/DEPLOY.md](docs/DEPLOY.md) has the rest.
 
-The script lists the PHP functions and classes that your plugins use and BloodPress lacks. Many plugins check for those before they use them, so a list is not always a problem.
+## Build it yourself
 
-Create an empty database, then start the server:
+You need Blood 0.0.22, Clang 16 or later, lld, PostgreSQL 18 and an unpacked WordPress 6.9 or 7.x for its scripts and styles.
 
 ```sh
-DB_HOST=127.0.0.1 DB_PORT=5432 DB_USER=wordpress DB_PASSWORD=secret DB_NAME=wordpress \
-  ./site-server path/to/wordpress 8080
+BLOOD_JOBS=8 blood build --release bp.server.main -o build/bloodpress
+
+export DB_HOST=127.0.0.1 DB_USER=bloodpress DB_PASSWORD=bloodpress DB_NAME=bloodpress
+export WP_ASSETS_DIR=/path/to/wordpress UPLOADS_DIR=$PWD/data/uploads
+./build/bloodpress init-db http://127.0.0.1:8080 admin a-good-password admin@example.com
+./build/bloodpress serve
 ```
 
-Open `http://localhost:8080` to install WordPress. The server still reads images, scripts and styles from the WordPress folder, and stores uploads there.
+`./build/bloodpress help` lists every command and setting. `WP_ASSETS_DIR` must be a real folder, not a symbolic link.
 
-These variables change how it runs:
+To fill a site for load tests, run `./build/bloodpress seed-news 500000`.
 
-| Variable | Meaning |
+## Bring an existing site
+
+`tools/import-wp-mysql.mjs` copies a WordPress database from a MySQL or MariaDB container. It lists the tables of plugins that it leaves behind.
+
+```sh
+node tools/import-wp-mysql.mjs --mysql-container my-mysql --mysql-db wordpress \
+  --pg-container my-postgres --pg-db bloodpress --site-url http://127.0.0.1:8080
+```
+
+## Tests
+
+The tests use PostgreSQL 18 on port 8473 and two WordPress releases in `data/test`:
+
+```sh
+docker run -d --name bloodpress-postgres -p 127.0.0.1:8473:5432 \
+  -e POSTGRES_USER=bloodpress -e POSTGRES_PASSWORD=bloodpress -e POSTGRES_DB=bloodpress_native postgres:18-alpine
+mkdir -p data/test
+for v in 7.2 7.1.5; do
+  mkdir data/test/wp-$v
+  curl -fsSL https://wordpress.org/wordpress-$v.tar.gz | tar -xz -C data/test/wp-$v --strip-components=1
+done
+
+BLOOD_JOBS=8 blood check && BLOOD_JOBS=8 blood test
+```
+
+Each test works in a schema of its own and removes it.
+
+| Tool | Does |
 | --- | --- |
-| `DB_PREFIX` | The start of each table's name. `wp_` by default. |
-| `WORKERS` | How many requests it answers at once. 8 by default. |
-| `PHP_INI` | PHP settings, such as `upload_max_filesize=8M;memory_limit=512M`. |
-| `WP_DEBUG` | Set to `1` for WordPress's debug mode. |
-| `SMTP_HOST`, `SMTP_PORT` | The mail server to send through. The port is 587 by default. Without a host, mail is not sent, unless an SMTP plugin does it. |
-| `SMTP_USER`, `SMTP_PASSWORD` | The login for the mail server. |
-| `SMTP_SECURE` | `tls`, `ssl` or `none`. By default it encrypts when the server offers to. |
-| `MAIL_FROM` | The sender's address, if it must differ from the one WordPress uses. |
-
-## Add or update a plugin
-
-Install, update and delete plugins and themes in the admin, as usual. PHP files that are new or changed since the build run in an interpreter, so they work at once but slower. To compile them, build the site again and restart the server.
-
-## What does not work
-
-- `create_function()`, which PHP itself has removed.
-- Generators run to their end when they are first used. `send()` and endless generators do not work.
-- PHP 8.4 property hooks.
-- TLS versions before 1.3, for connections to other servers.
-- Reading or writing AVIF and HEIC images.
-- Backtraces are empty.
-- `ALTER TABLE ... ADD ... AFTER` adds the column at the end of the table.
-- PHP that recurses without end, or an error inside the runtime, crashes the server. It starts itself again within a second or so, but the requests it was answering are lost.
-
-## How it is checked
-
-The checks compare BloodPress with stock WordPress on PHP and MySQL. They need Docker, and most need Node.
-
-| Command | What it compares |
-| --- | --- |
-| `tools/test-php.sh` | What the programs in `tests/php` print, on PHP 8.4 and on Blood |
-| `tools/replay-sql.sh` | The answers to a list of MySQL queries, on MySQL and on PostgreSQL |
-| `tools/compare-pages.mjs` | The HTML of pages, on two running sites |
-| `tools/compare-screens.mjs` | Screenshots of the admin in Chromium, and a post written with the block editor |
-
-`tools/reference-site.sh` starts the stock WordPress to compare with. Each script says at the top how to use it.
-
-## Where things are
-
-| Folder | Contents |
-| --- | --- |
-| `syntax` | The PHP parser |
-| `converter` | The compiler from PHP to Blood |
-| `runtime` | PHP's types, functions and classes. The classes are PHP files in `runtime/prelude`, which are converted with every site. |
-| `mysql` | The translator from MySQL to PostgreSQL |
-| `server` | The web server and the database connection |
-| `templates` | The files that turn converted code into a program |
-
----
-
-Created in [T3 Code](https://t3.codes).
+| `tools/reference-site.sh` | Starts stock WordPress on PHP and MySQL to compare with |
+| `tools/compare-pages.mjs`, `tools/compare-screens.mjs` | Compare the HTML and screenshots of two sites |
+| `tools/bench.mjs` | Measures both under load |
+| `tools/scale-newsroom.mjs` | Grows an imported site to any number of articles, in MySQL and PostgreSQL alike |
+| `tools/test-import.mjs` | Tests the importer and `scale-newsroom.mjs` |

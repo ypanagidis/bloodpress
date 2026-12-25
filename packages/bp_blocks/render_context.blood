@@ -1,0 +1,357 @@
+namespace bp.blocks
+
+// What rendering needs to know about the site and the request, and the links and dates made from it.
+
+/// Data for rendering one page. The caller loads it; rendering itself never reads a database.
+pub struct RenderContext {
+    pub post: Option<bp.core.Post> = .None
+    pub site: bp.core.SiteConfig = bp.core.SiteConfig {}
+    /// Newest first. Lists and query loops without results of their own show these.
+    pub latest_posts: Vec<bp.core.Post> = []
+    /// Terms for the categories block, and the terms of `post` when `post_terms` has none.
+    pub categories: Vec<bp.core.Term> = []
+    pub author_name: str = ""
+    /// Block markup of the theme's template parts by slug.
+    pub template_parts: Map<str, str> = Map.new()
+    /// Finished HTML for blocks that other packages render, by the block's own markup as
+    /// `serialize_block()` writes it, or by block name for one that is the same everywhere.
+    pub custom_rendered: Map<str, str> = Map.new()
+    /// Block markup of patterns by slug.
+    pub patterns: Map<str, str> = Map.new()
+    /// Block markup of navigation menus by id. 0 is the menu for a navigation block without one.
+    pub menus: Map<i64, str> = Map.new()
+    /// Posts for a query block by its `queryId`.
+    pub query_results: Map<i64, Vec<bp.core.Post>> = Map.new()
+    /// Posts of the page's own query, for query blocks that inherit it.
+    pub main_query: Option<Vec<bp.core.Post>> = .None
+    pub post_terms: Map<i64, Vec<bp.core.Term>> = Map.new()
+    pub authors: Map<i64, RenderAuthor> = Map.new()
+    pub media: Vec<Media> = []
+    pub site_logo: i64 = 0
+    /// Trail for a page that is not a single post, such as an archive, as (label, URL). The last is
+    /// the current page.
+    pub breadcrumbs: Vec<(str, str)> = []
+    /// The comments template, for a comments block in its old form.
+    pub comments_html: str = ""
+    pub search_query: str = ""
+    pub is_front_page: bool = false
+    pub queried_post_id: i64 = 0
+    pub queried_term_id: i64 = 0
+    /// Now, in seconds since 1970, for dates such as "2 days ago".
+    pub now: i64 = 0
+}
+
+pub struct RenderAuthor {
+    pub name: str = ""
+    pub slug: str = ""
+    pub bio: str = ""
+    pub avatar_url: str = ""
+}
+
+/// What rendering needs that stays the same between requests. Load it once when the server starts.
+pub struct RenderEnv {
+    pub registry: BlockRegistry = BlockRegistry {}
+    pub theme: ThemeJson = ThemeJson {}
+    /// Whether shortcode and embed blocks give their final HTML. WordPress's `do_blocks()` leaves
+    /// that to later filters.
+    pub expand: bool = true
+}
+
+pub fn RenderEnv.load(wp_assets_dir: str, theme_dir: str) -> RenderEnv needs { std.sys.Fs } {
+    RenderEnv { registry: BlockRegistry.load_from_wp_dir(wp_assets_dir), theme: load_theme_json(wp_assets_dir, theme_dir) }
+}
+
+/// What rendering collects over a page: use one for the whole page, so that ids stay unique.
+pub struct RenderState {
+    /// Rules for layouts, link colors and positions: the page's `block-supports` stylesheet.
+    pub css: CssRules = CssRules {}
+    /// Rules for the block style variations the page uses.
+    pub variation_css: str = ""
+    /// Script modules the blocks need in the browser.
+    pub script_modules: Vec<str> = []
+    pub shortcodes: ShortcodeState = ShortcodeState {}
+    priv elements: u64 = 0
+    priv unique: u64 = 0
+    priv lists: u64 = 0
+    priv menus: Vec<str> = []
+    /// Posts, parts and patterns being rendered, to stop one that contains itself.
+    priv open: Vec<str> = []
+    priv depth: u64 = 0
+}
+
+pub fn RenderState.new() -> RenderState { RenderState {} }
+
+/// All generated CSS, for a `<style>` element in the page's head.
+pub fn RenderState.stylesheet(st: RenderState) -> str {
+    let out = st.css.to_css()
+    out.push(st.variation_css.replace("</", "<\\/"))
+    out
+}
+
+priv fn need_module(mut st: RenderState, name: str) {
+    if !st.script_modules.contains(name) { st.script_modules.push(name.clone()) }
+}
+
+// Links.
+
+priv fn home(site: bp.core.SiteConfig) -> str { trim_end_byte(site.home_url, '/') }
+
+priv fn trim_end_byte(s: str, b: u8) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == b { end -= 1 }
+    sub(s, 0, end)
+}
+
+/// The part of an ISO date from `from` to `to`, "" when the date is shorter.
+priv fn date_part(date: str, from: u64, to: u64) -> str { sub_ascii(date, from, to) }
+
+/// `get_permalink()`.
+pub fn post_permalink(post: bp.core.Post, ctx: RenderContext) -> str {
+    let base = home(ctx.site)
+    if post.post_type == "page" {
+        return if ctx.site.permalink_structure.len() == 0 { "$base/?page_id=${post.id}" } else { "$base/${post.post_name}/" }
+    }
+    let form = ctx.site.permalink_structure.clone()
+    if form.len() == 0 || post.post_name.len() == 0 { return "$base/?p=${post.id}" }
+    if post.post_type != "post" { return "$base/${post.post_type}/${post.post_name}/" }
+    let d = post.post_date
+    let out = form.replace("%year%", date_part(d, 0, 4)).replace("%monthnum%", date_part(d, 5, 7)).replace("%day%", date_part(d, 8, 10))
+    out = out.replace("%hour%", date_part(d, 11, 13)).replace("%minute%", date_part(d, 14, 16)).replace("%second%", date_part(d, 17, 19))
+    out = out.replace("%post_id%", "${post.id}").replace("%postname%", post.post_name)
+    if out.contains("%author%") { out = out.replace("%author%", author_of(post, ctx).slug) }
+    if out.contains("%category%") {
+        let slug = "uncategorized"
+        for t in terms_of(post, "category", ctx) {
+            if slug == "uncategorized" || t.term_id == post.primary_category_id { slug = t.slug.clone() }
+        }
+        out = out.replace("%category%", slug)
+    }
+    "$base$out"
+}
+
+/// `get_term_link()`. A category's link holds the slugs of its ancestors.
+pub fn term_link(t: bp.core.Term, ctx: RenderContext) -> str {
+    let base = home(ctx.site)
+    let tax = if t.taxonomy.len() == 0 { "category" } else { t.taxonomy.clone() }
+    if ctx.site.permalink_structure.len() == 0 {
+        return if tax == "category" { "$base/?cat=${t.term_id}" } else if tax == "post_tag" { "$base/?tag=${t.slug}" } else { "$base/?$tax=${t.slug}" }
+    }
+    let path = t.slug.clone()
+    let parent = t.parent
+    let steps: u64 = 0
+    while parent > 0 && steps < 20 {
+        let next: i64 = 0
+        for c in ctx.categories {
+            if c.term_id == parent {
+                path = "${c.slug}/$path"
+                next = c.parent
+                break
+            }
+        }
+        parent = next
+        steps += 1
+    }
+    "$base/${if tax == "post_tag" { "tag" } else { tax }}/$path/"
+}
+
+priv fn author_of(post: bp.core.Post, ctx: RenderContext) -> RenderAuthor {
+    if ctx.authors.get_view(post.post_author) is .Some(a) {
+        let out = a.to_owned()
+        if out.slug.len() == 0 { out.slug = title_slug(out.name) }
+        return out
+    }
+    RenderAuthor { name: ctx.author_name.clone(), slug: title_slug(ctx.author_name) }
+}
+
+priv fn author_link(a: RenderAuthor, post: bp.core.Post, ctx: RenderContext) -> str {
+    if ctx.site.permalink_structure.len() == 0 { "${home(ctx.site)}/?author=${post.post_author}" } else { "${home(ctx.site)}/author/${a.slug}/" }
+}
+
+priv fn terms_of(post: bp.core.Post, taxonomy: str, ctx: RenderContext) -> Vec<bp.core.Term> {
+    let out: Vec<bp.core.Term> = []
+    if ctx.post_terms.get_view(post.id) is .Some(all) {
+        for i in 0..all.len() {
+            let t = all[i]
+            if t.taxonomy == taxonomy || (t.taxonomy.len() == 0 && taxonomy == "category") { out.push(t.clone()) }
+        }
+        return out
+    }
+    for t in ctx.categories { if t.term_id == post.primary_category_id && t.taxonomy == taxonomy { out.push(t.clone()) } }
+    out
+}
+
+/// `get_the_title()`.
+priv fn title_of(post: bp.core.Post) -> str {
+    let title = texturize(post.post_title).trim()
+    if post.post_password.len() > 0 { return "Protected: $title" }
+    if post.post_status == "private" { return "Private: $title" }
+    title
+}
+
+// Dates.
+
+/// The remainder that is never negative.
+priv fn modulo(a: i64, b: i64) -> i64 { ((a % b) + b) % b }
+
+@derive(Copy)
+struct Moment {
+    /// Seconds since 1970 of the local clock, as if it were UTC.
+    local: i64
+    /// Seconds the local clock is ahead of UTC.
+    offset: i64
+}
+
+/// Days since 1970 of a date in the Gregorian calendar.
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = (if y >= 0 { y } else { y - 399 }) / 400
+    let yoe = y - era * 400
+    let doy = (153 * (month + (if month > 2 { -3 } else { 9 })) + 2) / 5 + day - 1
+    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+}
+
+priv fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    (yoe + era * 400 + (if month <= 2 { 1 } else { 0 }), month, doy - (153 * mp + 2) / 5 + 1)
+}
+
+/// Seconds since 1970 of "2026-12-24T18:55:26" or "2026-12-24 18:55:26", and the offset written
+/// after it if there is one.
+priv fn parse_date(s: str) -> Option<(i64, Option<i64>)> {
+    let year = std.num.parse_i64(date_part(s, 0, 4)) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    let month = std.num.parse_i64(date_part(s, 5, 7)) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    let day = std.num.parse_i64(date_part(s, 8, 10)) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if month < 1 || month > 12 || day < 1 || day > 31 { return .None }
+    let hour = std.num.parse_i64(date_part(s, 11, 13)) ?? 0
+    let minute = std.num.parse_i64(date_part(s, 14, 16)) ?? 0
+    let second = std.num.parse_i64(date_part(s, 17, 19)) ?? 0
+    let at: u64 = 19
+    if at < s.len() && s.byte(at) == '.' {
+        at += 1
+        while at < s.len() && std.text.is_ascii_digit(s.byte(at)) { at += 1 }
+    }
+    let offset: Option<i64> = .None
+    if at < s.len() {
+        let c = s.byte(at)
+        if c == 'Z' { offset = .Some(0) }
+        if c == '+' || c == '-' {
+            let h = std.num.parse_i64(date_part(s, at + 1, at + 3)) ?? 0
+            let tail = date_part(s, at + 3, s.len()).replace(":", "")
+            let m = std.num.parse_i64(date_part(tail, 0, 2)) ?? 0
+            offset = .Some((h * 3600 + m * 60) * (if c == '-' { -1 } else { 1 }))
+        }
+    }
+    .Some((days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second, offset))
+}
+
+/// A post's local date, with the offset its GMT date shows.
+priv fn post_moment(local: str, gmt: str) -> Option<Moment> {
+    let .Some(l) = parse_date(local) else { return .None }
+    let offset: i64 = 0
+    if parse_date(gmt) is .Some(g) {
+        let gap = l.0 - g.0
+        if gap.abs() <= 14 * 3600 { offset = gap }
+    }
+    .Some(Moment { local: l.0, offset: offset })
+}
+
+/// A date in any form as the site's clock shows it. Without an offset it is UTC, as in PHP.
+priv fn site_moment(date: str, site: bp.core.SiteConfig) -> Option<Moment> {
+    let .Some(d) = parse_date(date) else { return .None }
+    let offset = std.num.clamp((std.num.parse_f64(site.gmt_offset) ?? 0.0) * 3600.0, -86400.0, 86400.0).to_i64()
+    .Some(Moment { local: d.0 - (d.1 ?? 0) + offset, offset: offset })
+}
+
+const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+const WEEKDAYS: [str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+
+priv fn pad(n: i64, width: u64) -> str {
+    let out = "$n"
+    while out.len() < width { out = "0$out" }
+    out
+}
+
+priv fn offset_text(offset: i64, colon: str) -> str {
+    let m = offset.abs() / 60
+    "${if offset < 0 { "-" } else { "+" }}${pad(m / 60, 2)}$colon${pad(m % 60, 2)}"
+}
+
+/// PHP's `date()` for the letters WordPress sites use, with English names.
+priv fn php_date(format: str, m: Moment) -> str {
+    let secs = modulo(m.local, 86400)
+    let days = (m.local - secs) / 86400
+    let (year, month, day) = civil_from_days(days)
+    let weekday = modulo(days + 4, 7)
+    let hour = secs / 3600
+    let twelve = if hour % 12 == 0 { 12 } else { hour % 12 }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+    let month_name = MONTHS[(month - 1).to_u64()]
+    let day_name = WEEKDAYS[weekday.to_u64()]
+    let out = ""
+    let i: u64 = 0
+    while i < format.len() {
+        let from = i
+        i += 1
+        while i < format.len() && !format.is_char_boundary(i) { i += 1 }
+        match format.byte(from) {
+            'd' => out.push(pad(day, 2))
+            'j' => out.push("$day")
+            'D' => out.push(day_name[0..3])
+            'l' => out.push(day_name)
+            'N' => out.push("${if weekday == 0 { 7 } else { weekday }}")
+            'w' => out.push("$weekday")
+            'z' => out.push("${days - days_from_civil(year, 1, 1)}")
+            'S' => out.push(if day % 10 == 1 && day != 11 { "st" } else if day % 10 == 2 && day != 12 { "nd" } else if day % 10 == 3 && day != 13 { "rd" } else { "th" })
+            'F' => out.push(month_name)
+            'M' => out.push(month_name[0..3])
+            'm' => out.push(pad(month, 2))
+            'n' => out.push("$month")
+            't' => out.push(if month == 2 { if leap { "29" } else { "28" } } else if month == 4 || month == 6 || month == 9 || month == 11 { "30" } else { "31" })
+            'L' => out.push(if leap { "1" } else { "0" })
+            'Y' | 'o' => out.push(pad(year, 4))
+            'y' => out.push(pad(modulo(year, 100), 2))
+            'a' => out.push(if hour < 12 { "am" } else { "pm" })
+            'A' => out.push(if hour < 12 { "AM" } else { "PM" })
+            'g' => out.push("$twelve")
+            'G' => out.push("$hour")
+            'h' => out.push(pad(twelve, 2))
+            'H' => out.push(pad(hour, 2))
+            'i' => out.push(pad(secs / 60 % 60, 2))
+            's' => out.push(pad(secs % 60, 2))
+            'P' => out.push(offset_text(m.offset, ":"))
+            'O' => out.push(offset_text(m.offset, ""))
+            'T' | 'e' => out.push(if m.offset == 0 { "UTC" } else { offset_text(m.offset, ":") })
+            'Z' => out.push("${m.offset}")
+            'U' => out.push("${m.local - m.offset}")
+            'c' => out.push(php_date("Y-m-d\\TH:i:sP", m))
+            'r' => out.push(php_date("D, d M Y H:i:s O", m))
+            '\\' if i < format.len() => {
+                let c = i
+                i += 1
+                while i < format.len() && !format.is_char_boundary(i) { i += 1 }
+                out.push(format[c..i])
+            }
+            _ => out.push(format[from..i])
+        }
+    }
+    out
+}
+
+/// `human_time_diff()`.
+priv fn time_diff(from: i64, to: i64) -> str {
+    let d = (to - from).abs()
+    let units: [(i64, str); 7] = [(31536000, "year"), (2592000, "month"), (604800, "week"), (86400, "day"), (3600, "hour"), (60, "minute"), (1, "second")]
+    for u in units {
+        if d >= u.0 {
+            let n = std.num.max(1, (d + u.0 / 2) / u.0)
+            return "$n ${u.1}${if n == 1 { "" } else { "s" }}"
+        }
+    }
+    "1 second"
+}

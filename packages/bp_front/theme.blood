@@ -1,0 +1,348 @@
+namespace bp.front
+
+// A block theme's files, read once: templates, parts and patterns as block markup, and the styles,
+// fonts and script modules its pages use.
+
+pub struct BlockTheme {
+    pub slug: str = ""
+    pub version: str = ""
+    /// Where the browser finds its files, such as "/wp-content/themes/ipsum".
+    pub path: str = ""
+    /// Block markup by file name without ".html", with the theme's patterns put in.
+    priv templates: Map<str, str> = Map.new()
+    priv parts: Map<str, str> = Map.new()
+    priv patterns: Map<str, str> = Map.new()
+    /// The stylesheet of each block type, by the handle block.json gives it, as it is in its file.
+    priv block_css: Map<str, str> = Map.new()
+    /// What the theme adds to those with `register_block_style()`.
+    priv block_extra: Map<str, str> = Map.new()
+    priv common_css: str = ""
+    /// The global stylesheet without the rules of blocks, and those as (block name, rules).
+    priv global_css: str = ""
+    priv global_blocks: Vec<(str, str)> = []
+    priv theme_css: str = ""
+    /// The file `theme_css` is from.
+    priv theme_file: str = "style.css"
+    priv skip_link_css: str = ""
+    /// The script that looks whether the browser can draw emoji.
+    priv emoji_js: str = ""
+    priv font_css: str = ""
+    /// `script-modules-packages.php`: versions and dependencies of the script modules.
+    priv modules: bp.blocks.J = bp.blocks.J {}
+    /// Icons and names for the social link block.
+    priv social: Map<str, (str, str)> = Map.new()
+    /// For the attributes of blocks that this package renders itself; see `wrapper_attrs()`.
+    priv wrappers: Map<str, bp.blocks.RenderEnv> = Map.new()
+}
+
+/// Blocks that WordPress renders on the server and `bp.blocks` leaves to its callers.
+const OWN_BLOCKS: [str; 36] = [
+    "core/avatar", "core/archives", "core/calendar", "core/comment-author-name", "core/comment-content", "core/comment-date", "core/comment-edit-link",
+    "core/comment-reply-link", "core/comment-template", "core/comments-pagination", "core/comments-pagination-next",
+    "core/comments-pagination-numbers", "core/comments-pagination-previous", "core/comments-title", "core/latest-comments", "core/loginout",
+    "core/page-list", "core/post-author-biography", "core/post-comments-count", "core/post-comments-form", "core/post-comments-link",
+    "core/post-navigation-link", "core/post-time-to-read", "core/query-pagination", "core/query-pagination-next", "core/query-pagination-numbers",
+    "core/query-pagination-previous", "core/query-title", "core/query-total", "core/rss", "core/social-link", "core/tag-cloud",
+    "core/term-count", "core/term-description", "core/term-name", "core/home-link",
+]
+
+/// `render_env` gets what the theme's functions.php changes about block types.
+pub fn BlockTheme.load(cfg: bp.core.SiteConfig, mut render_env: bp.blocks.RenderEnv) -> BlockTheme needs { std.sys.Fs } {
+    let dir = theme_folder(cfg)
+    let t = BlockTheme { slug: cfg.active_theme.clone(), path: "/wp-content/themes/${cfg.active_theme}" }
+    let uri = "${site_of(cfg)}${t.path}"
+    let functions = read_file("$dir/functions.php")
+    let main_css = read_file("$dir/style.css")
+    t.version = file_header(main_css, "Version")
+    for f in files_in("$dir/patterns", ".php") {
+        let source = read_file("$dir/patterns/$f")
+        let slug = file_header(source, "Slug")
+        if slug.len() > 0 { t.patterns.insert(slug, run_php(source, uri, home_of(cfg))) }
+    }
+    for f in files_in("$dir/templates", ".html") { t.templates.insert(stem(f), with_patterns(read_file("$dir/templates/$f"), t.patterns)) }
+    for f in files_in("$dir/parts", ".html") {
+        let source = read_file("$dir/parts/$f")
+        t.parts.insert(overlay_key(stem(f)), with_patterns(only_blocks(source), t.patterns))
+        t.parts.insert(stem(f), with_patterns(source, t.patterns))
+    }
+    let minified = read_file("$dir/style.min.css")
+    // Themes without this call have no styles of their own beyond theme.json.
+    if functions.contains("wp_enqueue_style") { t.theme_css = if minified.len() > 0 { minified.clone() } else { without_header(main_css) } }
+    if minified.len() > 0 { t.theme_file = "style.min.css" }
+    load_core_files(mut t, cfg, render_env)
+    apply_functions(mut t, functions, mut render_env)
+    let (base, blocks) = render_env.theme.global_styles_parts()
+    t.global_css = "$base${render_env.theme.custom_css().replace("</", "<\\/")}"
+    t.global_blocks = blocks
+    t.font_css = font_faces(render_env.theme, uri)
+    make_wrappers(mut t, render_env)
+    t
+}
+
+/// The name of a template part in the form a navigation block shows it as its overlay.
+priv fn overlay_key(slug: str) -> str { "overlay:$slug" }
+
+/// `block_core_navigation_filter_out_empty_blocks()`: markup without the text between its blocks.
+priv fn only_blocks(markup: str) -> str {
+    let blocks = bp.blocks.parse_blocks(markup)
+    blocks.retain { one => one.name.len() > 0 }
+    bp.blocks.serialize_blocks(blocks)
+}
+
+/// A pattern's markup. WordPress renders a pattern in an overlay on its own, so navigation in it does
+/// not count as written in the overlay.
+priv fn pattern_markup(patterns: Map<str, str>, slug: str) -> str {
+    let mark = "\"_isWithinOverlayTemplatePart\":false"
+    (patterns.lookup(slug) ?? "").replace("<!-- wp:navigation {", "<!-- wp:navigation {$mark,").replace("<!-- wp:navigation /-->", "<!-- wp:navigation {$mark} /-->")
+}
+
+priv fn theme_folder(cfg: bp.core.SiteConfig) -> str {
+    if cfg.theme_dir.len() > 0 { cfg.theme_dir.clone() } else { "${cfg.wp_assets_dir}/wp-content/themes/${cfg.active_theme}" }
+}
+
+/// Whether the active theme is made of block templates.
+pub fn BlockTheme.is_block_theme(t: BlockTheme) -> bool { t.templates.len() > 0 }
+
+priv fn read_file(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => ""
+        std.Malformed { .. } => ""
+    }
+}
+
+priv fn files_in(dir: str, suffix: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return [] } { if e.name.ends_with(suffix) { out.push(e.name.clone()) } }
+    out.sort()
+    out
+}
+
+priv fn stem(file: str) -> str { file.split(".")[0].clone() }
+
+priv fn without_header(css: str) -> str {
+    let end = css.find("*/") catch { NotFound { .. } => return css.clone() }
+    part(css, end + 2, css.len()).trim()
+}
+
+/// Puts the blocks of patterns in the place of pattern blocks, as a site editor would show them.
+priv fn with_patterns(markup: str, patterns: Map<str, str>) -> str {
+    let out = markup.clone()
+    // A pattern may name others. One that names itself stops here.
+    for _ in 0..8 {
+        if !out.contains("<!-- wp:pattern ") { return out }
+        let next = ""
+        let at: u64 = 0
+        while (try out.find_from("<!-- wp:pattern ", at)).ok() is .Some(from) {
+            next.push(out[at..from])
+            let end = (out.find_from("-->", from) ?? out.len())
+            let attrs = part(out, from + 16, end).trim()
+            if attrs.ends_with("/") { attrs = part(attrs, 0, attrs.len() - 1) }
+            let slug = (bp.blocks.J.parse(attrs.trim()) ?? bp.blocks.J.obj()).s("slug")
+            next.push(pattern_markup(patterns, slug))
+            at = std.num.min(end + 3, out.len())
+        }
+        next.push(out[at..])
+        out = next
+    }
+    out
+}
+
+priv fn load_core_files(mut t: BlockTheme, cfg: bp.core.SiteConfig, env: bp.blocks.RenderEnv) needs { std.sys.Fs } {
+    let inc = "${cfg.wp_assets_dir}/wp-includes"
+    for d in env.registry.blocks {
+        if !d.name.starts_with("core/") { continue }
+        let short = part(d.name, 5, d.name.len())
+        let css = read_file("$inc/blocks/$short/style.min.css")
+        if css.len() > 0 { t.block_css.insert("wp-block-$short", css) }
+    }
+    t.common_css = read_file("$inc/css/dist/block-library/common.min.css")
+    t.skip_link_css = read_file("$inc/css/wp-block-template-skip-link.min.css")
+    t.emoji_js = std.text.trim_end(read_file("$inc/js/wp-emoji-loader.min.js"))
+    let modules = read_file("$inc/assets/script-modules-packages.php")
+    if (try modules.find("return")).ok() is .Some(at) {
+        let r = PhpRun { tokens: php_tokens(part(modules, at + 6, modules.len())) }
+        t.modules = php_expr(mut r)
+    }
+    let social = read_file("$inc/blocks/social-link.php")
+    if (try social.find("services_data = array(")).ok() is .Some(at) {
+        let r = PhpRun { tokens: php_tokens(part(social, at + 16, social.len())) }
+        let all = php_expr(mut r)
+        for i in 0..all.keys.len() { t.social.insert(all.keys[i].clone(), (all.items[i].s("name"), all.items[i].s("icon"))) }
+    }
+}
+
+/// What the theme's functions.php does that shows on a page: the inline CSS of the block styles it
+/// registers, and a label for search forms.
+priv fn apply_functions(mut t: BlockTheme, functions: str, mut env: bp.blocks.RenderEnv) {
+    for call in php_calls(functions, "register_block_style") {
+        if call.items.len() < 2 { continue }
+        let css = call.items[1].s("inline_style")
+        if css.trim_view().len() == 0 { continue }
+        let names: Vec<str> = []
+        if call.items[0].kind == .List { for n in call.items[0].items { names.push(n.scalar()) } } else { names.push(call.items[0].scalar()) }
+        for n in names {
+            let handle = "wp-block-${n.replace("core/", "").replace("/", "-")}"
+            let own = t.block_extra.lookup(handle) ?? ""
+            t.block_extra.insert(handle, if own.len() > 0 { "$own\n$css" } else { css.clone() })
+        }
+    }
+    if functions.contains("block_type_metadata") && functions.contains("'core/search'") && functions.contains("['ariaLabel']") {
+        for i in 0..env.registry.blocks.len() { if env.registry.blocks[i].name == "core/search" { env.registry.blocks[i].supports.set("ariaLabel", bp.blocks.J.bool(true)) } }
+    }
+}
+
+/// `wp_print_font_faces()` for the fonts that come with the theme.
+priv fn font_faces(theme: bp.blocks.ThemeJson, uri: str) -> str {
+    let out = ""
+    let families = theme.data.copy_at(["settings", "typography", "fontFamilies", "theme"])
+    for family in families.items {
+        for face in family.copy_at(["fontFace"]).items {
+            let sources: Vec<str> = []
+            let given = face.copy_at(["src"])
+            if given.kind == .Str { sources.push(given.text) } else { for s in given.items { sources.push(s.scalar()) } }
+            let src: Vec<str> = []
+            for s in sources {
+                let url = if s.starts_with("file:./") { "$uri/${part(s, 7, s.len())}" } else { s.clone() }
+                let format = if url.ends_with(".woff2") { "woff2" } else if url.ends_with(".woff") { "woff" } else if url.ends_with(".otf") { "opentype" } else { "truetype" }
+                src.push("url('${clean_url(url).replace("'", "%27")}') format('$format')")
+            }
+            if src.len() == 0 { continue }
+            let name = css_value(face.s("fontFamily"))
+            if name.contains(" ") && !name.contains("\"") && !name.contains("'") && !name.contains(",") { name = "\"$name\"" }
+            let display = if face.has("fontDisplay") { css_value(face.s("fontDisplay")) } else { "fallback" }
+            out.push("@font-face{font-family:$name;font-style:${or_text(css_value(face.s("fontStyle")), "normal")};font-weight:${or_text(css_value(face.s("fontWeight")), "400")};font-display:$display;src:${std.text.join(src, ", ")};}\n")
+        }
+    }
+    out
+}
+
+priv fn or_text(s: str, fallback: str) -> str { if s.len() > 0 { s.clone() } else { fallback.clone() } }
+
+priv fn css_value(s: str) -> str { s.replace("<", "").replace(";", "").replace("}", "").replace("{", "") }
+
+/// Everything a page needs to style one kind of block.
+priv fn block_styles(t: BlockTheme, handle: str) -> str { std.text.join([t.block_css.lookup(handle) ?? "", t.block_extra.lookup(handle) ?? ""], "\n").trim() }
+
+// Wrapper attributes.
+
+/// The one block that puts nothing but its own attributes around a text. Under its name stands the
+/// definition of another block, so that `bp.blocks` works out that block's classes and styles.
+const STAND_IN: str = "core/site-tagline"
+
+priv fn make_wrappers(mut t: BlockTheme, env: bp.blocks.RenderEnv) {
+    // Only what a font size depends on, because every block type gets a copy.
+    let settings = bp.blocks.J.obj()
+    for path in [["typography", "fluid"], ["layout", "contentSize"], ["layout", "wideSize"]] {
+        let v = env.theme.data.copy_at(["settings", path[0].clone(), path[1].clone()])
+        if !v.is_null() { settings.set_at(["settings", path[0].clone(), path[1].clone()], v) }
+    }
+    settings.set("version", bp.blocks.J.int(3))
+    let text = settings.encode()
+    for name in OWN_BLOCKS {
+        let .Some(d) = env.registry.find(name) else { continue }
+        let copy = d.to_owned()
+        copy.name = STAND_IN.clone()
+        copy.is_dynamic = true
+        copy.supports.remove("layout")
+        copy.supports.remove("__experimentalLayout")
+        copy.provides_context = bp.blocks.J.obj()
+        let reg = bp.blocks.BlockRegistry.new()
+        reg.register(copy)
+        t.wrappers.insert(name.clone(), bp.blocks.RenderEnv { registry: reg, theme: bp.blocks.merge_theme_json(bp.blocks.BlockRegistry.new(), "", text, []), expand: false })
+    }
+}
+
+/// Stands where the numbered classes belong that `bp.blocks` adds at the end; see `settle_classes()`.
+const CLASS_MARK: str = "bp-mark"
+
+/// `get_block_wrapper_attributes()` of a block this package renders. `class` comes first.
+priv fn wrapper_attrs(t: BlockTheme, name: str, attrs: bp.blocks.J, class: str) -> str {
+    let short = name.replace("core/", "").replace("/", "-")
+    let plain = "class=\"${if class.len() > 0 { "${esc(class)} " } else { "" }}wp-block-$short\""
+    let .Some(env) = t.wrappers.get_view(name) else { return plain }
+    let raw = if attrs.kind == .Obj { attrs.clone() } else { bp.blocks.J.obj() }
+    raw.remove("layout")
+    raw.remove("metadata")
+    raw.remove("textAlign")
+    raw.remove("level")
+    let own = raw.s("className")
+    let numbered = own.contains("is-style-") || !raw.copy_at(["style", "elements"]).is_empty()
+    if raw.at(["style"]) is .Some(_) {
+        let style = raw.copy_at(["style"])
+        style.remove("elements")
+        style.remove("layout")
+        raw.set("style", style)
+    }
+    // Without a digit at its end a style class has no variation, so it passes through as it is.
+    if numbered { raw.set("className", bp.blocks.J.str("$own $CLASS_MARK".trim())) }
+    let block = bp.blocks.Block { name: STAND_IN.clone(), attrs_json: raw.encode() }
+    let ctx = bp.blocks.RenderContext { site: bp.core.SiteConfig { blog_description: "x" } }
+    let st = bp.blocks.RenderState.new()
+    let html = bp.blocks.render_blocks_with([block], ctx, env, mut st)
+    let from = html.find(" ") catch { NotFound { .. } => return plain }
+    let to = html.rfind(">x</") catch { NotFound { .. } => return plain }
+    if to <= from { return plain }
+    let out = part(html, from + 1, to).replace("wp-block-site-tagline", "wp-block-$short")
+    if class.len() > 0 { out.replace("class=\"", "class=\"${esc(class)} ") } else { out }
+}
+
+/// Moves the classes `bp.blocks` adds at the end of a tag, such as "is-style-dot-before--3", to where
+/// WordPress has them.
+priv fn settle_classes(html: str) -> str {
+    if !html.contains(CLASS_MARK) { return html.clone() }
+    let out = ""
+    let at: u64 = 0
+    while (try html.find_from(CLASS_MARK, at)).ok() is .Some(mark) {
+        let open = mark
+        while open > at && html.byte(open - 1) != '"' { open -= 1 }
+        let close = html.find_from("\"", mark) ?? html.len()
+        out.push(html[at..open])
+        let moved: Vec<str> = []
+        let words: Vec<str> = []
+        for w in part(html, open, close).split(" ") {
+            let numbered = w.starts_with("wp-elements-") || (w.starts_with("is-style-") && w.contains("--"))
+            if numbered { moved.push(w.clone()) } else if w.len() > 0 { words.push(w.clone()) }
+        }
+        let list: Vec<str> = []
+        for w in words { if w == CLASS_MARK { for m in moved { list.push(m.clone()) } } else { list.push(w.clone()) } }
+        out.push(std.text.join(list, " "))
+        at = close
+    }
+    out.push(html[at..])
+    out
+}
+
+// Script modules.
+
+/// The address of a script module such as "@wordpress/interactivity", "" for one that is not there.
+priv fn module_url(t: BlockTheme, id: str, cfg: bp.core.SiteConfig) -> str {
+    let file = module_file(t, id)
+    if file.len() == 0 { return "" }
+    "${site_of(cfg)}/wp-includes/js/dist/script-modules/${part(file, 0, file.len() - 3)}.min.js?ver=${t.modules.copy_at([file.clone()]).s("version")}"
+}
+
+priv fn module_file(t: BlockTheme, id: str) -> str {
+    let name = id.replace("@wordpress/", "")
+    for f in ["$name.js", "$name/index.js"] { if t.modules.has(f) { return f.clone() } }
+    ""
+}
+
+/// Every module the given ones import, however deep, as (id, whether it is needed at once).
+priv fn module_imports(t: BlockTheme, ids: [str]) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    let queue: Vec<(str, bool)> = []
+    for id in ids { queue.push((id.clone(), true)) }
+    let i: u64 = 0
+    while i < queue.len() && i < 200 {
+        let one = queue[i].clone()
+        i += 1
+        for d in t.modules.copy_at([module_file(t, one.0), "module_dependencies"]).items {
+            let id = d.s("id")
+            if id.len() == 0 || out.any({ x => x.0 == id }) { continue }
+            let now = one.1 && d.s("import") == "static"
+            out.push((id.clone(), now))
+            queue.push((id, now))
+        }
+    }
+    out
+}

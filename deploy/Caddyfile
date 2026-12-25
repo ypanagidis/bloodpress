@@ -1,0 +1,40 @@
+# SITE_ADDRESS decides how this site is served:
+#   :80                 plain HTTP on any address of the machine, for a bare IP
+#   news.example.com    HTTPS with a certificate from Let's Encrypt, once DNS points here
+#
+# FRONTEND_UPSTREAM is bloodpress:8080, or a headless frontend of your own such as astro:4321. The
+# addresses of WordPress itself always go to BloodPress.
+
+(bloodpress) {
+	reverse_proxy bloodpress:8080 {
+		header_up X-Real-IP {remote_host}
+		# Over HTTPS BloodPress limits the login cookie of wp-admin to /wp-admin, so a browser would not
+		# send it to the /wp/wp-admin/ of a Bedrock site. This makes it hold for both.
+		header_down Set-Cookie "(?i)path=/wp-admin(;|$)" "path=/$1"
+		# Long enough for a restart of the server behind.
+		lb_try_duration 10s
+	}
+}
+
+{$SITE_ADDRESS::80} {
+	encode zstd gzip
+
+	header {
+		X-Content-Type-Options nosniff
+		X-Robots-Tag "{$ROBOTS_TAG:all}"
+		-Server
+	}
+
+	@wordpress path /wp-admin /wp-admin/* /wp-login.php /wp-json /wp-json/* /wp-content/* /wp-includes/* /wp/* /app/* /robots.txt /wp-sitemap*.xml /news-sitemap.xml /feed/* /*/feed/ /healthz
+	handle @wordpress {
+		import bloodpress
+	}
+
+	# Caddy sets X-Forwarded-For, -Host and -Proto by itself and drops those a visitor sends.
+	handle {
+		reverse_proxy {$FRONTEND_UPSTREAM:bloodpress:8080} {
+			header_up X-Real-IP {remote_host}
+			lb_try_duration 10s
+		}
+	}
+}

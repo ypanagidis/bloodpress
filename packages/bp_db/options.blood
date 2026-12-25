@@ -1,0 +1,63 @@
+namespace bp.db
+
+// Site options and transients.
+
+/// Every autoloaded option in one query, for the start of a request or of the server.
+pub fn load_autoload_options(db: Db) -> Map<str, str> needs { Io } fails { bp.core.BpError } {
+    cached(db, OPTIONS, "autoload", OPTIONS_TTL, put_pairs, take_pairs, { => read_autoload_options(db)? })?
+}
+
+priv fn read_autoload_options(db: Db) -> Map<str, str> needs { Io } fails { bp.core.BpError } {
+    // The literal `true` matches the partial index.
+    let res = db.query("SELECT option_name, option_value FROM bp_options WHERE autoload = true", [], 0)?
+    let out: Map<str, str> = Map.new()
+    for r in res.rows { out.insert(col_str(r, 0), col_str(r, 1)) }
+    out
+}
+
+pub fn get_option(db: Db, name: str) -> Option<str> needs { Io } fails { bp.core.BpError } {
+    cached(db, OPTIONS, "name:$name", OPTIONS_TTL, put_opt_str, take_opt_str, { => read_option(db, name)? })?
+}
+
+priv fn read_option(db: Db, name: str) -> Option<str> needs { Io } fails { bp.core.BpError } {
+    let res = db.query("SELECT option_value FROM bp_options WHERE option_name = $1", [p_str(name)], 0)?
+    if res.rows.len() == 0 { .None } else { .Some(col_str(res.rows[0], 0)) }
+}
+
+/// Creates or replaces an option. Saving the value it already has writes nothing.
+pub fn set_option(db: Db, name: str, value: str, autoload: bool) needs { Io } fails { bp.core.BpError } {
+    if name.len() == 0 { fail .BadRequest("an option needs a name") }
+    let sql = "INSERT INTO bp_options AS o (option_name, option_value, autoload) VALUES ($1, $2, $3) ON CONFLICT (option_name) DO UPDATE SET option_value = EXCLUDED.option_value, autoload = EXCLUDED.autoload, updated_at = now() WHERE (o.option_value, o.autoload) IS DISTINCT FROM (EXCLUDED.option_value, EXCLUDED.autoload)"
+    let _ = db.exec(sql, [p_str(name), p_str(value), p_bool(autoload)], 0)?
+}
+
+/// Returns whether there was such an option.
+pub fn delete_option(db: Db, name: str) -> bool needs { Io } fails { bp.core.BpError } {
+    db.exec("DELETE FROM bp_options WHERE option_name = $1", [p_str(name)], 0)? > 0
+}
+
+/// A transient's value, unless it is missing or has expired.
+pub fn get_transient(db: Db, key: str) -> Option<str> needs { Io } fails { bp.core.BpError } {
+    let sql = "SELECT value FROM bp_transients WHERE key = $1 AND (expires_at = 0 OR expires_at > EXTRACT(EPOCH FROM now()))"
+    let res = db.query(sql, [p_str(key)], 0)?
+    if res.rows.len() == 0 { .None } else { .Some(col_str(res.rows[0], 0)) }
+}
+
+/// Stores a transient for `ttl_sec` seconds; `0` keeps it until it is deleted.
+pub fn set_transient(db: Db, key: str, value: str, ttl_sec: i64) needs { Io } fails { bp.core.BpError } {
+    if key.len() == 0 { fail .BadRequest("a transient needs a key") }
+    // The cap (a century) keeps an absurd lifetime from overflowing.
+    let ttl = std.num.min(ttl_sec, 3_155_760_000)
+    let sql = "INSERT INTO bp_transients (key, value, expires_at) VALUES ($1, $2, CASE WHEN $3::bigint > 0 THEN EXTRACT(EPOCH FROM now())::bigint + $3::bigint ELSE 0 END) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, expires_at = EXCLUDED.expires_at"
+    let _ = db.exec(sql, [p_str(key), p_str(value), p_i64(ttl)], 0)?
+}
+
+/// Returns whether there was such a transient.
+pub fn delete_transient(db: Db, key: str) -> bool needs { Io } fails { bp.core.BpError } {
+    db.exec("DELETE FROM bp_transients WHERE key = $1", [p_str(key)], 0)? > 0
+}
+
+/// Housekeeping: removes expired transients and returns how many there were.
+pub fn purge_expired_transients(db: Db) -> i64 needs { Io } fails { bp.core.BpError } {
+    db.exec("DELETE FROM bp_transients WHERE expires_at > 0 AND expires_at <= EXTRACT(EPOCH FROM now())", [], 0)?
+}

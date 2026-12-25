@@ -1,0 +1,73 @@
+namespace bp.rest
+
+// Shared contract between bp.rest, bp.admin, and bp.server.
+// Keep these signatures stable so parallel packages compile cleanly against bp.rest.
+
+pub bundle RestIo = {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Fs,
+}
+
+/// Shared runtime environment passed into REST handlers (loaded once at server boot).
+pub struct RestEnv {
+    pub db: bp.db.Db
+    pub cache: bp.db.BpCache
+    pub config: bp.core.SiteConfig
+    pub registry: bp.core.SiteRegistry
+    pub render_env: bp.blocks.RenderEnv
+}
+
+/// Incoming HTTP request snapshot decoupled from http.Request so preload & batch calls reuse the exact same pipeline.
+pub struct RestRequest {
+    pub method: str = "GET"
+    pub path: str = "/"          // Route path after /wp-json, e.g. "/wp/v2/posts" or "/"
+    pub query: str = ""          // Raw query string without leading '?'
+    pub headers: Vec<(str, str)> = []
+    pub body: Vec<u8> = []
+    pub content_type: str = ""
+    pub is_secure: bool = false
+}
+
+/// Structured REST response (can be converted directly to http.Response OR serialized into Gutenberg preload).
+pub struct RestResponse {
+    pub status: u16 = 200
+    pub content_type: str = "application/json; charset=UTF-8"
+    pub headers: Vec<(str, str)> = []
+    pub body: str = ""
+}
+
+pub fn RestResponse.into_http(move r: RestResponse) -> http.Response {
+    let hdrs = std.bytes.Bytes.new()
+    for (k, v) in r.headers {
+        hdrs.push_str(k)
+        hdrs.push_str(": ")
+        hdrs.push_str(v)
+        hdrs.push_str("\r\n")
+    }
+    http.Response {
+        status: r.status
+        content_type: r.content_type
+        headers: std.text.from_utf8_lossy(hdrs.view_of())
+        body: .Text(r.body)
+    }
+}
+
+/// Authenticate a request from Cookie + X-WP-Nonce, Bearer JWT, or Basic Application Password.
+pub fn authenticate(env: RestEnv, headers: [(str, str)], query: str, is_secure: bool, require_nonce: bool) -> bp.core.AuthContext needs { RestIo } {
+    authenticate_impl(env, headers, query, is_secure, require_nonce)
+}
+
+/// Main REST API dispatcher (handles /wp-json/... routes).
+pub fn handle_rest(env: RestEnv, req: RestRequest) -> RestResponse needs { RestIo } {
+    handle_rest_impl(env, req)
+}
+
+/// Internal preload helper used by bp.admin (Gutenberg & Site Editor) to execute GET/OPTIONS against the live REST router with an already-authenticated AuthContext.
+pub fn preload(env: RestEnv, auth: bp.core.AuthContext, method: str, path_and_query: str) -> RestResponse needs { RestIo } {
+    preload_impl(env, auth, method, path_and_query)
+}

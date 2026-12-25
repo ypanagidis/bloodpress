@@ -1,0 +1,354 @@
+namespace bp.blocks
+
+// Port of WordPress's WP_Block_Processor and WP_Block_Parser (7.2). It scans the document once and
+// never fails: anything that is not a block delimiter stays as HTML.
+
+/// One parsed block. `name` is "" for HTML outside any block.
+///
+/// `inner_content` holds the HTML between inner blocks, with `.None` where the next inner block goes.
+pub struct Block {
+    pub name: str = ""
+    pub attrs_json: str = "{}"
+    pub inner_blocks: Vec<Block> = []
+    pub inner_html: str = ""
+    pub inner_content: Vec<Option<str>> = []
+}
+
+/// Blocks nested deeper than this are kept as HTML of the deepest block, so that a hostile post
+/// cannot exhaust the stack of whatever walks the tree.
+pub const MAX_BLOCK_DEPTH: u64 = 100
+
+@derive(Copy, Eq)
+enum DelimKind { Opener, Closer, Void }
+
+struct Delim {
+    kind: DelimKind
+    name: str
+    attrs: str
+    start: u64
+    end: u64
+}
+
+struct Frame {
+    block: Block
+    start: u64
+    /// Where the HTML that is not yet in `block` begins.
+    prev: u64
+    /// Where HTML before the block begins, when it is a top-level block with some.
+    lead: Option<u64>
+}
+
+/// An owned copy of part of a text. The bounds must be in range and between characters.
+priv fn sub(s: str, from: u64, to: u64) -> str {
+    let v: view str = s[from..to]
+    v.to_owned()
+}
+
+priv fn is_ws(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12 }
+
+priv fn is_name_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+}
+
+priv fn skip_ws(s: str, from: u64) -> u64 {
+    let at = from
+    while at < s.len() && is_ws(s.byte(at)) { at += 1 }
+    at
+}
+
+priv fn skip_name(s: str, from: u64) -> u64 {
+    let at = from
+    while at < s.len() && is_name_byte(s.byte(at)) { at += 1 }
+    at
+}
+
+/// The offset after the HTML comment that opens at `at`, or the end of the text when it never closes.
+priv fn html_comment_end(s: str, at: u64) -> u64 {
+    let end = s.len()
+    // `<!-->`, `<!--->` and other comments made of dashes only.
+    let dash = at + 2
+    while dash < end && s.byte(dash) == '-' { dash += 1 }
+    if dash < end && s.byte(dash) == '>' { return dash + 1 }
+    let now = at + 4
+    while now < end {
+        let close = s.find_from("--", now) catch { NotFound { .. } => return end }
+        close += 2
+        while close < end && s.byte(close) == '-' { close += 1 }
+        if close < end && s.byte(close) == '!' { close += 1 }
+        if close < end && s.byte(close) == '>' { return close + 1 }
+        now = close
+    }
+    end
+}
+
+/// The next block delimiter at or after `from`. An unfinished one at the end of the text counts as none.
+priv fn next_delim(s: str, from: u64) -> Option<Delim> {
+    let end = s.len()
+    let at = from
+    while at < end {
+        let open = s.find_from("<!--", at) catch { NotFound { .. } => return .None }
+        let p = skip_ws(s, open + 4)
+        if p >= end { return .None }
+        let next = html_comment_end(s, open)
+        if p == open + 4 {
+            at = next
+            continue
+        }
+        let closer = s.byte(p) == '/'
+        if closer { p += 1 }
+        if !std.text.matches_at(s, p, "wp:") {
+            at = next
+            continue
+        }
+        let ns = p + 3
+        if ns >= end { return .None }
+        if !std.text.is_ascii_lower(s.byte(ns)) {
+            at = next
+            continue
+        }
+        let name_end = skip_name(s, ns)
+        let has_ns = false
+        if name_end < end && s.byte(name_end) == '/' {
+            if name_end + 1 >= end { return .None }
+            if !std.text.is_ascii_lower(s.byte(name_end + 1)) {
+                at = next
+                continue
+            }
+            has_ns = true
+            name_end = skip_name(s, name_end + 1)
+        }
+        let json = skip_ws(s, name_end)
+        if json >= end { return .None }
+        if json == name_end {
+            at = next
+            continue
+        }
+        if next >= end && !s.ends_with("-->") && !s.ends_with("--!>") { return .None }
+        if s.byte(next - 2) == '!' {
+            at = next
+            continue
+        }
+        let close = next - 3
+        let is_void = s.byte(close - 1) == '/'
+        let body_end = if is_void { close - 1 } else { close }
+        let attrs = "{}"
+        if s.byte(json) == '{' {
+            let tail = body_end
+            while tail > json && is_ws(s.byte(tail - 1)) { tail -= 1 }
+            // The object must close, and a space must follow it.
+            if tail == body_end || tail <= json + 1 || s.byte(tail - 1) != '}' {
+                at = next
+                continue
+            }
+            if !closer || is_void { attrs = valid_attrs(sub(s, json, tail)) }
+        } else if json != body_end {
+            at = next
+            continue
+        }
+        let raw: view str = s[ns..name_end]
+        return .Some(Delim {
+            kind: if is_void { .Void } else if closer { .Closer } else { .Opener }
+            name: if has_ns { raw.to_owned() } else { "core/$raw" }
+            attrs: attrs
+            start: open
+            end: next
+        })
+    }
+    .None
+}
+
+/// Attributes as they were written, or "{}" when they are not a JSON object WordPress would accept.
+priv fn valid_attrs(raw: str) -> str {
+    let ok = try {
+        let doc = std.json.Doc.parse_with(raw, std.json.ParseOptions { surrogates: .Reject })?
+        doc.root().is_object()
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if ok { raw.clone() } else { "{}" }
+}
+
+priv fn push_html(mut b: Block, html: view str) {
+    if html.len() == 0 { return }
+    b.inner_html.push(html)
+    b.inner_content.push(.Some(html.to_owned()))
+}
+
+priv fn freeform(html: str) -> Block {
+    Block { inner_html: html.clone(), inner_content: [.Some(html.clone())] }
+}
+
+priv fn push_inner(mut b: Block, move inner: Block) {
+    b.inner_content.push(.None)
+    b.inner_blocks.push(inner)
+}
+
+/// Parses post content into blocks, exactly as WordPress's `parse_blocks()` does.
+pub fn parse_blocks(doc: str) -> Vec<Block> {
+    let out: Vec<Block> = []
+    let stack: Vec<Frame> = []
+    let at: u64 = 0
+    while stack.len() < MAX_BLOCK_DEPTH && next_delim(doc, at) is .Some(d) {
+        let depth = stack.len()
+        if d.kind == .Closer && depth == 0 { break }
+        let lead: Option<u64> = if d.start > at { .Some(at) } else { .None }
+        match d.kind {
+            .Opener => stack.push(Frame {
+                block: Block { name: d.name.clone(), attrs_json: d.attrs.clone() }
+                start: d.start
+                prev: d.end
+                lead: lead
+            })
+            .Void => {
+                let b = Block { name: d.name.clone(), attrs_json: d.attrs.clone() }
+                if depth == 0 {
+                    if d.start > at { out.push(freeform(sub(doc, at, d.start))) }
+                    out.push(b)
+                } else {
+                    push_html(mut stack[depth - 1].block, doc[stack[depth - 1].prev..d.start])
+                    push_inner(mut stack[depth - 1].block, move b)
+                    stack[depth - 1].prev = d.end
+                }
+            }
+            .Closer => {
+                let top = stack.pop() catch { NotFound { .. } => break }
+                push_html(mut top.block, doc[top.prev..d.start])
+                if depth == 1 {
+                    if top.lead is .Some(l) { out.push(freeform(sub(doc, l, top.start))) }
+                    out.push(top.block)
+                } else {
+                    push_html(mut stack[depth - 2].block, doc[stack[depth - 2].prev..top.start])
+                    push_inner(mut stack[depth - 2].block, move top.block)
+                    stack[depth - 2].prev = d.end
+                }
+            }
+        }
+        at = d.end
+    }
+    if stack.len() == 0 {
+        if at < doc.len() { out.push(freeform(sub(doc, at, doc.len()))) }
+        return out
+    }
+    close_open_blocks(doc, move stack, mut out)
+    out
+}
+
+/// Closes blocks the document left open: each keeps the HTML up to where the next one opened.
+priv fn close_open_blocks(doc: str, move stack: Vec<Frame>, mut out: Vec<Block>) {
+    let closed: Option<Block> = .None
+    let until = doc.len()
+    let lead: Option<u64> = .None
+    while (try stack.pop()).ok() is .Some(top) {
+        push_html(mut top.block, doc[top.prev..until])
+        if std.mem.take(mut closed) is .Some(inner) { push_inner(mut top.block, move inner) }
+        closed = .Some(top.block)
+        until = top.start
+        lead = top.lead
+    }
+    if lead is .Some(l) { if until > l { out.push(freeform(sub(doc, l, until))) } }
+    if closed is .Some(b) { out.push(b) }
+}
+
+/// Writes blocks back as post content. Content the editor wrote comes back byte for byte.
+pub fn serialize_blocks(blocks: [Block]) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in blocks { serialize_into(b, mut out) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn serialize_block(b: Block) -> str {
+    let out = std.bytes.Bytes.new()
+    serialize_into(b, mut out)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn serialize_into(b: Block, mut out: std.bytes.Bytes) {
+    if b.name.len() == 0 {
+        serialize_content(b, mut out)
+        return
+    }
+    let name: view str = if b.name.starts_with("core/") { b.name[5..] } else { b.name[..] }
+    out.push_str("<!-- wp:")
+    out.push_str(name)
+    out.push_str(" ")
+    if !is_empty_attrs(b.attrs_json) {
+        push_attrs(mut out, b.attrs_json)
+        out.push_str(" ")
+    }
+    if !has_content(b) {
+        out.push_str("/-->")
+        return
+    }
+    out.push_str("-->")
+    serialize_content(b, mut out)
+    out.push_str("<!-- /wp:")
+    out.push_str(name)
+    out.push_str(" -->")
+}
+
+priv fn serialize_content(b: Block, mut out: std.bytes.Bytes) {
+    let next: u64 = 0
+    for chunk in b.inner_content {
+        match chunk {
+            .Some(html) => out.push_str(html)
+            .None => {
+                if b.inner_blocks.get_view(next) is .Some(inner) { serialize_into(inner, mut out) }
+                next += 1
+            }
+        }
+    }
+}
+
+priv fn has_content(b: Block) -> bool {
+    if b.inner_blocks.len() > 0 { return true }
+    for chunk in b.inner_content {
+        if chunk is .Some(html) { if html.len() > 0 { return true } }
+    }
+    false
+}
+
+priv fn is_empty_attrs(json: str) -> bool {
+    let t: view str = json.trim_view()
+    t.len() == 0 || t == "{}" || t == "[]" || t == "null"
+}
+
+/// Escapes what would end the HTML comment or be changed by the_content filters, as
+/// `serialize_block_attributes()` does. JSON the editor wrote is already in this form.
+priv fn push_attrs(mut out: std.bytes.Bytes, json: str) {
+    let i: u64 = 0
+    while i < json.len() {
+        let c = json.byte(i)
+        let next: u8 = if i + 1 < json.len() { json.byte(i + 1) } else { 0 }
+        if c == '\\' && next == '\\' {
+            out.push_str("\\u005c")
+            i += 2
+        } else if c == '\\' && next == '"' {
+            out.push_str("\\u0022")
+            i += 2
+        } else if c == '-' && next == '-' {
+            out.push_str("\\u002d\\u002d")
+            i += 2
+        } else {
+            match c {
+                '<' => out.push_str("\\u003c")
+                '>' => out.push_str("\\u003e")
+                '&' => out.push_str("\\u0026")
+                _ => out.push_byte(c)
+            }
+            i += 1
+        }
+    }
+}
+
+/// Whether content has any block, by the same quick test WordPress uses.
+pub fn has_blocks(content: str) -> bool { content.contains("<!-- wp:") }
+
+/// Whether content has a block called `name`. The `core/` prefix may be left out.
+pub fn has_block(content: str, name: str) -> bool {
+    if !has_blocks(content) { return false }
+    let full = if name.contains("/") { name.clone() } else { "core/$name" }
+    if content.contains("<!-- wp:$full ") { return true }
+    if !full.starts_with("core/") { return false }
+    let short: view str = full[5..]
+    content.contains("<!-- wp:$short ")
+}

@@ -1,0 +1,294 @@
+namespace bp.rest
+
+// Themes on disk: their headers, block patterns and style variations.
+
+/// `get_file_data()` for one header of a style sheet or PHP file.
+priv fn file_header(text: str, name: str) -> str {
+    let head = cut(text, 0, 8192)
+    let key = std.text.lower("$name:")
+    for line in head.split("\n") {
+        let l = line.trim()
+        while l.len() > 0 && " \t/*#@".contains(cut(l, 0, 1)) { l = cut(l, 1, l.len()) }
+        if std.text.lower(cut(l, 0, key.len())) == key { return before(cut(l, key.len(), l.len()), "*/").trim() }
+    }
+    ""
+}
+
+priv fn read_file(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => ""
+        std.Malformed { .. } => ""
+    }
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } }
+
+/// Names in a directory, sorted; none when it cannot be read.
+priv fn dir_names(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(path) catch { std.sys.IoError { .. } => return out } { if !e.name.starts_with(".") { out.push(e.name.clone()) } }
+    out.sort()
+    out
+}
+
+/// A name from a request that may be put into a path.
+priv fn is_safe_name(s: str) -> bool { s.len() > 0 && !s.contains("..") && !s.contains("\\") && !s.contains("\0") && !s.starts_with("/") }
+
+/// The directory themes are in, with its slash, "" when the site has none.
+priv fn themes_dir(x: Cx) -> str {
+    let own = x.env.config.theme_dir
+    if own.len() > 0 {
+        let parts = own.trim_matches("/").split("/")
+        return "/${std.text.join(parts.slice(0, parts.len() - 1), "/")}/"
+    }
+    if x.env.config.wp_assets_dir.len() > 0 { "${x.env.config.wp_assets_dir}/wp-content/themes/" } else { "" }
+}
+
+priv fn theme_path(x: Cx, name: str) -> str { if name == x.env.config.active_theme && x.env.config.theme_dir.len() > 0 { x.env.config.theme_dir.clone() } else { "${themes_dir(x)}$name" } }
+
+priv fn theme_uri(x: Cx, name: str) -> str { "${home_url(x)}/wp-content/themes/$name" }
+
+priv fn theme_name(x: Cx, name: str) -> str needs { std.sys.Fs } {
+    let n = file_header(read_file("${theme_path(x, name)}/style.css"), "Theme Name")
+    if n.len() == 0 { name.clone() } else { n }
+}
+
+priv fn theme_json(x: Cx) -> bp.blocks.J needs { std.sys.Fs } { bp.blocks.J.parse(read_file("${theme_path(x, x.env.config.active_theme)}/theme.json")) ?? bp.blocks.J.obj() }
+
+// Patterns.
+
+priv struct PatternDef { name: str, content: str, json: bp.blocks.J }
+
+priv const CORE_PATTERNS: [str; 11] = ["query-standard-posts", "query-medium-posts", "query-small-posts", "query-grid-posts", "query-large-title-posts", "query-offset-posts", "navigation-overlay", "navigation-overlay-black-bg", "navigation-overlay-accent-bg", "navigation-overlay-centered", "navigation-overlay-centered-with-extras"]
+
+/// How long the patterns read from disk are used before they are read again.
+priv const PATTERN_LIFE: u64 = 60_000_000_000
+
+/// Patterns of WordPress and the active theme, in the form the API gives them.
+priv fn patterns_json(x: Cx) -> bp.blocks.J needs { RestIo } {
+    let now = std.sys.Clock.now()
+    let key = "${x.env.config.active_theme}:${x.root}"
+    if x.env.cache.get("rest_patterns", key, now) is .Some(text) { if bp.blocks.J.parse(text) is .Some(j) { return j } }
+    let out = bp.blocks.J.list()
+    let theme = x.env.config.active_theme
+    let site = PhpSite { theme_uri: theme_uri(x, theme), home: home_url(x) }
+    for name in CORE_PATTERNS {
+        let j = php_returned(read_file("${x.env.config.wp_assets_dir}/wp-includes/block-patterns/$name.php"), site)
+        if j.kind == .Obj { out.items.push(core_pattern("core/$name", j)) }
+    }
+    let dir = "${theme_path(x, theme)}/patterns"
+    for file in dir_names(dir) {
+        if !file.ends_with(".php") { continue }
+        if theme_pattern(read_file("$dir/$file"), site) is .Some(j) { out.items.push(j) }
+    }
+    for p in mut out.items { p.set("content", bp.blocks.J.str(hooked(p.str_at(["content"]), theme))) }
+    x.env.cache.set("rest_patterns", key, out.encode(), PATTERN_LIFE, now)
+    out
+}
+
+/// `apply_block_hooks_to_content()`: blocks in their canonical form, template parts with their theme.
+priv fn hooked(content: str, theme: str) -> str {
+    let blocks = bp.blocks.parse_blocks(content)
+    inject_theme(mut blocks, theme, 0)
+    bp.blocks.serialize_blocks(blocks)
+}
+
+/// The old category of query patterns is now "posts".
+priv fn core_pattern(name: str, p: bp.blocks.J) -> bp.blocks.J {
+    let j = bp.blocks.J.obj()
+    j.set("name", bp.blocks.J.str(name))
+    j.set("title", p.copy_at(["title"]))
+    j.set("content", p.copy_at(["content"]))
+    if p.get("description") is .Some(d) { j.set("description", d.to_owned()) }
+    if p.get("categories") is .Some(c) { j.set("categories", str_list([if one == "query" { "posts" } else { one.clone() } for one in as_strs(c)])) }
+    if p.get("blockTypes") is .Some(b) { j.set("block_types", b.to_owned()) }
+    j.set("source", bp.blocks.J.str("core"))
+    j
+}
+
+priv fn theme_pattern(text: str, site: PhpSite) -> Option<bp.blocks.J> {
+    let slug = file_header(text, "Slug")
+    let title = file_header(text, "Title")
+    if slug.len() == 0 || title.len() == 0 { return .None }
+    let j = bp.blocks.J.obj()
+    j.set("name", bp.blocks.J.str(slug))
+    j.set("title", bp.blocks.J.str(title))
+    // The comment with the headers is PHP too, so nothing of it is output.
+    j.set("content", bp.blocks.J.str(php_output(text, site)))
+    let description = file_header(text, "Description")
+    if description.len() > 0 { j.set("description", bp.blocks.J.str(description)) }
+    let width = file_header(text, "Viewport Width")
+    if width.len() > 0 { j.set("viewport_width", bp.blocks.J.int(to_int(width))) }
+    let inserter = std.text.lower(file_header(text, "Inserter"))
+    if inserter.len() > 0 { j.set("inserter", bp.blocks.J.bool(inserter == "yes" || inserter == "true")) }
+    for one in [("Categories", "categories"), ("Keywords", "keywords"), ("Block Types", "block_types"), ("Post Types", "post_types"), ("Template Types", "template_types")] {
+        let v = file_header(text, one.0)
+        if v.len() > 0 { j.set(one.1, str_list(pattern_list(v))) }
+    }
+    .Some(j)
+}
+
+/// Keywords may hold spaces, so these lists are split at commas only.
+priv fn pattern_list(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for one in s.split(",") { if one.trim().len() > 0 { out.push(one.trim()) } }
+    out
+}
+
+priv fn load_patterns(x: Cx) -> Vec<PatternDef> needs { RestIo } {
+    [PatternDef { name: j.str_at(["name"]), content: j.str_at(["content"]), json: j.clone() } for j in patterns_json(x).items]
+}
+
+/// Replaces `core/pattern` blocks with the blocks of the pattern they name.
+priv fn resolve_patterns(blocks: Vec<bp.blocks.Block>, all: [PatternDef], open: Vec<str>) -> Vec<bp.blocks.Block> {
+    let out: Vec<bp.blocks.Block> = []
+    for b in blocks {
+        if b.name != "core/pattern" {
+            out.push(resolve_inside(b, all, open))
+            continue
+        }
+        let slug = (bp.blocks.J.parse(b.attrs_json) ?? bp.blocks.J.obj()).str_at(["slug"])
+        if open.contains(slug) { continue }
+        let found = false
+        for p in all {
+            if p.name != slug { continue }
+            found = true
+            let inner = bp.blocks.parse_blocks(p.content.trim())
+            if inner.len() == 1 { name_pattern(mut inner[0], p) }
+            let deeper = open.clone()
+            deeper.push(slug.clone())
+            for one in resolve_patterns(inner, all, deeper) { out.push(one.clone()) }
+            break
+        }
+        if !found { out.push(b.clone()) }
+    }
+    out
+}
+
+/// The inner blocks of a block, whose content holds one gap for each of them.
+priv fn resolve_inside(b: bp.blocks.Block, all: [PatternDef], open: Vec<str>) -> bp.blocks.Block {
+    let out = b.clone()
+    if b.inner_blocks.len() == 0 { return out }
+    out.inner_blocks = []
+    out.inner_content = []
+    let next: u64 = 0
+    for chunk in b.inner_content {
+        if chunk is .Some(html) {
+            out.inner_content.push(.Some(html.clone()))
+            continue
+        }
+        if b.inner_blocks.get_view(next) is .Some(one) {
+            for r in resolve_patterns([one.to_owned()], all, open) {
+                out.inner_blocks.push(r.clone())
+                out.inner_content.push(.None)
+            }
+        }
+        next += 1
+    }
+    out
+}
+
+/// Notes in the block's metadata which pattern it came from.
+priv fn name_pattern(mut b: bp.blocks.Block, p: PatternDef) {
+    let attrs = bp.blocks.J.parse(b.attrs_json) ?? bp.blocks.J.obj()
+    let meta = attrs.copy_at(["metadata"])
+    if meta.kind != .Obj { meta = bp.blocks.J.obj() }
+    meta.set("patternName", bp.blocks.J.str(p.name))
+    for one in [("name", "title"), ("description", "description"), ("categories", "categories")] { if p.json.get(one.1) is .Some(v) { meta.set(one.0, v.to_owned()) } }
+    attrs.set("metadata", meta)
+    b.attrs_json = attrs.encode()
+}
+
+// Themes in the API.
+
+priv fn permit_themes(x: Cx, r: Req) fails { RestErr } {
+    if can(x, "switch_themes") { return }
+    let one = p_text(r, "stylesheet")
+    let active = one == x.env.config.active_theme || (one.len() == 0 && p_strs(r, "status").len() == 1 && p_strs(r, "status")[0] == "active")
+    if active && can(x, "edit_posts") { return }
+    if one.len() > 0 { fail refuse(x, "rest_cannot_view_active_theme", "Sorry, you are not allowed to view the active theme.") }
+    fail refuse(x, "rest_cannot_view_themes", "Sorry, you are not allowed to view themes.")
+}
+
+/// A `{"raw": .., "rendered": ..}` pair.
+priv fn both(raw: str, rendered: str) -> bp.blocks.J {
+    let j = bp.blocks.J.obj()
+    j.set("raw", bp.blocks.J.str(raw))
+    j.set("rendered", bp.blocks.J.str(rendered))
+    j
+}
+
+/// What block themes support without asking, as `theme_supports` lists it.
+priv const THEME_SUPPORTS: str = r#"{"align-wide":false,"automatic-feed-links":true,"block-templates":true,"block-template-parts":false,"custom-background":false,"custom-header":false,"custom-logo":false,"customize-selective-refresh-widgets":false,"dark-editor-style":false,"disable-custom-colors":false,"disable-custom-font-sizes":false,"disable-custom-gradients":false,"disable-layout-styles":false,"editor-color-palette":false,"editor-font-sizes":false,"editor-gradient-presets":false,"editor-spacing-sizes":false,"editor-styles":true,"html5":["comment-form","comment-list","search-form","gallery","caption","style","script","navigation-widgets"],"formats":["standard"],"post-thumbnails":true,"responsive-embeds":true,"title-tag":false,"wp-block-styles":false}"#
+
+priv fn theme_json_out(x: Cx, name: str) -> Option<bp.blocks.J> needs { RestIo } fails { bp.core.BpError } {
+    let dir = theme_path(x, name)
+    let css = read_file("$dir/style.css")
+    let title = file_header(css, "Theme Name")
+    if title.len() == 0 { return .None }
+    let active = name == x.env.config.active_theme
+    let j = bp.blocks.J.obj()
+    let template = file_header(css, "Template")
+    let author = file_header(css, "Author")
+    let author_uri = file_header(css, "Author URI")
+    let uri = file_header(css, "Theme URI")
+    let description = file_header(css, "Description")
+    let tags = pattern_list(file_header(css, "Tags"))
+    j.set("stylesheet", bp.blocks.J.str(name))
+    j.set("template", bp.blocks.J.str(if template.len() > 0 { template } else { name }))
+    j.set("requires_php", bp.blocks.J.str(file_header(css, "Requires PHP")))
+    j.set("requires_wp", bp.blocks.J.str(file_header(css, "Requires at least")))
+    j.set("textdomain", bp.blocks.J.str(file_header(css, "Text Domain")))
+    j.set("version", bp.blocks.J.str(file_header(css, "Version")))
+    let shot = ""
+    for ext in ["png", "gif", "jpg", "jpeg", "webp", "avif"] { if shot.len() == 0 && file_exists("$dir/screenshot.$ext") { shot = "${theme_uri(x, name)}/screenshot.$ext" } }
+    j.set("screenshot", bp.blocks.J.str(shot))
+    j.set("author", both(author, if author_uri.len() > 0 { "<a href=\"${esc_html(author_uri)}\">$author</a>" } else { author }))
+    j.set("author_uri", both(author_uri, author_uri))
+    j.set("description", both(description, bp.core.wptexturize(description)))
+    j.set("name", both(title, title))
+    let tag_pair = bp.blocks.J.obj()
+    tag_pair.set("raw", str_list(tags))
+    tag_pair.set("rendered", bp.blocks.J.str(std.text.join(tags, ", ")))
+    j.set("tags", tag_pair)
+    j.set("theme_uri", both(uri, uri))
+    j.set("status", bp.blocks.J.str(if active { "active" } else { "inactive" }))
+    let block_theme = file_exists("$dir/templates/index.html") || file_exists("$dir/block-templates/index.html")
+    if active { j.set("theme_supports", bp.blocks.J.parse(THEME_SUPPORTS) ?? bp.blocks.J.obj()) }
+    j.set("is_block_theme", bp.blocks.J.bool(block_theme))
+    j.set("stylesheet_uri", bp.blocks.J.str(theme_uri(x, name)))
+    j.set("template_uri", bp.blocks.J.str(theme_uri(x, if template.len() > 0 { template } else { name })))
+    if active {
+        j.set("default_template_types", bp.blocks.J.parse(DEFAULT_TEMPLATE_TYPES) ?? bp.blocks.J.list())
+        j.set("default_template_part_areas", bp.blocks.J.parse(TEMPLATE_PART_AREAS) ?? bp.blocks.J.list())
+    }
+    let links = [Link { allow: ["GET"], ..link("self", "${x.root}/wp/v2/themes/$name") }, link("collection", "${x.root}/wp/v2/themes")]
+    let all: Vec<Link> = []
+    for l in links { all.push(l.clone()) }
+    if active && can(x, "edit_theme_options") {
+        let id = user_styles_id(x)?
+        if id > 0 { all.push(link("wp:user-global-styles", "${x.root}/wp/v2/global-styles/$id")) }
+    }
+    if active && can(x, "export") && block_theme { all.push(Link { attrs: [("targetHints", "{\"allow\":[\"GET\"]}")], ..link("wp:export-theme", "${x.root}/wp-block-editor/v1/export") }) }
+    .Some(with_links(j, all))
+}
+
+priv fn themes_out(x: Cx, r: Req) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+    let one = p_text(r, "stylesheet")
+    if one.len() > 0 {
+        let j: Option<bp.blocks.J> = if is_safe_name(one) { theme_json_out(x, one)? } else { .None }
+        let .Some(found) = j else { fail err("rest_theme_not_found", "Theme not found.", 404) }
+        return answer(x, r, found)
+    }
+    let status = p_strs(r, "status")
+    let active = x.env.config.active_theme
+    let names: Vec<str> = []
+    if status.len() == 0 || status.contains("active") { names.push(active.clone()) }
+    if status.len() == 0 || status.contains("inactive") { for n in dir_names(themes_dir(x)) { if n != active { names.push(n.clone()) } } }
+    let list = bp.blocks.J.list()
+    for n in names { if theme_json_out(x, n)? is .Some(j) { list.items.push(j) } }
+    let total = list.items.len().to_i64()
+    let out = answer(x, r, list)
+    page_headers(mut out, x, r, "/wp/v2/themes", total, 1, 1)
+    out
+}

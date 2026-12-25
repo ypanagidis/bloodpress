@@ -1,0 +1,506 @@
+namespace bp.blocks
+
+// Most tests compare with what stock WordPress 7.2 did: testdata/golden.sh writes those files.
+
+const REF_WP: str = "data/test/wp-7.2"
+
+priv fn read_data(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let here = "packages/bp_blocks/testdata/$name"
+    std.sys.Fs.read_text(if std.sys.Fs.exists(here)? { here } else { "testdata/$name" })?
+}
+
+priv fn golden(name: str) -> J needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, NotFound } {
+    let .Some(j) = J.parse(read_data(name)?) else { fail NotFound {} }
+    j
+}
+
+/// Equality of decoded JSON in PHP's terms: an empty list is an empty object, and 1.0 is 1.
+priv fn same_json(a: J, b: J) -> bool {
+    if a.is_arr() && b.is_arr() {
+        if a.items.len() != b.items.len() { return false }
+        if a.items.len() == 0 { return true }
+        if a.kind != b.kind { return false }
+        for i in 0..a.items.len() {
+            if a.kind == .List {
+                if !same_json(a.items[i], b.items[i]) { return false }
+            } else {
+                let .Some(at) = b.index_of(a.keys[i]) else { return false }
+                if !same_json(a.items[i], b.items[at]) { return false }
+            }
+        }
+        return true
+    }
+    a.kind == b.kind && a.text == b.text
+}
+
+/// Fails with both texts when they differ, cut to where the difference starts.
+priv fn assert_text(label: str, got: str, want: str) needs { std.test.Asserts } {
+    if got == want { return }
+    let at: u64 = 0
+    while at < got.len() && at < want.len() && got.byte(at) == want.byte(at) { at += 1 }
+    let from = if at > 80 { at - 80 } else { 0 }
+    std.test.fail_msg("$label differs at $at\n got: ${around(got, from)}\nwant: ${around(want, from)}\n")
+}
+
+priv fn around(s: str, from: u64) -> str {
+    let a = s.floor_char_boundary(from)
+    let b = s.floor_char_boundary(std.num.min(s.len(), from + 400))
+    if a >= b { "" } else { sub(s, a, b) }
+}
+
+priv fn pairs_match(name: str, key: str, run: fn(str) -> str) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed, NotFound } {
+    let all = golden(name)?
+    let .Some(cases) = all.get(key) else { fail NotFound {} }
+    for i in 0..cases.keys.len() { std.test.assert_eq("$key ${cases.keys[i]}", run(cases.keys[i]), cases.items[i].text) }
+}
+
+test "text helpers match WordPress" {
+    provide { std.sys.Host } {
+        pairs_match("php.json", "kebab", kebab)?
+        pairs_match("php.json", "css", safe_css)?
+        pairs_match("php.json", "autop", autop)?
+        pairs_match("php.json", "texturize", texturize)?
+        for c in golden("php.json")?.copy_at(["json"]).items {
+            let out = std.bytes.Bytes.new()
+            c.copy_at(["value"]).php_json(mut out)
+            std.test.assert_eq("json", out.to_str()?, c.str_at(["json"]))
+        }
+    }
+}
+
+/// Our blocks in the shape `parse_blocks()` returns.
+priv fn block_json(b: Block) -> J {
+    let j = J.obj()
+    j.set("blockName", if b.name.len() == 0 { J.null() } else { J.str(b.name) })
+    j.set("attrs", J.parse(b.attrs_json) ?? J.null())
+    let inner = J.list()
+    for x in b.inner_blocks { inner.items.push(block_json(x)) }
+    j.set("innerBlocks", inner)
+    j.set("innerHTML", J.str(b.inner_html))
+    let content = J.list()
+    for c in b.inner_content {
+        content.items.push(match c { .Some(html) => J.str(html), .None => J.null() })
+    }
+    j.set("innerContent", content)
+    j
+}
+
+/// WordPress keeps `null` for attributes it could not decode; we use an empty object.
+priv fn without_null_attrs(mut j: J) {
+    if j.has("attrs") && j.get("attrs") is .None { j.set("attrs", J.obj()) }
+    for i in 0..j.items.len() { without_null_attrs(mut j.items[i]) }
+}
+
+test "parse_blocks and serialize_blocks match WordPress on every delimiter form" {
+    provide { std.sys.Host } {
+        let cases = golden("parse.json")?
+        assert cases.items.len() >= 36
+        for c in cases.items {
+            let doc = c.str_at(["doc"])
+            let got = J.list()
+            let blocks = parse_blocks(doc)
+            for b in blocks { got.items.push(block_json(b)) }
+            let want = c.copy_at(["blocks"])
+            without_null_attrs(mut want)
+            let name = c.str_at(["name"])
+            if !same_json(got, want) { assert_text(name, got.encode(), want.encode()) }
+            // WordPress rewrites the spacing and escapes of hand-written JSON; we keep them.
+            let ours = serialize_blocks(blocks)
+            let theirs = c.str_at(["serialized"])
+            if theirs == doc || !doc.contains("{") { assert_text("serialize $name", ours, theirs) }
+        }
+    }
+}
+
+priv fn dump_block(b: Block, mut out: std.bytes.Bytes) {
+    out.push_str(b.name)
+    out.push_str("{")
+    let i: u64 = 0
+    for c in b.inner_content {
+        match c {
+            .Some(html) => {
+                out.push_str("S${html.len()}:")
+                out.push_str(html)
+            }
+            .None => {
+                out.push_str("B")
+                dump_block(b.inner_blocks[i], mut out)
+                i += 1
+            }
+        }
+    }
+    out.push_str("}")
+}
+
+test "every bundled theme template, part and pattern parses as in WordPress" {
+    provide { std.sys.Host } {
+        let seen: u64 = 0
+        for line in read_data("corpus.txt")?.lines() {
+            let parts = line.split(" ")
+            let text = std.sys.Fs.read_text("$REF_WP/wp-content/themes/${parts[2]}")?
+            let blocks = parse_blocks(text)
+            let out = std.bytes.Bytes.new()
+            for b in blocks { dump_block(b, mut out) }
+            let sum = std.crypto.md5(out.view_of())
+            std.test.assert_eq(parts[2], std.text.to_hex(sum.to_vec()), parts[0])
+            if parts[1] == "same" { assert_text("serialize ${parts[2]}", serialize_blocks(blocks), text) }
+            seen += 1
+        }
+        assert seen > 300
+    }
+}
+
+test "hostile nesting neither traps nor loses text" {
+    let doc = std.text.repeat("<!-- wp:group -->", 50000)
+    doc.push("deep")
+    doc.push(std.text.repeat("<!-- /wp:group -->", 50000))
+    let blocks = parse_blocks(doc)
+    assert blocks.len() == 1
+    assert serialize_blocks(blocks).contains("deep")
+    assert parse_blocks(std.text.repeat("<!-- wp:a {", 20000)).len() == 1
+}
+
+test "has_blocks and has_block" {
+    assert has_blocks("x<!-- wp:paragraph -->") && !has_blocks("<p>wp:paragraph</p>")
+    let doc = "<!-- wp:heading {} --><!-- /wp:heading --><!-- wp:acme-notes/timeline /-->"
+    assert has_block(doc, "core/heading") && has_block(doc, "heading") && has_block(doc, "acme-notes/timeline")
+    assert !has_block(doc, "core/head") && !has_block(doc, "timeline") && !has_block("", "heading")
+}
+
+test "attributes set in code are escaped so that they cannot end the comment" {
+    let b = Block { name: "core/x", attrs_json: "{\"a\":\"--> <b> & \\\"q\\\" \\\\\"}" }
+    let s = serialize_block(b)
+    assert_text("escaped", s, "<!-- wp:x {\"a\":\"\\u002d\\u002d\\u003e \\u003cb\\u003e \\u0026 \\u0022q\\u0022 \\u005c\"} /-->")
+    let back = parse_blocks(s)
+    let .Some(j) = J.parse(back[0].attrs_json) else { fail NotFound {} }
+    assert j.str_at(["a"]) == "--> <b> & \"q\" \\"
+}
+
+test "the registry gives the editor the definitions WordPress gives it" {
+    provide { std.sys.Host } {
+        let reg = BlockRegistry.load_from_wp_dir(REF_WP)
+        let .Some(got) = J.parse(bootstrap_definitions_json(reg)) else { fail NotFound {} }
+        let want = golden("defs.json")?
+        std.test.assert_eq("blocks", got.items.len(), want.items.len())
+        for i in 0..want.keys.len() {
+            let name = want.keys[i]
+            // Its variations list the theme's own template parts.
+            if name == "core/template-part" { want.items[i].set("variations", got.copy_at([name.clone(), "variations"])) }
+            let ours = got.copy_at([name.clone()])
+            for k in want.items[i].keys {
+                let a = ours.copy_at([k.clone()])
+                let b = want.items[i].copy_at([k.clone()])
+                if !same_json(a, b) { assert_text("$name $k", a.encode(), b.encode()) }
+            }
+            std.test.assert_eq("$name keys", ours.keys.len(), want.items[i].keys.len())
+        }
+        // WordPress's own order, which decides who wins in the inserter.
+        assert got.keys[got.index_of("core/archives") ?? 99] == "core/archives"
+        assert_text("categories", categories_json(reg), r#"[{"slug":"text","title":"Text","icon":null},{"slug":"media","title":"Media","icon":null},{"slug":"design","title":"Design","icon":null},{"slug":"widgets","title":"Widgets","icon":null},{"slug":"theme","title":"Theme","icon":null},{"slug":"embed","title":"Embeds","icon":null},{"slug":"reusable","title":"Patterns","icon":null}]"#)
+    }
+}
+
+test "definition fields, other WordPress versions, and the compiled-in fallback" {
+    provide { std.sys.Host } {
+        let reg = BlockRegistry.load_from_wp_dir(REF_WP)
+        let .Some(p) = reg.find("core/latest-posts") else { fail NotFound {} }
+        assert p.title == "Latest Posts" && p.category == "widgets" && p.api_version == 3 && p.is_dynamic
+        assert p.style_handles[0] == "wp-block-latest-posts" && p.editor_style_handles[0] == "wp-block-latest-posts-editor"
+        assert reg.find("core/spacer") is .Some(s) && !s.is_dynamic
+        let .Some(nav) = reg.find("core/accordion") else { fail NotFound {} }
+        assert nav.view_script_module_ids[0] == "@wordpress/block-library/accordion/view"
+        let .Some(query) = reg.find("core/query") else { fail NotFound {} }
+        assert query.provides_context_json.contains("queryId") && nav.uses_context.len() == 0
+        let older = BlockRegistry.load_from_wp_dir("data/test/wp-7.1.5")
+        assert older.len() > 100 && older.len() <= reg.len() && older.has("core/paragraph")
+        for missing in ["", "/nonexistent"] {
+            let fallback = BlockRegistry.load_from_wp_dir(missing)
+            std.test.assert_eq("fallback", fallback.len(), reg.len())
+            for d in fallback.blocks {
+                let .Some(real) = reg.find(d.name) else { fail NotFound {} }
+                assert d.is_dynamic == real.is_dynamic && d.attributes_json == real.attributes_json && d.supports_json == real.supports_json
+            }
+        }
+    }
+}
+
+test "plugin blocks register from fields or from a block.json" {
+    let reg = BlockRegistry.new()
+    reg.register_custom_block(BlockTypeDef {
+        name: "acme-notes/article-summary"
+        title: "Article </script> summary"
+        category: "text"
+        api_version: 3
+        attributes_json: r#"{"summary":{"type":"string"}}"#
+        supports_json: r#"{"align":true,"color":{"background":true}}"#
+        editor_script_handles: ["acme-notes-editor"]
+        is_dynamic: true
+    })
+    reg.register_custom_block(BlockTypeDef { name: "kwikmotion/player", raw_block_json: r#"{"apiVersion":2,"title":"Player","viewScript":["file:./a.js","file:./b.js"],"style":"file:./s.css"}"# })
+    let .Some(s) = reg.find("acme-notes/article-summary") else { fail NotFound {} }
+    assert s.is_dynamic && s.editor_script_handles[0] == "acme-notes-editor"
+    let .Some(a) = J.parse(s.attributes_json) else { fail NotFound {} }
+    assert a.has("summary") && a.has("lock") && a.has("align") && a.has("backgroundColor") && a.has("className")
+    let .Some(k) = reg.find("kwikmotion/player") else { fail NotFound {} }
+    assert k.api_version == 2 && k.title == "Player"
+    std.test.assert_eq("handles", std.text.join(k.view_script_handles, " "), "kwikmotion-player-view-script kwikmotion-player-view-script-2")
+    std.test.assert_eq("style", k.style_handles[0], "kwikmotion-player-style")
+    let json = bootstrap_definitions_json(reg)
+    assert !json.contains("</script>") && J.parse(json) is .Some(_)
+    reg.register_custom_block(BlockTypeDef { name: "kwikmotion/player", title: "New" })
+    assert reg.len() == 2
+}
+
+priv fn theme(name: str) -> ThemeJson needs { std.sys.Fs } { load_theme_json(REF_WP, "$REF_WP/wp-content/themes/$name") }
+
+test "the global stylesheet is byte for byte WordPress's" {
+    provide { std.sys.Host } {
+        for name in ["twentytwentyfive", "twentytwentyfour", "twentytwentythree", "ipsum"] {
+            let t = theme(name)
+            assert_text(name, t.global_styles_css(), read_data("$name.css")?)
+        }
+    }
+}
+
+test "the merged settings are WordPress's, and the editor gets them in its own shape" {
+    provide { std.sys.Host } {
+        for name in ["twentytwentyfive", "twentytwentyfour", "twentytwentythree", "ipsum"] {
+            let t = theme(name)
+            let .Some(got) = J.parse(t.settings_json()) else { fail NotFound {} }
+            let want = golden("$name.settings.json")?
+            for k in want.keys {
+                let a = got.copy_at([k.clone()])
+                let b = want.copy_at([k.clone()])
+                for s in b.keys {
+                    let x = a.copy_at([s.clone()])
+                    let y = b.copy_at([s.clone()])
+                    if !same_json(x, y) { assert_text("$name $k.$s", x.encode(), y.encode()) }
+                }
+                if !same_json(a, b) { assert_text("$name $k", a.encode(), b.encode()) }
+            }
+            std.test.assert_eq("$name sections", got.keys.len(), want.keys.len())
+        }
+        let .Some(e) = J.parse(theme("ipsum").editor_settings_features_json()) else { fail NotFound {} }
+        for k in ["__experimentalFeatures", "colors", "gradients", "fontSizes", "spacingSizes", "styles", "disableCustomColors", "enableCustomSpacing"] { assert e.has(k) }
+        assert e.copy_at(["colors"]).items.any({ c => c.str_at(["slug"]) == "accent-1" })
+        assert e.copy_at(["styles"]).items.len() == 5 && e.at(["__experimentalFeatures", "color", "custom"]) is .None
+    }
+}
+
+test "shortcodes and their attributes match WordPress" {
+    provide { std.sys.Host } {
+        let all = golden("shortcodes.json")?
+        let st = ShortcodeState {}
+        for c in all.copy_at(["shortcodes"]).items { assert_text(c.str_at(["in"]), do_shortcodes(c.str_at(["in"]), 0, [], mut st), c.str_at(["out"])) }
+        for c in all.copy_at(["atts"]).items {
+            let got = J.obj()
+            for a in shortcode_atts(c.str_at(["in"])) { got.set(a.0, J.str(a.1)) }
+            let want = c.copy_at(["out"])
+            if want.kind == .List {
+                let named = J.obj()
+                for i in 0..want.items.len() { named.set("$i", want.items[i].clone()) }
+                want = named
+            }
+            if !same_json(got, want) { assert_text(c.str_at(["in"]), got.encode(), want.encode()) }
+        }
+    }
+}
+
+test "a gallery shows the post's images, or the ones it names in that order" {
+    let media = [
+        Media { id: 1, parent: 7, url: "https://e.org/1.jpg", width: 900, height: 600, alt: "A \"1\"", caption: "It's one", sizes: [MediaSize { name: "thumbnail", url: "https://e.org/1-150.jpg", width: 150, height: 150 }] },
+        Media { id: 2, parent: 8, url: "https://e.org/2.jpg", link: "https://e.org/two/", width: 600, height: 900 },
+    ]
+    let st = ShortcodeState {}
+    let own = do_shortcodes("[gallery]", 7, media, mut st)
+    assert own.contains("gallery-1' class='gallery galleryid-7 gallery-columns-3 gallery-size-thumbnail'")
+    assert own.contains("src=\"https://e.org/1-150.jpg\"") && own.contains("alt=\"A &quot;1&quot;\"") && own.contains("It&#8217;s one") && !own.contains("2.jpg")
+    let named = do_shortcodes("[gallery ids='2,1' columns=2 size=full link=file]", 7, media, mut st)
+    assert named.contains("gallery-2") && (named.find("2.jpg") ?? 999) < (named.find("1.jpg") ?? 0) && named.contains("gallery-icon portrait")
+}
+
+test "embeds are built for known sites only, and cannot carry markup" {
+    let youtube = oembed_html("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=43s") ?? ""
+    assert youtube.contains("src=\"https://www.youtube.com/embed/dQw4w9WgXcQ?start=43&#038;feature=oembed\"") && youtube.contains("width=\"500\" height=\"281\"")
+    for u in ["https://youtu.be/dQw4w9WgXcQ", "http://m.youtube.com/shorts/dQw4w9WgXcQ", "https://youtube.com/live/dQw4w9WgXcQ?feature=share"] { assert (oembed_html(u) ?? "").contains("/embed/dQw4w9WgXcQ?") }
+    assert (oembed_html("https://vimeo.com/channels/x/76979871") ?? "").contains("player.vimeo.com/video/76979871?")
+    assert (oembed_html("https://x.com/jack/status/20") ?? "").contains("https://twitter.com/jack/status/20") && (oembed_html("https://twitter.com/jack") ?? "").contains("twitter-timeline")
+    assert (oembed_html("https://www.instagram.com/someone/p/ABC-1_2/") ?? "").contains("https://www.instagram.com/p/ABC-1_2/")
+    assert (oembed_html("https://www.tiktok.com/@a.b/video/6718335390845095173") ?? "").contains("data-video-id=\"6718335390845095173\"")
+    assert (oembed_html("https://open.spotify.com/intl-el/track/4uLU6hMCjMI75M1A2tKUQC?si=x") ?? "").contains("open.spotify.com/embed/track/4uLU6hMCjMI75M1A2tKUQC?")
+    for u in ["", "youtube", "https://example.org/watch?v=x", "https://youtube.com.evil.org/watch?v=x", "https://www.youtube.com/watch?v=x\"onload=", "https://www.youtube.com/watch", "javascript:alert(1)", "https://vimeo.com/", "https://x.com/", "https://open.spotify.com/track/"] { assert oembed_html(u) is .None }
+    let st = ShortcodeState {}
+    assert do_shortcodes("[embed width=\"800\"]https://youtu.be/dQw4w9WgXcQ[/embed]", 0, [], mut st).contains("width=\"800\" height=\"450\"")
+    assert do_shortcodes("[embed]https://example.org/?a=1&b=2[/embed]", 0, [], mut st) == "<a href=\"https://example.org/?a=1&#038;b=2\">https://example.org/?a=1&amp;b=2</a>"
+}
+
+priv fn as_post(j: J) -> bp.core.Post {
+    bp.core.Post {
+        id: j.i64_or("ID", 0)
+        post_author: j.i64_or("post_author", 1)
+        post_date: j.str_at(["post_date"]).replace(" ", "T")
+        post_date_gmt: j.str_at(["post_date_gmt"]).replace(" ", "T")
+        post_modified: j.str_at(["post_modified"]).replace(" ", "T")
+        post_modified_gmt: j.str_at(["post_modified_gmt"]).replace(" ", "T")
+        post_content: j.str_at(["post_content"])
+        post_title: j.str_at(["post_title"])
+        post_excerpt: j.str_at(["post_excerpt"])
+        post_name: j.str_at(["post_name"])
+    }
+}
+
+priv fn as_term(j: J) -> bp.core.Term {
+    bp.core.Term { term_id: j.i64_or("term_id", 0), taxonomy: j.str_at(["taxonomy"]), name: j.str_at(["name"]), slug: j.str_at(["slug"]), parent: j.i64_or("parent", 0), count: j.i64_or("count", 0) }
+}
+
+/// The posts, terms and site that golden.php had WordPress render with.
+priv fn golden_context() -> RenderContext needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, NotFound } {
+    let c = golden("context.json")?
+    let ctx = RenderContext { author_name: "admin" }
+    ctx.site.home_url = c.str_at(["home"])
+    ctx.site.blog_name = c.str_at(["name"])
+    ctx.site.blog_description = c.str_at(["description"])
+    for p in c.copy_at(["posts"]).items { ctx.latest_posts.push(as_post(p)) }
+    ctx.post = .Some(ctx.latest_posts[0].clone())
+    for t in c.copy_at(["terms"]).items { ctx.categories.push(as_term(t)) }
+    let of = c.copy_at(["post_terms"])
+    for i in 0..of.keys.len() {
+        let terms: Vec<bp.core.Term> = []
+        for id in of.items[i].items { for t in ctx.categories { if "${t.term_id}" == id.text { terms.push(t.clone()) } } }
+        ctx.post_terms.insert(std.num.parse_i64(of.keys[i]) ?? 0, terms)
+    }
+    ctx.template_parts.insert("search-bar", std.sys.Fs.read_text("$REF_WP/wp-content/themes/ipsum/parts/search-bar.html")?)
+    let patterns = c.copy_at(["patterns"])
+    for i in 0..patterns.keys.len() { ctx.patterns.insert(patterns.keys[i].clone(), patterns.items[i].text.clone()) }
+    ctx
+}
+
+priv fn render_env() -> RenderEnv needs { std.sys.Fs } { RenderEnv.load(REF_WP, "$REF_WP/wp-content/themes/ipsum") }
+
+test "every block renders as in WordPress, with the same generated CSS" {
+    provide { std.sys.Host } {
+        let ctx = golden_context()?
+        let env = render_env()
+        // The case for embeds has a test of its own: do_blocks() leaves the link to a later filter.
+        env.expand = false
+        // The theme has a filter that gives the search block a label.
+        let search = J.parse(std.sys.Fs.read_text("$REF_WP/wp-includes/blocks/search/block.json")?) ?? J.obj()
+        search.set_at(["supports", "ariaLabel"], J.bool(true))
+        if def_from_block_json(search.encode(), true) is .Some(def) { env.registry.register(def) }
+        let wrong = ""
+        let seen: u64 = 0
+        for line in read_data("render.jsonl")?.lines() {
+            let .Some(c) = J.parse(line) else { fail NotFound {} }
+            let st = RenderState.new()
+            let html = render_blocks_with(parse_blocks(c.str_at(["doc"])), ctx, env, mut st)
+            let name = c.str_at(["name"])
+            wrong.push(difference("$name html", html, c.str_at(["html"])))
+            wrong.push(difference("$name css", st.css.to_css(), c.str_at(["css"])))
+            wrong.push(difference("$name variations", st.variation_css, c.str_at(["variations"])))
+            seen += 1
+        }
+        assert seen >= 72
+        if wrong.len() > 0 { std.test.fail_msg(wrong) }
+    }
+}
+
+priv fn difference(label: str, got: str, want: str) -> str {
+    if got == want { return "" }
+    let at: u64 = 0
+    while at < got.len() && at < want.len() && got.byte(at) == want.byte(at) { at += 1 }
+    let from = if at > 60 { at - 60 } else { 0 }
+    "## $label at $at\n got: ${around(got, from)}\nwant: ${around(want, from)}\n"
+}
+
+test "without an environment, blocks still render from the compiled-in definitions" {
+    provide { std.sys.Host } {
+        let ctx = golden_context()?
+        let doc = golden("parse.json")?.items[2].str_at(["doc"])
+        let html = render_blocks(parse_blocks(doc), ctx)
+        for want in ["<h2 class=\"wp-block-heading\">A <em>heading</em></h2>", "<p class=\"has-accent-1-background-color has-background wp-block-paragraph\">", "<ul class=\"wp-block-list\">", "wp-block-columns is-layout-flex", "<blockquote class=\"wp-block-quote is-layout-flow", "wp-block-code", "<td>1</td><td>2</td>", "wp-block-latest-posts__list", "http://127.0.0.1:8472/2026/12/24/written-in-the-editor/"] {
+            if !html.contains(want) { assert_text("missing $want", html, "") }
+        }
+        // The gallery is empty, and nothing is left of the shortcode.
+        assert !html.contains("[gallery]")
+        ctx.site.wp_version = "6.9.1"
+        assert !render_block(parse_blocks("<!-- wp:paragraph --><p>a</p><!-- /wp:paragraph -->")[0], ctx).contains("wp-block-paragraph")
+    }
+}
+
+test "embeds, images, logos and blocks that other packages render" {
+    let ctx = RenderContext {}
+    ctx.media = [Media { id: 9, url: "https://e.org/a.jpg", width: 1200, height: 800, alt: "Alt \"x\"", sizes: [MediaSize { name: "post-thumbnail", url: "https://e.org/a-600.jpg", width: 600, height: 400 }, MediaSize { name: "thumbnail", url: "https://e.org/a-150.jpg", width: 150, height: 150 }] }]
+    ctx.site_logo = 9
+    ctx.post = .Some(bp.core.Post { id: 5, post_title: "T", post_name: "t", post_date: "2026-01-02T03:04:05", featured_media: 9 })
+    let embed = render_blocks(parse_blocks("<!-- wp:embed {\"url\":\"https://youtu.be/dQw4w9WgXcQ\"} --><figure class=\"wp-block-embed\"><div class=\"wp-block-embed__wrapper\">\nhttps://youtu.be/dQw4w9WgXcQ\n</div></figure><!-- /wp:embed -->"), ctx)
+    assert embed.contains("<iframe ") && !embed.contains("\nhttps://youtu.be")
+    assert_text("featured", render_blocks(parse_blocks("<!-- wp:post-featured-image {\"isLink\":true,\"aspectRatio\":\"16/9\",\"scale\":\"cover\"} /-->"), ctx), "<figure class=\"wp-block-post-featured-image\"><a href=\"http://127.0.0.1:8080/2026/01/02/t/\" target=\"_self\" ><img width=\"600\" height=\"400\" src=\"https://e.org/a-600.jpg\" class=\"attachment-post-thumbnail size-post-thumbnail wp-post-image\" alt=\"T\" style=\"aspect-ratio:16/9;width:100%;object-fit:cover;\" decoding=\"async\" srcset=\"https://e.org/a-600.jpg 600w, https://e.org/a.jpg 1200w\" sizes=\"(max-width: 600px) 100vw, 600px\" /></a></figure>")
+    let logo = render_blocks(parse_blocks("<!-- wp:site-logo {\"width\":300} /-->"), ctx)
+    assert logo.contains("width=\"300\" height=\"200\"") && logo.contains("class=\"custom-logo-link\" rel=\"home\"")
+    ctx.custom_rendered.insert("acme-notes/timeline", "<ol>all</ol>")
+    ctx.custom_rendered.insert("<!-- wp:acme-notes/timeline {\"id\":2} /-->", "<ol>two</ol>")
+    assert render_blocks(parse_blocks("<!-- wp:acme-notes/timeline {\"id\":2} /--><!-- wp:acme-notes/timeline /-->"), ctx) == "<ol>two</ol><ol>all</ol>"
+}
+
+test "a post, part or pattern that contains itself is cut short" {
+    let ctx = RenderContext {}
+    ctx.post = .Some(bp.core.Post { id: 1, post_title: "a", post_name: "a", post_content: "<!-- wp:post-content /--><!-- wp:paragraph --><p>once</p><!-- /wp:paragraph -->" })
+    ctx.template_parts.insert("loop", "<!-- wp:template-part {\"slug\":\"loop\"} /-->x")
+    ctx.patterns.insert("p", "<!-- wp:pattern {\"slug\":\"p\"} /-->y")
+    let html = render_blocks(parse_blocks("<!-- wp:post-content /--><!-- wp:template-part {\"slug\":\"loop\"} /--><!-- wp:pattern {\"slug\":\"p\"} /-->"), ctx)
+    assert std.text.count(html, "once") == 1 && html.contains("x</div>y")
+}
+
+test "protected posts do not leak their content" {
+    let ctx = RenderContext {}
+    ctx.post = .Some(bp.core.Post { id: 1, post_title: "a", post_name: "a", post_password: "pw", post_content: "secret", post_excerpt: "secret" })
+    ctx.latest_posts = [ctx.post.clone() ?? bp.core.Post {}]
+    let html = render_blocks(parse_blocks("<!-- wp:post-title /--><!-- wp:post-content /--><!-- wp:post-excerpt /--><!-- wp:latest-posts {\"displayPostContent\":true} /--><!-- wp:latest-posts {\"displayPostContent\":true,\"displayPostContentRadio\":\"full_post\"} /-->"), ctx)
+    assert !html.contains("secret") && html.contains("Protected: a")
+}
+
+/// Whether a tag has an attribute, or a script a text, that came from a block's attributes.
+priv fn is_injected(html: str) -> bool {
+    let at: u64 = 0
+    while next_tag(html, at) is .Some(t) {
+        if (t.attr(html, "href") ?? "").contains("javascript") || t.attr(html, "onx") is .Some(_) { return true }
+        if t.name == "script" && !t.closer && sub(html, t.end, t.resume).contains("alert") { return true }
+        at = t.resume
+    }
+    false
+}
+
+test "attributes cannot break out of the markup, and extreme numbers do not trap" {
+    let ctx = RenderContext { author_name: "<b>n</b>" }
+    ctx.post = .Some(bp.core.Post { id: 1, post_title: "t", post_name: "t", post_date: "2026-01-02T03:04:05", primary_category_id: 3 })
+    ctx.latest_posts = [bp.core.Post { id: 1, post_title: "t", post_name: "t", post_date: "bad" }, bp.core.Post { id: 2, post_date: "9999-99-99T99:99:99", post_date_gmt: "x" }]
+    ctx.categories = [bp.core.Term { term_id: 3, taxonomy: "category", name: "<script>c</script>", slug: "c", parent: 3, count: 1 }]
+    let evil = "\\u0022\\u003e\\u003cscript\\u003ealert(1)\\u003c/script\\u003e' onx='"
+    let big = "9223372036854775807"
+    let bad = "\"className\":\"$evil\",\"align\":\"$evil\",\"anchor\":\"$evil\",\"textAlign\":\"$evil\",\"backgroundColor\":\"$evil\",\"fontSize\":\"$evil\",\"label\":\"$evil\",\"linkTarget\":\"$evil\",\"rel\":\"$evil\",\"url\":\"javascript:alert(1)\",\"taxonomy\":\"$evil\",\"term\":\"category\",\"separator\":\"$evil\",\"prefix\":\"$evil\",\"moreText\":\"$evil\",\"content\":\"$evil\",\"buttonText\":\"$evil\",\"placeholder\":\"$evil\",\"overlayTextColor\":\"$evil\",\"overlayColor\":\"$evil\",\"tagName\":\"$evil\",\"isLink\":true,\"byline\":\"$evil\",\"queryId\":\"$evil\",\"enhancedPagination\":true,\"style\":{\"color\":{\"text\":\"red}</style><script>\"},\"spacing\":{\"blockGap\":\"1px;}</style><script>\",\"padding\":\"expression(alert(1))\"},\"layout\":{\"columnStart\":$big,\"columnSpan\":$big}}"
+    let numbers = "\"level\":$big,\"postsToShow\":$big,\"excerptLength\":-$big,\"width\":$big,\"dimRatio\":$big,\"ref\":$big,\"columns\":-$big,\"query\":{\"offset\":$big,\"perPage\":$big,\"postType\":\"post\"},\"layout\":{\"type\":\"grid\",\"columnCount\":$big,\"rowCount\":$big,\"minimumColumnWidth\":\"1px}</style>\"}"
+    assert is_injected("<a b=''></a><i onx=''>") && is_injected("<script>alert(1)</script>") && !is_injected("<p>' onx='</p>")
+    let blocks = ["post-title", "post-content", "post-excerpt", "post-date", "post-author", "post-author-name", "post-terms", "post-featured-image", "site-title", "site-tagline", "site-logo", "navigation", "query", "template-part", "shortcode", "categories", "search", "read-more", "breadcrumbs", "comments", "embed", "latest-posts", "group", "paragraph", "columns", "button", "image"]
+    let env = RenderEnv {}
+    for name in blocks {
+        for attrs in [bad.clone(), numbers.clone(), "$bad,$numbers", "\"displayAsDropdown\":true,\"displayAuthor\":true,\"displayPostDate\":true,$bad"] {
+            let st = RenderState.new()
+            let doc = "<!-- wp:$name {$attrs} --><div><!-- wp:post-template {$attrs} --><!-- wp:post-title {$attrs} /--><!-- /wp:post-template --><!-- wp:navigation-link {$attrs} /--><!-- wp:navigation-submenu {$attrs} --><!-- wp:navigation-link {$attrs} /--><!-- /wp:navigation-submenu --></div><!-- /wp:$name -->"
+            let html = render_blocks_with(parse_blocks(doc), ctx, env, mut st)
+            if is_injected(html) { assert_text("$name $attrs", html, "") }
+            assert !st.stylesheet().contains("</") && !st.stylesheet().contains("}<")
+        }
+    }
+}
+
+test "deep and broken documents render without a trap" {
+    let ctx = RenderContext {}
+    let deep = "${std.text.repeat("<!-- wp:group {\"layout\":{\"type\":\"flex\"}} --><div class=\"wp-block-group\">", 5000)}x${std.text.repeat("</div><!-- /wp:group -->", 5000)}"
+    assert render_blocks(parse_blocks(deep), ctx).contains("x")
+    let st = RenderState.new()
+    let comments = render_content(std.text.repeat("a <!-- c --> \"b\" ", 20000), ctx, RenderEnv {}, mut st)
+    assert comments.contains("&#8220;b&#8221;")
+    for s in ["<", "<a", "<a b", "<a b=", "<a b='", "<!--", "<!---", "[", "[[", "[gallery", "[caption", "[/caption]", "[[gallery]", "[caption width=9223372036854775807]<img src='x'>c[/caption]", "[video src='https://e.org/a.mp4' width=-9223372036854775808 height=99999999999999999999]", "[embed width=9223372036854775807]https://youtu.be/abc[/embed]", "\u{3b1}\u{301}'\"\u{3b1}(\u{1f600}", "&#", "&#x", "-- --- ...", "<p", "</", "<script", "<style>a{}", "[gallery ids=',,' columns=0]"] {
+        for form in [s.clone(), "$s$s", "<!-- wp:paragraph --><p>$s</p><!-- /wp:paragraph -->", "<!-- wp:shortcode -->$s<!-- /wp:shortcode -->", "x$s y"] { let _ = render_content(form, ctx, RenderEnv {}, mut st) }
+    }
+}

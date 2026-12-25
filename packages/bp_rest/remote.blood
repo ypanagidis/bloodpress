@@ -1,0 +1,268 @@
+namespace bp.rest
+
+// Fetching other sites: link previews, embeds and font lists. Requests go only to public addresses:
+// the client refuses private and local ones after resolving the name, on every redirect as well.
+
+priv struct Fetched { status: u16, body: Vec<u8>, url: str, mime: str }
+
+priv const FETCH_MS: u64 = 5_000
+
+priv fn remote_get(x: Cx, url: str, max_bytes: u64) -> Option<Fetched> needs { RestIo } {
+    if !url.starts_with("http://") && !url.starts_with("https://") { return .None }
+    let agent = "User-Agent: WordPress/${x.env.config.wp_version}; ${header_safe(home_url(x))}\r\n"
+    let req = http.FetchRequest { url: url.clone(), headers: agent, max_bytes, timeout_ms: FETCH_MS, max_redirects: 5, allow_http: true, allow_private_ips: false }
+    provide { http.DnsLookup } {
+        let roots = tls.TrustStore.system() catch { _ => return .None }
+        let pool = http.Pool.new(1, 1000)
+        defer pool.close()
+        let reply = pool.send(req, roots) catch { _ => return .None }
+        .Some(Fetched { status: reply.status, mime: fetched_header(reply.headers, "content-type"), url: reply.final_url.clone(), body: reply.body })
+    }
+}
+
+priv fn fetched_header(raw: str, name: str) -> str {
+    for line in raw.split("\n") { if std.text.lower(before(line, ":").trim()) == name { return after(line, ":").trim() } }
+    ""
+}
+
+/// `_wp_http_validate_url()`: an address worth trying at all.
+priv fn is_web_url(url: str) -> bool {
+    let rest = if url.starts_with("https://") { cut(url, 8, url.len()) } else if url.starts_with("http://") { cut(url, 7, url.len()) } else { "" }
+    let host = before(before(before(rest, "/"), "?"), "#")
+    host.len() > 0 && !host.contains("@") && !host.contains(" ")
+}
+
+/// The scheme and host of an address.
+priv fn origin_of(url: str) -> str {
+    let scheme = before(url, "://")
+    "$scheme://${before(before(before(after(url, "://"), "/"), "?"), "#")}"
+}
+
+priv fn absolute(link_to: str, page: str) -> str {
+    if link_to.len() == 0 || link_to.contains("://") || link_to.starts_with("data:") { return link_to.clone() }
+    if link_to.starts_with("//") { return "${before(page, "//")}$link_to" }
+    if link_to.starts_with("/") { return "${origin_of(page)}$link_to" }
+    "${origin_of(page)}/$link_to"
+}
+
+// Link previews.
+
+/// The attributes of every `<name ..>` tag, up to a limit that no real page's head reaches.
+priv fn tags_named(html: str, name: str) -> Vec<Vec<(str, str)>> {
+    let out: Vec<Vec<(str, str)>> = []
+    let from: u64 = 0
+    while out.len() < 200 {
+        let .Some(t) = bp.blocks.find_tag(html, from, [name.clone()]) else { break }
+        let one: Vec<(str, str)> = []
+        for a in ["rel", "href", "name", "property", "content", "type"] { if t.attr(html, a) is .Some(v) { one.push((a.clone(), bp.core.decode_entities(v))) } }
+        out.push(one)
+        let next = html.find_from(">", tag_start(html, from, name)) catch { NotFound { .. } => break }
+        from = next + 1
+    }
+    out
+}
+
+/// Where the next `<name` begins, whatever its case.
+priv fn tag_start(html: str, from: u64, name: str) -> u64 { std.text.find_fold_from(html, "<$name", from) catch { NotFound { .. } => html.len() } }
+
+priv fn attr_in(tag: Vec<(str, str)>, name: str) -> str {
+    for a in tag { if a.0 == name { return a.1.clone() } }
+    ""
+}
+
+priv fn url_details(x: Cx, r: Req) -> Out needs { RestIo } fails { RestErr } {
+    let url = clean_url(p_text(r, "url"))
+    while url.ends_with("/") { url = cut(url, 0, url.len() - 1) }
+    if url.len() == 0 || !is_web_url(url) { fail err("rest_invalid_url", "Invalid URL", 404) }
+    let now = std.sys.Clock.now()
+    let key = bp.core.sha256_hex(std.bytes.of_str(url))
+    if x.env.cache.get("rest_url_details", key, now) is .Some(text) { return answer(x, r, bp.blocks.J.parse(text) ?? bp.blocks.J.obj()) }
+    let no_response = err("no_response", "URL not found. Response returned a non-200 status code for this URL.", 404)
+    let .Some(got) = remote_get(x, url, 2_000_000) else { fail no_response }
+    if got.status != 200 { fail no_response }
+    if got.body.len() == 0 { fail err("no_content", "Unable to retrieve body from response at this URL.", 404) }
+    let html = std.text.from_utf8_lossy(got.body.view_of()[0..std.num.min(got.body.len(), 153_600)])
+    let head = cut(html, 0, std.text.find_fold_from(html, "</head", 0) catch { NotFound { .. } => html.len() })
+    let j = page_details(head, url)
+    x.env.cache.set("rest_url_details", key, j.encode(), 3_600_000_000_000, now)
+    answer(x, r, j)
+}
+
+/// Title, icon, description and image that a page's head announces.
+priv fn page_details(head: str, url: str) -> bp.blocks.J {
+    let title = ""
+    let open = tag_start(head, 0, "title")
+    if open < head.len() {
+        let from = head.find_from(">", open) catch { NotFound { .. } => head.len() }
+        let to = std.text.find_fold_from(head, "</title", from) catch { NotFound { .. } => head.len() }
+        title = cut(head, from + 1, to)
+    }
+    let icon = ""
+    for t in tags_named(head, "link") {
+        let rel = std.text.lower(attr_in(t, "rel")).trim()
+        if icon.len() == 0 && (rel == "icon" || rel == "shortcut icon" || rel == "icon shortcut") { icon = attr_in(t, "href") }
+    }
+    let description = ""
+    let image = ""
+    for t in tags_named(head, "meta") {
+        let name = std.text.lower(attr_in(t, "name"))
+        let property = std.text.lower(attr_in(t, "property"))
+        if description.len() == 0 && (name == "description" || name == "og:description" || property == "og:description") { description = attr_in(t, "content") }
+        if image.len() == 0 && (property == "og:image" || property == "og:image:url") { image = attr_in(t, "content") }
+    }
+    let j = bp.blocks.J.obj()
+    j.set("title", bp.blocks.J.str(text_field(bp.core.decode_entities(title))))
+    j.set("icon", bp.blocks.J.str(absolute(clean_or_data(icon), url)))
+    j.set("description", bp.blocks.J.str(text_field(description)))
+    j.set("image", bp.blocks.J.str(absolute(clean_url(image), url)))
+    j
+}
+
+/// An address, or an image written into the page.
+priv fn clean_or_data(s: str) -> str { if s.starts_with("data:image/") { s.clone() } else { clean_url(s) } }
+
+priv fn permit_url_details(x: Cx) fails { RestErr } { permit_editors(x, "rest_cannot_view_url_details", "Sorry, you are not allowed to process remote URLs.")? }
+
+// oEmbed.
+
+/// `url_to_postid()` for the plain and the pretty addresses of this site.
+priv fn post_from_url(x: Cx, url: str) -> Option<bp.core.Post> needs { RestIo } fails { bp.core.BpError } {
+    let home = home_url(x)
+    let bare = before(url, "#")
+    if after(bare, "://") != after(home, "://") && !after(bare, "://").starts_with("${after(home, "://")}/") && !after(bare, "://").starts_with("${after(home, "://")}?") { return .None }
+    let query = after(bare, "?")
+    for name in ["p", "page_id", "attachment_id"] {
+        if bp.core.query_get(query, name) is .Some(id) { if to_int(id) > 0 { return bp.db.get_post(x.env.db, to_int(id))? } }
+    }
+    let path = cut(before(bare, "?"), index_of(bare, "://") ?? 0, bare.len())
+    path = cut(path, 3 + after(home, "://").len(), path.len()).trim_matches("/")
+    if path.len() == 0 { return if x.env.config.show_on_front == "page" { bp.db.get_post(x.env.db, x.env.config.page_on_front)? } else { .None } }
+    let parts = path.split("/")
+    let slug = bp.core.url_decode_path(parts[parts.len() - 1])
+    for kind in ["post", "page"] {
+        if bp.db.get_post_by_slug(x.env.db, slug, kind)? is .Some(p) { if post_link(x, p)?.trim_matches("/") == "$home/$path" { return .Some(p) } }
+    }
+    for pt in x.env.registry.post_types {
+        if !pt.viewable || pt.slug == "post" || pt.slug == "page" { continue }
+        if bp.db.get_post_by_slug(x.env.db, slug, pt.slug)? is .Some(p) { if post_link(x, p)?.trim_matches("/") == "$home/$path" { return .Some(p) } }
+    }
+    .None
+}
+
+/// `get_oembed_response_data()`
+priv fn oembed_data(x: Cx, p: bp.core.Post, max_width: i64) -> Option<bp.blocks.J> needs { RestIo } fails { bp.core.BpError } {
+    let viewable = if x.env.registry.get_post_type(p.post_type) is .Some(pt) { pt.viewable } else { false }
+    if !viewable || p.post_password.len() > 0 || (p.post_status != "publish" && !(p.post_type == "attachment" && p.post_status == "inherit")) { return .None }
+    let width = std.num.clamp(max_width, 200, 600)
+    let height = std.num.max((width * 9 + 15) / 16, 200)
+    let c = x.env.config
+    let title = shown_title(p)
+    let url = post_link(x, p)?
+    let j = bp.blocks.J.obj()
+    j.set("version", bp.blocks.J.str("1.0"))
+    j.set("provider_name", bp.blocks.J.str(c.blog_name))
+    j.set("provider_url", bp.blocks.J.str(home_url(x)))
+    let author = bp.db.get_user(x.env.db, p.post_author)?
+    j.set("author_name", bp.blocks.J.str(if author is .Some(u) { u.display_name } else { c.blog_name }))
+    j.set("author_url", bp.blocks.J.str(if author is .Some(u) { "${home_url(x)}/author/${u.user_nicename}/" } else { home_url(x) }))
+    j.set("title", bp.blocks.J.str(title))
+    j.set("type", bp.blocks.J.str("rich"))
+    j.set("width", bp.blocks.J.int(width))
+    j.set("height", bp.blocks.J.int(height))
+    let secret = cut(random_password() catch { std.os.Errno { .. } => "bloodpress" }, 0, 10)
+    let frame = "${if url.contains("?") { "$url&embed=true" } else { "${url}embed/" }}#?secret=$secret"
+    let html = "<blockquote class=\"wp-embedded-content\" data-secret=\"$secret\"><a href=\"${esc_html(url)}\">$title</a></blockquote><iframe sandbox=\"allow-scripts\" security=\"restricted\" src=\"${esc_html(frame)}\" width=\"$width\" height=\"$height\" title=\"&#8220;${esc_html(title)}&#8221; &#8212; ${esc_html(c.blog_name)}\" data-secret=\"$secret\" frameborder=\"0\" marginwidth=\"0\" marginheight=\"0\" scrolling=\"no\" class=\"wp-embedded-content\"></iframe>"
+    let script = if c.wp_assets_dir.len() > 0 { read_file("${c.wp_assets_dir}/wp-includes/js/wp-embed.min.js").trim() } else { "" }
+    if script.len() > 0 { html.push("<script>\n$script\n//# sourceURL=${c.site_url}/wp-includes/js/wp-embed.min.js\n</script>\n") }
+    j.set("html", bp.blocks.J.str(html))
+    let image = if p.post_type == "attachment" { p.id } else { p.featured_media }
+    if image > 0 { if image_for_width(x, image, width)? is .Some(m) {
+        j.set("thumbnail_url", bp.blocks.J.str(m.0))
+        j.set("thumbnail_width", bp.blocks.J.int(m.1))
+        j.set("thumbnail_height", bp.blocks.J.int(m.2))
+    } }
+    .Some(j)
+}
+
+priv fn oembed_out(x: Cx, r: Req) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+    let width = if p_int(r, "maxwidth") > 0 { p_int(r, "maxwidth") } else { 600 }
+    let found = if post_from_url(x, p_text(r, "url"))? is .Some(p) { oembed_data(x, p, width)? } else { Option<bp.blocks.J>.None }
+    let .Some(j) = found else { fail err("oembed_invalid_url", "Not Found", 404) }
+    if p_text(r, "format") == "xml" { return Out { body: j.encode() } }
+    answer(x, r, j)
+}
+
+/// Sites whose oEmbed address is known, so that nothing has to be discovered: host, endpoint.
+priv const PROVIDERS: [(str, str); 16] = [
+    ("youtube.com", "https://www.youtube.com/oembed"), ("youtu.be", "https://www.youtube.com/oembed"), ("vimeo.com", "https://vimeo.com/api/oembed.json"),
+    ("dailymotion.com", "https://www.dailymotion.com/services/oembed"), ("flickr.com", "https://www.flickr.com/services/oembed/"), ("soundcloud.com", "https://soundcloud.com/oembed"),
+    ("open.spotify.com", "https://embed.spotify.com/oembed/"), ("twitter.com", "https://publish.twitter.com/oembed"), ("x.com", "https://publish.twitter.com/oembed"),
+    ("tiktok.com", "https://www.tiktok.com/oembed"), ("reddit.com", "https://www.reddit.com/oembed"), ("ted.com", "https://www.ted.com/services/v1/oembed.json"),
+    ("mixcloud.com", "https://app.mixcloud.com/oembed/"), ("issuu.com", "https://issuu.com/oembed_wp"), ("bsky.app", "https://embed.bsky.app/oembed"), ("pinterest.com", "https://www.pinterest.com/oembed.json"),
+]
+
+priv fn permit_proxy(x: Cx) fails { RestErr } { permit_editors(x, "rest_forbidden", "Sorry, you are not allowed to make proxied oEmbed requests.")? }
+
+/// What the editor shows for a link: from this site, a known provider, or one the page names.
+priv fn oembed_proxy(x: Cx, r: Req) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+    let url = clean_url(p_text(r, "url"))
+    let invalid = err("oembed_invalid_url", "Not Found", 404)
+    if !is_web_url(url) { fail invalid }
+    let width = if p_int(r, "maxwidth") > 0 { p_int(r, "maxwidth") } else { 600 }
+    if post_from_url(x, url)? is .Some(p) { if oembed_data(x, p, width)? is .Some(j) { return answer(x, r, j) } }
+    let key = "oembed_${bp.core.md5_hex(std.bytes.of_str("$url:$width:${p_int(r, "maxheight")}"))}"
+    if bp.db.get_transient(x.env.db, key)? is .Some(text) { if bp.blocks.J.parse(text) is .Some(j) { return answer(x, r, j) } }
+    let host = std.text.lower(before(after(origin_of(url), "://"), ":"))
+    let endpoint = ""
+    for p in PROVIDERS { if host == p.0 || host.ends_with(".${p.0}") { endpoint = p.1.clone() } }
+    let trusted = endpoint.len() > 0
+    let ask = if trusted { "$endpoint?format=json&url=${bp.core.url_encode(url)}" } else if p_flag(r, "discover") { discover(x, url) } else { "" }
+    if ask.len() == 0 { fail invalid }
+    ask = "$ask&maxwidth=$width${if p_int(r, "maxheight") > 0 { "&maxheight=${p_int(r, "maxheight")}" } else { "" }}"
+    let .Some(got) = remote_get(x, ask, 1_000_000) else { fail invalid }
+    if got.status != 200 { fail invalid }
+    let j = bp.blocks.J.parse(std.text.from_utf8_lossy(got.body)) ?? fail invalid
+    if j.kind != .Obj { fail invalid }
+    clean_embed(mut j, url, trusted)?
+    bp.db.set_transient(x.env.db, key, j.encode(), 86_400)?
+    answer(x, r, j)
+}
+
+/// The oEmbed address a page announces in its head.
+priv fn discover(x: Cx, url: str) -> str needs { RestIo } {
+    let .Some(got) = remote_get(x, url, 2_000_000) else { return "" }
+    if got.status != 200 { return "" }
+    let html = std.text.from_utf8_lossy(got.body.view_of()[0..std.num.min(got.body.len(), 153_600)])
+    for t in tags_named(html, "link") {
+        if attr_in(t, "type") == "application/json+oembed" {
+            let to = absolute(clean_url(attr_in(t, "href")), url)
+            return if to.contains("?") { to } else { "$to?format=json" }
+        }
+    }
+    ""
+}
+
+/// `data2html()` and `wp_filter_oembed_result()`: providers nobody vouched for may only give an
+/// `<iframe>`, which then runs without the rights of this site.
+priv fn clean_embed(mut j: bp.blocks.J, url: str, trusted: bool) fails { RestErr } {
+    let invalid = err("oembed_invalid_url", "Not Found", 404)
+    j.remove("scripts")
+    let title = esc_html(j.copy_at(["title"]).scalar())
+    match j.str_at(["type"]) {
+        "photo" => {
+            let src = clean_url(j.str_at(["url"]))
+            if src.len() == 0 { fail invalid }
+            j.set("html", bp.blocks.J.str("<a href=\"${esc_html(url)}\"><img src=\"${esc_html(src)}\" alt=\"$title\" width=\"${j.i64_or("width", 0)}\" height=\"${j.i64_or("height", 0)}\" /></a>"))
+        }
+        "video" | "rich" => {
+            if trusted { return }
+            let html = j.str_at(["html"])
+            let src = ""
+            if bp.blocks.find_tag(html, 0, ["iframe"]) is .Some(t) { src = clean_url(bp.core.decode_entities(t.attr(html, "src") ?? "")) }
+            if !is_web_url(src) { fail invalid }
+            j.set("html", bp.blocks.J.str("<iframe class=\"wp-embedded-content\" sandbox=\"allow-scripts\" security=\"restricted\" title=\"$title\" src=\"${esc_html(src)}\" width=\"${j.i64_or("width", 600)}\" height=\"${j.i64_or("height", 338)}\" frameborder=\"0\"></iframe>"))
+        }
+        "link" => j.set("html", bp.blocks.J.str("<a href=\"${esc_html(url)}\">$title</a>"))
+        _ => fail invalid
+    }
+}

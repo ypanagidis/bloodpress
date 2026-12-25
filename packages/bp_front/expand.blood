@@ -1,0 +1,413 @@
+namespace bp.front
+
+// Turns a template into one that `bp.blocks` can render without a database. It walks the block tree
+// and puts in what each block asks for: menus, template parts, synced patterns, the posts of query
+// loops, comments, and the HTML of the blocks this package renders itself.
+//
+// `bp.blocks` repeats the inside of a query loop for every post, so a block in there whose HTML
+// depends on the post becomes a slot. A slot holds a "read more" link, which tells the posts apart
+// afterwards, when `fill_slots()` puts the HTML in.
+
+/// What a page is about.
+pub struct PageInfo {
+    /// home, single, page, category, tag, taxonomy, author, date, search, type or 404
+    pub kind: str = "404"
+    pub post: Option<bp.core.Post> = .None
+    pub term: Option<bp.core.Term> = .None
+    pub author: Option<bp.core.User> = .None
+    /// The archive's title as WordPress writes it: "Category", "News".
+    pub prefix: str = ""
+    pub name: str = ""
+    pub listing: Listing = Listing {}
+    /// Address of the first page.
+    pub url: str = ""
+    pub search: str = ""
+    pub user: Option<bp.core.User> = .None
+    pub token: str = ""
+    pub now: i64 = 0
+    pub params: Vec<(str, str)> = []
+    pub options: SiteOptions = SiteOptions {}
+    /// The post type of an archive of the kind `type`.
+    pub post_type: str = ""
+    /// From plugins, and empty without them: the head of the page, and HTML around its content.
+    pub seo: str = ""
+    pub slots: PageSlots = PageSlots {}
+}
+
+struct PageRow { id: i64, parent: i64, title: str, path: str }
+
+struct Slot {
+    name: str
+    attrs: bp.blocks.J
+    wrap: str
+}
+
+/// What is collected while a page is put together.
+struct Build {
+    slots: Vec<Slot> = []
+    /// Names of the blocks on the page, inner ones first, for their styles.
+    used: Vec<str> = []
+    part_sources: Map<str, str> = Map.new()
+    parts: Map<str, str> = Map.new()
+    results: Map<i64, Vec<bp.core.Post>> = Map.new()
+    queries: i64 = 0
+    /// How many recent posts the page's blocks show, and from which categories.
+    latest: i64 = 0
+    latest_categories: Vec<i64> = []
+    taxonomies: Vec<str> = []
+    pages: Option<Vec<PageRow>> = .None
+    comments: Option<Vec<bp.core.Comment>> = .None
+    commenters: Map<i64, Author> = Map.new()
+    comment_alt: u64 = 0
+    thread_alt: u64 = 0
+    open: Vec<str> = []
+    depth: u64 = 0
+    /// Whether a loop shows whole posts.
+    loop_content: bool = false
+    comment_script: bool = false
+    /// Finished HTML of plugin blocks, by the block's own markup.
+    custom: Map<str, str> = Map.new()
+}
+
+/// The query around a block.
+struct LoopInfo {
+    inherit: bool = false
+    page: i64 = 1
+    pages: i64 = 0
+    total: i64 = 0
+    per_page: i64 = 0
+    /// Query parameter that holds the page of a query of its own.
+    key: str = ""
+    arrow: str = ""
+    show_label: bool = true
+}
+
+/// Where in the tree a block stands.
+struct Place {
+    post: Option<view bp.core.Post> = .None
+    in_loop: bool = false
+    comment: Option<bp.core.Comment> = .None
+    comment_depth: i64 = 0
+    query: LoopInfo = LoopInfo {}
+    /// Attributes of the navigation and social links blocks around it.
+    nav: bp.blocks.J = bp.blocks.J {}
+    social: bp.blocks.J = bp.blocks.J {}
+}
+
+priv const MAX_TREE_DEPTH: u64 = 110
+/// Queries that the blocks of one page may run. A post by any author can hold query blocks.
+priv const MAX_BLOCK_QUERIES: i64 = 25
+
+priv fn expand_list(env: FrontEnv, info: PageInfo, mut b: Build, blocks: [bp.blocks.Block], pl: Place) -> Vec<bp.blocks.Block> needs { bp.db.Io, BlockPlugins } fails { bp.core.BpError } {
+    let out: Vec<bp.blocks.Block> = []
+    for x in blocks { out.push(expand_one(env, info, mut b, x, pl)?) }
+    out
+}
+
+priv fn expand_one(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Block, pl: Place) -> bp.blocks.Block needs { bp.db.Io, BlockPlugins } fails { bp.core.BpError } {
+    if x.name.len() == 0 && x.inner_blocks.len() == 0 { return x.clone() }
+    if b.depth >= MAX_TREE_DEPTH { return bp.blocks.Block {} }
+    b.depth += 1
+    let out = expand_named(env, info, mut b, x, pl)?
+    b.depth -= 1
+    if x.name.len() > 0 && !b.used.contains(x.name) { b.used.push(x.name.clone()) }
+    out
+}
+
+priv fn expand_named(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Block, pl: Place) -> bp.blocks.Block needs { bp.db.Io, BlockPlugins } fails { bp.core.BpError } {
+    let attrs = bp.blocks.J.parse(x.attrs_json) ?? bp.blocks.J.obj()
+    match x.name {
+        "core/template-part" => {
+            expand_part(env, info, mut b, attrs.s("slug"), pl)?
+            return x.clone()
+        }
+        "core/pattern" => {
+            let markup = pattern_markup(env.theme.patterns, attrs.s("slug"))
+            return nested_markup(env, info, mut b, "pattern ${attrs.s("slug")}", with_patterns(markup, env.theme.patterns), pl)?
+        }
+        "core/block" => {
+            let ref = attrs.i64_or("ref", 0)
+            let .Some(p) = bp.db.get_post(env.db, ref)? else { return bp.blocks.Block {} }
+            if p.post_type != "wp_block" || p.post_status != "publish" || p.post_password.len() > 0 { return bp.blocks.Block {} }
+            return nested_markup(env, info, mut b, "block $ref", p.post_content, pl)?
+        }
+        // A plugin's comments take the place of WordPress's.
+        "core/comments" if info.slots.comments is .Some(_) => return bp.blocks.Block { name: "core/html", inner_html: COMMENTS_MARK.clone(), inner_content: [.Some(COMMENTS_MARK.clone())] }
+        "core/navigation" => return expand_navigation(env, info, mut b, x, attrs, pl)?
+        "core/query" => return expand_query(env, info, mut b, x, attrs, pl)?
+        "core/comment-template" => return expand_comments(env, info, mut b, x, attrs, pl)?
+        "core/query-pagination" | "core/comments-pagination" => return expand_pagination(env, info, mut b, x, attrs, pl)?
+        _ => {}
+    }
+    if BlockPlugins.render_block(env, info, x)? is .Some(html) {
+        b.custom.insert(bp.blocks.serialize_block(x), html)
+        return x.clone()
+    }
+    note_needs(mut b, x.name, attrs, pl)
+    if in_list(OWN_BLOCKS, x.name) { return own_block(env, info, mut b, x, attrs, pl)? }
+    if x.name == "core/paragraph" && attrs.str_at(["metadata", "bindings", "content", "source"]).ends_with("/comments-cta") { return bound_paragraph(env, info, mut b, x, attrs, pl)? }
+    let out = x.clone()
+    let inner = pl.clone()
+    if x.name == "core/post-template" { inner.in_loop = true }
+    if x.name == "core/social-links" { inner.social = attrs }
+    out.inner_blocks = expand_list(env, info, mut b, x.inner_blocks, inner)?
+    out
+}
+
+/// What the page has to load for blocks that `bp.blocks` renders from its context.
+priv fn note_needs(mut b: Build, name: str, attrs: bp.blocks.J, pl: Place) {
+    match name {
+        "core/latest-posts" => {
+            b.latest = std.num.max(b.latest, std.num.clamp(attrs.i64_or("postsToShow", 5), 1, 100))
+            for c in attrs.copy_at(["categories"]).items { b.latest_categories.push(c.i64_or("id", 0)) }
+            // An author can only be picked from more posts than are shown.
+            if attrs.has("selectedAuthor") { b.latest = 100 }
+        }
+        "core/categories" => {
+            let t = if attrs.truthy("taxonomy") { attrs.s("taxonomy") } else { "category" }
+            if !b.taxonomies.contains(t) { b.taxonomies.push(t) }
+        }
+        "core/breadcrumbs" => if !b.taxonomies.contains("category") { b.taxonomies.push("category") }
+        "core/post-content" => if pl.in_loop { b.loop_content = true }
+        _ => {}
+    }
+}
+
+/// A block without a name around others, which renders as just them.
+priv fn group_of(move blocks: Vec<bp.blocks.Block>) -> bp.blocks.Block {
+    let slots: Vec<Option<str>> = []
+    for _ in 0..blocks.len() { slots.push(.None) }
+    bp.blocks.Block { inner_blocks: blocks, inner_content: slots }
+}
+
+priv fn nested_markup(env: FrontEnv, info: PageInfo, mut b: Build, key: str, markup: str, pl: Place) -> bp.blocks.Block needs { bp.db.Io, BlockPlugins } fails { bp.core.BpError } {
+    if markup.len() == 0 || b.open.contains(key) { return bp.blocks.Block {} }
+    b.open.push(key.clone())
+    let out = group_of(expand_list(env, info, mut b, bp.blocks.parse_blocks(markup), pl)?)
+    b.open.truncate(b.open.len() - 1)
+    out
+}
+
+/// Prepares a template part once; `bp.blocks` takes it from the page's context.
+priv fn expand_part(env: FrontEnv, info: PageInfo, mut b: Build, slug: str, pl: Place) needs { bp.db.Io, BlockPlugins } fails { bp.core.BpError } {
+    if b.parts.contains(slug) { return }
+    // One saved in the site editor has only one form, so the overlay's is made here.
+    let saved = b.part_sources.lookup(slug)
+    if saved is .None { if (try std.text.strip_prefix(slug, overlay_key(""))).ok() is .Some(plain) { if b.part_sources.lookup(plain) is .Some(text) { saved = .Some(only_blocks(text)) } } }
+    let source = saved ?? (env.theme.parts.lookup(slug) ?? "")
+    b.parts.insert(slug.clone(), "")
+    if source.len() == 0 { return }
+    let inner = Place { post: pl.post, in_loop: pl.in_loop, query: pl.query.clone() }
+    let blocks = expand_list(env, info, mut b, bp.blocks.parse_blocks(source), inner)?
+    b.parts.insert(slug.clone(), bp.blocks.serialize_blocks(blocks))
+}
+
+/// A block with finished HTML inside it. `bp.blocks` still adds the classes of its supports.
+priv fn finished(x: bp.blocks.Block, html: str) -> bp.blocks.Block {
+    // Parts are written out and read again, so nothing in here may look like a block.
+    let safe = html.replace("<!-- wp:", "<!--wp:").replace("<!-- /wp:", "<!--/wp:")
+    bp.blocks.Block { name: x.name.clone(), attrs_json: x.attrs_json.clone(), inner_html: safe.clone(), inner_content: [.Some(safe)] }
+}
+
+// Slots.
+
+priv fn slot_parts(mut b: Build, name: str, attrs: bp.blocks.J, wrap: str) -> (str, bp.blocks.Block, str) {
+    b.slots.push(Slot { name: name.clone(), attrs: attrs.clone(), wrap: wrap.clone() })
+    let link = bp.blocks.Block { name: "core/read-more", attrs_json: "{\"content\":\"x\"}" }
+    ("<bp-slot data-n=\"${b.slots.len() - 1}\">", link, "</bp-slot>")
+}
+
+/// Puts the HTML of each slot in, for the post whose link it holds.
+priv fn fill_slots(env: FrontEnv, info: PageInfo, b: Build, html: str, posts: [bp.core.Post], links: Map<str, u64>, facts: PostFacts) -> str {
+    if !html.contains("<bp-slot") { return html.clone() }
+    let out = ""
+    let at: u64 = 0
+    while (try html.find_from("<bp-slot", at)).ok() is .Some(from) {
+        out.push(html[at..from])
+        let open_end = html.find_from(">", from) ?? html.len()
+        let end = html.find_from("</bp-slot>", open_end) ?? html.len()
+        let tag = part(html, from, open_end)
+        let inner = part(html, open_end, end)
+        at = std.num.min(end + 10, html.len())
+        let n = to_i64(between(tag, "data-n=\"", "\"")).to_u64()
+        let .Some(slot) = b.slots.get_view(n) else { continue }
+        let .Some(i) = links.lookup(between(inner, "href=\"", "\"")) else { continue }
+        if i >= posts.len() { continue }
+        let p = posts[i]
+        let made = post_block_html(env, info, slot.name, slot.attrs, slot.wrap, p, facts)
+        let extra = between(tag, "class=\"", "\"")
+        out.push(if extra.len() > 0 && made.len() > 0 { bp.blocks.add_classes_to_first(made, [], extra.split(" ")) } else { made })
+    }
+    out.push(html[at..])
+    out
+}
+
+/// The text between two others, "" when they are not there.
+priv fn between(s: str, open: str, close: str) -> str {
+    let from = s.find(open) catch { NotFound { .. } => return "" }
+    let start = from + open.len()
+    let end = s.find_from(close, start) catch { NotFound { .. } => return "" }
+    part(s, start, end)
+}
+
+// Navigation.
+
+priv fn expand_navigation(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Block, attrs: bp.blocks.J, pl: Place) -> bp.blocks.Block needs { bp.db.Io, BlockPlugins } fails { bp.core.BpError } {
+    let overlay = ""
+    if attrs.s("overlay").len() > 0 {
+        let names = attrs.s("overlay").split("//")
+        overlay = overlay_key(names[names.len() - 1])
+        expand_part(env, info, mut b, overlay, pl)?
+    }
+    let ref = attrs.i64_or("ref", attrs.i64_or("navigationMenuId", 0))
+    let blocks: Vec<bp.blocks.Block> = []
+    if ref != 0 || x.inner_blocks.len() == 0 {
+        let markup = "<!-- wp:page-list /-->"
+        if ref != 0 {
+            markup = ""
+            if bp.db.get_post(env.db, ref)? is .Some(p) { if p.post_type == "wp_navigation" && p.post_status == "publish" { markup = p.post_content.clone() } }
+        } else {
+            let res = env.db.query("SELECT post_content FROM bp_posts WHERE post_type = 'wp_navigation' AND post_status = 'publish' ORDER BY post_date DESC, id DESC LIMIT 1", [], 0)?
+            if res.rows.len() > 0 { if bp.db.col_str(res.rows[0], 0).trim_view().len() > 0 { markup = bp.db.col_str(res.rows[0], 0) } }
+        }
+        blocks = bp.blocks.parse_blocks(markup)
+    } else {
+        blocks = x.inner_blocks.clone()
+    }
+    blocks.retain { one => one.name.len() > 0 }
+    let inner = pl.clone()
+    inner.nav = attrs.clone()
+    // The overlay's own navigation always shows its menus open.
+    if !attrs.has("showSubmenuIcon") { inner.nav.set("showSubmenuIcon", bp.blocks.J.bool(true)) }
+    let done = group_of(expand_list(env, info, mut b, blocks, inner)?)
+    let own = attrs.clone()
+    own.remove("ref")
+    own.remove("navigationMenuId")
+    if overlay.len() > 0 { own.set("overlay", bp.blocks.J.str(overlay)) }
+    bp.blocks.Block { name: x.name.clone(), attrs_json: own.encode(), inner_blocks: done.inner_blocks, inner_content: done.inner_content }
+}
+
+// Query loops.
+
+priv fn expand_query(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Block, attrs: bp.blocks.J, pl: Place) -> bp.blocks.Block needs { bp.db.Io, BlockPlugins } fails { bp.core.BpError } {
+    let out = x.clone()
+    let inner = pl.clone()
+    let q = attrs.copy_at(["query"])
+    let cap = std.num.max(0, q.i64_or("pages", 0))
+    if q.truthy("inherit") {
+        let pages = info.listing.pages
+        inner.query = LoopInfo { inherit: true, page: info.listing.page, pages: if cap > 0 { std.num.min(cap, pages) } else { pages }, total: info.listing.total, per_page: env.config.posts_per_page }
+    } else {
+        let key = if attrs.has("queryId") { "query-${attrs.i64_or("queryId", 0)}-page" } else { "query-page" }
+        let page: i64 = 1
+        for p in info.params { if p.0 == key && all_digits(p.1) { page = std.num.clamp(to_i64(p.1), 1, MAX_PAGE) } }
+        if cap > 0 { page = std.num.min(page, cap) }
+        let ask = block_query(env, q, page, pl)
+        let found = Listing {}
+        b.queries += 1
+        if b.queries <= MAX_BLOCK_QUERIES { found = list_posts(env.db, ask)? }
+        let id = 9_000_000 + b.queries
+        let own = attrs.clone()
+        own.set("queryId", bp.blocks.J.int(id))
+        out.attrs_json = own.encode()
+        inner.query = LoopInfo { page, pages: if cap > 0 { std.num.min(cap, found.pages) } else { found.pages }, total: found.total, per_page: ask.per_page, key }
+        b.results.insert(id, found.posts)
+    }
+    out.inner_blocks = expand_list(env, info, mut b, x.inner_blocks, inner)?
+    out
+}
+
+/// `build_query_vars_from_query_block()`.
+priv fn block_query(env: FrontEnv, q: bp.blocks.J, page: i64, pl: Place) -> bp.core.PostQuery {
+    let per = std.num.clamp(q.i64_or("perPage", env.config.posts_per_page), 1, 100)
+    let kind = q.s("postType")
+    // Only what anyone may see, whatever type a post's author wrote in.
+    let types = public_types(env.registry)
+    let out = bp.core.PostQuery { post_type: if types.contains(kind) { kind } else { "post" }, page, per_page: per, orderby: match q.s("orderBy") {
+        "title" => "title"
+        "modified" => "modified"
+        "menu_order" => "menu_order"
+        "id" => "id"
+        _ => "date"
+    }, order: if std.text.ascii_lower_str(q.s("order")) == "asc" { "asc" } else { "desc" } }
+    let skip = std.num.clamp(q.i64_or("offset", 0), 0, 100_000)
+    if skip > 0 { out.offset = .Some(skip + (page - 1) * per) }
+    if all_digits(q.s("author")) { out.author = .Some(to_i64(q.s("author"))) }
+    if q.s("search").trim_view().len() > 0 { out.search = .Some(q.s("search")) }
+    for e in q.copy_at(["exclude"]).items { out.exclude.push(to_i64(e.scalar())) }
+    if q.truthy("excludeCurrent") { if pl.post is .Some(p) { out.exclude.push(p.id) } }
+    match q.s("sticky") {
+        "only" => { out.sticky = .Some(true) }
+        "exclude" => { out.sticky = .Some(false) }
+        _ => {}
+    }
+    let parents = q.copy_at(["parents"])
+    if parents.items.len() > 0 { out.parent = .Some(to_i64(parents.items[0].scalar())) }
+    let tax = q.copy_at(["taxQuery"])
+    // WordPress 6.9 split it into terms to include and to leave out.
+    let wanted = if tax.has("include") || tax.has("exclude") { tax.copy_at(["include"]) } else { tax.clone() }
+    let refused = tax.copy_at(["exclude"])
+    for t in wanted.copy_at(["category"]).items { out.categories.push(to_i64(t.scalar())) }
+    for t in wanted.copy_at(["post_tag"]).items { out.tags.push(to_i64(t.scalar())) }
+    for t in refused.copy_at(["category"]).items { out.categories_exclude.push(to_i64(t.scalar())) }
+    for t in refused.copy_at(["post_tag"]).items { out.tags_exclude.push(to_i64(t.scalar())) }
+    for t in q.copy_at(["categoryIds"]).items { out.categories.push(to_i64(t.scalar())) }
+    for t in q.copy_at(["tagIds"]).items { out.tags.push(to_i64(t.scalar())) }
+    out
+}
+
+// Pagination.
+
+priv fn expand_pagination(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Block, attrs: bp.blocks.J, pl: Place) -> bp.blocks.Block needs { bp.db.Io, BlockPlugins } fails { bp.core.BpError } {
+    let inner = pl.clone()
+    inner.query.arrow = attrs.s("paginationArrow")
+    inner.query.show_label = !attrs.has("showLabel") || attrs.truthy("showLabel")
+    let blocks = expand_list(env, info, mut b, x.inner_blocks, inner)?
+    let filled = blocks.any({ one => one.inner_html.trim_view().len() > 0 })
+    if !filled { return finished(x, "") }
+    let label = if x.name == "core/query-pagination" { "Pagination" } else { "Comments pagination" }
+    let wrap = wrapper_attrs(env.theme, x.name, attrs, link_class(attrs))
+    let out = x.clone()
+    out.inner_blocks = blocks
+    out.inner_content = []
+    let first = true
+    for c in x.inner_content {
+        match c {
+            .Some(text) => {
+                out.inner_content.push(.Some(if first { "<nav $wrap aria-label=\"$label\">$text" } else { text.clone() }))
+                first = false
+            }
+            .None => {
+                if first { out.inner_content.push(.Some("<nav $wrap aria-label=\"$label\">")) }
+                first = false
+                out.inner_content.push(.None)
+            }
+        }
+    }
+    out.inner_content.push(.Some("</nav>"))
+    out
+}
+
+priv fn link_class(attrs: bp.blocks.J) -> str { if attrs.at(["style", "elements", "link", "color", "text"]) is .Some(_) { "has-link-color" } else { "" } }
+
+priv fn text_class(attrs: bp.blocks.J) -> str {
+    let align = attrs.s("textAlign")
+    "${if align.len() > 0 { "has-text-align-$align " } else { "" }}${link_class(attrs)}".trim()
+}
+
+/// A paragraph whose text a theme binds to the call to join a post's comments.
+priv fn bound_paragraph(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Block, attrs: bp.blocks.J, pl: Place) -> bp.blocks.Block needs { bp.db.Io } fails { bp.core.BpError } {
+    let html = ""
+    for c in x.inner_content { if c is .Some(text) { html.push(text) } }
+    let open = html.find("<p") catch { NotFound { .. } => return x.clone() }
+    let start = (html.find_from(">", open) catch { NotFound { .. } => return x.clone() }) + 1
+    let end = html.rfind("</p>") catch { NotFound { .. } => return x.clone() }
+    if end < start { return x.clone() }
+    if !pl.in_loop {
+        let .Some(p) = pl.post else { return x.clone() }
+        let facts = load_facts(env.db, env.registry, [p.to_owned()], false)?
+        return finished(x, "${part(html, 0, start)}${post_block_html(env, info, "bp/comments-cta", attrs, "", p, facts)}${part(html, end, html.len())}")
+    }
+    let (before, link, after) = slot_parts(mut b, "bp/comments-cta", attrs, "")
+    bp.blocks.Block { name: x.name.clone(), attrs_json: x.attrs_json.clone(), inner_blocks: [link], inner_content: [.Some("${part(html, 0, start)}$before"), .None, .Some("$after${part(html, end, html.len())}")] }
+}

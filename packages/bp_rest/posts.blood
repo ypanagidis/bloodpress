@@ -1,0 +1,856 @@
+namespace bp.rest
+
+// Reading posts of any type: listings, single posts, and the JSON they become.
+
+/// What the posts of one answer need besides themselves, read in one query each.
+priv struct PostSet {
+    pt: bp.core.PostTypeDef
+    taxes: Vec<bp.core.TaxonomyDef>
+    /// By taxonomy, in the order of `taxes`.
+    terms: Vec<Map<i64, Vec<bp.core.Term>>>
+    /// Number of revisions and the latest of them.
+    revs: Map<i64, (i64, i64)>
+    authors: Map<i64, str>
+    paths: Map<i64, str>
+    ctx: bp.blocks.RenderContext
+    f: Fields
+    edit: bool
+    /// `?password=` of the request.
+    password: str
+    excerpt_length: u64
+    /// Of attachments: what is known of their files, and the sizes pictures should have.
+    media: Map<i64, MediaInfo> = Map.new()
+    sizes: Vec<SizeDef> = []
+}
+
+// Permissions.
+
+/// `check_update_permission()`
+priv fn can_edit(x: Cx, p: bp.core.Post) -> bool { if x.auth.user is .Some(u) { bp.core.user_can_edit_post(u, p) } else { false } }
+
+/// `check_delete_permission()`. The front page and the posts page belong to the site's settings.
+priv fn can_delete(x: Cx, p: bp.core.Post) -> bool {
+    let c = x.env.config
+    if c.show_on_front == "page" && (p.id == c.page_on_front || p.id == c.page_for_posts) && !can(x, "manage_options") { return false }
+    if x.auth.user is .Some(u) { bp.core.user_can_delete_post(u, p) } else { false }
+}
+
+priv fn can_read_own(x: Cx, p: bp.core.Post) -> bool { if x.auth.user is .Some(u) { bp.core.user_can_read_post(u, p) } else { false } }
+
+/// `check_read_permission()`
+priv fn can_read(x: Cx, p: bp.core.Post) -> bool needs { RestIo } fails { bp.core.BpError } {
+    let at = p.clone()
+    let steps: u64 = 0
+    while steps < 20 {
+        steps += 1
+        let .Some(pt) = x.env.registry.get_post_type(at.post_type) else { return false }
+        if !pt.show_in_rest { return false }
+        if at.post_type == "wp_block" && !can_read_own(x, at) { return false }
+        if at.post_status == "publish" || can_read_own(x, at) { return true }
+        if x.env.registry.get_status(at.post_status) is .Some(s) { if s.public { return true } }
+        if at.post_status != "inherit" { return false }
+        if at.post_parent <= 0 { return true }
+        let .Some(up) = bp.db.get_post(x.env.db, at.post_parent)? else { return true }
+        at = up
+    }
+    false
+}
+
+/// The capabilities of a post type the site registered with `capability_type: "page"` are those of pages.
+priv fn caps_of(pt: bp.core.PostTypeDef) -> bp.core.PostTypeCaps {
+    if pt.capability_type == "page" { bp.core.post_type_caps("page") } else { bp.core.post_type_caps(pt.slug) }
+}
+
+/// The right to assign, or to create, terms of a taxonomy.
+priv fn term_caps(t: bp.core.TaxonomyDef) -> (str, str) {
+    match t.slug {
+        "category" => ("assign_categories", "edit_categories")
+        "post_tag" => ("assign_post_tags", "assign_post_tags")
+        "nav_menu" => ("edit_theme_options", "edit_theme_options")
+        _ => ("edit_posts", if t.hierarchical { "manage_categories" } else { "edit_posts" })
+    }
+}
+
+// Links and slugs.
+
+/// `get_permalink()`. `path` is the page's name with those of its ancestors before it.
+priv fn permalink(x: Cx, p: bp.core.Post, path: str, terms: [bp.core.Term], author: str) -> str {
+    let c = x.env.config
+    let named = p.clone()
+    if path.len() > 0 { named.post_name = path.clone() }
+    let category = ""
+    if c.permalink_structure.contains("%category%") {
+        for t in terms { if t.taxonomy == "category" && (category.len() == 0 || t.term_id == p.primary_category_id) { category = t.slug.clone() } }
+    }
+    match p.post_type {
+        "post" | "page" | "attachment" => bp.core.format_permalink_with(c, named, category, author)
+        "wp_block" | "wp_navigation" | "wp_template" | "wp_template_part" | "wp_global_styles" | "nav_menu_item" => {
+            named.post_type = "post"
+            bp.core.format_permalink_with(c, named, category, author)
+        }
+        slug => {
+            let url = bp.core.format_permalink_with(c, named, category, author)
+            let rewrite = if x.env.registry.get_post_type(slug) is .Some(pt) { pt.rewrite_slug } else { "" }
+            if rewrite.len() == 0 || rewrite == slug { return url }
+            url.replace("${home_url(x)}/$slug/", "${home_url(x)}/$rewrite/")
+        }
+    }
+}
+
+/// The names of a page's ancestors and its own, "about/team"; also of an attachment of a page.
+priv fn page_path(x: Cx, p: bp.core.Post) -> str needs { RestIo } fails { bp.core.BpError } {
+    if p.post_parent <= 0 { return p.post_name.clone() }
+    let sql = "WITH RECURSIVE up AS (SELECT id, post_parent, post_name, 1 AS n FROM bp_posts WHERE id = $1 UNION ALL SELECT p.id, p.post_parent, p.post_name, up.n + 1 FROM bp_posts p JOIN up ON p.id = up.post_parent WHERE up.n < 20) SELECT post_name FROM up ORDER BY n DESC"
+    let res = x.env.db.query(sql, [bp.db.p_i64(p.post_parent)], 0)?
+    let names = [bp.db.col_str(r, 0) for r in res.rows]
+    names.push(p.post_name.clone())
+    std.text.join(names, "/")
+}
+
+/// The link of one post on its own, reading what its permalink needs.
+priv fn post_link(x: Cx, p: bp.core.Post) -> str needs { RestIo } fails { bp.core.BpError } {
+    let s = x.env.config.permalink_structure
+    let nested = x.env.registry.get_post_type(p.post_type)
+    let path = if nested is .Some(pt) { if pt.hierarchical || pt.slug == "attachment" { page_path(x, p)? } else { "" } } else { "" }
+    let terms = if s.contains("%category%") { bp.db.get_post_terms(x.env.db, p.id, "category")? } else { [] }
+    let author = ""
+    if s.contains("%author%") { if bp.db.get_user(x.env.db, p.post_author)? is .Some(u) { author = u.user_nicename.clone() } }
+    permalink(x, p, path, terms, author)
+}
+
+/// Slugs that would hide the site's feeds.
+priv const FEEDS: str = " feed rdf rss rss2 atom embed "
+
+/// `wp_unique_post_slug()` for a published post.
+priv fn unique_slug(x: Cx, slug: str, p: bp.core.Post) -> str needs { RestIo } fails { bp.core.BpError } {
+    if slug.len() == 0 || p.post_type == "nav_menu_item" { return slug.clone() }
+    let pt = x.env.registry.get_post_type(p.post_type)
+    let tree = if pt is .Some(d) { d.hierarchical } else { false }
+    let scope = if p.post_type == "attachment" { "true" } else if tree { "post_type IN ($3, 'attachment') AND post_parent = $4" } else { "post_type = $3 AND $4::bigint IS NOT NULL" }
+    let params: Vec<pg.Param> = [bp.db.p_str(slug), bp.db.p_i64(p.id)]
+    if p.post_type != "attachment" {
+        params.push(bp.db.p_str(p.post_type))
+        params.push(bp.db.p_i64(p.post_parent))
+    }
+    let sql = "SELECT post_name FROM bp_posts WHERE (post_name = $1 OR (post_name LIKE replace(replace($1, '%', '\\%'), '_', '\\_') || '-%' AND substr(post_name, length($1) + 2) ~ '^[0-9]{1,9}$')) AND id <> $2 AND $scope"
+    let res = x.env.db.query(sql, params, 0)?
+    let taken = [bp.db.col_str(r, 0) for r in res.rows]
+    let blocked = FEEDS.contains(" $slug ") || (tree && is_digits(slug)) || hides_archive(x, slug, p)
+    if !blocked && !taken.contains(slug) { return slug.clone() }
+    let n: u64 = 2
+    while true {
+        let suffix = "-$n"
+        let one = "${cut(slug, 0, 200 - suffix.len())}$suffix"
+        if !taken.contains(one) { return one }
+        n += 1
+    }
+    slug.clone()
+}
+
+/// A numeric slug can look like a year, month or day in the address.
+priv fn hides_archive(x: Cx, slug: str, p: bp.core.Post) -> bool {
+    if p.post_type != "post" || p.post_name == slug || !is_digits(slug) { return false }
+    let n = to_int(slug)
+    if n == 0 { return false }
+    let parts: Vec<str> = []
+    for one in x.env.config.permalink_structure.split("/") { if one.len() > 0 { parts.push(one.clone()) } }
+    for i in 0..parts.len() {
+        if parts[i] != "%postname%" { continue }
+        if i == 0 { return true }
+        return (parts[i - 1] == "%year%" && n < 13) || (parts[i - 1] == "%monthnum%" && n < 32)
+    }
+    false
+}
+
+// Loading.
+
+priv fn post_ids(posts: [bp.core.Post]) -> Vec<i64> { [p.id for p in posts] }
+
+/// Reads what `write_post` needs for all these posts, leaving out what the answer does not show.
+priv fn load_set(x: Cx, r: Req, pt: bp.core.PostTypeDef, posts: [bp.core.Post]) -> PostSet needs { RestIo } fails { bp.core.BpError } {
+    let taxes = rest_taxonomies(x.env, pt)
+    let ids = post_ids(posts)
+    let f = r.f.clone()
+    let set = PostSet { pt: pt.clone(), taxes, terms: [], revs: Map.new(), authors: Map.new(), paths: Map.new(), ctx: bp.blocks.RenderContext { site: x.env.config.clone(), now: x.now }, f, edit: is_edit(r), password: p_text(r, "password"), excerpt_length: 55 }
+    if given(r, "excerpt_length") { set.excerpt_length = std.num.clamp(p_int(r, "excerpt_length"), 0, 100000).to_u64() }
+    let structure = x.env.config.permalink_structure
+    let need_terms = has(r.f, "class_list") || (structure.contains("%category%") && has(r.f, "link"))
+    for t in set.taxes {
+        let show = need_terms || has(r.f, rest_base(t.slug, t.rest_base))
+        set.terms.push(if show { bp.db.get_terms_for_posts(x.env.db, ids, t.slug)? } else { Map.new() })
+    }
+    if r.f.links && (pt.supports.contains("revisions") || pt.slug == "post" || pt.slug == "page") { set.revs = revision_counts(x, ids)? }
+    if structure.contains("%author%") { for p in posts { if !set.authors.contains(p.post_author) { set.authors.insert(p.post_author, if bp.db.get_user(x.env.db, p.post_author)? is .Some(u) { u.user_nicename.clone() } else { "" }) } } }
+    if pt.hierarchical || pt.slug == "attachment" { for p in posts { if p.post_parent > 0 { set.paths.insert(p.id, page_path(x, p)?) } } }
+    if pt.slug == "attachment" {
+        set.media = load_media(x, ids)?
+        if set.edit && has(r.f, "missing_image_sizes") { set.sizes = image_sizes(x)? }
+    }
+    if has(r.f, "content.rendered") || has(r.f, "excerpt.rendered") || has(r.f, "description.rendered") { load_blocks(x, mut set.ctx, posts)? }
+    set
+}
+
+priv fn revision_counts(x: Cx, ids: [i64]) -> Map<i64, (i64, i64)> needs { RestIo } fails { bp.core.BpError } {
+    let out: Map<i64, (i64, i64)> = Map.new()
+    let res = x.env.db.query("SELECT post_id, count(*), (array_agg(id ORDER BY created_at DESC, id DESC))[1] FROM bp_post_revisions WHERE post_id = ANY($1::bigint[]) GROUP BY post_id", [bp.db.p_ids(ids)], 0)?
+    for r in res.rows { out.insert(bp.db.col_i64(r, 0), (bp.db.col_i64(r, 1), bp.db.col_i64(r, 2))) }
+    out
+}
+
+/// How deep patterns and menus may include one another while their blocks are looked up.
+priv const REF_DEPTH: u64 = 4
+
+/// Reads the posts, terms, menus and media that the blocks in these posts show. Most posts have
+/// none of these blocks, and then nothing is read.
+priv fn load_blocks(x: Cx, mut ctx: bp.blocks.RenderContext, posts: [bp.core.Post]) needs { RestIo } fails { bp.core.BpError } {
+    let all = ""
+    for p in posts { if p.post_content.contains("<!-- wp:") || p.post_content.contains("[") { all.push(p.post_content) } }
+    load_markup(x, mut ctx, all, 0)?
+}
+
+priv fn load_markup(x: Cx, mut ctx: bp.blocks.RenderContext, all: str, depth: u64) needs { RestIo } fails { bp.core.BpError } {
+    if all.len() == 0 || depth >= REF_DEPTH { return }
+    let db = x.env.db
+    if ctx.latest_posts.len() == 0 && (all.contains("<!-- wp:latest-posts") || all.contains("<!-- wp:query") || all.contains("<!-- wp:post-template")) {
+        ctx.latest_posts = bp.db.query_posts(db, bp.core.PostQuery { per_page: 50, no_found_rows: true })?.items
+    }
+    if ctx.categories.len() == 0 && (all.contains("<!-- wp:categories") || all.contains("<!-- wp:post-terms")) {
+        ctx.categories = bp.db.list_terms(db, "category", .None, .None, false, "name", "asc", 1, 1000)?.items
+    }
+    if all.contains("<!-- wp:navigation") && ctx.menus.len() == 0 {
+        for m in bp.db.query_posts(db, bp.core.PostQuery { post_type: "wp_navigation", per_page: 50, no_found_rows: true })?.items {
+            if !ctx.menus.contains(0) { ctx.menus.insert(0, m.post_content.clone()) }
+            ctx.menus.insert(m.id, m.post_content.clone())
+            load_markup(x, mut ctx, m.post_content, depth + 1)?
+        }
+    }
+    if all.contains("<!-- wp:page-list") && !ctx.custom_rendered.contains("core/page-list") { ctx.custom_rendered.insert("core/page-list", page_list(x)?) }
+    if all.contains("<!-- wp:pattern") && ctx.patterns.len() == 0 { for p in load_patterns(x) { ctx.patterns.insert(p.name.clone(), p.content.clone()) } }
+    if all.contains("[gallery") || all.contains("<!-- wp:post-featured-image") || all.contains("<!-- wp:site-logo") { load_block_media(x, mut ctx, all)? }
+    draw_blocks(x, mut ctx, all)?
+    if all.contains("<!-- wp:block ") {
+        for b in bp.blocks.parse_blocks(all) { load_refs(x, mut ctx, b, depth)? }
+    }
+}
+
+/// Synced patterns: a `core/block` shows the pattern whose id it holds.
+priv fn load_refs(x: Cx, mut ctx: bp.blocks.RenderContext, b: bp.blocks.Block, depth: u64) needs { RestIo } fails { bp.core.BpError } {
+    if b.name == "core/block" {
+        let key = bp.blocks.serialize_block(b)
+        if ctx.custom_rendered.contains(key) { return }
+        // Set first, so that a pattern holding itself ends here.
+        ctx.custom_rendered.insert(key.clone(), "")
+        let id = (bp.blocks.J.parse(b.attrs_json) ?? bp.blocks.J.obj()).i64_or("ref", 0)
+        let .Some(p) = bp.db.get_post(x.env.db, id)? else { return }
+        if p.post_type != "wp_block" || p.post_status != "publish" || p.post_password.len() > 0 { return }
+        load_markup(x, mut ctx, p.post_content, depth + 1)?
+        let st = bp.blocks.RenderState.new()
+        let html = bp.blocks.render_blocks_with(bp.blocks.parse_blocks(p.post_content), ctx, x.env.render_env, mut st)
+        ctx.custom_rendered.insert(key, html)
+        return
+    }
+    for inner in b.inner_blocks { load_refs(x, mut ctx, inner, depth)? }
+}
+
+/// `render_block_core_page_list()` for published pages, one level inside another.
+priv fn page_list(x: Cx) -> str needs { RestIo } fails { bp.core.BpError } {
+    let pages = bp.db.query_posts(x.env.db, bp.core.PostQuery { post_type: "page", orderby: "title", order: "asc", per_page: 500, no_found_rows: true })?.items
+    if pages.len() == 0 { return "" }
+    let b = bp.core.HtmlBuf.new()
+    b.raw("<ul class=\"wp-block-page-list\">")
+    page_items(x, mut b, pages, 0, "", 0)
+    b.raw("</ul>")
+    b.into_str()
+}
+
+priv fn page_items(x: Cx, mut b: bp.core.HtmlBuf, pages: [bp.core.Post], parent: i64, path: str, depth: u64) {
+    if depth > 10 { return }
+    for p in pages {
+        if p.post_parent != parent { continue }
+        let own = "$path${p.post_name}"
+        let kids = false
+        for k in pages { if k.post_parent == p.id { kids = true } }
+        b.raw(if kids { "<li class=\"wp-block-pages-list__item has-child\">" } else { "<li class=\"wp-block-pages-list__item\">" })
+        b.raw("<a class=\"wp-block-pages-list__item__link\" href=\"")
+        b.attr(permalink(x, p, own, [], ""))
+        b.raw("\">")
+        b.raw(shown_title(p))
+        b.raw("</a>")
+        if kids {
+            b.raw("<ul class=\"wp-block-page-list\">")
+            page_items(x, mut b, pages, p.id, "$own/", depth + 1)
+            b.raw("</ul>")
+        }
+        b.raw("</li>")
+    }
+}
+
+// Writing.
+
+/// `get_the_title()` without the prefixes for private and protected posts, as the API gives it.
+priv fn shown_title(p: bp.core.Post) -> str { bp.core.wptexturize(p.post_title).trim() }
+
+/// `prepare_date_response()`
+priv fn put_date(mut s: Sink, f: Fields, name: str, v: str) {
+    if !has(f, name) { return }
+    if v.len() == 0 { s.w.field_null(name) } else { s.w.field_str(name, v) }
+}
+
+/// The post's text is hidden: it has a password that the request did not give.
+priv fn is_locked(x: Cx, set: PostSet, p: bp.core.Post) -> bool {
+    if p.post_password.len() == 0 { return false }
+    if set.edit && can_edit(x, p) { return false }
+    !(set.password.len() > 0 && std.crypto.ct_eq(std.bytes.of_str(p.post_password), std.bytes.of_str(set.password)))
+}
+
+/// The HTML of a post's content, with the blocks' data that `load_set` read.
+priv fn render_post(x: Cx, mut set: PostSet, p: bp.core.Post) -> str {
+    let st = bp.blocks.RenderState.new()
+    set.ctx.post = .Some(p.clone())
+    bp.blocks.render_content(p.post_content, set.ctx, x.env.render_env, mut st)
+}
+
+/// Blocks whose text an automatic excerpt takes, and those it looks inside of.
+priv const EXCERPT_BLOCKS: str = " core/freeform core/heading core/html core/list core/list-item core/media-text core/paragraph core/preformatted core/pullquote core/quote core/table core/verse "
+priv const EXCERPT_WRAPPERS: str = " core/columns core/column core/group core/list core/list-item core/quote core/media-text "
+
+/// `excerpt_remove_blocks()`
+priv fn excerpt_text(blocks: [bp.blocks.Block], depth: u64) -> str {
+    let out = ""
+    if depth > 20 { return out }
+    for b in blocks {
+        let own = b.name.len() == 0 || EXCERPT_BLOCKS.contains(" ${b.name} ")
+        if !own && !EXCERPT_WRAPPERS.contains(" ${b.name} ") { continue }
+        let next: u64 = 0
+        for chunk in b.inner_content {
+            match chunk {
+                .Some(html) => { if own { out.push(html) } }
+                .None => {
+                    if b.inner_blocks.get_view(next) is .Some(inner) { out.push(excerpt_text([inner.to_owned()], depth + 1)) }
+                    next += 1
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `get_the_excerpt` and `the_excerpt`
+priv fn shown_excerpt(p: bp.core.Post, words: u64) -> str {
+    let text = if p.post_excerpt.trim_view().len() > 0 {
+        p.post_excerpt.clone()
+    } else {
+        let body = if bp.blocks.has_blocks(p.post_content) { excerpt_text(bp.blocks.parse_blocks(p.post_content), 0) } else { p.post_content.clone() }
+        bp.core.wp_trim_excerpt(body, words)
+    }
+    if text.trim_view().len() == 0 { return "" }
+    bp.core.wpautop(bp.core.wptexturize(text))
+}
+
+/// One member of the post's `meta` object: name and the default WordPress registers.
+priv fn meta_names(pt: bp.core.PostTypeDef) -> Vec<str> {
+    if !pt.supports.contains("custom-fields") { return [] }
+    let out: Vec<str> = []
+    if pt.slug == "wp_block" { out.push("wp_pattern_sync_status") }
+    if pt.supports.contains("editor") && pt.supports.contains("revisions") { out.push("footnotes") }
+    out
+}
+
+priv fn meta_json(pt: bp.core.PostTypeDef, stored: str) -> bp.blocks.J {
+    let names = meta_names(pt)
+    let out = bp.blocks.J.obj()
+    if names.len() == 0 { return php_map(out) }
+    let j = if stored.len() > 2 { bp.blocks.J.parse(stored) ?? bp.blocks.J.obj() } else { bp.blocks.J.obj() }
+    for n in names { out.set(n, bp.blocks.J.str(j.copy_at([n.clone()]).scalar())) }
+    out
+}
+
+priv fn block_version(content: str) -> i64 { if bp.blocks.has_blocks(content) { 1 } else { 0 } }
+
+/// `get_post_class()`
+priv fn class_list(set: PostSet, p: bp.core.Post) -> Vec<str> {
+    let out: Vec<str> = ["post-${p.id}", p.post_type.clone(), "type-${p.post_type}", "status-${p.post_status}"]
+    if set.pt.supports.contains("post-formats") { out.push("format-${p.post_format}") }
+    if p.post_password.len() > 0 { out.push("post-password-required") } else if p.featured_media > 0 && set.pt.supports.contains("thumbnail") { out.push("has-post-thumbnail") }
+    out.push("hentry")
+    for i in 0..set.taxes.len() {
+        let t = set.taxes[i]
+        if !t.public { continue }
+        if set.terms[i].get_view(p.id) is .Some(all) {
+            for k in 0..all.len() {
+                let slug = if all[k].slug.contains("%") { "${all[k].term_id}" } else { all[k].slug.clone() }
+                out.push("${if t.slug == "post_tag" { "tag" } else { t.slug.clone() }}-$slug")
+            }
+        }
+    }
+    out
+}
+
+/// Terms of a post in every taxonomy that was loaded.
+priv fn terms_of(set: PostSet, id: i64) -> Vec<bp.core.Term> {
+    let out: Vec<bp.core.Term> = []
+    for m in set.terms { if m.get_view(id) is .Some(all) { for k in 0..all.len() { out.push(all[k].clone()) } } }
+    out
+}
+
+priv fn link_in_set(x: Cx, set: PostSet, p: bp.core.Post) -> str {
+    permalink(x, p, set.paths.lookup(p.id) ?? "", terms_of(set, p.id), set.authors.lookup(p.post_author) ?? "")
+}
+
+/// Writes a `{"raw": .., "rendered": ..}` member, "" for a part that is not shown.
+priv fn put_text(mut s: Sink, f: Fields, name: str, raw: str, rendered: str) {
+    if !has(f, name) { return }
+    s.w.key(name)
+    s.w.begin_object()
+    if has(f, "$name.raw") { s.w.field_str("raw", raw) }
+    if has(f, "$name.rendered") { s.w.field_str("rendered", rendered) }
+    s.w.end_object()
+}
+
+/// Everything of a post up to its links.
+priv fn write_post_fields(mut s: Sink, x: Cx, mut set: PostSet, p: bp.core.Post) needs { RestIo } fails { bp.core.BpError } {
+    let f = set.f.clone()
+    let locked = is_locked(x, set, p)
+    let pattern = p.post_type == "wp_block"
+    write_post_head(mut s, x, set, p)
+    if has(f, "title") {
+        s.w.key("title")
+        s.w.begin_object()
+        if has(f, "title.raw") { s.w.field_str("raw", p.post_title) }
+        if has(f, "title.rendered") && !pattern { s.w.field_str("rendered", shown_title(p)) }
+        s.w.end_object()
+    }
+    if has(f, "content") {
+        s.w.key("content")
+        s.w.begin_object()
+        if has(f, "content.raw") { s.w.field_str("raw", p.post_content) }
+        if has(f, "content.rendered") && !pattern { s.w.field_str("rendered", if locked { "" } else { render_post(x, mut set, p) }) }
+        if has(f, "content.protected") { s.w.field_bool("protected", p.post_password.len() > 0) }
+        if has(f, "content.block_version") { s.w.field_i64("block_version", block_version(p.post_content)) }
+        s.w.end_object()
+    }
+    if has(f, "excerpt") {
+        s.w.key("excerpt")
+        s.w.begin_object()
+        if has(f, "excerpt.raw") { s.w.field_str("raw", p.post_excerpt) }
+        if has(f, "excerpt.rendered") { s.w.field_str("rendered", if locked { "" } else { shown_excerpt(p, set.excerpt_length) }) }
+        if has(f, "excerpt.protected") { s.w.field_bool("protected", p.post_password.len() > 0) }
+        s.w.end_object()
+    }
+    put_int(mut s, f, "author", p.post_author)
+    put_int(mut s, f, "featured_media", p.featured_media)
+    put_int(mut s, f, "parent", p.post_parent)
+    put_int(mut s, f, "menu_order", p.menu_order)
+    put_str(mut s, f, "comment_status", p.comment_status)
+    put_str(mut s, f, "ping_status", p.ping_status)
+    put_bool(mut s, f, "sticky", p.is_sticky)
+    put_str(mut s, f, "template", p.page_template)
+    put_str(mut s, f, "format", if p.post_format.len() == 0 { "standard" } else { p.post_format })
+    write_post_meta(mut s, set, p)
+    write_post_terms(mut s, set, p)
+    write_sample(mut s, x, set, p)?
+}
+
+/// Id, dates, status and link.
+priv fn write_post_head(mut s: Sink, x: Cx, set: PostSet, p: bp.core.Post) {
+    let f = set.f
+    put_int(mut s, f, "id", p.id)
+    put_date(mut s, f, "date", p.post_date)
+    put_date(mut s, f, "date_gmt", p.post_date_gmt)
+    if has(f, "guid") {
+        s.w.key("guid")
+        s.w.begin_object()
+        if has(f, "guid.rendered") { s.w.field_str("rendered", p.guid) }
+        if has(f, "guid.raw") { s.w.field_str("raw", p.guid) }
+        s.w.end_object()
+    }
+    put_date(mut s, f, "modified", p.post_modified)
+    put_date(mut s, f, "modified_gmt", p.post_modified_gmt)
+    put_str(mut s, f, "password", p.post_password)
+    put_str(mut s, f, "slug", p.post_name)
+    put_str(mut s, f, "status", p.post_status)
+    put_str(mut s, f, "type", p.post_type)
+    if has(f, "link") { s.w.field_str("link", link_in_set(x, set, p)) }
+}
+
+priv fn write_post_meta(mut s: Sink, set: PostSet, p: bp.core.Post) {
+    if !has(set.f, "meta") { return }
+    let meta = meta_json(set.pt, p.meta_json)
+    if p.post_type == "wp_block" {
+        let sync = meta.str_at(["wp_pattern_sync_status"])
+        meta.remove("wp_pattern_sync_status")
+        put_j(mut s, set.f, "meta", meta)
+        s.w.field_str("wp_pattern_sync_status", sync)
+        return
+    }
+    put_j(mut s, set.f, "meta", meta)
+}
+
+priv fn write_post_terms(mut s: Sink, set: PostSet, p: bp.core.Post) {
+    for i in 0..set.taxes.len() {
+        let base = rest_base(set.taxes[i].slug, set.taxes[i].rest_base)
+        if !has(set.f, base) { continue }
+        s.w.key(base)
+        s.w.begin_array()
+        if set.terms[i].get_view(p.id) is .Some(all) { for k in 0..all.len() { s.w.i64(all[k].term_id) } }
+        s.w.end_array()
+    }
+}
+
+/// What the editor shows of the address the post would have: `get_sample_permalink()`.
+priv fn write_sample(mut s: Sink, x: Cx, set: PostSet, p: bp.core.Post) needs { RestIo } fails { bp.core.BpError } {
+    if !(set.pt.public && set.pt.viewable) { return }
+    if has(set.f, "permalink_template") {
+        let sample = bp.core.Post { post_status: "publish", post_name: "%postname%", ..p.clone() }
+        if set.pt.hierarchical { sample.post_name = "%pagename%" }
+        let path = ""
+        if set.pt.hierarchical && p.post_parent > 0 { path = page_path(x, sample)? }
+        s.w.field_str("permalink_template", permalink(x, sample, path, terms_of(set, p.id), set.authors.lookup(p.post_author) ?? ""))
+    }
+    if has(set.f, "generated_slug") {
+        let slug = bp.core.sanitize_title(p.post_title)
+        if slug.len() == 0 { slug = "${p.id}" }
+        s.w.field_str("generated_slug", unique_slug(x, slug, p)?)
+    }
+    if has(set.f, "class_list") {
+        s.w.key("class_list")
+        s.w.begin_array()
+        for c in class_list(set, p) { s.w.str(c) }
+        s.w.end_array()
+    }
+}
+
+/// The route of a post, "" when its type is not in the API.
+priv fn post_route_of(x: Cx, post_type: str, id: i64) -> str {
+    let .Some(pt) = x.env.registry.get_post_type(post_type) else { return "" }
+    if !pt.show_in_rest { return "" }
+    "${type_base(pt)}/$id"
+}
+
+/// Methods the user may use on a post.
+priv fn post_methods(x: Cx, p: bp.core.Post) -> Vec<str> {
+    let out: Vec<str> = ["GET"]
+    if can_edit(x, p) { for m in ["POST", "PUT", "PATCH"] { out.push(m.clone()) } }
+    if can_delete(x, p) { out.push("DELETE") }
+    out
+}
+
+/// `prepare_links()` and `get_available_actions()`
+priv fn post_links(x: Cx, set: PostSet, p: bp.core.Post) -> Vec<Link> {
+    let base = "${x.root}${type_base(set.pt)}"
+    let own = "$base/${p.id}"
+    let v2 = "${x.root}/wp/v2"
+    let entry = p.post_type == "post" || p.post_type == "page"
+    let out: Vec<Link> = [Link { allow: post_methods(x, p), ..link("self", own) }, link("collection", base), link("about", "$v2/types/${p.post_type}")]
+    if (entry || set.pt.supports.contains("author")) && p.post_author > 0 { out.push(embeddable("author", "$v2/users/${p.post_author}")) }
+    if entry || set.pt.supports.contains("comments") { out.push(embeddable("replies", "$v2/comments?post=${p.id}")) }
+    if entry || set.pt.supports.contains("revisions") {
+        let n = set.revs.lookup(p.id) ?? (0, 0)
+        out.push(Link { attrs: [("count", "${n.0}")], ..link("version-history", "$own/revisions") })
+        if n.0 > 0 { out.push(Link { attrs: [("id", "${n.1}")], ..link("predecessor-version", "$own/revisions/${n.1}") }) }
+    }
+    if set.pt.hierarchical && p.post_parent > 0 { out.push(embeddable("up", "$base/${p.post_parent}")) }
+    if p.featured_media > 0 { out.push(embeddable("wp:featuredmedia", "$v2/media/${p.featured_media}")) }
+    if p.post_type != "attachment" && p.post_type != "nav_menu_item" { out.push(link("wp:attachment", "$v2/media?parent=${p.id}")) }
+    for t in set.taxes { out.push(Link { attrs: [("taxonomy", "\"${t.slug}\"")], ..embeddable("wp:term", "${x.root}${term_base(t)}?post=${p.id}") }) }
+    if set.edit { for rel in post_actions(x, set, p) { out.push(link("wp:action-$rel", own)) } }
+    out
+}
+
+priv fn post_actions(x: Cx, set: PostSet, p: bp.core.Post) -> Vec<str> {
+    let caps = caps_of(set.pt)
+    let c = x.env.config
+    let out: Vec<str> = []
+    if p.post_type != "attachment" && can(x, caps.publish) { out.push("publish") }
+    if can(x, "unfiltered_html") { out.push("unfiltered-html") }
+    if p.post_type == "post" && can(x, caps.edit_others) && can(x, caps.publish) { out.push("sticky") }
+    if set.pt.supports.contains("author") && can(x, caps.edit_others) { out.push("assign-author") }
+    if p.post_status != "trash" && p.post_type != "attachment" && p.post_type != "nav_menu_item" && can_delete(x, p) { out.push("trash") }
+    if p.post_type == "page" && p.post_status == "publish" && can(x, "manage_options") && c.page_on_front != p.id && c.page_for_posts != p.id {
+        out.push("set-homepage")
+        out.push("set-posts-page")
+    }
+    for t in set.taxes {
+        let caps2 = term_caps(t)
+        let base = rest_base(t.slug, t.rest_base)
+        if can(x, caps2.1) { out.push("create-$base") }
+        if can(x, caps2.0) { out.push("assign-$base") }
+    }
+    out
+}
+
+priv fn write_post(mut s: Sink, x: Cx, r: Req, mut set: PostSet, p: bp.core.Post) needs { RestIo } fails { bp.core.BpError } {
+    s.w.begin_object()
+    match p.post_type {
+        "attachment" => write_media_fields(mut s, x, mut set, p)?
+        "nav_menu_item" => write_menu_item(mut s, x, set, p)?
+        _ => write_post_fields(mut s, x, mut set, p)?
+    }
+    let links = post_links(x, set, p)
+    if p.post_type == "nav_menu_item" { links = menu_item_links(x, p, move links)? }
+    if p.post_type == "attachment" { links = media_links(x, set, p, move links)? }
+    write_links(mut s, x, r, links)
+    s.w.end_object()
+}
+
+/// One post as its own answer.
+priv fn post_json(x: Cx, r: Req, p: bp.core.Post) -> str needs { RestIo } fails { bp.core.BpError } {
+    let set = load_set(x, r, post_type(r.route), [p.clone()])?
+    let s = new_sink()
+    write_post(mut s, x, r, mut set, p)?
+    s.w.finish()
+}
+
+// Listings.
+
+/// A date of a query as the site's wall clock, which is what the database compares.
+priv fn site_time(x: Cx, s: str) -> str needs { RestIo } fails { bp.core.BpError } {
+    let .Some(w) = parse_when(s) else { return s.clone() }
+    let .Some(off) = w.offset else { return bp.core.unix_to_iso(w.local) }
+    let utc = w.local - off
+    let zone = x.env.config.timezone_string
+    if zone.len() == 0 || zone == "UTC" { return bp.core.unix_to_iso(utc + ((std.num.parse_f64(x.env.config.gmt_offset) ?? 0.0) * 3600.0).to_i64()) }
+    let res = x.env.db.query("SELECT to_char(to_timestamp($1::bigint) AT TIME ZONE $2, 'YYYY-MM-DD\"T\"HH24:MI:SS')", [bp.db.p_i64(utc), bp.db.p_str(zone)], 0)?
+    if res.rows.len() == 0 { s.clone() } else { bp.db.col_str(res.rows[0], 0) }
+}
+
+priv fn time_param(x: Cx, r: Req, name: str) -> Option<str> needs { RestIo } fails { bp.core.BpError } {
+    if !given(r, name) { return .None }
+    .Some(site_time(x, p_text(r, name))?)
+}
+
+/// Terms asked for in a taxonomy.
+priv struct TermFilter { tax: str, ids: Vec<i64>, all: bool, children: bool, exclude: bool }
+
+priv fn term_filter(r: Req, tax: str, name: str, exclude: bool) -> Option<TermFilter> {
+    let .Some(v) = r.p.get(name) else { return .None }
+    let ids = if v.kind == .Obj { as_ints(v.copy_at(["terms"])) } else { as_ints(v) }
+    if ids.len() == 0 { return .None }
+    .Some(TermFilter { tax: tax.clone(), ids, all: v.kind == .Obj && v.str_at(["operator"]) == "AND", children: v.kind == .Obj && v.truthy("include_children"), exclude })
+}
+
+/// Lists posts. What the fast listings of the database layer cannot express goes to `query_wide`.
+priv fn find_posts(x: Cx, r: Req, pt: bp.core.PostTypeDef) -> bp.core.PageResult<bp.core.Post> needs { RestIo } fails { bp.core.BpError } {
+    let filters: Vec<TermFilter> = []
+    for t in rest_taxonomies(x.env, pt) {
+        let base = rest_base(t.slug, t.rest_base)
+        if term_filter(r, t.slug, base, false) is .Some(f) { filters.push(f) }
+        if term_filter(r, t.slug, "${base}_exclude", true) is .Some(f) { filters.push(f) }
+    }
+    let q = bp.core.PostQuery {
+        post_type: pt.slug.clone()
+        statuses: p_strs(r, "status")
+        search: if p_text(r, "search").len() > 0 { .Some(p_text(r, "search")) } else { .None }
+        include: p_ints(r, "include")
+        exclude: p_ints(r, "exclude")
+        after: time_param(x, r, "after")?
+        before: time_param(x, r, "before")?
+        modified_after: time_param(x, r, "modified_after")?
+        modified_before: time_param(x, r, "modified_before")?
+        orderby: p_text(r, "orderby")
+        order: p_text(r, "order")
+        page: p_int(r, "page")
+        per_page: std.num.clamp(p_int(r, "per_page"), 1, 100)
+        author_exclude: p_ints(r, "author_exclude")
+    }
+    if given(r, "offset") && p_int(r, "offset") > 0 { q.offset = .Some(p_int(r, "offset")) }
+    if given(r, "sticky") { q.sticky = .Some(p_flag(r, "sticky")) }
+    if is_plain_query(r, filters) {
+        let authors = p_ints(r, "author")
+        if authors.len() == 1 { q.author = .Some(authors[0]) }
+        let slugs = p_strs(r, "slug")
+        if slugs.len() == 1 { q.slug = .Some(slugs[0].clone()) }
+        let parents = p_ints(r, "parent")
+        if parents.len() == 1 { q.parent = .Some(parents[0]) }
+        for f in filters {
+            match f.tax {
+                "category" => if f.exclude { q.categories_exclude = f.ids.clone() } else { q.categories = f.ids.clone() }
+                _ => if f.exclude { q.tags_exclude = f.ids.clone() } else { q.tags = f.ids.clone() }
+            }
+        }
+        return bp.db.query_posts(x.env.db, q)?
+    }
+    query_wide(x, r, q, filters)?
+}
+
+priv fn is_plain_query(r: Req, filters: Vec<TermFilter>) -> bool {
+    for name in ["author", "slug", "parent"] { if p_strs(r, name).len() > 1 { return false } }
+    for name in ["parent_exclude", "search_columns", "format", "tax_relation", "media_type", "mime_type"] { if p_strs(r, name).len() > 0 { return false } }
+    if given(r, "menu_order") || p_text(r, "search_semantics") == "exact" { return false }
+    if post_type(r.route).slug == "attachment" && p_text(r, "search").len() > 0 { return false }
+    let by = p_text(r, "orderby")
+    if by == "author" || by == "parent" || by == "include_slugs" { return false }
+    for f in filters { if f.all || f.children || (f.tax != "category" && f.tax != "post_tag") { return false } }
+    true
+}
+
+/// SQL that collects its parameters.
+priv struct Sql { text: str = "", params: Vec<pg.Param> = [] }
+
+priv fn bind(mut q: Sql, move p: pg.Param) -> str {
+    q.params.push(move p)
+    "$$${q.params.len()}"
+}
+
+/// The same listing with every filter of the API in one query on `bp_posts`.
+priv fn query_wide(x: Cx, r: Req, q: bp.core.PostQuery, filters: Vec<TermFilter>) -> bp.core.PageResult<bp.core.Post> needs { RestIo } fails { bp.core.BpError } {
+    let s = Sql {}
+    s.text = "p.post_type = ${bind(mut s, bp.db.p_str(q.post_type))}"
+    if q.statuses.contains("any") { s.text.push(" AND p.post_status NOT IN ('trash', 'auto-draft', 'inherit')") } else { s.text.push(" AND p.post_status = ANY(${bind(mut s, bp.db.p_strs(q.statuses))}::text[])") }
+    for one in [("author", "p.post_author", true), ("author_exclude", "p.post_author", false), ("include", "p.id", true), ("exclude", "p.id", false), ("parent", "p.post_parent", true), ("parent_exclude", "p.post_parent", false)] {
+        let ids = p_ints(r, one.0)
+        if ids.len() == 0 { continue }
+        s.text.push(" AND ${one.1} ${if one.2 { "= ANY" } else { "<> ALL" }}(${bind(mut s, bp.db.p_ids(ids))}::bigint[])")
+    }
+    if p_strs(r, "slug").len() > 0 { s.text.push(" AND p.post_name = ANY(${bind(mut s, bp.db.p_strs(p_strs(r, "slug")))}::text[])") }
+    if given(r, "menu_order") { s.text.push(" AND p.menu_order = ${bind(mut s, bp.db.p_i64(p_int(r, "menu_order")))}::bigint") }
+    if p_strs(r, "format").len() > 0 { s.text.push(" AND p.post_format = ANY(${bind(mut s, bp.db.p_strs(p_strs(r, "format")))}::text[])") }
+    if q.sticky is .Some(yes) { s.text.push(if yes { " AND p.is_sticky" } else { " AND NOT p.is_sticky" }) }
+    for one in [(q.after.clone(), "p.post_date", ">"), (q.before.clone(), "p.post_date", "<"), (q.modified_after.clone(), "p.post_modified", ">"), (q.modified_before.clone(), "p.post_modified", "<")] {
+        if one.0 is .Some(when) { s.text.push(" AND ${one.1} ${one.2} (${bind(mut s, bp.db.p_str(when))}::text::timestamp AT TIME ZONE 'UTC')") }
+    }
+    mime_filter(mut s, r)
+    search_filter(mut s, r)
+    term_filters(mut s, r, filters)
+    let dir = if q.order == "asc" { "ASC" } else { "DESC" }
+    let key = match q.orderby {
+        "author" => "p.post_author"
+        "parent" => "p.post_parent"
+        "id" => "p.id"
+        "modified" => "p.post_modified_gmt"
+        "title" => "p.post_title"
+        "slug" => "p.post_name"
+        "menu_order" => "p.menu_order"
+        "include" => {
+            dir = "ASC"
+            "array_position(${bind(mut s, bp.db.p_ids(q.include))}::bigint[], p.id)"
+        }
+        "include_slugs" => {
+            dir = "ASC"
+            "array_position(${bind(mut s, bp.db.p_strs(p_strs(r, "slug")))}::text[], p.post_name)"
+        }
+        _ => "p.post_date"
+    }
+    let count = x.env.db.query_unprepared("SELECT count(*) FROM bp_posts p WHERE ${s.text}", s.params)?
+    let total = bp.db.first_i64(count)
+    let offset = q.offset ?? std.i64.saturating_mul(std.num.max(q.page, 1) - 1, q.per_page)
+    let sql = "SELECT p.id FROM bp_posts p WHERE ${s.text} ORDER BY $key $dir, p.id $dir LIMIT ${q.per_page} OFFSET ${std.num.max(offset, 0)}"
+    let ids = x.env.db.query_unprepared(sql, s.params)?
+    let items = bp.db.get_posts_by_ids(x.env.db, [bp.db.col_i64(row, 0) for row in ids.rows])?
+    bp.core.PageResult<bp.core.Post> { items, total, total_pages: pages_for(total, q.per_page) }
+}
+
+priv fn pages_for(total: i64, per_page: i64) -> i64 { if total <= 0 || per_page <= 0 { 0 } else { (total - 1) / per_page + 1 } }
+
+priv fn mime_filter(mut s: Sql, r: Req) {
+    let mimes = p_strs(r, "mime_type")
+    let kinds = p_strs(r, "media_type")
+    if mimes.len() > 0 { s.text.push(" AND p.post_mime_type = ANY(${bind(mut s, bp.db.p_strs(mimes))}::text[])") }
+    if kinds.len() > 0 { s.text.push(" AND split_part(p.post_mime_type, '/', 1) = ANY(${bind(mut s, bp.db.p_strs(kinds))}::text[])") }
+}
+
+priv fn search_filter(mut s: Sql, r: Req) {
+    let text = p_text(r, "search").trim()
+    if text.len() == 0 { return }
+    let files = post_type(r.route).slug == "attachment"
+    let columns = p_strs(r, "search_columns")
+    if columns.len() == 0 { columns = ["post_title", "post_excerpt", "post_content"] }
+    let exact = p_text(r, "search_semantics") == "exact"
+    let words: Vec<str> = if exact { [text.clone()] } else { std.text.split_whitespace(text) }
+    for w in words {
+        let any: Vec<str> = []
+        let n = bind(mut s, bp.db.p_str(w.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")))
+        for c in columns {
+            // Only these names ever reach the SQL.
+            if c != "post_title" && c != "post_excerpt" && c != "post_content" { continue }
+            any.push(if exact { "bp_norm_text(p.$c) LIKE bp_norm_text($n)" } else { "bp_norm_text(p.$c) LIKE '%' || bp_norm_text($n) || '%'" })
+        }
+        // Attachments are also found by the name of their file.
+        if files { any.push("EXISTS (SELECT 1 FROM bp_postmeta fm WHERE fm.post_id = p.id AND fm.meta_key = '_wp_attached_file' AND lower(fm.meta_value) LIKE '%' || lower($n) || '%')") }
+        if any.len() > 0 { s.text.push(" AND (${std.text.join(any, " OR ")})") }
+    }
+}
+
+priv fn term_filters(mut s: Sql, r: Req, filters: Vec<TermFilter>) {
+    if filters.len() == 0 { return }
+    let parts: Vec<str> = []
+    for f in filters {
+        let ids = bind(mut s, bp.db.p_ids(f.ids))
+        let tax = bind(mut s, bp.db.p_str(f.tax))
+        let wanted_ids = if f.children { "(WITH RECURSIVE d AS (SELECT term_id FROM bp_term_taxonomy WHERE taxonomy = $tax AND term_id = ANY($ids::bigint[]) UNION SELECT c.term_id FROM bp_term_taxonomy c JOIN d ON c.parent = d.term_id AND c.taxonomy = $tax) SELECT term_id FROM d)" } else { "(SELECT unnest($ids::bigint[]))" }
+        let from = "FROM bp_term_relationships tr JOIN bp_term_taxonomy tt ON tt.term_taxonomy_id = tr.term_taxonomy_id WHERE tr.object_id = p.id AND tt.taxonomy = $tax AND tt.term_id IN $wanted_ids"
+        if f.all { parts.push("(SELECT count(DISTINCT tt.term_id) $from) >= cardinality($ids::bigint[])") } else { parts.push("${if f.exclude { "NOT " } else { "" }}EXISTS (SELECT 1 $from)") }
+    }
+    s.text.push(" AND (${std.text.join(parts, if p_text(r, "tax_relation") == "OR" { " OR " } else { " AND " })})")
+}
+
+priv fn permit_posts(x: Cx, r: Req, method: str) fails { RestErr } {
+    let pt = post_type(r.route)
+    let caps = caps_of(pt)
+    if method == "POST" {
+        permit_create(x, r, pt)?
+        return
+    }
+    if is_edit(r) && !can(x, caps.edit) { fail refuse(x, "rest_forbidden_context", "Sorry, you are not allowed to edit posts in this post type.") }
+    if pt.slug == "nav_menu_item" && !can(x, "edit_theme_options") && !can(x, "edit_posts") { fail refuse(x, "rest_cannot_view", "Sorry, you are not allowed to view menu items.") }
+}
+
+priv fn list_posts(x: Cx, r: Req) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+    let pt = post_type(r.route)
+    if p_text(r, "orderby") == "relevance" && p_text(r, "search").len() == 0 { fail err("rest_no_search_term_defined", "You need to define a search term to order by relevance.", 400) }
+    if p_text(r, "orderby") == "include" && p_ints(r, "include").len() == 0 { fail err("rest_orderby_include_missing_include", "You need to define an include parameter to order by include.", 400) }
+    let found = find_posts(x, r, pt)?
+    let page = std.num.max(p_int(r, "page"), 1)
+    if page > found.total_pages && found.total > 0 { fail err("rest_post_invalid_page_number", "The page number requested is larger than the number of pages available.", 400) }
+    let shown: Vec<bp.core.Post> = []
+    for p in found.items {
+        if if is_edit(r) { can_edit(x, p) } else { can_read(x, p)? } { shown.push(p.clone()) }
+    }
+    if pt.slug == "post" && page == 1 && given(r, "ignore_sticky") && !p_flag(r, "ignore_sticky") && p_ints(r, "include").len() == 0 { shown = with_sticky(x, move shown)? }
+    let set = load_set(x, r, pt, shown)?
+    let s = new_sink()
+    s.w.begin_array()
+    for p in shown { write_post(mut s, x, r, mut set, p)? }
+    s.w.end_array()
+    let out = Out { body: s.w.finish() }
+    page_headers(mut out, x, r, type_base(pt), found.total, found.total_pages, page)
+    out
+}
+
+/// Sticky posts first, as on the blog's front page.
+priv fn with_sticky(x: Cx, move posts: Vec<bp.core.Post>) -> Vec<bp.core.Post> needs { RestIo } fails { bp.core.BpError } {
+    let out = bp.db.query_posts(x.env.db, bp.core.PostQuery { sticky: .Some(true), per_page: 100, no_found_rows: true })?.items
+    for p in posts { if !p.is_sticky { out.push(p.clone()) } }
+    out
+}
+
+/// Loads the post of a route's id, which must be of the route's type.
+priv fn load_post(x: Cx, r: Req, name: str) -> bp.core.Post needs { RestIo } fails { RestErr, bp.core.BpError } {
+    let id = p_int(r, name)
+    let missing = if name == "parent" { err("rest_post_invalid_parent", "Invalid post parent ID.", 404) } else { err("rest_post_invalid_id", "Invalid post ID.", 404) }
+    if id <= 0 { fail missing }
+    let .Some(p) = bp.db.get_post(x.env.db, id)? else { fail missing }
+    if p.post_type != post_type(r.route).slug { fail missing }
+    p
+}
+
+priv fn permit_post(x: Cx, r: Req, p: bp.core.Post, method: str) needs { RestIo } fails { RestErr, bp.core.BpError } {
+    match method {
+        "GET" => {
+            if is_edit(r) && !can_edit(x, p) { fail refuse(x, "rest_forbidden_context", "Sorry, you are not allowed to edit this post.") }
+            let given_password = r.q.copy_at(["password"]).scalar()
+            if given_password.len() > 0 && !std.crypto.ct_eq(std.bytes.of_str(given_password), std.bytes.of_str(p.post_password)) { fail err("rest_post_incorrect_password", "Incorrect post password.", 403) }
+            if !can_read(x, p)? { fail forbidden(x) }
+            if p.post_type == "nav_menu_item" && !can(x, "edit_theme_options") && !can(x, "edit_posts") { fail refuse(x, "rest_cannot_view", "Sorry, you are not allowed to view menu items.") }
+        }
+        "DELETE" => if !can_delete(x, p) { fail refuse(x, "rest_cannot_delete", "Sorry, you are not allowed to delete this post.") }
+        _ => permit_update(x, r, p)?
+    }
+}
+
+priv fn get_post_out(x: Cx, r: Req, p: bp.core.Post) -> Out needs { RestIo } fails { bp.core.BpError } {
+    let out = Out { body: post_json(x, r, p)? }
+    let pt = post_type(r.route)
+    if pt.viewable { out.headers.push(("Link", "<${post_link(x, p)?}>; rel=\"alternate\"; type=text/html")) }
+    out
+}

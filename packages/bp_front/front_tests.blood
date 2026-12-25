@@ -1,0 +1,1199 @@
+namespace bp.front
+
+// These run against PostgreSQL 18 on 127.0.0.1:8473, each in a schema of its own, with the theme
+// files of WordPress 7.2 in data/test/wp-7.2. The expected HTML in testdata/ is what WordPress 7.2 on PHP printed for
+// the same posts.
+
+const ASSETS: str = "data/test/wp-7.2"
+const SITE: str = "http://127.0.0.1:8472"
+
+priv fn db_config(schema: str) -> bp.db.DbConfig { bp.db.DbConfig { host: "127.0.0.1", port: 8473, user: "bloodpress", password: "bloodpress", database: "bloodpress_native", max_conns: 4, min_idle: 1, schema: schema.clone() } }
+
+struct TestSite { env: FrontEnv, schema: str }
+
+/// The posts, page and comment of the reference site, with the ids and dates they have there.
+priv fn fill_site(db: bp.db.Db) needs { FrontIo } fails { bp.core.BpError, std.sys.IoError, std.Malformed } {
+    bp.db.apply_schema(db, std.sys.Fs.read_text("schema/001_core.sql")?, [])?
+    bp.db.seed_default_site(db, SITE, "Reference", "admin", "x", "admin@example.com")?
+    let _ = db.simple_query("TRUNCATE bp_posts, bp_post_status_counts, bp_post_author_counts, bp_post_month_counts CASCADE; UPDATE bp_term_taxonomy SET count = 0; ALTER SEQUENCE bp_posts_id_seq RESTART WITH 1")?
+    let day = "2026-12-24T"
+    add_post(db, bp.core.Post { post_title: "Hello world!", post_name: "hello-world", post_date: "${day}17:51:36", post_content: "<!-- wp:paragraph -->\n<p>Welcome to WordPress. This is your first post. Edit or delete it, then start writing!</p>\n<!-- /wp:paragraph -->" })?
+    add_post(db, bp.core.Post { post_type: "page", post_title: "Sample Page", post_name: "sample-page", comment_status: "closed", post_date: "${day}17:51:36", post_content: "<!-- wp:paragraph -->\n<p>This is an example page.</p>\n<!-- /wp:paragraph -->" })?
+    let written = std.sys.Fs.read_text("packages/bp_front/testdata/editor-post.html")?
+    let _ = db.simple_query("ALTER SEQUENCE bp_posts_id_seq RESTART WITH 29")?
+    add_post(db, bp.core.Post { post_title: "Written in the editor, twice", post_name: "written-in-the-editor", post_excerpt: "short", post_date: "${day}18:54:02", post_content: written.clone() })?
+    let _ = db.simple_query("ALTER SEQUENCE bp_posts_id_seq RESTART WITH 32")?
+    add_post(db, bp.core.Post { post_title: "Written in the editor, twice", post_name: "written-in-the-editor-2", post_excerpt: "short", post_date: "${day}18:55:26", post_content: written })?
+    let _ = bp.db.create_comment(db, bp.core.Comment { comment_post_id: 1, comment_author: "A WordPress Commenter", comment_author_email: "wapuu@wordpress.example", comment_author_url: "https://wordpress.org/", comment_date: "${day}17:51:36", comment_date_gmt: "${day}17:51:36", comment_content: "Hi, this is a comment.\nTo get started with moderating, editing, and deleting comments, please visit the Comments screen in the dashboard.\nCommenter avatars come from <a href=\"https://gravatar.com/\">Gravatar</a>." })?
+}
+
+priv fn add_post(db: bp.db.Db, p: bp.core.Post) needs { bp.db.Io } fails { bp.core.BpError } {
+    let made = bp.db.create_post(db, p)?
+    if p.post_type == "post" { if bp.db.get_term_by_slug(db, "uncategorized", "category")? is .Some(t) { bp.db.set_post_terms(db, made, "category", [t.term_id])? } }
+}
+
+priv fn open_site(theme: str) -> TestSite needs { FrontIo } fails { bp.core.BpError, std.os.Errno } {
+    let schema = "bpft_${bp.core.random_hex(6)?}"
+    let admin = bp.db.Db.open(db_config(""))?
+    defer admin.close()
+    let _ = admin.simple_query("CREATE SCHEMA $schema")?
+    let pages = PageCache.open(PageCacheConfig { max_entries: 1000, max_bytes: 100_000_000, shards: 4 })?
+    let cache = bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 1_000_000, shards: 4 }) catch {
+        e => {
+            pages.close()
+            fail e
+        }
+    }
+    let db = bp.db.Db.open(db_config(schema)) catch {
+        e => {
+            pages.close()
+            cache.close()
+            fail e
+        }
+    }
+    let filled: Option<()> = try fill_site(db)
+    if filled is .None {
+        pages.close()
+        cache.close()
+        db.close()
+        drop_schema(schema)
+        fail .Internal("cannot fill the test site")
+    }
+    let config = bp.core.SiteConfig { site_url: SITE.clone(), home_url: SITE.clone(), blog_name: "Reference", blog_description: "", wp_version: "7.2", wp_assets_dir: ASSETS.clone(), active_theme: theme.clone() }
+    let render = bp.blocks.RenderEnv.load(ASSETS, "$ASSETS/wp-content/themes/$theme")
+    TestSite { env: FrontEnv.load(move db, move cache, config, bp.core.SiteRegistry.wp_default("7.2"), render, move pages), schema }
+}
+
+priv fn drop_schema(name: str) needs { bp.db.Io } {
+    let admin = bp.db.Db.open(db_config("")) catch { _ => return }
+    let _ = try admin.simple_query("SET client_min_messages = warning; DROP SCHEMA IF EXISTS $name CASCADE")
+    admin.close()
+}
+
+priv fn close_site(move s: TestSite) needs { bp.db.Io } {
+    let TestSite { env, schema } = move s
+    env.close()
+    drop_schema(schema)
+}
+
+priv fn get(env: FrontEnv, path: str) -> http.Response needs { FrontIo, FrontPlugins, BlockPlugins } {
+    let bits = path.split("?")
+    handle_front(env, FrontReq { path: bits[0].clone(), query: if bits.len() > 1 { bits[1].clone() } else { "" } })
+}
+
+priv fn body(r: http.Response) -> str { std.text.from_utf8_lossy(r.body.as_bytes()) }
+
+/// A newsroom: a post type and two taxonomies of its own, Greek texts, sections and badges.
+priv fn news_registry() -> bp.core.SiteRegistry {
+    let r = bp.core.SiteRegistry.wp_default("7.2")
+    r.register_post_type(bp.core.PostTypeDef { slug: "report", name: "Reports", singular_name: "Report", has_archive: true, archive_slug: "reports", rewrite_slug: "reports/%year%/%monthnum%/%day%/%category%", taxonomies: ["category", "post_tag"] })
+    r.register_post_type(bp.core.PostTypeDef { slug: "podcast", name: "Podcasts", singular_name: "Podcast", has_archive: true })
+    r.register_taxonomy(bp.core.TaxonomyDef { slug: "series", name: "Series", singular_name: "Series", rewrite_slug: "in-series", object_types: ["post", "report"] })
+    r.register_taxonomy(bp.core.TaxonomyDef { slug: "edition", name: "Editions", singular_name: "Edition", hierarchical: true, rewrite_slug: "/", object_types: ["post", "report"] })
+    r
+}
+
+priv fn news_term(db: bp.db.Db, taxonomy: str, name: str, slug: str, parent: i64) -> i64 needs { bp.db.Io } fails { bp.core.BpError } {
+    bp.db.create_term(db, bp.core.Term { taxonomy: taxonomy.clone(), name: name.clone(), slug: slug.clone(), parent, description: "Για $name" })?.term_id
+}
+
+/// Turns a test site into a newsroom one.
+priv fn make_news(mut env: FrontEnv) needs { bp.db.Io } fails { bp.core.BpError } {
+    env.registry = news_registry()
+    env.config.permalink_structure = "/%year%/%monthnum%/%day%/%category%/%postname%/"
+    env.config.blog_name = "Η Εφημερίδα"
+    let db = env.db
+    bp.db.set_option(db, "WPLANG", "el", true)?
+    let politics = news_term(db, "category", "Πολιτική", "politics", 0)?
+    let greece = news_term(db, "category", "Ελλάδα", "greece", 0)?
+    let opinions = news_term(db, "category", "Απόψεις", "opinions", 0)?
+    let column = news_term(db, "category", "Σχόλιο", "comment", opinions)?
+    let vote = news_term(db, "post_tag", "Εκλογές", "ekloges", 0)?
+    let series = news_term(db, "series", "Φάκελος", "fakelos", 0)?
+    let edition = news_term(db, "edition", "Βορράς", "north", 0)?
+    let photo = bp.db.create_post(db, bp.core.Post { post_type: "attachment", post_status: "inherit", post_title: "photo", post_name: "photo", post_mime_type: "image/jpeg", post_excerpt: "Στη Βουλή" })?
+    bp.db.set_postmeta(db, photo.id, "_wp_attached_file", "2026/12/photo.jpg")?
+    bp.db.set_postmeta(db, photo.id, "_wp_attachment_metadata", "{\"width\":1500,\"height\":1000,\"sizes\":{\"large\":{\"file\":\"photo-1024x683.jpg\",\"width\":1024,\"height\":683}}}")?
+    bp.db.set_postmeta(db, photo.id, "image_credits", "Photo Agency")?
+    let i: i64 = 1
+    while i <= 14 {
+        let section = if i % 3 == 0 { greece } else if i % 3 == 1 { politics } else { column }
+        let p = bp.db.create_post(db, bp.core.Post { post_title: "Είδηση $i: η \"μεγάλη\" αλλαγή", post_name: "eidisi-$i", post_date: "2026-12-2${i % 5}T1${i % 10}:0${i % 6}:00", post_excerpt: if i % 2 == 0 { "Ο υπότιτλος της είδησης $i" } else { "" }, featured_media: photo.id, post_content: "<!-- wp:paragraph -->\n<p>Το κείμενο της είδησης <a href=\"/tag/ekloges/\">εδώ</a>.</p>\n<!-- /wp:paragraph -->\n\n<!-- wp:image -->\n<figure class=\"wp-block-image\"><img src=\"/x.jpg\"/></figure>\n<!-- /wp:image -->" })?
+        bp.db.set_post_terms(db, p, "category", [section])?
+        bp.db.set_post_terms(db, p, "series", [series])?
+        if i <= 4 { bp.db.set_post_terms(db, p, "post_tag", [vote])? }
+        if i == 1 { bp.db.set_post_terms(db, p, "edition", [edition])? }
+        if i == 2 { bp.db.set_postmeta(db, p.id, "is_live", "1")? }
+        if i == 3 { bp.db.set_postmeta(db, p.id, "is_breaking", "1")? }
+        i += 1
+    }
+    let printed = bp.db.create_post(db, bp.core.Post { post_type: "report", post_title: "Από την έντυπη έκδοση", post_name: "entypi", post_date: "2026-12-20T08:00:00", post_content: "Απλό κείμενο.\n\nΔεύτερη παράγραφος." })?
+    bp.db.set_post_terms(db, printed, "category", [politics])?
+}
+
+priv fn location(r: http.Response) -> str { r.header("Location") ?? "" }
+
+/// The kind of a route and what it is of, for comparing.
+priv fn route_name(r: RouteMatch) -> str {
+    match r {
+        .Home { page } => "home $page"
+        .SinglePost { post } => "post ${post.id}"
+        .SinglePage { post } => "page ${post.id}"
+        .CategoryArchive { term, page } => "category ${term.slug} $page"
+        .TagArchive { term, page } => "tag ${term.slug} $page"
+        .TaxonomyArchive { taxonomy, term, page } => "$taxonomy ${term.slug} $page"
+        .PostTypeArchive { post_type, page } => "type $post_type $page"
+        .AuthorArchive { user, page } => "author ${user.user_nicename} $page"
+        .DateArchive { year, month, day, page } => "date $year-${month ?? 0}-${day ?? 0} $page"
+        .Search { query, page } => "search $query $page"
+        .Feed { kind, scope, slug } => "feed $kind $scope $slug"
+        .Sitemap { kind, page } => "sitemap $kind $page"
+        .RobotsTxt => "robots"
+        .Redirect { location, status } => "$status ${location.replace(SITE, "")}"
+        .NotFound => "404"
+    }
+}
+
+priv fn route_of(env: FrontEnv, address: str) -> str needs { bp.db.Io } fails { bp.core.BpError } {
+    let bits = address.split("?")
+    route_name(resolve(env, bp.core.AuthContext {}, bits[0], if bits.len() > 1 { bits[1].clone() } else { "" })?)
+}
+
+test "router: posts, pages, archives, search, feeds and files" {
+    provide { std.sys.Host, FrontPlugins.None, BlockPlugins.None } {
+        let s = open_site("ipsum")?
+        defer close_site(move s)
+        let post = "/2026/12/24/hello-world/"
+        for c in [
+            ("/", "home 1"), ("/page/3/", "home 3"), ("/?paged=2", "home 2"), ("/index.php?p=1", "301 /?p=1"), ("/?utm_source=x", "home 1"),
+            ("/?p=1", "post 1"), (post.clone(), "post 1"), ("/sample-page/", "page 2"), ("/?page_id=2", "page 2"), ("/?p=999999", "404"),
+            ("/category/uncategorized/", "category uncategorized 1"), ("/category/uncategorized/page/2/", "category uncategorized 2"), ("/category/none/", "404"),
+            ("/?cat=1", "301 /category/uncategorized/"), ("/author/admin/", "author admin 1"), ("/?author=1", "301 /author/admin/"),
+            ("/2026/", "date 2026-0-0 1"), ("/2026/12/", "date 2026-12-0 1"), ("/2026/12/24/page/2/", "date 2026-12-24 2"), ("/2026/13/", "404"), ("/2026/02/30/", "404"),
+            ("/?s=hello+world", "search hello world 1"), ("/search/hello/page/2/", "search hello 2"), ("/?s=", "search  1"), ("/robots.txt", "robots"),
+        ] { assert "${c.0} ${route_of(s.env, c.0)?}" == "${c.0} ${c.1}" }
+        for c in [
+            ("/feed/", "feed rss2 site "), ("/?feed=rss2", "feed rss2 site "), ("/feed/atom/", "feed atom site "),
+            ("/category/uncategorized/feed/", "feed rss2 category uncategorized"), ("/author/admin/feed/atom/", "feed atom author admin"), ("/comments/feed/", "feed rss2 comments "),
+            ("${post}feed/", "feed rss2 post 1"), ("/search/hello/feed/rss2/", "feed rss2 search hello"), ("/?feed=nonsense", "404"), ("/feed/nonsense/", "404"),
+            ("/wp-sitemap.xml", "sitemap index 1"), ("/sitemap.xml", "sitemap index 1"), ("/news-sitemap.xml", "sitemap news 1"), ("/wp-sitemap-posts-post-2.xml", "sitemap posts-post 2"), ("/wp-sitemap-taxonomies-category-1.xml", "sitemap taxonomies-category 1"), ("/wp-sitemap-x.xml", "404"),
+        ] { assert "${c.0} ${route_of(s.env, c.0)?}" == "${c.0} ${c.1}" }
+    }
+}
+
+test "router: canonical addresses and old slugs" {
+    provide { std.sys.Host, FrontPlugins.None, BlockPlugins.None } {
+        let s = open_site("ipsum")?
+        defer close_site(move s)
+        let db = s.env.db
+        bp.db.set_postmeta(db, 1, "_wp_old_slug", "first-name")?
+        for c in [
+            ("/2026/12/24/hello-world", "301 /2026/12/24/hello-world/"), ("/sample-page", "301 /sample-page/"), ("/category/uncategorized?a=1&b=2", "301 /category/uncategorized/?a=1&b=2"),
+            ("//sample-page//", "301 /sample-page/"), ("/2020/01/01/hello-world/", "301 /2026/12/24/hello-world/"), ("/hello-world/", "301 /2026/12/24/hello-world/"),
+            ("/2026/12/24/first-name/", "301 /2026/12/24/hello-world/"), ("/first-name/", "301 /2026/12/24/hello-world/"),
+        ] { assert "${c.0} ${route_of(s.env, c.0)?}" == "${c.0} ${c.1}" }
+        let r = get(s.env, "/2026/12/24/first-name/")
+        assert r.status == 301
+        assert location(r) == "$SITE/2026/12/24/hello-world/"
+        // Nothing a visitor sends can add a header.
+        let split = get(s.env, "/sample-page?x=%0d%0aSet-Cookie:a=b\r\nX-Bad: 1")
+        assert split.status == 301
+        assert split.header("X-Bad") is .None
+    }
+}
+
+test "router: other permalink structures" {
+    provide { std.sys.Host, FrontPlugins.None, BlockPlugins.None } {
+        let s = open_site("ipsum")?
+        defer close_site(move s)
+        s.env.config.permalink_structure = "/%postname%/"
+        assert route_of(s.env, "/hello-world/")? == "post 1"
+        assert route_of(s.env, "/sample-page/")? == "page 2"
+        assert route_of(s.env, "/2026/12/24/hello-world/")? == "301 /hello-world/"
+        s.env.config.permalink_structure = "/archives/%post_id%"
+        assert route_of(s.env, "/archives/32")? == "post 32"
+        assert route_of(s.env, "/archives/32/")? == "301 /archives/32"
+        s.env.config.permalink_structure = ""
+        assert route_of(s.env, "/?p=32")? == "post 32"
+        assert route_of(s.env, "/?cat=1")? == "category uncategorized 1"
+        assert body(get(s.env, "/")).contains("href=\"$SITE/?p=32\"")
+        // Pages under pages, and a page as the front.
+        s.env.config.permalink_structure = "/%postname%/"
+        let child = bp.db.create_post(s.env.db, bp.core.Post { post_type: "page", post_title: "Team", post_name: "team", post_parent: 2, post_content: "Us" })?
+        assert route_of(s.env, "/sample-page/team/")? == "page ${child.id}"
+        assert route_of(s.env, "/team/")? == "301 /sample-page/team/"
+        s.env.page_cache.purge()
+        assert body(get(s.env, "/")).contains("href=\"$SITE/sample-page/team/\"")
+        s.env.config.show_on_front = "page"
+        s.env.config.page_on_front = 2
+        s.env.config.page_for_posts = child.id
+        assert route_of(s.env, "/")? == "page 2"
+        assert route_of(s.env, "/sample-page/")? == "301 /"
+        assert route_of(s.env, "/sample-page/team/")? == "home 1"
+    }
+}
+
+priv fn signed_in(env: FrontEnv) -> bp.core.AuthContext needs { bp.db.Io } fails { bp.core.BpError } {
+    bp.core.AuthContext { user: bp.db.get_user_by_login(env.db, "admin")?, token: "token", auth_method: "cookie" }
+}
+
+test "drafts and passwords stay private" {
+    provide { std.sys.Host, FrontPlugins.None, BlockPlugins.None } {
+        let s = open_site("ipsum")?
+        defer close_site(move s)
+        let draft = bp.db.create_post(s.env.db, bp.core.Post { post_title: "Secret plan", post_name: "secret-plan", post_status: "draft", post_content: "hidden words" })?
+        let locked_post = bp.db.create_post(s.env.db, bp.core.Post { post_title: "Members", post_name: "members", post_password: "pw", post_date: "2026-12-24T20:00:00", post_content: "hidden words", post_excerpt: "" })?
+        for path in ["/?p=${draft.id}", "/secret-plan/", "/?p=${draft.id}&preview=true"] { assert get(s.env, path).status == 404 }
+        for path in ["/?p=${locked_post.id}", "/", "/feed/", "/feed/atom/", "/?s=Members", "/category/uncategorized/"] { assert !body(get(s.env, path)).contains("hidden words") }
+        assert body(get(s.env, "/?p=${locked_post.id}")).contains("Protected: Members")
+        assert !body(get(s.env, "/wp-sitemap-posts-post-1.xml")).contains("members")
+        let auth = signed_in(s.env)?
+        let seen = handle_front(s.env, FrontReq { query: "p=${draft.id}&preview=true", auth: auth.clone() })
+        assert seen.status == 200
+        assert body(seen).contains("hidden words")
+        let _ = bp.db.upsert_autosave(s.env.db, 1, 1, "Hello again", "<!-- wp:paragraph -->\n<p>newer words</p>\n<!-- /wp:paragraph -->", "", "{}")?
+        assert body(handle_front(s.env, FrontReq { query: "p=1&preview=true", auth: auth.clone() })).contains("newer words")
+        assert !body(get(s.env, "/?p=1")).contains("newer words")
+    }
+}
+
+// Block themes.
+
+/// How long ago something was is the one text that depends on the clock.
+priv fn without_ago(s: str) -> str {
+    let out = s.clone()
+    let at: u64 = 0
+    while (try out.find_from(" ago</time>", at)).ok() is .Some(end) {
+        let from = end
+        while from > 0 && out.byte(from - 1) != '>' { from -= 1 }
+        out = "${out[0..from]}AGO${out[end + 4..]}"
+        at = from + 3
+    }
+    out
+}
+
+priv fn assert_same_as_wordpress(env: FrontEnv, path: str, file: str) needs { FrontIo, FrontPlugins, BlockPlugins } fails { std.sys.IoError, std.Malformed } {
+    let html = body(get(env, path))
+    let from = html.find("<main id=") ?? 0
+    let got = without_ago(part(html, from, html.find_from("<footer", from) ?? 0))
+    let want = std.sys.Fs.read_text("packages/bp_front/testdata/$file")?
+    let i: u64 = 0
+    while i < got.len() && i < want.len() && got.byte(i) == want.byte(i) { i += 1 }
+    let near = got.floor_char_boundary(if i > 60 { i - 60 } else { 0 })
+    assert "${part(got, near, got.floor_char_boundary(i + 80))}" == "${part(want, want.floor_char_boundary(near), want.floor_char_boundary(i + 80))}"
+    assert got.len() == want.len()
+}
+
+test "block theme: articles are byte for byte what WordPress prints" {
+    provide { std.sys.Host, FrontPlugins.None, BlockPlugins.None } {
+        let s = open_site("ipsum")?
+        defer close_site(move s)
+        assert_same_as_wordpress(s.env, "/2026/12/24/hello-world/", "wordpress-hello.html")?
+        assert_same_as_wordpress(s.env, "/?p=1", "wordpress-hello.html")?
+        assert_same_as_wordpress(s.env, "/?p=32", "wordpress-editor.html")?
+    }
+}
+
+/// The ids of the stylesheets in a page, in order; "-css" ends those with a file of their own.
+priv fn sheet_ids(html: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while bp.blocks.find_tag(html, at, ["style", "link"]) is .Some(t) {
+        at = t.resume
+        if t.attr(html, "id") is .Some(id) { if id.ends_with("-css") { out.push(id) } }
+    }
+    out
+}
+
+test "block theme: styles load as in WordPress, for the blocks that show" {
+    provide { std.sys.Host, FrontPlugins.None, BlockPlugins.None } {
+        let s = open_site("ipsum")?
+        defer close_site(move s)
+        let html = body(get(s.env, "/?p=32"))
+        // As WordPress 7.2 printed them for this post: inner blocks first, the largest two as links,
+        // and nothing for the logo and tagline, which are empty.
+        let want: Vec<str> = []
+        for name in ["wp-img-auto-sizes-contain", "wp-block-site-title", "wp-block-group", "wp-block-page-list", "wp-block-navigation-overlay-close"] { want.push("$name-inline-css") }
+        want.push("wp-block-navigation-css")
+        for name in ["template-part", "post-title", "post-date", "paragraph", "post-terms", "heading", "list", "quote", "columns", "code", "table", "latest-posts", "post-content", "avatar", "post-author-name", "post-comments-form", "buttons", "button", "comments", "post-template"] { want.push("wp-block-$name-inline-css") }
+        want.push("wp-block-social-links-css")
+        for name in ["wp-block-search", "wp-block-library", "global-styles", "block-style-variation-styles", "wp-emoji-styles", "core-block-supports", "wp-block-template-skip-link", "ipsum-style"] { want.push("$name-inline-css") }
+        assert std.text.join(sheet_ids(html), "\n") == std.text.join(want, "\n")
+        for one in [
+            "\n/*# sourceURL=$SITE/wp-includes/blocks/post-content/style.min.css */\n</style>", "\n/*# sourceURL=wp-block-search-inline-css */\n</style>",
+            "\n/*# sourceURL=/wp-includes/css/dist/block-library/common.min.css */\n</style>", "\n/*# sourceURL=$SITE/wp-content/themes/ipsum/style.min.css */\n</style>",
+            "href='$SITE/wp-includes/blocks/navigation/style.min.css?ver=7.2' media='all' />", "\n:root :where(.wp-block-quote cite){", "<script id=\"wp-emoji-settings\"",
+        ] { assert "$one ${html.contains(one)}" == "$one true" }
+        // Rules of theme.json for blocks that are not on the page stay out of it.
+        for one in [".wp-block-pullquote", ".wp-block-accordion", ".wp-block-calendar"] { assert "$one ${html.contains(":root :where($one")}" == "$one false" }
+    }
+}
+
+test "block theme: the order of shown blocks and the inline limit" {
+    let html = "<nav class=\"wp-block-navigation\"><ul class=\"wp-block-navigation__container wp-block-navigation\"><li class=\"wp-block-page-list\"></li></ul><hr class=\"wp-block-separator\"></nav><p class=\"wp-block-paragraph\">unclosed"
+    assert std.text.join(shown_blocks(html, ["core/paragraph", "core/navigation", "core/site-logo", "core/separator", "core/page-list"]), " ") == "core/page-list core/separator core/navigation core/paragraph"
+    let sheets: Vec<Sheet> = [Sheet { id: "a", css: "x".repeat(30_000) }, Sheet { id: "b", css: "x".repeat(9_000) }, Sheet { id: "c", extra: "y" }, Sheet { id: "d", css: "x".repeat(9_000) }]
+    choose_inline(mut sheets)
+    assert "${sheets[0].linked} ${sheets[1].linked} ${sheets[2].linked} ${sheets[3].linked}" == "true false false false"
+}
+
+test "block theme: the document around the template" {
+    provide { std.sys.Host, FrontPlugins.None, BlockPlugins.None } {
+        let s = open_site("ipsum")?
+        defer close_site(move s)
+        let html = body(get(s.env, "/?p=1"))
+        for want in [
+            "<html lang=\"en-US\">", "<title>Hello world! &#8211; Reference</title>", "<body class=\"wp-singular post-template-default single single-post postid-1 single-format-standard wp-embed-responsive wp-theme-ipsum\">",
+            "<div class=\"entry-content alignfull wp-block-post-content has-global-padding is-layout-constrained wp-block-post-content-is-layout-constrained\">", "<footer class=\"wp-block-template-part\">",
+            "<link rel=\"canonical\" href=\"$SITE/2026/12/24/hello-world/\" />", "id=\"global-styles-inline-css\"", "id=\"wp-block-library-inline-css\"", "id=\"core-block-supports-inline-css\"", "id=\"ipsum-style-inline-css\"",
+            "@font-face{font-family:Manrope;", "\"@wordpress/interactivity\":\"$SITE/wp-includes/js/dist/script-modules/interactivity/index.min.js?ver=", "block-library/navigation/view.min.js?ver=", "comment-reply.min.js",
+        ] { assert "$want ${html.contains(want)}" == "$want true" }
+        assert !html.contains("wpadminbar")
+        assert !html.contains("bp-slot")
+        assert !html.contains(CLASS_MARK)
+        assert !html.contains("wp:pattern")
+        let missing = get(s.env, "/nothing-here/")
+        assert missing.status == 404
+        assert body(missing).contains("Page not found.")
+        assert body(missing).contains("<body class=\"error404 ")
+        assert body(get(s.env, "/category/uncategorized/")).contains("Category: <span>Uncategorized</span>")
+        assert body(get(s.env, "/?s=hello")).contains("Search results for: &#8220;hello&#8221;")
+    }
+}
+
+test "block theme: signed in people get the toolbar and nothing is shared" {
+    provide { std.sys.Host, FrontPlugins.None, BlockPlugins.None } {
+        let s = open_site("ipsum")?
+        defer close_site(move s)
+        let r = handle_front(s.env, FrontReq { path: "/2026/12/24/hello-world/", auth: signed_in(s.env)? })
+        let html = body(r)
+        for want in ["<div id=\"wpadminbar\"", "post.php?post=1&#038;action=edit", "site-editor.php?postType=wp_template&#038;postId=ipsum//single&#038;canvas=edit", "Logged in as admin.", "_wp_unfiltered_html_comment_disabled", "comment.php?action=editcomment&#038;c=1", " logged-in admin-bar "] { assert "$want ${html.contains(want)}" == "$want true" }
+        assert (r.header("Cache-Control") ?? "").contains("private")
+        assert r.header("ETag") is .None
+        assert !body(get(s.env, "/2026/12/24/hello-world/")).contains("wpadminbar")
+    }
+}
+
+test "block theme: pagination, sticky posts and templates from the site editor" {
+    provide { std.sys.Host, FrontPlugins.None, BlockPlugins.None } {
+        let s = open_site("ipsum")?
+        defer close_site(move s)
+        s.env.config.posts_per_page = 1
+        let first = body(get(s.env, "/"))
+        assert first.contains("<a href=\"$SITE/page/2/\" class=\"wp-block-query-pagination-next\">Next Page<span class='wp-block-query-pagination-next-arrow is-arrow-arrow' aria-hidden='true'>→</span></a>")
+        assert !first.contains("wp-block-query-pagination-previous\"")
+        assert body(get(s.env, "/page/2/")).contains("<a href=\"$SITE/\" class=\"wp-block-query-pagination-previous\">")
+        assert get(s.env, "/page/9/").status == 404
+        let _ = s.env.db.simple_query("UPDATE bp_posts SET is_sticky = true WHERE id = 1")?
+        s.env.page_cache.purge()
+        assert body(get(s.env, "/")).contains("Hello world!</a></h2>")
+        let theme = bp.db.create_term(s.env.db, bp.core.Term { taxonomy: "wp_theme", name: "ipsum", slug: "ipsum" })?
+        let own = bp.db.create_post(s.env.db, bp.core.Post { post_type: "wp_template", post_title: "404", post_name: "404", post_content: "<!-- wp:template-part {\"slug\":\"footer\"} /--><!-- wp:query-title {\"type\":\"archive\"} /--><!-- wp:tag-cloud /--><!-- wp:archives /--><!-- wp:latest-comments /--><!-- wp:paragraph --><p>Lost and found</p><!-- /wp:paragraph -->" })?
+        bp.db.set_post_terms(s.env.db, own, "wp_theme", [theme.term_id])?
+        let lost = body(get(s.env, "/lost/"))
+        assert lost.contains("Lost and found")
+        assert lost.contains("<a href='$SITE/2026/12/'>December 2026</a>")
+        assert lost.contains("wp-block-latest-comments__comment-link\" href=\"$SITE/2026/12/24/hello-world/#comment-1\"")
+        assert lost.contains("Designed with <a href=\"https://wordpress.org\" rel=\"nofollow\">WordPress</a>")
+    }
+}
+
+test "block theme: every block theme that comes with WordPress renders" {
+    provide { std.sys.Host, FrontPlugins.None, BlockPlugins.None } {
+        for theme in ["twentytwentyfive", "twentytwentyfour", "twentytwentythree", "twentytwentytwo"] {
+            let s = open_site(theme)?
+            defer close_site(move s)
+            assert s.env.theme.is_block_theme()
+            let html = body(get(s.env, "/2026/12/24/hello-world/"))
+            assert html.contains("entry-content")
+            assert html.contains("Welcome to WordPress.")
+            assert html.contains("<footer")
+            assert body(get(s.env, "/")).contains("Written in the editor, twice")
+        }
+    }
+}
+
+test "hostile posts, comments and addresses do no harm" {
+    provide { std.sys.Host, FrontPlugins.None, BlockPlugins.None } {
+        let s = open_site("ipsum")?
+        defer close_site(move s)
+        let db = s.env.db
+        let deep = "${"<!-- wp:group --><div>".repeat(400)}x${"</div><!-- /wp:group -->".repeat(400)}"
+        let queries = "<!-- wp:query {\"query\":{\"postType\":\"wp_block\",\"perPage\":100000,\"offset\":-5,\"inherit\":false}} --><div><!-- wp:post-template --><!-- wp:post-content /--><!-- wp:avatar /--><!-- /wp:post-template --></div><!-- /wp:query -->".repeat(40)
+        let bad = bp.db.create_post(db, bp.core.Post { post_title: "Bad", post_name: "bad", post_content: "$deep$queries<!-- wp:block {\"ref\":1} /--><!-- wp:navigation /--><!-- wp:social-link {\"url\":\"javascript:alert(1)\"} /-->" })?
+        let _ = bp.db.create_comment(db, bp.core.Comment { comment_post_id: 1, comment_author: "[gallery]<img src=x onerror=alert(1)>", comment_author_url: "javascript:alert(1)", comment_content: "<script>alert(2)</script><!-- wp:latest-posts /-->[gallery]" })?
+        let html = body(get(s.env, "/?p=${bad.id}"))
+        assert html.len() > 1000
+        assert !html.contains("href=\"javascript:")
+        let talk = body(get(s.env, "/?p=1"))
+        assert !talk.contains("<script>alert")
+        assert !talk.contains("<img src=x")
+        assert !talk.contains("javascript:")
+        assert !talk.contains("wp-block-latest-posts__post-title")
+        assert !talk.contains("class='gallery")
+        let found = body(get(s.env, "/?s=%22%3E%3Cscript%3Ealert(3)%3C/script%3E%5Bgallery%5D"))
+        assert !found.contains("<script>alert(3)")
+        assert !found.contains("class='gallery")
+        assert found.contains("value=\"&quot;&gt;&lt;script&gt;alert(3)&lt;/script&gt;&#091;gallery]\"")
+        for path in ["/%00/", "/%ff%fe/", "/${"a/".repeat(500)}", "/${"%CE%B1".repeat(600)}/", "/page/99999999999999999999/", "/?paged=-1", "/?p=99999999999999999999", "/?m=9", "/?m=20269999", "/wp-sitemap-posts-post-999999999.xml", "/wp-sitemap--1.xml", "/feed/feed/feed/", "/?s=${"%27".repeat(300)}", "/..%2f..%2fetc/passwd", "/?author=0", "/2026/12/24/%25/", "/category//feed/", "/?query-page=x&s[]=1"] {
+            let r = get(s.env, path)
+            assert "$path ${r.status < 500}" == "$path true"
+        }
+        let post = handle_front(s.env, FrontReq { method: "POST" })
+        assert post.status == 405
+    }
+}
+
+// The page cache.
+
+priv fn ask(env: FrontEnv, path: str, headers: [(str, str)]) -> http.Response needs { FrontIo, FrontPlugins, BlockPlugins } { handle_front(env, FrontReq { path: path.clone(), headers: [h.clone() for h in headers] }) }
+
+test "page cache: hits, 304, gzip and HEAD" {
+    provide { std.sys.Host, FrontPlugins.None, BlockPlugins.None } {
+        let s = open_site("ipsum")?
+        defer close_site(move s)
+        let first = get(s.env, "/")
+        let tag = first.header("ETag") ?? ""
+        assert tag.starts_with("W/\"")
+        let before = s.env.page_cache.stats().hits
+        // What an address carries for statistics does not make another page of it.
+        assert body(get(s.env, "/?utm_source=mail&fbclid=1")) == body(first)
+        assert s.env.page_cache.stats().hits == before + 1
+        let same = ask(s.env, "/", [("If-None-Match", "\"other\", $tag")])
+        assert same.status == 304
+        assert same.body.is_empty()
+        assert same.header("ETag") == .Some(tag)
+        let packed = ask(s.env, "/", [("Accept-Encoding", "br, gzip;q=0.8")])
+        assert packed.header("Content-Encoding") == .Some("gzip")
+        assert packed.body.len() * 3 < first.body.len()
+        assert std.compress.gzip.decompress(packed.body.as_bytes(), 10_000_000)? == std.bytes.of_str(body(first))
+        assert ask(s.env, "/", [("Accept-Encoding", "gzip;q=0")]).header("Content-Encoding") is .None
+        let head = handle_front(s.env, FrontReq { method: "HEAD" })
+        assert head.status == 200
+        assert head.body.len() == first.body.len()
+        assert head.body.as_bytes().len() == 0
+    }
+}
+
+test "page cache: a saved post shows at once, and only its pages are made again" {
+    provide { std.sys.Host, FrontPlugins.None, BlockPlugins.None } {
+        let s = open_site("ipsum")?
+        defer close_site(move s)
+        let db = s.env.db
+        for path in ["/", "/sample-page/", "/2026/12/24/hello-world/", "/feed/", "/category/uncategorized/"] { let _ = get(s.env, path) }
+        let .Some(old) = bp.db.get_post(db, 1)? else { return }
+        let changed = old.clone()
+        changed.post_title = "Hello moon!"
+        let saved = bp.db.update_post(db, old, changed, false, 1)?
+        assert body(get(s.env, "/2026/12/24/hello-world/")).contains("Hello world!")
+        s.env.page_cache.invalidate_post(saved, [1])
+        for path in ["/", "/2026/12/24/hello-world/", "/feed/", "/category/uncategorized/"] { assert "$path ${body(get(s.env, path)).contains("Hello moon!")}" == "$path true" }
+        let hits = s.env.page_cache.stats().hits
+        let _ = get(s.env, "/sample-page/")
+        assert s.env.page_cache.stats().hits == hits + 1
+        // An address that was missing works as soon as something is published there.
+        assert get(s.env, "/2026/12/25/news/").status == 404
+        let made = bp.db.create_post(db, bp.core.Post { post_title: "News", post_name: "news", post_date: "2026-12-25T08:00:00" })?
+        s.env.page_cache.invalidate_post(made, [])
+        assert get(s.env, "/2026/12/25/news/").status == 200
+        s.env.page_cache.purge()
+        let missed = s.env.page_cache.stats().hits
+        let _ = get(s.env, "/sample-page/")
+        assert body(get(s.env, "/sample-page/")).len() > 0
+        assert s.env.page_cache.stats().hits >= missed + 1
+    }
+}
+
+test "page cache: who and what goes around it" {
+    assert page_key("GET", "/", "b=2&s=x&p=1", []) == .Some("/?p=1&s=x")
+    assert page_key("POST", "/", "", []) is .None
+    assert page_key("GET", "/", "preview=true&p=1", []) is .None
+    assert page_key("GET", "/", "", [("Cookie", "a=b; wordpress_logged_in_ab12=admin%7C1")]) is .None
+    assert page_key("GET", "/", "", [("cookie", "wp-postpass_ab=x")]) is .None
+    assert page_key("GET", "/", "", [("Authorization", "Bearer x")]) is .None
+    assert page_key("HEAD", "/", "", [("Cookie", "_ga=1; wordpress_test_cookie=1")]) == .Some("/?")
+}
+
+test "page cache: a page that was being made during a save is not kept" {
+    provide { std.sys.Host, FrontPlugins.None, BlockPlugins.None } {
+        let c = PageCache.open(PageCacheConfig { max_entries: 100, max_bytes: 1_000_000, shards: 1 })?
+        defer c.close()
+        let ask = PageRequest {}
+        let early = c.begin()
+        c.invalidate(["post:1"])
+        c.put("k", CachedPage.make(200, "text/html", "", std.bytes.of_str("old")), ["post:1"], early, 0)
+        assert c.get("k", ask, 0) is .None
+        c.put("k", CachedPage.make(200, "text/html", "", std.bytes.of_str("new")), ["post:1"], c.begin(), 0)
+        assert c.get("k", ask, 0) is .Some(_)
+        c.invalidate(["post:2"])
+        assert c.get("k", ask, 0) is .Some(_)
+        // And it ends by itself.
+        assert c.get("k", ask, 60_000_000_001) is .None
+        c.put("k", CachedPage.make(200, "text/html", "", std.bytes.of_str("new")), ["post:1"], c.begin(), 0)
+        c.purge()
+        assert c.get("k", ask, 0) is .None
+    }
+}
+
+// Feeds and sitemaps.
+
+/// Fails on XML that is not well formed: tags that do not match, bare `&`, wrong characters.
+priv fn assert_xml(text: str) fails { xml.Error } {
+    let s = xml.Scanner.new()
+    s.push(std.bytes.of_str(text))
+    s.finish()
+    let open: u64 = 0
+    while true {
+        match s.next()? {
+            .Token(t) => match t.kind {
+                .StartTag => { open += 1 }
+                .EndTag => { open -= 1 }
+                _ => {}
+            }
+            .NeedMore | .Eof => break
+        }
+    }
+    assert open == 0
+}
+
+test "feeds: RSS and Atom" {
+    provide { std.sys.Host, FrontPlugins.None, BlockPlugins.None } {
+        let s = open_site("ipsum")?
+        defer close_site(move s)
+        let _ = bp.db.create_post(s.env.db, bp.core.Post { post_title: "A < B & \"C\"", post_name: "odd", post_date: "2026-12-24T21:00:00", post_excerpt: "One & two ]]> \u{1} three", post_content: "Ends ]]> early &nbsp; <b>x</b>" })?
+        s.env.config.blog_description = "News & views"
+        for path in ["/feed/", "/?feed=rss2", "/feed/atom/", "/category/uncategorized/feed/", "/author/admin/feed/", "/comments/feed/", "/2026/12/24/hello-world/feed/", "/?s=hello&feed=rss2", "/wp-sitemap.xml", "/wp-sitemap-posts-post-1.xml", "/wp-sitemap-posts-page-1.xml", "/wp-sitemap-taxonomies-category-1.xml", "/wp-sitemap-users-1.xml", "/news-sitemap.xml"] {
+            let r = get(s.env, path)
+            assert "$path ${r.status}" == "$path 200"
+            assert "$path ${r.content_type.contains("xml")}" == "$path true"
+            assert_xml(body(r))?
+        }
+        let rss = body(get(s.env, "/?feed=rss2"))
+        for want in [
+            "<generator>https://wordpress.org/?v=7.2</generator>", "<title>Reference</title>", "<description>News &amp; views</description>", "<atom:link href=\"$SITE/feed/\" rel=\"self\" type=\"application/rss+xml\" />", "<language>en-US</language>",
+            "<title>A &lt; B &amp; \"C\"</title>", "<dc:creator><![CDATA[admin]]></dc:creator>", "<category><![CDATA[Uncategorized]]></category>", "<pubDate>Thu, 24 Dec 2026 17:51:36 +0000</pubDate>", "<guid isPermaLink=\"false\">$SITE/?p=1</guid>",
+            "<content:encoded><![CDATA[\n<h2 class=\"wp-block-heading\">A <em>heading</em></h2>", "]]]]><![CDATA[>", "<slash:comments>1</slash:comments>", "<comments>$SITE/2026/12/24/hello-world/#comments</comments>",
+        ] { assert "$want ${rss.contains(want)}" == "$want true" }
+        // The order is the site's, newest first.
+        assert (rss.find("/odd/") ?? 9_999_999) < (rss.find("/hello-world/") ?? 0)
+        let atom = body(get(s.env, "/feed/atom/"))
+        for want in ["<updated>2026-12-24T21:00:00Z</updated>", "<id>$SITE/feed/atom/</id>", "<thr:total>1</thr:total>", "<generator uri=\"https://wordpress.org/\" version=\"7.2\">WordPress</generator>"] { assert "$want ${atom.contains(want)}" == "$want true" }
+        let r = get(s.env, "/feed/")
+        assert r.header("Last-Modified") == .Some("Thu, 24 Dec 2026 21:00:00 GMT")
+        assert get(s.env, "/category/nothing/feed/").status == 404
+        assert body(get(s.env, "/comments/feed/")).contains("<title>Comment on Hello world! by A WordPress Commenter</title>")
+    }
+}
+
+test "sitemaps and robots.txt are those of WordPress" {
+    provide { std.sys.Host, FrontPlugins.None, BlockPlugins.None } {
+        let s = open_site("ipsum")?
+        defer close_site(move s)
+        let head = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        let ns = "xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\""
+        assert body(get(s.env, "/wp-sitemap.xml")) == "$head<sitemapindex $ns><sitemap><loc>$SITE/wp-sitemap-posts-post-1.xml</loc></sitemap><sitemap><loc>$SITE/wp-sitemap-posts-page-1.xml</loc></sitemap><sitemap><loc>$SITE/wp-sitemap-taxonomies-category-1.xml</loc></sitemap><sitemap><loc>$SITE/wp-sitemap-users-1.xml</loc></sitemap></sitemapindex>\n"
+        assert body(get(s.env, "/wp-sitemap-posts-post-1.xml")).starts_with("$head<urlset $ns><url><loc>$SITE/2026/12/24/hello-world/</loc><lastmod>2026-12-24T17:51:36+00:00</lastmod></url><url><loc>$SITE/2026/12/24/written-in-the-editor/</loc>")
+        assert body(get(s.env, "/wp-sitemap-taxonomies-category-1.xml")) == "$head<urlset $ns><url><loc>$SITE/category/uncategorized/</loc></url></urlset>\n"
+        assert body(get(s.env, "/wp-sitemap-users-1.xml")) == "$head<urlset $ns><url><loc>$SITE/author/admin/</loc></url></urlset>\n"
+        assert get(s.env, "/wp-sitemap-posts-post-2.xml").status == 404
+        assert get(s.env, "/wp-sitemap-posts-wp_block-1.xml").status == 404
+        assert body(get(s.env, "/robots.txt")) == "User-agent: *\nDisallow: /wp-admin/\nAllow: /wp-admin/admin-ajax.php\n\nSitemap: $SITE/wp-sitemap.xml\n"
+        bp.db.set_option(s.env.db, "blog_public", "0", true)?
+        s.env.page_cache.purge()
+        assert get(s.env, "/wp-sitemap.xml").status == 404
+        assert body(get(s.env, "/")).contains("<meta name='robots' content='noindex, nofollow' />")
+    }
+}
+
+test "newsroom: addresses of sections, series, editions and reports" {
+    provide { std.sys.Host, FrontPlugins.None, BlockPlugins.None } {
+        let s = open_site(DEFAULT_THEME)?
+        defer close_site(move s)
+        make_news(mut s.env)?
+        for c in [("/2026/12/22/opinions/comment/eidisi-2/", "eidisi-2"), ("/reports/2026/12/20/politics/entypi/", "entypi")] {
+            let found = resolve(s.env, bp.core.AuthContext {}, c.0, "")?
+            assert (if found is .SinglePost { post } { post.post_name.clone() } else { route_name(found) }) == c.1
+        }
+        let north = (bp.db.get_term_by_slug(s.env.db, "north", "edition")? ?? fail bp.core.BpError.NotFound("north")).term_id
+        let _ = news_term(s.env.db, "edition", "Νησιά", "islands", north)?
+        for c in [
+            ("/category/opinions/comment/", "category comment 1"), ("/in-series/fakelos/", "series fakelos 1"), ("/tag/ekloges/", "tag ekloges 1"),
+            // The terms of a taxonomy with the slug "/" have no base, and only their own address.
+            ("/north/", "edition north 1"), ("/north/page/2/", "edition north 2"), ("/north/feed/", "feed rss2 edition north"), ("/north/islands/", "edition islands 1"), ("/islands/", "404"), ("/sample-page/north/", "404"), ("/sample-page/", "page 2"),
+            ("/reports/", "type report 1"), ("/reports/page/2/", "type report 2"), ("/podcast/", "type podcast 1"),
+            ("/2026/12/22/politics/eidisi-2/", "301 /2026/12/22/opinions/comment/eidisi-2/"), ("/reports/2026/12/19/politics/entypi/", "301 /reports/2026/12/20/politics/entypi/"),
+        ] { assert "${c.0} ${route_of(s.env, c.0)?}" == "${c.0} ${c.1}" }
+        let article = body(get(s.env, "/2026/12/21/politics/eidisi-1/"))
+        assert absent(article, ["href=\"$SITE/north/\">Βορράς</a>", "href=\"$SITE/in-series/fakelos/\">Φάκελος</a>"]) == ""
+    }
+}
+
+test "newsroom: home page, articles, archives and search" {
+    provide { std.sys.Host, FrontPlugins.None, BlockPlugins.None } {
+        let s = open_site(DEFAULT_THEME)?
+        defer close_site(move s)
+        make_news(mut s.env)?
+        assert absent(body(get(s.env, "/")), ["<html lang=\"el\">", "class=\"bp-hero\"", "bp-card bp-card--lead", ">Πολιτική</a></h2>", ">Απόψεις</a></h2>", "fetchpriority=\"high\"", "photo-1024x683.jpg 1024w"]) == ""
+        let article = body(get(s.env, ARTICLE_2))
+        assert absent(article, [
+            "<div class=\"bp-badge bp-badge--live\">LIVE</div>", "<p class=\"bp-post__summary\">Ο υπότιτλος της είδησης 2</p>", "<a rel=\"author\" href=\"$SITE/author/admin/\">admin</a>", "1 λεπτό", "Στη Βουλή, Photo Agency",
+            ">Εκλογές</a>", "Σχετικά Άρθρα", "Επόμενο άρθρο", "\"@type\":\"NewsArticle\"", "<link rel=\"canonical\" href=\"$SITE$ARTICLE_2\" />", "id=\"commentform\"",
+        ]) == ""
+        assert body(get(s.env, "/2026/12/23/greece/eidisi-3/")).contains("<div class=\"bp-badge bp-badge--breaking\">Έκτακτο</div>")
+        assert body(get(s.env, "/category/opinions/")).contains("Είδηση 2:")
+        assert body(get(s.env, "/in-series/fakelos/")).contains("<h1 class=\"bp-title\">Φάκελος</h1>")
+        assert body(get(s.env, "/north/")).contains("Είδηση 1:") && body(get(s.env, "/reports/")).contains("Από την έντυπη έκδοση")
+        assert get(s.env, "/kati/").status == 404
+        assert body(get(s.env, "/2026/12/24/uncategorized/written-in-the-editor/")).contains("<h2 class=\"wp-block-heading\">A <em>heading</em></h2>")
+        assert body(get(s.env, "/robots.txt")).contains("/news-sitemap.xml")
+        for path in ["/news-sitemap.xml", "/wp-sitemap.xml", "/wp-sitemap-posts-report-1.xml", "/wp-sitemap-taxonomies-edition-1.xml"] {
+            let r = get(s.env, path)
+            assert "$path ${r.status}" == "$path 200"
+            assert_xml(body(r))?
+        }
+        assert body(get(s.env, "/news-sitemap.xml")).contains("<news:language>el</news:language>")
+    }
+}
+
+test "search reads Greek and forgives typing errors, in every theme" {
+    provide { std.sys.Host, FrontPlugins.None, BlockPlugins.None } {
+        for theme in [DEFAULT_THEME.clone(), "ipsum"] {
+            let s = open_site(theme)?
+            defer close_site(move s)
+            make_news(mut s.env)?
+            let _ = bp.db.create_post(s.env.db, bp.core.Post { post_title: "Ο πρωθυπουργός στις Βρυξέλλες", post_name: "vryxelles", post_date: "2026-12-20T10:00:00" })?
+            for q in ["ΠΡΩΘΥΠΟΥΡΓΟΣ", "πρωθυπουργώς"] { assert "$theme $q ${body(get(s.env, "/?s=$q")).contains("/vryxelles/")}" == "$theme $q true" }
+            assert !body(get(s.env, "/?s=qqqq")).contains("/vryxelles/") && get(s.env, "/?s=").status == 200
+            if theme != "ipsum" {
+                assert body(get(s.env, "/?s=ΑΛΛΑΓΗ")).contains("14 αποτελέσματα") && body(get(s.env, "/?s=ΑΛΛΑΓΗ&paged=2")).contains("bp-card")
+                assert body(get(s.env, "/?s=qqqq")).contains("Δεν βρέθηκαν αποτελέσματα")
+            }
+        }
+    }
+}
+
+// Parts that need no site.
+
+test "patterns: the PHP that themes write" {
+    let run = "<?php\n/** Slug: a/b */\n$$x = is_rtl() ? 'l' : 'r'; if ( ! defined( 'ABSPATH' ) ) { exit; }\n?>\n<p><?php esc_html_e( 'It\\'s <b>', 'd' ); ?></p>\n<?php printf( /* translators: ) */ esc_html__( 'By %1$$s, 100%%', 'd' ), '<a href=\"' . esc_url( __( 'https://x.org', 'd' ) ) . '\">X</a>' ); ?>|<?= esc_attr( $$x ) ?>|<?php echo wp_kses( serialize_block_attributes( array( 'a' => _x( 'b--<c>', 'n', 'd' ) ) ), array() ); ?>|<?php echo esc_url( get_theme_file_uri( 'a/b.png' ) ); system( 'rm' ); ?>"
+    assert run_php(run, "https://s/t", "https://s") == "<p>It&#039;s &lt;b&gt;</p>\nBy <a href=\"https://x.org\">X</a>, 100%|r|{\"a\":\"b\\u002d\\u002d\\u003cc\\u003e\"}|https://s/t/a/b.png"
+    assert file_header(run, "Slug") == "a/b"
+    // Broken files end; they do not hang or stop the server.
+    for bad in ["<?php", "<?php echo '", "<?php /*", "<?php echo ((((", "<?= array( 'a' => ", "<?php foo( ) ) ] }", "<?php printf('%5$$s%'); ?>x", "<?php ${"(".repeat(5000)}"] { let _ = run_php(bad, "", "") }
+}
+
+test "a broken database gives a plain error page that is not kept" {
+    provide { std.sys.Host, FrontPlugins.None, BlockPlugins.None } {
+        let s = open_site("ipsum")?
+        defer close_site(move s)
+        let _ = s.env.db.simple_query("ALTER TABLE bp_posts RENAME COLUMN post_title TO away")?
+        let r = get(s.env, "/")
+        assert r.status == 503
+        assert r.header("X-BloodPress-Error") == .Some("bp_db_error")
+        assert !body(r).contains("post_title")
+        let _ = s.env.db.simple_query("ALTER TABLE bp_posts RENAME COLUMN away TO post_title")?
+        assert get(s.env, "/").status == 200
+    }
+}
+
+priv fn first_twice(list: [str]) -> str {
+    for i in 0..list.len() { for j in i + 1..list.len() { if list[i] == list[j] { return list[i].clone() } } }
+    ""
+}
+
+/// Which of the texts are not in the page.
+priv fn absent(html: str, wanted: [str]) -> str { std.text.join([w.clone() for w in wanted if !html.contains(w)], " | ") }
+
+const ARTICLE_2: str = "/2026/12/22/opinions/comment/eidisi-2/"
+
+priv fn post_id_of(env: FrontEnv, slug: str) -> i64 needs { bp.db.Io } fails { bp.core.BpError } { (bp.db.get_post_by_slug(env.db, slug, "post")? ?? fail .NotFound(slug.clone())).id }
+
+test "plugin parts go inside the content block, whatever is in it" {
+    assert around_content("<main><div class=\"a wp-block-post-content b\"><div>x</div><br><div></div></div><p>z</p></main>", "[", "]") == "<main><div class=\"a wp-block-post-content b\">[<div>x</div><br><div></div>]</div><p>z</p></main>"
+    for same in ["", "<p>no content</p>", "<div class=\"wp-block-post-content\"><div>never closed</div>", "</div>"] { assert around_content(same, "[", "]") == same }
+}
+
+test "rows are kept as they were" {
+    let rows: Vec<Vec<Option<Vec<u8>>>> = [[.Some(std.bytes.of_str("12;3:-")), .None, .Some([])], [], [.Some(std.bytes.of_str("Ελλάδα\n"))]]
+    assert unpack_rows(std.bytes.of_str(pack_rows(rows))) == .Some(rows)
+    assert unpack_rows([]) == .Some([])
+    for bad in ["1;5:abc", "2;1:a", "x", "1", "1;", "1;:", "99999999999999999999;"] { assert unpack_rows(std.bytes.of_str(bad)) is .None }
+}
+
+test "lists for themes: newest of a term, pages of an archive, most commented, and gone after a save" {
+    provide { std.sys.Host } {
+        let s = open_site(DEFAULT_THEME)?
+        defer close_site(move s)
+        make_news(mut s.env)?
+        let env: view FrontEnv = s.env
+        let .Some(politics) = bp.db.get_term_by_slug(env.db, "politics", "category")? else { fail NotFound {} }
+        let tree = term_tree(env, politics)?
+        assert tree == [politics.term_taxonomy_id]
+        let ids = feed_ids(env, FeedAsk { types: ["post"], terms: tree.clone(), count: 3 })?
+        assert ids.len() == 3 && filled(stubs(ids), cards_of(env, ids)?).all({ p => p.post_status == "publish" })
+        assert others(feed_ids(env, FeedAsk { types: ["post", "report"], terms: tree.clone(), count: 50 })?, ids, 50).len() == 3
+        let q = bp.core.PostQuery { post_types: ["post"], term_taxonomy_ids: tree, per_page: 2 }
+        let one = archive_cards(env, q)?
+        let last = archive_cards(env, bp.core.PostQuery { page: 3, ..q.clone() })?
+        assert one.posts.len() == 2 && one.pages == 2 && last.posts.len() == 1 && last.total == 5 && last.pages == 3
+        assert commented_ids(env, "2026-01-01T00:00:00", 5)? == [1]
+        // A list is kept until something is published.
+        let made = bp.db.create_post(env.db, bp.core.Post { post_title: "New", post_name: "new", post_date: "2026-12-26T09:00:00" })?
+        bp.db.set_post_terms(env.db, made, "category", [politics.term_id])?
+        let ask = FeedAsk { types: ["post"], terms: [politics.term_taxonomy_id], count: 3 }
+        assert feed_ids(env, ask)? == ids
+        env.page_cache.invalidate_post(made, [politics.term_id])
+        assert feed_ids(env, ask)?[0] == made.id
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The route API
+// ---------------------------------------------------------------------------
+
+// The shapes of `docs/ASTRO_API.md`, field by field.
+
+@derive(std.Json)
+struct WireTerm { id: i64, name: str, slug: str, url: str }
+@derive(std.Json)
+struct WireWriter { name: str, slug: str, url: str, avatar: str }
+@derive(std.Json)
+struct WireImage { url: str, alt: str, caption: str, credits: str }
+@derive(std.Json)
+struct WireCard { id: i64, title: str, subtitle: str, excerpt: str, slug: str, url: str, date: str, date_iso: str, post_type: str, category: WireTerm, authors: Vec<WireWriter>, image: WireImage, is_breaking: bool, is_live: bool, comment_count: i64 }
+@derive(std.Json)
+struct WireSeo { title: str, description: str, canonical: str, robots: str, og_title: str, og_description: str, og_image: str, og_type: str, json_ld: str }
+@derive(std.Json)
+struct WireLink { label: str, url: str }
+@derive(std.Json)
+struct WireLeaf { label: str, url: str, children: Vec<WireLink> }
+@derive(std.Json)
+struct WireNav { label: str, url: str, children: Vec<WireLeaf> }
+@derive(std.Json)
+struct WireChrome { site_name: str, tagline: str, theme_assets_base: str, nav: Vec<WireNav>, footer_links: Vec<WireLink> }
+@derive(std.Json)
+struct WireSection { id: str, template: str, title: str, link: str, posts: Vec<WireCard> }
+@derive(std.Json)
+struct WireArticle { id: i64, post_type: str, title: str, subtitle: str, excerpt: str, slug: str, url: str, date: str, date_iso: str, modified_iso: str, reading_time: i64, category: WireTerm, authors: Vec<WireWriter>, image: WireImage, is_breaking: bool, is_live: bool, comment_count: i64, content_html: str, content_css: str, tags: Vec<WireTerm>, related: Vec<WireCard>, latest: Vec<WireCard>, most_commented: Vec<WireCard>, comments_enabled: bool, comments_html: str }
+@derive(std.Json)
+struct WireArchive { title: str, slug: str, taxonomy: str, description: str, children: Vec<WireTerm>, posts: Vec<WireCard>, latest: Vec<WireCard>, page: i64, total: i64, total_pages: i64 }
+@derive(std.Json)
+struct WireFound { query: str, posts: Vec<WireCard>, page: i64, total: i64, total_pages: i64 }
+@derive(std.Json)
+struct WireTarget { location: str, status: i64 }
+
+@derive(std.Json)
+struct RouteHome { kind: str, status: i64, epoch: u64, seo: WireSeo, chrome: WireChrome, sections: Vec<WireSection> }
+@derive(std.Json)
+struct RouteSingle { kind: str, status: i64, epoch: u64, seo: WireSeo, chrome: WireChrome, article: WireArticle }
+@derive(std.Json)
+struct RouteList { kind: str, status: i64, epoch: u64, seo: WireSeo, chrome: WireChrome, archive: WireArchive }
+@derive(std.Json)
+struct RouteFound { kind: str, status: i64, epoch: u64, seo: WireSeo, chrome: WireChrome, search: WireFound }
+@derive(std.Json)
+struct RouteAway { kind: str, status: i64, epoch: u64, seo: WireSeo, chrome: WireChrome, redirect: WireTarget }
+@derive(std.Json)
+struct RouteMissing { kind: str, status: i64, epoch: u64, seo: WireSeo, chrome: WireChrome }
+
+/// The JSON for a path, with a query after "?", made for this request.
+priv fn route_json(env: FrontEnv, address: str) -> str needs { FrontIo, FrontPlugins, BlockPlugins } {
+    let bits = address.split("?")
+    let r = handle_route_api(env, bits[0], if bits.len() > 1 { bits[1].clone() } else { "" }, [("X-BP-Bypass-Cache", "1")])
+    assert "$address ${r.status} ${r.content_type}" == "$address 200 application/json; charset=UTF-8"
+    body(r)
+}
+
+/// Reads an answer. Written again it must be the same text: no field more, less, or in another place.
+priv fn wire<T: std.Json>(json: str) -> T fails { std.json.Bad } {
+    let out = std.json.decode<T>(json)?
+    let again = std.json.encode(out)
+    assert again.len() == json.len() && again == json
+    out
+}
+
+priv fn away(env: FrontEnv, address: str) -> str needs { FrontIo, FrontPlugins, BlockPlugins } fails { std.json.Bad } {
+    let r: RouteAway = wire(route_json(env, address))?
+    assert r.kind == "redirect" && r.status == r.redirect.status
+    "${r.redirect.status} ${r.redirect.location}"
+}
+
+test "route API: the home page and an article" {
+    provide { std.sys.Host, FrontPlugins.None, BlockPlugins.None } {
+        for theme in [DEFAULT_THEME.clone(), "ipsum"] {
+            let s = open_site(theme)?
+            defer close_site(move s)
+            make_news(mut s.env)?
+            let home: RouteHome = wire(route_json(s.env, "/"))?
+            assert home.kind == "home" && home.status == 200 && home.sections[0].id == "hero" && home.sections[0].posts.len() == 5 && home.sections.len() == 4 && home.sections.all({ x => x.id == "hero" || (x.template == "category" && x.link.starts_with("/category/")) })
+            let shown: Vec<str> = []
+            for x in home.sections { for p in x.posts { shown.push(p.url.clone()) } }
+            assert first_twice(shown) == ""
+            assert home.chrome.site_name == "Η Εφημερίδα" && home.chrome.theme_assets_base == "/wp-content/themes/$theme/assets" && home.chrome.footer_links.len() == 1 && home.chrome.footer_links[0].url == "/sample-page/"
+            let opinions = [x.clone() for x in home.chrome.nav if x.url == "/category/opinions/"]
+            assert opinions.len() == 1 && opinions[0].children.len() == 1 && opinions[0].children[0].url == "/category/opinions/comment/"
+
+            let a: RouteSingle = wire(route_json(s.env, ARTICLE_2))?
+            assert a.kind == "single" && a.article.title == "Είδηση 2: η “μεγάλη” αλλαγή" && a.article.slug == "eidisi-2" && a.article.url == ARTICLE_2 && a.article.date == "22/12/2026 12:02" && a.article.date_iso == "2026-12-22T12:02:00"
+            assert a.article.category.slug == "comment" && a.article.category.url == "/category/opinions/comment/" && a.article.is_live && !a.article.is_breaking && a.article.reading_time == 1
+            assert a.article.image.url == "/wp-content/uploads/2026/12/photo-1024x683.jpg" && a.article.image.caption == "Στη Βουλή" && a.article.image.credits == "Photo Agency"
+            assert a.article.authors.len() == 1 && a.article.authors[0].url == "/author/admin/" && a.article.tags.len() == 1 && a.article.tags[0].url == "/tag/ekloges/"
+            assert a.article.related.len() == 7 && a.article.latest.len() == 5 && a.article.comments_enabled && a.article.comments_html.contains("commentform")
+            let around: Vec<i64> = [a.article.id]
+            for p in a.article.related { around.push(p.id) }
+            for p in a.article.latest { around.push(p.id) }
+            assert first_twice(["$i" for i in around]) == ""
+            assert a.seo.canonical == "$SITE$ARTICLE_2" && a.seo.og_type == "article" && a.seo.json_ld.contains("NewsArticle") && a.seo.title.contains("Είδηση 2") && a.seo.description == "Ο υπότιτλος της είδησης 2"
+            let three: RouteSingle = wire(route_json(s.env, "/2026/12/23/greece/eidisi-3/"))?
+            assert three.article.is_breaking && three.article.excerpt.starts_with("Το κείμενο της είδησης")
+            let hello: RouteSingle = wire(route_json(s.env, "/2026/12/24/uncategorized/hello-world/"))?
+            assert hello.article.comment_count == 1 && hello.article.content_html.contains("Welcome to WordPress.")
+            let page: RouteSingle = wire(route_json(s.env, "/sample-page/"))?
+            assert page.kind == "page" && page.article.related.len() == 0 && page.article.latest.len() == 0 && page.article.content_html.contains("This is an example page.")
+        }
+    }
+}
+
+test "route API: a page behind a password says nothing of its text" {
+    provide { std.sys.Host, FrontPlugins.None, BlockPlugins.None } {
+        let s = open_site(DEFAULT_THEME)?
+        defer close_site(move s)
+        make_news(mut s.env)?
+        let _ = bp.db.create_post(s.env.db, bp.core.Post { post_title: "Closed", post_name: "closed", post_password: "x", post_date: "2026-12-24T22:00:00", post_content: "<p>HIDDEN</p>", post_excerpt: "HIDDEN" })?
+        for path in ["/2026/12/24/uncategorized/closed/", "/"] { assert !route_json(s.env, path).contains("HIDDEN") }
+    }
+}
+
+test "route API: archives, their pages and search" {
+    provide { std.sys.Host, FrontPlugins.None, BlockPlugins.None } {
+        let s = open_site(DEFAULT_THEME)?
+        defer close_site(move s)
+        make_news(mut s.env)?
+        let politics = (bp.db.get_term_by_slug(s.env.db, "politics", "category")? ?? fail bp.core.BpError.NotFound("politics")).term_id
+        for i in 0..30u64 {
+            let p = bp.db.create_post(s.env.db, bp.core.Post { post_title: "More $i", post_name: "more-$i", post_date: "2026-11-${two((i % 28).to_i64() + 1)}T10:00:00" })?
+            bp.db.set_post_terms(s.env.db, p, "category", [politics])?
+        }
+        let one: RouteList = wire(route_json(s.env, "/category/politics/"))?
+        let two_of: RouteList = wire(route_json(s.env, "/category/politics/?paged=2"))?
+        assert one.kind == "category" && one.archive.title == "Πολιτική" && one.archive.slug == "politics" && one.archive.taxonomy == "category" && one.archive.description == "Για Πολιτική" && one.seo.title.contains("Πολιτική")
+        assert one.archive.posts.len() == 20 && one.archive.page == 1 && one.archive.total == 35 && one.archive.total_pages == 2 && two_of.archive.page == 2 && two_of.archive.posts.len() == 15 && two_of.archive.total == 35
+        let all = [p.url.clone() for p in one.archive.posts]
+        for p in two_of.archive.posts { all.push(p.url.clone()) }
+        assert first_twice(all) == "" && all.len() == 35
+        assert two_of.seo.canonical == "$SITE/category/politics/page/2/" && wire<RouteList>(route_json(s.env, "/category/politics/page/2/"))?.archive.posts[0].url == two_of.archive.posts[0].url
+        assert one.archive.latest.len() == 5
+        let top: RouteList = wire(route_json(s.env, "/category/opinions/"))?
+        assert top.archive.children.len() == 1 && top.archive.children[0].url == "/category/opinions/comment/" && top.archive.posts.len() == 5
+        for c in [("/tag/ekloges/", "tag Εκλογές ekloges post_tag 4"), ("/in-series/fakelos/", "archive Φάκελος fakelos series 14"), ("/north/", "archive Βορράς north edition 1"), ("/reports/", "archive Reports reports report 1")] {
+            let r: RouteList = wire(route_json(s.env, c.0))?
+            assert "${r.kind} ${r.archive.title} ${r.archive.slug} ${r.archive.taxonomy} ${r.archive.total}" == c.1
+        }
+        let mine: RouteList = wire(route_json(s.env, "/author/admin/"))?
+        assert mine.kind == "author" && mine.archive.slug == "admin" && mine.archive.posts.len() == 20
+        let day: RouteList = wire(route_json(s.env, "/2026/12/22/"))?
+        assert day.kind == "archive" && day.archive.taxonomy == "date" && day.archive.slug == "2026/12/22" && day.archive.posts.len() > 0
+
+        let found: RouteFound = wire(route_json(s.env, "/?s=ΑΛΛΑΓΗ"))?
+        assert found.kind == "search" && found.search.query == "ΑΛΛΑΓΗ" && found.search.total == 14 && found.search.posts.len() == 14 && found.search.total_pages == 1 && found.seo.robots.starts_with("noindex")
+        let nothing: RouteFound = wire(route_json(s.env, "/?s=%22%3C%2Fscript%3E%01"))?
+        assert nothing.search.total == 0 && nothing.search.posts.len() == 0
+        // As Astro sends it: encoded once more in the parameter, which the server takes off.
+        assert wire<RouteFound>(body(handle_route_api(s.env, "/", "s=%CE%91%CE%9B%CE%9B%CE%91%CE%93%CE%97&paged=1", [])))?.search.total == 14
+        assert wire<RouteFound>(body(handle_route_api(s.env, "/?s=ΑΛΛΑΓΗ", "", [])))?.search.total == 14
+    }
+}
+
+test "route API: redirects and pages that are not there" {
+    provide { std.sys.Host, FrontPlugins.None, BlockPlugins.None } {
+        let s = open_site(DEFAULT_THEME)?
+        defer close_site(move s)
+        make_news(mut s.env)?
+        bp.db.set_postmeta(s.env.db, post_id_of(s.env, "eidisi-6")?, "_wp_old_slug", "palio-onoma")?
+        for c in [("/category/greece", "301 /category/greece/"), ("/2026/12/21/politics/eidisi-6/", "301 /2026/12/21/greece/eidisi-6/"), ("/2026/12/21/greece/palio-onoma/", "301 /2026/12/21/greece/eidisi-6/")] { assert "${c.0} ${away(s.env, c.0)?}" == "${c.0} ${c.1}" }
+        for gone in ["/nothing-here/", "/category/greece/page/9/", "/category/none/", "/reports/page/9/", "/?p=999999", "/robots.txt", "/feed/", "/wp-sitemap.xml", "/${"a/".repeat(500)}", "/%00/"] {
+            let r: RouteMissing = wire(route_json(s.env, gone))?
+            assert "$gone ${r.kind} ${r.status}" == "$gone not_found 404" && r.seo.robots.starts_with("noindex") && r.chrome.nav.len() > 0
+        }
+        assert local_url("$SITE", s.env.config) == "/" && local_url("$SITE/a/?b#c", s.env.config) == "/a/?b#c" && local_url("$SITE.evil.example/", s.env.config) == "$SITE.evil.example/" && local_url("$SITE/?p=1", s.env.config) == "/?p=1"
+    }
+}
+
+test "route API: headers, the epoch and ways around the cache" {
+    provide { std.sys.Host, FrontPlugins.None, BlockPlugins.None } {
+        let s = open_site(DEFAULT_THEME)?
+        defer close_site(move s)
+        make_news(mut s.env)?
+        start_route_epoch(s.env)
+        let epoch = route_epoch(s.env)
+        assert epoch > 1_700_000_000_000 && cached_route_api(s.env, "/", "", []) is .None
+        let first = handle_route_api(s.env, "/", "", [])
+        assert first.header("X-BP-Cache-Epoch") == .Some("$epoch") && first.header("Cache-Control") == .Some("public, max-age=30, stale-while-revalidate=60") && first.header("Vary") == .Some("Accept-Encoding")
+        let kept = cached_route_api(s.env, "", "?utm_source=x", []) ?? http.Response.status(500)
+        assert kept.status == 200 && body(kept) == body(first) && kept.header("X-BP-Cache-Epoch") == .Some("$epoch") && kept.header("Cache-Control") == first.header("Cache-Control")
+        assert handle_route_api(s.env, "/", "", [("If-None-Match", first.header("ETag") ?? "")]).status == 304
+        // The site's own page of that address is another one.
+        assert body(get(s.env, "/")).starts_with("<!DOCTYPE html>")
+        let packed = handle_route_api(s.env, "/", "", [("Accept-Encoding", "gzip")])
+        assert packed.header("Content-Encoding") == .Some("gzip") && std.compress.gzip.decompress(packed.body.as_bytes(), 10_000_000)? == std.bytes.of_str(body(first))
+
+        // Whoever goes around it neither gets what is kept nor leaves anything.
+        let _ = s.env.db.simple_query("UPDATE bp_posts SET post_title = 'Αθόρυβη αλλαγή' WHERE post_name = 'eidisi-6'")?
+        assert !body(handle_route_api(s.env, "/", "", [])).contains("Αθόρυβη")
+        for around in [("X-BP-Bypass-Cache", "1"), ("Cookie", "a=b; wordpress_logged_in_ab=x")] {
+            let r = handle_route_api(s.env, "/", "", [around.clone(), ("Accept-Encoding", "gzip")])
+            assert r.header("ETag") is .None && r.header("X-BP-Cache-Epoch") == .Some("$epoch") && r.header("Cache-Control") == first.header("Cache-Control")
+            assert std.text.from_utf8_lossy(std.compress.gzip.decompress(r.body.as_bytes(), 10_000_000)?).contains("Αθόρυβη")
+        }
+        assert !body(handle_route_api(s.env, "/", "", [("X-BP-Bypass-Cache", "0")])).contains("Αθόρυβη")
+
+        // Something is published: the epoch moves on, and everything is made anew.
+        let p = bp.db.create_post(s.env.db, bp.core.Post { post_title: "Φρέσκια είδηση", post_name: "freskia", post_date: "2026-12-29T09:00:00" })?
+        s.env.page_cache.invalidate_post(p, [])
+        let next = handle_route_api(s.env, "/", "", [])
+        assert next.header("X-BP-Cache-Epoch") == .Some("${epoch + 1}") && wire<RouteHome>(body(next))?.epoch == epoch + 1 && body(next).contains("Φρέσκια είδηση")
+        // A comment changes the page of its article, and no epoch.
+        let six = "/2026/12/21/greece/eidisi-6/"
+        let _ = handle_route_api(s.env, six, "", [])
+        assert cached_route_api(s.env, six, "", []) is .Some(_)
+        s.env.page_cache.invalidate_comments(post_id_of(s.env, "eidisi-6")?)
+        assert cached_route_api(s.env, six, "", []) is .None && route_epoch(s.env) == epoch + 1
+        s.env.page_cache.purge()
+        assert route_epoch(s.env) == epoch + 2
+        // Redirects are not kept, and a taxonomy in the query is another page than the one without it.
+        let _ = handle_route_api(s.env, "/category/greece", "", [])
+        assert cached_route_api(s.env, "/category/greece", "", []) is .None
+        assert route_key(s.env, route_ask("/", "series=fakelos"), 1) != route_key(s.env, route_ask("/", ""), 1)
+
+        let _ = s.env.db.simple_query("ALTER TABLE bp_posts RENAME COLUMN post_title TO away")?
+        let broken = handle_route_api(s.env, "/category/politics/", "", [])
+        assert broken.status == 503 && broken.header("Cache-Control") == .Some("no-store") && !body(broken).contains("post_title") && std.json.Value.parse(body(broken))?.get_view("code").is_some()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Plugins
+// ---------------------------------------------------------------------------
+
+/// A site of its own: a redirect it counts, a text file, a whole page, a head, a banner and a block.
+priv layer FrontPlugins.Demo: FrontPlugins needs { FrontIo, BlockPlugins } {
+    /// What a layer keeps for as long as the server runs.
+    let hits: Atomic<u64> = Atomic.new(0)
+
+    fn handle_front(env: FrontEnv, req: FrontReq) -> Option<FrontAnswer> fails { bp.core.BpError } {
+        match req.path {
+            "/old/" => {
+                let _ = hits.fetch_add(1, .SeqCst)
+                .Some(FrontAnswer.redirect("$SITE/sample-page/", 302))
+            }
+            "/hits/" => .Some(FrontAnswer { body: "${hits.load(.SeqCst)}", keep: false })
+            "/gone/" => .Some(FrontAnswer.redirect("", 410))
+            "/ads.txt" => .Some(FrontAnswer { content_type: "text/plain; charset=UTF-8", headers: "X-Demo: 1\r\n", body: "ads for ${env.config.blog_name}", tags: ["options"] })
+            "/today/" => .Some(FrontAnswer { body: "today ${bp.core.query_get(req.query, "d") ?? ""}", keep: false })
+            "/form/" if req.method == "POST" => .Some(FrontAnswer { body: "got ${req.form[0].1}", keep: false })
+            "/broken/" => fail .Db("SECRET detail")
+            "/2026/12/24/hello-world/" => {
+                // A theme written in Blood, with BloodPress's own loaders.
+                let info = load_page(env, req.auth, resolve(env, req.auth, req.path, req.query)?, req.query)?
+                let .Some(p) = info.post else { return .None }
+                let (html, _) = render_article_html(env, info, p)?
+                .Some(FrontAnswer { body: "<h1>${esc(p.post_title)}</h1>$html<a href=\"${esc_url(info.url)}\">", tags: ["post:${p.id}"] })
+            }
+            _ => .None
+        }
+    }
+
+    fn handle_route_api(env: FrontEnv, path: str, query: str, bypass_cache: bool) -> Option<str> fails { bp.core.BpError } {
+        match path {
+            "/" => .Some("{\"kind\":\"home\",\"epoch\":${route_epoch(env)},\"query\":\"$query\",\"fresh\":$bypass_cache}")
+            "/old/" => .Some(redirect_document(env, "$SITE/sample-page/\r\nX: y", 302)?)
+            "/gone/" => .Some(redirect_document(env, "", 410)?)
+            "/nonsense/" => .Some("no json")
+            _ => .None
+        }
+    }
+
+    fn render_seo_head(_env: FrontEnv, page_kind: str, post: Option<bp.core.Post>, term: Option<bp.core.Term>, info: PageInfo) -> Option<str> fails { bp.core.BpError } {
+        if page_kind == "404" { return .None }
+        let what = if post is .Some(p) { p.post_name.clone() } else if term is .Some(t) { t.slug.clone() } else if info.author is .Some(u) { u.user_nicename.clone() } else { "none" }
+        .Some("<title>$page_kind $what ${info.listing.page}</title>\n<link rel=\"canonical\" href=\"https://seo.example/$what\">\n")
+    }
+
+    fn page_slots(_env: FrontEnv, info: PageInfo) -> PageSlots fails { bp.core.BpError } {
+        PageSlots { head: "<meta name=\"demo\">\n", after_header: "<i>AFTER-HEADER</i>", before_content: "<i>BEFORE</i>", after_content: "<i>AFTER</i>", before_footer: "<i>BEFORE-FOOTER</i>", comments: if info.kind == "single" { .Some("<i>OWN-COMMENTS</i>") } else { .None } }
+    }
+}
+
+priv layer BlockPlugins.Demo: BlockPlugins {
+    fn render_block(_env: FrontEnv, info: PageInfo, block: bp.blocks.Block) -> Option<str> fails { bp.core.BpError } {
+        if block.name != "acme/clock" { return .None }
+        .Some("<b>${info.kind} ${(bp.blocks.J.parse(block.attrs_json) ?? bp.blocks.J.obj()).s("zone")}</b>")
+    }
+}
+
+/// Texts of a page in the order they should come.
+priv fn out_of_order(html: str, wanted: [str]) -> str {
+    let at: u64 = 0
+    for w in wanted { at = html.find_from(w, at) ?? return w.clone() }
+    ""
+}
+
+test "plugins: pages, redirects, files and forms of a site's own" {
+    provide { std.sys.Host } { provide { BlockPlugins.Demo, FrontPlugins.Demo } {
+        let s = open_site("ipsum")?
+        defer close_site(move s)
+        for _ in 0..2 {
+            let r = get(s.env, "/old/")
+            assert r.status == 302 && location(r) == "$SITE/sample-page/"
+        }
+        // A redirect is not kept, so each visit was counted.
+        assert body(get(s.env, "/hits/")) == "2" && get(s.env, "/gone/").status == 410
+        let ads = get(s.env, "/ads.txt")
+        assert ads.status == 200 && body(ads) == "ads for Reference" && ads.content_type.starts_with("text/plain") && ads.header("X-Demo") == .Some("1") && ads.header("ETag") is .Some(_)
+        s.env.config.blog_name = "Changed"
+        assert body(get(s.env, "/ads.txt")) == "ads for Reference"
+        s.env.page_cache.purge()
+        assert body(get(s.env, "/ads.txt")) == "ads for Changed"
+        assert body(get(s.env, "/today/?d=1")) == "today 1" && body(get(s.env, "/today/?d=2")) == "today 2"
+        assert body(handle_front(s.env, FrontReq { method: "POST", path: "/form/", form: [("a", "b")] })) == "got b" && handle_front(s.env, FrontReq { method: "POST", path: "/" }).status == 405
+        let broken = get(s.env, "/broken/")
+        assert broken.status == 503 && !body(broken).contains("SECRET")
+        let own = body(get(s.env, "/2026/12/24/hello-world/"))
+        assert own.starts_with("<h1>Hello world!</h1>") && own.contains("Welcome to WordPress.") && own.ends_with("<a href=\"$SITE/2026/12/24/hello-world/\">")
+        assert get(s.env, "/2026/12/24/written-in-the-editor/").status == 200 && get(s.env, "/nothing/").status == 404
+    } }
+}
+
+test "plugins: heads, places around the content and blocks, in both kinds of theme" {
+    provide { std.sys.Host } { provide { BlockPlugins.Demo, FrontPlugins.Demo } {
+        for theme in [DEFAULT_THEME.clone(), "ipsum"] {
+            let s = open_site(theme)?
+            defer close_site(move s)
+            let _ = bp.db.create_post(s.env.db, bp.core.Post { post_title: "Clock", post_name: "clock", post_date: "2026-12-25T08:00:00", post_content: "<!-- wp:paragraph --><p>TEXT</p><!-- /wp:paragraph --><!-- wp:acme/clock {\"zone\":\"UTC\"} /-->" })?
+            let html = body(get(s.env, "/2026/12/25/clock/"))
+            assert "$theme ${out_of_order(html, ["<title>single clock 1</title>", "https://seo.example/clock", "<meta name=\"demo\">", "</head>", "AFTER-HEADER", "BEFORE<", "TEXT", "<b>single UTC</b>", "AFTER<", "BEFORE-FOOTER"])}" == "$theme "
+            assert html.contains("OWN-COMMENTS") && !html.contains("commentform") && std.text.count(html, "<title>") == 1 && std.text.count(html, "rel=\"canonical\"") == 1
+            assert body(get(s.env, "/category/uncategorized/")).contains("<title>category uncategorized 1</title>") && body(get(s.env, "/author/admin/")).contains("<title>author admin 1</title>")
+            assert !body(get(s.env, "/nothing/")).contains("seo.example")
+        }
+    } }
+}
+
+test "plugins: documents of the route API" {
+    provide { std.sys.Host } { provide { BlockPlugins.Demo, FrontPlugins.Demo } {
+        let s = open_site("ipsum")?
+        defer close_site(move s)
+        let first = handle_route_api(s.env, "/", "s=1", [])
+        assert first.status == 200 && first.header("X-BP-Cache-Epoch") == .Some("${route_epoch(s.env)}") && body(first).contains("\"fresh\":false") && cached_route_api(s.env, "/", "s=1", []) is .Some(_)
+        assert body(handle_route_api(s.env, "/", "s=1", [("X-BP-Bypass-Cache", "1")])).contains("\"fresh\":true")
+        s.env.page_cache.purge()
+        assert cached_route_api(s.env, "/", "s=1", []) is .None
+        // Redirects have the shape of BloodPress's own, and are not kept.
+        assert away(s.env, "/old/")?.starts_with("302 /sample-page/") && cached_route_api(s.env, "/old/", "", []) is .None
+        let gone: RouteMissing = wire(route_json(s.env, "/gone/"))?
+        assert gone.kind == "not_found" && gone.status == 410 && gone.seo.robots == "noindex, follow"
+        assert handle_route_api(s.env, "/nonsense/", "", []).status == 500
+        // The others are BloodPress's own, with the head of the plugin.
+        let page: RouteSingle = wire(route_json(s.env, "/sample-page/"))?
+        assert page.seo.title == "page sample-page 1" && page.seo.canonical == "https://seo.example/sample-page"
+    } }
+}
+
+// ---------------------------------------------------------------------------
+// Elasticsearch
+// ---------------------------------------------------------------------------
+
+/// A stand-in for Elasticsearch on a real socket. It notes what it is asked and says yes to everything.
+priv struct FakeEs {
+    asked: Vec<str> = []
+    /// What a search finds.
+    hit: i64 = 0
+}
+
+priv fn fake_es_reply(es: Mutex<FakeEs>, line: str) -> str {
+    Mutex.with(es) { s =>
+        s.asked.push(line.clone())
+        if line.contains("/_search") { "{\"hits\":{\"total\":{\"value\":1},\"hits\":[{\"_id\":\"${s.hit}\",\"_score\":1.5}]}}" } else if line.contains("/_cluster/health") { "{\"status\":\"green\"}" } else if line.contains("/_count") { "{\"count\":42}" } else if line.contains("/_bulk") { "{\"errors\":false}" } else { "{}" }
+    }
+}
+
+/// The request lines since the last call.
+priv fn fake_es_asked(es: Mutex<FakeEs>) -> Vec<str> { Mutex.with(es) { s => std.mem.replace(mut s.asked, []) } }
+
+priv fn fake_es_talk(peer: std.os.Fd, es: Mutex<FakeEs>) needs { std.sys.Net } fails { std.sys.IoError } {
+    let rx = std.bytes.Bytes.new()
+    let whole: u64 = 0
+    while whole == 0 || rx.len() < whole {
+        if std.sys.Net.recv_upto(peer, mut rx, 65_536)? == 0 { return }
+        let text = std.text.from_utf8_lossy(rx.view_of())
+        let end = std.bytes.find(rx.view_of(), 0, rx.len(), b"\r\n\r\n")
+        if whole > 0 || end >= rx.len() { continue }
+        whole = end + 4
+        for l in text.split("\r\n") { if std.text.ascii_lower_str(l).starts_with("content-length:") { whole = end + 4 + (std.num.parse_u64(l[15..].trim()) ?? 0) } }
+    }
+    let line = std.text.from_utf8_lossy(rx.view_of()).split(" HTTP/1.1")[0].clone()
+    let reply = fake_es_reply(es, line)
+    std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.1 200 OK\r\nX-Elastic-Product: Elasticsearch\r\nContent-Type: application/json\r\nContent-Length: ${reply.len()}\r\nConnection: close\r\n\r\n${if line.starts_with("HEAD ") { "" } else { reply }}"))?
+}
+
+priv fn fake_es_serve(listener: std.os.Fd, stop: Atomic<u32>, es: Mutex<FakeEs>) needs { std.sys.Net, std.sys.Clock } {
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    while stop.load(.Acquire) == 0 {
+        let got: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(listener)?) } catch { _ => .None }
+        if move got is .Some(peer) {
+            let _ = try std.sys.Net.set_nonblocking(peer, false)
+            let _ = try fake_es_talk(peer, es)
+            std.sys.Net.close_quiet(move peer)
+        } else {
+            std.sys.Clock.sleep(std.time.millis(2))
+        }
+    }
+}
+
+/// What the searches of the front end find: the page of the theme and the route API.
+priv fn both_searches(env: FrontEnv, words: str) -> Vec<str> needs { FrontIo, FrontPlugins, BlockPlugins } {
+    env.page_cache.purge()
+    let q = "/?s=${bp.core.url_encode(words)}"
+    [body(get(env, q)), route_json(env, q)]
+}
+
+test "search: all of it asks Elasticsearch when the site has one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, FrontPlugins.None, BlockPlugins.None } {
+        let s = open_site(DEFAULT_THEME)?
+        defer close_site(move s)
+        make_news(mut s.env)?
+        assert !s.env.es.is_enabled()
+        // PostgreSQL knows no such word, so whoever finds the article has asked the other one.
+        for found in both_searches(s.env, "qqqq") { assert !found.contains("eidisi-5") }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 32 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let es: Mutex<FakeEs> = Mutex.new(FakeEs { hit: post_id_of(s.env, "eidisi-5")? })
+        defer { let _ = Mutex.into_inner(move es) }
+        let stop: Atomic<u32> = Atomic.new(0)
+        s.env.es = bp.search.EsConfig { url: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}", index: "bp_test" }
+        scope {
+            let server = fork { fake_es_serve(listener, stop, es) }
+            defer {
+                stop.store(1, .Release)
+                let _ = server.join()
+            }
+            for found in both_searches(s.env, "qqqq") { assert found.contains("eidisi-5") }
+            let asked = fake_es_asked(es)
+            assert asked.len() == 2 && asked.all({ l => l.starts_with("POST /bp_test/_search") })
+        }
+    }
+}
+
+test "search: PostgreSQL answers while Elasticsearch is out of reach" {
+    provide { std.sys.Host, FrontPlugins.None, BlockPlugins.None } {
+        let s = open_site(DEFAULT_THEME)?
+        defer close_site(move s)
+        make_news(mut s.env)?
+        let own = both_searches(s.env, "ΑΛΛΑΓΗ")
+        assert own.all({ found => found.contains("eidisi-5") })
+        s.env.es = bp.search.EsConfig { url: "http://127.0.0.1:1", timeout_ms: 1_000 }
+        assert s.env.es.is_enabled()
+        let away = both_searches(s.env, "ΑΛΛΑΓΗ")
+        assert away.all({ found => found.contains("eidisi-5") }) && away[0].contains("14 αποτελέσματα")
+        assert wire<RouteFound>(away[1])?.search.total == 14
+    }
+}

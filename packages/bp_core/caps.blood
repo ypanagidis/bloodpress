@@ -1,0 +1,254 @@
+namespace bp.core
+
+// Roles and capabilities: the default WordPress roles, what plugins add to them, and
+// `map_meta_cap()` for a single site.
+
+// The role lists are what WordPress 7.2 installs. Plugins add to them with
+// `SiteRegistry.register_role_cap()`.
+const ADMINISTRATOR_CAPS: str = " switch_themes edit_themes activate_plugins edit_plugins edit_users edit_files manage_options moderate_comments manage_categories manage_links upload_files import unfiltered_html edit_posts edit_others_posts edit_published_posts publish_posts edit_pages read level_10 level_9 level_8 level_7 level_6 level_5 level_4 level_3 level_2 level_1 level_0 edit_others_pages edit_published_pages publish_pages delete_pages delete_others_pages delete_published_pages delete_posts delete_others_posts delete_published_posts delete_private_posts edit_private_posts read_private_posts delete_private_pages edit_private_pages read_private_pages delete_users create_users unfiltered_upload edit_dashboard update_plugins delete_plugins install_plugins update_themes install_themes update_core list_users remove_users promote_users edit_theme_options delete_themes export "
+const EDITOR_CAPS: str = " moderate_comments manage_categories manage_links upload_files unfiltered_html edit_posts edit_others_posts edit_published_posts publish_posts edit_pages read level_7 level_6 level_5 level_4 level_3 level_2 level_1 level_0 edit_others_pages edit_published_pages publish_pages delete_pages delete_others_pages delete_published_pages delete_posts delete_others_posts delete_published_posts delete_private_posts edit_private_posts read_private_posts delete_private_pages edit_private_pages read_private_pages "
+const AUTHOR_CAPS: str = " upload_files edit_posts edit_published_posts publish_posts read level_2 level_1 level_0 delete_posts delete_published_posts "
+const CONTRIBUTOR_CAPS: str = " edit_posts read level_1 level_0 delete_posts "
+const SUBSCRIBER_CAPS: str = " read level_0 "
+
+priv fn role_cap_list(role: str) -> str {
+    match role {
+        "administrator" => ADMINISTRATOR_CAPS
+        "editor" => EDITOR_CAPS
+        "author" => AUTHOR_CAPS
+        "contributor" => CONTRIBUTOR_CAPS
+        "subscriber" => SUBSCRIBER_CAPS
+        _ => ""
+    }
+}
+
+/// The capabilities of a role; none for a role that does not exist.
+pub fn role_caps(role: str) -> Vec<str> {
+    std.text.split_whitespace(role_cap_list(role))
+}
+
+/// What a capability check needs in the end. `do_not_allow` is never granted.
+priv fn primitive_cap(cap: str) -> str {
+    match cap {
+        "promote_user" | "add_users" => "promote_users"
+        "remove_user" => "remove_users"
+        "edit_user" => "edit_users"
+        "delete_user" => "delete_users"
+        "edit_css" => "unfiltered_html"
+        "upload_themes" => "install_themes"
+        "upload_plugins" => "install_plugins"
+        "update_languages" => "install_languages"
+        "deactivate_plugins" | "activate_plugin" | "deactivate_plugin" => "activate_plugins"
+        "resume_plugin" => "resume_plugins"
+        "resume_theme" => "resume_themes"
+        "customize" => "edit_theme_options"
+        "manage_post_tags" | "edit_categories" | "edit_post_tags" | "delete_categories" | "delete_post_tags" => "manage_categories"
+        "assign_categories" | "assign_post_tags" => "edit_posts"
+        "setup_network" | "export_others_personal_data" | "erase_others_personal_data" | "manage_privacy_options" => "manage_options"
+        "update_php" => "update_core"
+        // Off on a stock single site: no multisite, no link manager, no unfiltered uploads.
+        "unfiltered_upload" | "manage_links" | "delete_site" => "do_not_allow"
+        // These ask about one object: use `user_can_post`.
+        "edit_post" | "edit_page" | "delete_post" | "delete_page" | "read_post" | "read_page" | "publish_post" => "do_not_allow"
+        _ => if cap.ends_with("_blocks") { cap.replace("_blocks", "_posts") } else { cap.clone() }
+    }
+}
+
+/// `user_can()` for a capability that is not about one post. Honours the user's roles, what plugins
+/// added to them (`User.plugin_caps`), then
+/// `extra_caps_json` (`{"cap": true}` grants, `false` takes away, even from a role).
+pub fn user_has_cap(user: User, cap: str) -> bool {
+    if cap == "exist" { return true }
+    if cap == "update_https" { return user_has_cap(user, "manage_options") && user_has_cap(user, "update_core") }
+    holds_cap(user, primitive_cap(cap))
+}
+
+priv fn holds_cap(user: User, cap: str) -> bool {
+    if cap == "do_not_allow" || cap.is_empty() { return false }
+    if user.extra_caps_json.len() > 2 {
+        let own = try { std.json.Cursor.new(std.bytes.of_str(user.extra_caps_json)).opt_bool(cap)? } catch { std.json.Bad { .. } => .None }
+        if own is .Some(granted) { return granted }
+    }
+    if user.plugin_caps.contains(cap) { return true }
+    for role in user.roles {
+        if role == cap || in_words(role_cap_list(role), cap) { return true }
+    }
+    // Capabilities WordPress derives from others instead of storing.
+    match cap {
+        "install_languages" => holds_cap(user, "update_core") || holds_cap(user, "install_plugins") || holds_cap(user, "install_themes")
+        "resume_plugins" => holds_cap(user, "activate_plugins")
+        "resume_themes" => holds_cap(user, "switch_themes")
+        "view_site_health_checks" => holds_cap(user, "install_plugins")
+        _ => false
+    }
+}
+
+/// `edit_user`, which everyone has over their own account.
+pub fn user_can_edit_user(user: User, target_id: i64) -> bool {
+    user.id > 0 && (user.id == target_id || user_has_cap(user, "edit_users"))
+}
+
+/// The capabilities a post type asks for (`WP_Post_Type::$cap`).
+pub struct PostTypeCaps {
+    pub read: str
+    pub edit: str
+    pub edit_others: str
+    pub edit_published: str
+    pub edit_private: str
+    pub publish: str
+    pub read_private: str
+    pub delete: str
+    pub delete_others: str
+    pub delete_published: str
+    pub delete_private: str
+    pub create: str
+}
+
+/// The capabilities named after a type: `posts` gives `edit_posts`, `edit_others_posts` and so on.
+priv fn caps_for_plural(plural: str) -> PostTypeCaps {
+    PostTypeCaps {
+        read: "read"
+        edit: "edit_$plural"
+        edit_others: "edit_others_$plural"
+        edit_published: "edit_published_$plural"
+        edit_private: "edit_private_$plural"
+        publish: "publish_$plural"
+        read_private: "read_private_$plural"
+        delete: "delete_$plural"
+        delete_others: "delete_others_$plural"
+        delete_published: "delete_published_$plural"
+        delete_private: "delete_private_$plural"
+        create: "edit_$plural"
+    }
+}
+
+/// One capability for every action.
+priv fn caps_all(cap: str, read: str) -> PostTypeCaps {
+    PostTypeCaps {
+        read: read.clone()
+        edit: cap.clone()
+        edit_others: cap.clone()
+        edit_published: cap.clone()
+        edit_private: cap.clone()
+        publish: cap.clone()
+        read_private: cap.clone()
+        delete: cap.clone()
+        delete_others: cap.clone()
+        delete_published: cap.clone()
+        delete_private: cap.clone()
+        create: cap.clone()
+    }
+}
+
+/// Types not listed here use the post capabilities, WordPress's default for custom types.
+/// Patterns (`wp_block`) use them as well: their own `publish_blocks` and `*_private_blocks`
+/// are only names for the post ones, as the REST API and block editor treat them.
+pub fn post_type_caps(post_type: str) -> PostTypeCaps {
+    match post_type {
+        "page" => caps_for_plural("pages")
+        "attachment" => PostTypeCaps { create: "upload_files", ..caps_for_plural("posts") }
+        "wp_block" => PostTypeCaps { read: "edit_posts", create: "publish_posts", ..caps_for_plural("posts") }
+        "nav_menu_item" | "wp_navigation" => caps_all("edit_theme_options", "read")
+        "wp_template" | "wp_template_part" => caps_all("edit_theme_options", "edit_theme_options")
+        "wp_font_family" | "wp_font_face" => PostTypeCaps { edit_private: "edit_private_posts", delete_private: "delete_private_posts", ..caps_all("edit_theme_options", "edit_theme_options") }
+        "wp_global_styles" => PostTypeCaps {
+            read: "edit_posts"
+            edit: "edit_theme_options"
+            edit_others: "edit_theme_options"
+            edit_published: "edit_theme_options"
+            delete_others: "edit_theme_options"
+            delete_published: "edit_theme_options"
+            create: "edit_theme_options"
+            ..caps_for_plural("posts")
+        }
+        _ => caps_for_plural("posts")
+    }
+}
+
+priv fn is_author(user: User, post: Post) -> bool {
+    user.id > 0 && post.post_author == user.id
+}
+
+/// Published and scheduled posts need the `published` capability. So does one that was so
+/// before it went to the trash, which WordPress notes in `_wp_trash_meta_status`.
+priv fn counts_as_published(post: Post) -> bool {
+    let status = post.post_status.clone()
+    if status == "trash" { status = meta_text(post.meta_json, "_wp_trash_meta_status") }
+    status == "publish" || status == "future"
+}
+
+/// A meta value from `{"key": "value"}` or `{"key": ["value"]}`; "" when it is not there.
+priv fn meta_text(meta_json: str, key: str) -> str {
+    try {
+        let field = std.json.Cursor.new(std.bytes.of_str(meta_json)).opt_field(key)?
+        let .Some(value) = field else { return "" }
+        if value.kind()? is .Array { value.index(0)?.as_str()? } else { value.as_str()? }
+    } catch { std.json.Bad { .. } => "" }
+}
+
+/// `edit_post`.
+pub fn user_can_edit_post(user: User, post: Post) -> bool {
+    let caps = post_type_caps(post.post_type)
+    if is_author(user, post) {
+        return user_has_cap(user, if counts_as_published(post) { caps.edit_published } else { caps.edit })
+    }
+    if !user_has_cap(user, caps.edit_others) { return false }
+    match post.post_status {
+        "publish" | "future" => user_has_cap(user, caps.edit_published)
+        "private" => user_has_cap(user, caps.edit_private)
+        _ => true
+    }
+}
+
+/// `delete_post`. WordPress also asks for `manage_options` when the post is the site's front
+/// page or posts page; the caller, which has the settings, must check that.
+pub fn user_can_delete_post(user: User, post: Post) -> bool {
+    let caps = post_type_caps(post.post_type)
+    if is_author(user, post) {
+        return user_has_cap(user, if counts_as_published(post) { caps.delete_published } else { caps.delete })
+    }
+    if !user_has_cap(user, caps.delete_others) { return false }
+    match post.post_status {
+        "publish" | "future" => user_has_cap(user, caps.delete_published)
+        "private" => user_has_cap(user, caps.delete_private)
+        _ => true
+    }
+}
+
+/// `publish_post`.
+pub fn user_can_publish_post(user: User, post: Post) -> bool {
+    user_has_cap(user, post_type_caps(post.post_type).publish)
+}
+
+/// `get_post_status()` is public: published, or an attachment of no post that is not private,
+/// trashed or an auto-draft.
+priv fn has_public_status(post: Post) -> bool {
+    match post.post_status {
+        "publish" => true
+        "private" | "trash" | "auto-draft" => false
+        _ => post.post_type == "attachment" && post.post_parent == 0
+    }
+}
+
+/// `read_post`, for a logged-in user. Visitors hold no capability at all, not even `read`:
+/// show them a post when its status is public, without asking here. An attachment that
+/// inherits its status from a post is judged as if that post were not public; ask about the
+/// post itself first.
+pub fn user_can_read_post(user: User, post: Post) -> bool {
+    let caps = post_type_caps(post.post_type)
+    if has_public_status(post) || is_author(user, post) { return user_has_cap(user, caps.read) }
+    if post.post_status == "private" { return user_has_cap(user, caps.read_private) }
+    user_can_edit_post(user, post)
+}
+
+/// `user_can( $user, $cap, $post )`: the post and page meta capabilities; any other
+/// capability is checked without the post.
+pub fn user_can_post(user: User, cap: str, post: Post) -> bool {
+    match cap {
+        "edit_post" | "edit_page" => user_can_edit_post(user, post)
+        "delete_post" | "delete_page" => user_can_delete_post(user, post)
+        "read_post" | "read_page" => user_can_read_post(user, post)
+        "publish_post" => user_can_publish_post(user, post)
+        _ => user_has_cap(user, cap)
+    }
+}

@@ -1,0 +1,2709 @@
+namespace bp.admin
+
+// The frame around every admin screen: the request, who is asking, nonces, templates, the page
+// head, the menu, the toolbar, the footer and the scripts.
+//
+// Markup that never changes is kept as WordPress prints it, at the end of each file, with
+// `[[...]]` where a value goes (see `fill`). Everything else is built here.
+
+/// What the admin screens need, loaded once when the server starts.
+pub struct AdminEnv {
+    pub rest: bp.rest.RestEnv
+    pub assets: AssetRegistry
+}
+
+/// One HTTP request, with its query and form fields decoded.
+pub struct AdminRequest {
+    pub method: str = "GET"
+    pub path: str = "/"
+    /// The PHP file the path names, such as `edit.php`.
+    pub script: str = ""
+    pub query: str = ""
+    pub headers: Vec<(str, str)> = []
+    pub is_secure: bool = false
+    pub get: Vec<(str, str)> = []
+    pub post: Vec<(str, str)> = []
+    pub files: Vec<UploadedFile> = []
+}
+
+/// A request together with its user and the site's current options.
+pub struct AdminCtx {
+    pub req: AdminRequest
+    pub user: bp.core.User = bp.core.User {}
+    /// The session token inside the cookie; nonces are bound to it.
+    pub token: str = ""
+    /// Seconds since 1970.
+    pub now: i64 = 0
+    /// The site's offset from UTC in seconds.
+    pub tz_offset: i64 = 0
+    pub options: Map<str, str> = Map.new()
+    pub pending_comments: i64 = 0
+    /// What plugins add to the menu.
+    pub menu_items: Vec<AdminMenuItem> = []
+    /// Whether the editor lays content out as for a classic theme, whatever the theme is.
+    pub classic_layout: bool = false
+}
+
+/// One admin screen, ready to be put into the frame.
+pub struct AdminPage {
+    pub title: str = ""
+    pub language: str = "en-US"
+    /// `edit-post`, `dashboard`: `pagenow` in JavaScript.
+    pub screen_id: str = ""
+    /// The PHP file, which also names the body class.
+    pub hook: str = ""
+    pub parent_file: str = ""
+    pub submenu_file: str = ""
+    pub post_type: str = ""
+    pub taxonomy: str = ""
+    pub body_class: str = ""
+    pub is_block_editor: bool = false
+    pub styles: Vec<str> = []
+    /// Stylesheets asked for after the toolbar's.
+    pub late_styles: Vec<str> = []
+    /// Script modules the page starts.
+    pub modules: Vec<str> = []
+    /// Script modules that scripts of the page import by names they get as data.
+    pub imported: Vec<str> = []
+    /// Whose help panel to show when it is not the one of `screen_id`; `-` for none.
+    pub help_id: str = ""
+    /// Label and address of "View Post" in the toolbar.
+    pub view_link: Option<(str, str)> = .None
+    /// Markup at the end of the page's styles.
+    pub head_extra: str = ""
+    /// Scripts of the page itself, in its head.
+    pub head_js: str = ""
+    /// Scripts a page asks for besides those on every screen, in order.
+    pub scripts: Vec<str> = []
+    /// Scripts asked for after the toolbar's, such as the media library's.
+    pub late_scripts: Vec<str> = []
+    /// Script data (`*-js-extra`) that replaces the usual data of a handle.
+    pub extras: Vec<(str, str)> = []
+    pub inlines: Vec<InlineScript> = []
+    /// More code for the end of a script's `-js-after` element, for texts too long to look through
+    /// on every request: whoever adds it has already passed it through `push_js`.
+    pub ready_js: Vec<ReadyScript> = []
+    pub inline_styles: Vec<InlineScript> = []
+    /// Scripts and stylesheets that WordPress does not have, by the handles this page asks for.
+    pub more_scripts: Vec<ScriptDef> = []
+    pub more_styles: Vec<StyleDef> = []
+    /// The form inside "Screen Options"; empty for none.
+    pub screen_options: str = ""
+    pub content: str = ""
+    /// Printed after `#wpfooter`, before the scripts.
+    pub footer: str = ""
+    pub after_scripts: str = ""
+}
+
+/// Code that `push_js` has made safe, in pieces that follow each other without a break.
+pub struct ReadyScript {
+    pub handle: str
+    pub pieces: Vec<str> = []
+}
+
+// ---------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------
+
+priv fn make_request(method: str, path: str, query: str, headers: [(str, str)], body: [u8], is_secure: bool) -> AdminRequest {
+    let hs: Vec<(str, str)> = []
+    for h in headers { hs.push(h.clone()) }
+    let r = AdminRequest { method: std.text.ascii_upper_str(method), path: path.clone(), query: query.clone(), headers: hs, is_secure }
+    r.script = script_of(path)
+    r.get = bp.core.parse_query(query)
+    if r.method != "POST" { return r }
+    let kind = header_of(r, "content-type")
+    if std.text.ascii_lower_str(kind).starts_with("application/x-www-form-urlencoded") {
+        r.post = bp.core.parse_query(std.text.from_utf8_lossy(body))
+    } else if parse_multipart(kind, body) is .Some(form) {
+        r.post = form.0.clone()
+        r.files = form.1.clone()
+    }
+    r
+}
+
+/// `/wp-admin/` is `index.php`; anything that is not a plain file name is empty.
+priv fn script_of(path: str) -> str {
+    if path == "/wp-login.php" { return "wp-login.php" }
+    if path == ADMIN_BASE || path == "/wp-admin/" { return "index.php" }
+    let name = std.text.strip_prefix(path, "/wp-admin/") ?? ""
+    if name.contains("/") || !name.ends_with(".php") { "" } else { name }
+}
+
+priv fn header_of(r: AdminRequest, name: str) -> str {
+    for h in r.headers {
+        if std.text.ascii_lower_str(h.0) == name { return h.1.clone() }
+    }
+    ""
+}
+
+/// The value of a cookie as the browser sent it, still URL-encoded.
+priv fn cookie_of(r: AdminRequest, name: str) -> Option<str> {
+    for h in r.headers {
+        if std.text.ascii_lower_str(h.0) != "cookie" { continue }
+        for part in h.1.split(";") {
+            let p = part.trim()
+            let eq = p.find("=") ?? continue
+            if p[..eq].clone() == name { return .Some(p[eq + 1..].clone()) }
+        }
+    }
+    .None
+}
+
+/// The last value of a field, as in PHP; empty when it was not sent.
+pub fn field(xs: [(str, str)], name: str) -> str {
+    let out = ""
+    for x in xs {
+        if x.0 == name { out = x.1.clone() }
+    }
+    out
+}
+
+pub fn has_field(xs: [(str, str)], name: str) -> bool {
+    for x in xs {
+        if x.0 == name { return true }
+    }
+    false
+}
+
+/// Every value of a list field: `name[]` and `name[3]`.
+pub fn fields(xs: [(str, str)], name: str) -> Vec<str> {
+    let start = "$name["
+    let out: Vec<str> = []
+    for x in xs {
+        if x.0.starts_with(start) && x.0.ends_with("]") { out.push(x.1.clone()) }
+    }
+    out
+}
+
+pub fn get_arg(c: AdminCtx, name: str) -> str { field(c.req.get, name) }
+pub fn post_arg(c: AdminCtx, name: str) -> str { field(c.req.post, name) }
+
+/// PHP's `$_REQUEST`: a form field wins over the query.
+pub fn any_arg(c: AdminCtx, name: str) -> str {
+    if has_field(c.req.post, name) { post_arg(c, name) } else { get_arg(c, name) }
+}
+
+pub fn any_list(c: AdminCtx, name: str) -> Vec<str> {
+    let out = fields(c.req.post, name)
+    if out.is_empty() { fields(c.req.get, name) } else { out }
+}
+
+pub fn is_post(c: AdminCtx) -> bool { c.req.method == "POST" }
+
+/// `absint()`: 0 for anything that is not a positive number.
+priv fn to_id(s: str) -> i64 {
+    let n = std.num.parse_i64(s.trim()) catch { std.Malformed { .. } | std.Overflow { .. } => return 0 }
+    if n < 0 { 0 } else { n }
+}
+
+priv fn to_int(s: str, fallback: i64) -> i64 {
+    std.num.parse_i64(s.trim()) catch { std.Malformed { .. } | std.Overflow { .. } => fallback }
+}
+
+priv fn to_ids(xs: [str]) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for x in xs {
+        let n = to_id(x)
+        if n > 0 && !out.contains(n) { out.push(n) }
+    }
+    out
+}
+
+/// `sanitize_key()`: lowercase letters, digits, dashes and underscores.
+pub fn clean_key(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = std.text.ascii_lower(s.byte(i))
+        if std.text.is_ascii_alnum(b) || b == '-' || b == '_' { out.push_byte(b) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// `sanitize_text_field()`: one line of text without tags.
+pub fn clean_text(s: str) -> str {
+    let plain = bp.core.strip_all_tags(s)
+    std.text.join(std.text.split_whitespace(plain), " ")
+}
+
+// ---------------------------------------------------------------------------
+// Escaping
+// ---------------------------------------------------------------------------
+
+/// `esc_attr()`; also right for text.
+pub fn esc(s: str) -> str {
+    let h = bp.core.HtmlBuf.new()
+    h.attr(s)
+    h.into_str()
+}
+
+/// `esc_url()` for a URL this server built: `&` becomes `&#038;`.
+pub fn esc_url(s: str) -> str { esc(s).replace("&amp;", "&#038;") }
+
+/// A link from a comment or a profile. Anything but http, https and mailto becomes empty, so
+/// `javascript:` cannot get into a page.
+priv fn esc_foreign_url(s: str) -> str {
+    let t = s.trim()
+    let low = std.text.ascii_lower_str(t)
+    if low.starts_with("http://") || low.starts_with("https://") || low.starts_with("mailto:") { esc_url(t) } else { "" }
+}
+
+/// JSON for a script: `<` and `>` are escaped, as with JSON_HEX_TAG.
+priv fn script_json(json: str) -> str { json.replace("<", "\\u003C").replace(">", "\\u003E") }
+
+/// A string as a JavaScript literal.
+pub fn js_str(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str(mut b, s)
+    script_json(std.text.from_utf8_lossy(b.view_of()))
+}
+
+/// `number_format_i18n()`.
+pub fn num(n: i64) -> str {
+    let digits = "$n"
+    let out = std.bytes.Bytes.new()
+    let len = digits.len()
+    for i in 0..len {
+        let c = digits.byte(i)
+        if i > 0 && (len - i) % 3 == 0 && digits.byte(i - 1) != '-' { out.push_byte(',') }
+        out.push_byte(c)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn plural(n: i64, one: str, many: str) -> str { if n == 1 { one.clone() } else { many.clone() } }
+
+// ---------------------------------------------------------------------------
+// Dates
+// ---------------------------------------------------------------------------
+
+priv const MONTH_NAMES: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+priv const DAY_NAMES: [str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+
+/// The number at `from..from + n` of an ISO date, 0 when it is too short.
+priv fn iso_part(iso: str, from: u64, n: u64) -> i64 {
+    if from + n > iso.len() { return 0 }
+    let out: i64 = 0
+    for i in from..from + n {
+        let c = iso.byte(i)
+        if c < '0' || c > '9' { return 0 }
+        out = out * 10 + (c - '0').to_i64()
+    }
+    out
+}
+
+priv fn month_name(m: i64) -> str {
+    if m < 1 || m > 12 { "" } else { MONTH_NAMES[(m - 1).to_u64()].clone() }
+}
+
+pub fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// Day of the week of a date, 0 for Sunday.
+priv fn week_day(y: i64, m: i64, d: i64) -> u64 {
+    if m < 1 || m > 12 { return 0 }
+    let shift: [i64; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4]
+    let yy = if m < 3 { y - 1 } else { y }
+    ((yy + yy / 4 - yy / 100 + yy / 400 + shift[(m - 1).to_u64()] + d) % 7).to_u64() % 7
+}
+
+/// PHP's `date()` for an ISO date in the site's time zone.
+pub fn php_date(form: str, iso: str) -> str {
+    let y = iso_part(iso, 0, 4)
+    let m = iso_part(iso, 5, 2)
+    let d = iso_part(iso, 8, 2)
+    let hh = iso_part(iso, 11, 2)
+    let h12 = if hh % 12 == 0 { 12 } else { hh % 12 }
+    let day = DAY_NAMES[week_day(y, m, d)].clone()
+    let month = month_name(m)
+    let out = ""
+    let escaped = false
+    for ch in form.chars() {
+        if escaped {
+            escaped = false
+            std.text.push_scalar(mut out, ch)
+            continue
+        }
+        if ch == '\\' {
+            escaped = true
+            continue
+        }
+        if ch == 'Y' { out.push("$y") }
+        else if ch == 'y' { out.push(two(y % 100)) }
+        else if ch == 'm' { out.push(two(m)) }
+        else if ch == 'n' { out.push("$m") }
+        else if ch == 'F' { out.push(month) }
+        else if ch == 'M' { out.push(cut(month, 3)) }
+        else if ch == 'd' { out.push(two(d)) }
+        else if ch == 'j' { out.push("$d") }
+        else if ch == 'l' { out.push(day) }
+        else if ch == 'D' { out.push(cut(day, 3)) }
+        else if ch == 'S' { out.push(ordinal(d)) }
+        else if ch == 'w' { out.push("${week_day(y, m, d)}") }
+        else if ch == 'H' { out.push(two(hh)) }
+        else if ch == 'G' { out.push("$hh") }
+        else if ch == 'h' { out.push(two(h12)) }
+        else if ch == 'g' { out.push("$h12") }
+        else if ch == 'i' { out.push(two(iso_part(iso, 14, 2))) }
+        else if ch == 's' { out.push(two(iso_part(iso, 17, 2))) }
+        else if ch == 'a' { out.push(if hh < 12 { "am" } else { "pm" }) }
+        else if ch == 'A' { out.push(if hh < 12 { "AM" } else { "PM" }) }
+        else { std.text.push_scalar(mut out, ch) }
+    }
+    out
+}
+
+priv fn ordinal(d: i64) -> str {
+    if d >= 11 && d <= 13 { return "th" }
+    match d % 10 {
+        1 => "st"
+        2 => "nd"
+        3 => "rd"
+        _ => "th"
+    }
+}
+
+/// The first `n` bytes of plain ASCII text.
+pub fn cut(s: str, n: u64) -> str {
+    let end = s.floor_char_boundary(std.num.min(n, s.len()))
+    s[..end].clone()
+}
+
+/// Now, on the site's clock.
+pub fn local_now(c: AdminCtx) -> str { bp.core.unix_to_iso(c.now + c.tz_offset) }
+
+/// The offset of the site's clock from UTC. PostgreSQL knows the time zones.
+priv fn zone_offset(env: AdminEnv, options: Map<str, str>) -> i64 needs { bp.rest.RestIo } {
+    let zone = options.lookup_str("timezone_string") ?? ""
+    if zone.is_empty() || zone == "UTC" {
+        let hours = std.num.parse_f64(options.lookup_str("gmt_offset") ?? "0") catch { std.Malformed { .. } => 0.0 }
+        return std.num.clamp((hours * 3600.0).to_i64(), -50400, 50400)
+    }
+    let res = try env.rest.db.query("SELECT EXTRACT(EPOCH FROM ((now() AT TIME ZONE $1) - (now() AT TIME ZONE 'UTC')))::bigint", [bp.db.p_str(zone)], 0)
+    match res {
+        .Ok(r) => bp.db.first_i64(r)
+        .Err(_) => 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Site
+// ---------------------------------------------------------------------------
+
+pub fn site_url(env: AdminEnv) -> str { no_slash(env.rest.config.site_url) }
+pub fn home_url(env: AdminEnv) -> str { no_slash(env.rest.config.home_url) }
+pub fn admin_url(env: AdminEnv, file: str) -> str { "${site_url(env)}/wp-admin/$file" }
+
+pub fn no_slash(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' { end -= 1 }
+    s[..end].clone()
+}
+
+/// The path part of the site's address: "/" or "/blog/".
+priv fn site_path(env: AdminEnv) -> str {
+    let url = site_url(env)
+    let host = (url.find("://") ?? 0) + 3
+    let slash = url.find_from("/", std.num.min(host, url.len())) ?? url.len()
+    if slash >= url.len() { "/" } else { "${url[slash..]}/" }
+}
+
+priv fn site_host(env: AdminEnv) -> str {
+    let url = site_url(env)
+    let at = url.find("://") ?? return url
+    let rest = url[at + 3..].clone()
+    let end = rest.find("/") ?? rest.len()
+    rest[..end].clone()
+}
+
+pub fn option(c: AdminCtx, name: str) -> str { c.options.lookup_str(name) ?? "" }
+
+pub fn option_int(c: AdminCtx, name: str, fallback: i64) -> i64 { to_int(option(c, name), fallback) }
+
+pub fn blog_name(c: AdminCtx, env: AdminEnv) -> str {
+    let name = option(c, "blogname")
+    if name.is_empty() { env.rest.config.blog_name.clone() } else { name }
+}
+
+pub fn can(c: AdminCtx, cap: str) -> bool { bp.core.user_has_cap(c.user, cap) }
+
+pub fn need_cap(c: AdminCtx, cap: str) fails { bp.core.BpError } {
+    if !can(c, cap) { fail .Forbidden("Sorry, you are not allowed to access this page.") }
+}
+
+/// The site's configuration with the options as they are now: the server read its copy at start.
+priv fn live_config(env: AdminEnv, c: AdminCtx) -> bp.core.SiteConfig {
+    let cfg = env.rest.config.clone()
+    if c.options.contains_str("permalink_structure") { cfg.permalink_structure = option(c, "permalink_structure") }
+    cfg
+}
+
+/// `get_permalink()`.
+pub fn permalink(env: AdminEnv, c: AdminCtx, p: bp.core.Post) -> str {
+    let ctx = bp.blocks.RenderContext { site: live_config(env, c) }
+    if p.post_type == "attachment" { return "${home_url(env)}/?attachment_id=${p.id}" }
+    if p.post_status == "draft" || p.post_status == "pending" || p.post_status == "auto-draft" || p.post_status == "future" {
+        return match p.post_type {
+            "page" => "${home_url(env)}/?page_id=${p.id}"
+            "post" => "${home_url(env)}/?p=${p.id}"
+            t => "${home_url(env)}/?post_type=$t&p=${p.id}"
+        }
+    }
+    bp.blocks.post_permalink(p, ctx)
+}
+
+/// Gravatar's address for an email address. The browser fetches it; this server does not.
+priv fn avatar_url(email: str, size: i64) -> str {
+    let hash = bp.core.sha256_hex(std.bytes.of_str(std.text.ascii_lower_str(email.trim())))
+    "https://secure.gravatar.com/avatar/$hash?s=$size&d=mm&r=g"
+}
+
+priv fn avatar(email: str, size: i64) -> str {
+    let one = esc_url(avatar_url(email, size))
+    let two_x = esc_url(avatar_url(email, size * 2))
+    "<img alt='' src='$one' srcset='$two_x 2x' class='avatar avatar-$size photo' height='$size' width='$size' loading='lazy' decoding='async'/>"
+}
+
+// ---------------------------------------------------------------------------
+// Nonces
+// ---------------------------------------------------------------------------
+
+pub fn nonce(env: AdminEnv, c: AdminCtx, action: str) -> str {
+    bp.core.wp_create_nonce(env.rest.config, action, c.user.id, c.token, c.now)
+}
+
+pub fn nonce_ok(env: AdminEnv, c: AdminCtx, given: str, action: str) -> bool {
+    bp.core.wp_verify_nonce(env.rest.config, given, action, c.user.id, c.token, c.now) > 0
+}
+
+/// `check_admin_referer()`.
+pub fn need_nonce(env: AdminEnv, c: AdminCtx, action: str) fails { bp.core.BpError } {
+    if !nonce_ok(env, c, any_arg(c, "_wpnonce"), action) { fail .Forbidden("The link you followed has expired.") }
+}
+
+/// A URL with its nonce, escaped for an attribute, as `wp_nonce_url()` returns it.
+pub fn nonce_url(env: AdminEnv, c: AdminCtx, url: str, action: str) -> str {
+    let sep = if url.contains("?") { "&" } else { "?" }
+    esc("$url${sep}_wpnonce=${nonce(env, c, action)}")
+}
+
+/// The hidden fields of `wp_nonce_field()`.
+pub fn nonce_field(env: AdminEnv, c: AdminCtx, action: str, name: str) -> str {
+    "<input type=\"hidden\" id=\"$name\" name=\"$name\" value=\"${nonce(env, c, action)}\" />${referer_field(c)}"
+}
+
+priv fn referer_field(c: AdminCtx) -> str {
+    "<input type=\"hidden\" name=\"_wp_http_referer\" value=\"${esc_url(request_uri(c))}\" />"
+}
+
+/// The address of this request, without the arguments that only report what was just done.
+priv fn request_uri(c: AdminCtx) -> str {
+    if c.req.query.is_empty() { return c.req.path.clone() }
+    let keep: Vec<str> = []
+    for pair in c.req.query.split("&") {
+        let name = pair[..pair.find("=") ?? pair.len()].clone()
+        if name != "_wp_http_referer" && name != "settings-updated" && name != "message" { keep.push(pair.clone()) }
+    }
+    if keep.is_empty() { c.req.path.clone() } else { "${c.req.path}?${std.text.join(keep, "&")}" }
+}
+
+// ---------------------------------------------------------------------------
+// Templates
+// ---------------------------------------------------------------------------
+
+/// Puts values into a template:
+///  - `[[raw:x]]`, `[[attr:x]]`: the value `x` as it is, or escaped; options are values too
+///  - `[[nonce:action]]`, `[[site]]`, `[[host]]`, `[[ver]]`, `[[date:F j, Y]]`
+///  - `[[date_opt:x]]`: now, in the format the option `x` holds
+///  - `[[checked:x=v]]`, `[[sel:x=v]]`: `checked='checked'` or `selected` when `x` is `v`
+///  - `[[options:x]]...[[end]]`: marks the `<option>` whose value is `x`
+priv fn fill(env: AdminEnv, c: AdminCtx, tpl: str, vals: Map<str, str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(tpl.len() + 1024)
+    let at: u64 = 0
+    while true {
+        let open = tpl.find_from("[[", at) ?? break
+        let close = tpl.find_from("]]", open) ?? break
+        out.push_str(tpl[at..open])
+        let tag = tpl[open + 2..close].clone()
+        at = close + 2
+        if tag.starts_with("options:") {
+            let end = tpl.find_from("[[end]]", at) ?? tpl.len()
+            let inner = fill(env, c, tpl[at..end].clone(), vals)
+            out.push_str(mark_option(inner, value_of(c, vals, tag[8..].clone())))
+            at = std.num.min(end + 7, tpl.len())
+            continue
+        }
+        out.push_str(template_value(env, c, tag, vals))
+    }
+    out.push_str(tpl[at..])
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn value_of(c: AdminCtx, vals: Map<str, str>, key: str) -> str {
+    vals.lookup_str(key) ?? option(c, key)
+}
+
+priv fn template_value(env: AdminEnv, c: AdminCtx, tag: str, vals: Map<str, str>) -> str {
+    let colon = tag.find(":") ?? tag.len()
+    let kind = tag[..colon].clone()
+    let key = if colon < tag.len() { tag[colon + 1..].clone() } else { "" }
+    match kind {
+        "raw" => value_of(c, vals, key)
+        "attr" => if key == "_referer" { esc_url(request_uri(c)) } else { esc(value_of(c, vals, key)) }
+        "nonce" => nonce(env, c, key)
+        "site" => site_url(env)
+        "host" => site_host(env)
+        "ver" => env.assets.version.version.clone()
+        "date" => esc(php_date(key, local_now(c)))
+        "date_opt" => esc(php_date(value_of(c, vals, key), local_now(c)))
+        "checked" => if is_value(c, vals, key) { " checked='checked' " } else { " " }
+        "sel" => if is_value(c, vals, key) { "selected" } else { "" }
+        _ => ""
+    }
+}
+
+priv fn is_value(c: AdminCtx, vals: Map<str, str>, key: str) -> bool {
+    let eq = key.find("=") ?? return false
+    value_of(c, vals, key[..eq].clone()) == key[eq + 1..].clone()
+}
+
+/// Selects the `<option>` with this value. An option without a `value` is worth its text.
+priv fn mark_option(html: str, value: str) -> str {
+    let want = esc(value)
+    for q in ["\"", "'"] {
+        let hit = " value=$q$want$q"
+        let at = html.find(hit) ?? continue
+        let end = at + hit.len()
+        return "${html[..end]} selected='selected'${html[end..]}"
+    }
+    let hit = "<option>$want</option>"
+    let at = html.find(hit) ?? return html.clone()
+    "${html[..at + 7]} selected='selected'${html[at + 7..]}"
+}
+
+// ---------------------------------------------------------------------------
+// Responses
+// ---------------------------------------------------------------------------
+
+priv const ADMIN_HEADERS: str = "Expires: Wed, 11 Jan 1984 05:00:00 GMT\r\nCache-Control: no-cache, must-revalidate, max-age=0, no-store, private\r\nX-Frame-Options: SAMEORIGIN\r\nContent-Security-Policy: frame-ancestors 'self';\r\nReferrer-Policy: strict-origin-when-cross-origin\r\n"
+
+pub fn respond(status: u16, content_type: str, move body: str) -> http.Response {
+    http.Response { status, content_type: content_type.clone(), headers: ADMIN_HEADERS, body: .Text(body) }
+}
+
+priv fn html_page(status: u16, move body: str) -> http.Response {
+    respond(status, "text/html; charset=UTF-8", move body)
+}
+
+/// Text for a header line: control characters would start a new header.
+priv fn header_text(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == ' ' { out.push_str("%20") } else if b > ' ' && b != 127 { out.push_byte(b) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn redirect_with(location: str, cookies: str) -> http.Response {
+    let headers = "$ADMIN_HEADERS${cookies}X-Redirect-By: WordPress\r\nLocation: ${header_text(location)}\r\n"
+    http.Response { status: 302, content_type: "text/html; charset=UTF-8", headers, body: .Empty }
+}
+
+pub fn redirect(location: str) -> http.Response { redirect_with(location, "") }
+
+/// Where a form may send the browser afterwards (`wp_validate_redirect()`): this site only.
+priv fn safe_target(env: AdminEnv, target: str, fallback: str) -> str {
+    let t = target.trim()
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b < ' ' || b == '\\' || b == 127 { return fallback.clone() }
+    }
+    if t.is_empty() { return fallback.clone() }
+    if t.starts_with("/") { return if t.starts_with("//") { fallback.clone() } else { t } }
+    for base in [site_url(env), home_url(env)] {
+        if !t.starts_with(base) { continue }
+        let rest = t[base.len()..].clone()
+        if rest.is_empty() || rest.starts_with("/") || rest.starts_with("?") || rest.starts_with("#") { return t }
+    }
+    // `edit.php?post_type=page`: relative to the admin.
+    let end = t.find("?") ?? t.len()
+    let file = t[..end].clone()
+    if file.ends_with(".php") && clean_key(file[..file.len() - 4].clone()) == file[..file.len() - 4].clone() { return admin_url(env, t) }
+    fallback.clone()
+}
+
+/// The page the form was on, without old messages.
+pub fn back_to(env: AdminEnv, c: AdminCtx, fallback: str) -> str {
+    let ref = any_arg(c, "_wp_http_referer")
+    if ref.is_empty() { ref = header_of(c.req, "referer") }
+    without_args(safe_target(env, ref, fallback), ["message", "ids", "trashed", "untrashed", "deleted", "updated", "locked", "skipped", "settings-updated", "error", "activate", "deactivate", "approved", "unapproved", "spammed", "unspammed", "update"])
+}
+
+pub fn in_list(xs: [str], s: str) -> bool {
+    for x in xs {
+        if x == s { return true }
+    }
+    false
+}
+
+/// A URL without the named query arguments.
+priv fn without_args(url: str, names: [str]) -> str {
+    let mark = url.find("?") ?? return url.clone()
+    let keep: Vec<str> = []
+    for pair in url[mark + 1..].clone().split("&") {
+        let name = pair[..pair.find("=") ?? pair.len()].clone()
+        if !pair.is_empty() && !in_list(names, name) { keep.push(pair.clone()) }
+    }
+    if keep.is_empty() { url[..mark].clone() } else { "${url[..mark]}?${std.text.join(keep, "&")}" }
+}
+
+pub fn with_arg(url: str, name: str, value: str) -> str { bp.core.add_query_arg(url, name, value) }
+
+/// `wp_die()`: a page of its own with a message. `html` is markup.
+pub fn die_page(status: u16, title: str, html: str) -> http.Response {
+    let t = esc(title)
+    html_page(status, "<!DOCTYPE html>\n<html lang=\"en-US\">\n<head>\n\t<meta http-equiv=\"Content-Type\" content=\"text/html; charset=UTF-8\" />\n\t<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n\t\t<meta name='robots' content='max-image-preview:large, noindex, follow' />\n\t<title>$t</title>\n\t$DIE_CSS</head>\n<body id=\"error-page\">\n\t<div class=\"wp-die-message\">$html</div></body>\n</html>\n")
+}
+
+/// The page for a failure. What the database said stays out of it.
+priv fn error_page(e: bp.core.BpError) -> http.Response {
+    let status = e.status_code()
+    if status >= 500 { return die_page(500, "WordPress &rsaquo; Error", "<p>There has been a critical error on this website.</p>") }
+    let back = if status == 403 { "" } else { "\n<p><a href='javascript:history.back()'>&laquo; Back</a></p>" }
+    die_page(status, "WordPress › Error", "<p>${esc(e.message())}</p>$back")
+}
+
+// ---------------------------------------------------------------------------
+// Who is asking
+// ---------------------------------------------------------------------------
+
+/// The user of a genuine cookie whose session is still in `bp_user_sessions`.
+priv fn session_user(env: AdminEnv, raw: str, scheme: str, now: i64) -> Option<(bp.core.User, str)> needs { bp.rest.RestIo } fails { bp.core.BpError } {
+    if raw.len() > 4096 { return .None }
+    let .Some(parts) = bp.core.parse_auth_cookie(raw) else { return .None }
+    let .Some(user) = bp.db.get_user_by_login(env.rest.db, parts.0)? else { return .None }
+    let .Some(token) = bp.core.verify_auth_cookie(env.rest.config, raw, user, scheme, now) else { return .None }
+    let .Some(s) = bp.db.get_session(env.rest.db, bp.core.sha256_hex(std.bytes.of_str(token)), now)? else { return .None }
+    if s.user_id != user.id { return .None }
+    .Some((user, token))
+}
+
+/// Checks the admin cookie, then the site-wide one. Over HTTPS only the secure admin cookie will
+/// do for screens, since the site-wide one may also travel over plain HTTP.
+priv fn find_user(env: AdminEnv, r: AdminRequest, now: i64, any_cookie: bool) -> Option<(bp.core.User, str)> needs { bp.rest.RestIo } fails { bp.core.BpError } {
+    let site = env.rest.config.site_url.clone()
+    let (name, scheme) = if r.is_secure { (bp.core.secure_auth_cookie_name(site), "secure_auth") } else { (bp.core.auth_cookie_name(site), "auth") }
+    if cookie_of(r, name) is .Some(raw) {
+        if session_user(env, raw, scheme, now)? is .Some(found) { return .Some(found) }
+    }
+    if r.is_secure && !any_cookie { return .None }
+    if cookie_of(r, bp.core.logged_in_cookie_name(site)) is .Some(raw) { return session_user(env, raw, "logged_in", now)? }
+    .None
+}
+
+priv fn unix_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+/// A context for someone who is not logged in.
+priv fn guest_ctx(env: AdminEnv, move r: AdminRequest) -> AdminCtx needs { bp.rest.RestIo } fails { bp.core.BpError } {
+    let options = bp.db.load_autoload_options(env.rest.db)?
+    let tz_offset = zone_offset(env, options)
+    AdminCtx { req: r, now: unix_now(), tz_offset, options }
+}
+
+/// The context of a logged-in user, or none.
+priv fn user_ctx(env: AdminEnv, move r: AdminRequest, any_cookie: bool) -> Option<AdminCtx> needs { bp.rest.RestIo } fails { bp.core.BpError } {
+    let now = unix_now()
+    let .Some(found) = find_user(env, r, now, any_cookie)? else { return .None }
+    let c = guest_ctx(env, move r)?
+    c.user = found.0.clone()
+    env.rest.registry.grant_role_caps(mut c.user)
+    c.token = found.1.clone()
+    if can(c, "edit_posts") { c.pending_comments = bp.db.get_comment_counts(env.rest.db, 0)?.awaiting_moderation }
+    .Some(c)
+}
+
+/// `auth_redirect()`: to the login form, and back here afterwards.
+priv fn login_redirect(env: AdminEnv, r: AdminRequest) -> http.Response {
+    let here = "${site_scheme_host(env)}${r.path}${if r.query.is_empty() { "" } else { "?${r.query}" }}"
+    redirect("${site_url(env)}/wp-login.php?redirect_to=${bp.core.url_encode(here)}&reauth=1")
+}
+
+priv fn site_scheme_host(env: AdminEnv) -> str {
+    let url = site_url(env)
+    let scheme = url[..(url.find("://") ?? 0)].clone()
+    if scheme.is_empty() { url } else { "$scheme://${site_host(env)}" }
+}
+
+// ---------------------------------------------------------------------------
+// Icons
+// ---------------------------------------------------------------------------
+
+/// `wp_get_icon()`, new in 7.2.
+priv fn icon(name: str, size: i64) -> str {
+    let look = if name == "bar-wp-logo" { "fill=\"currentColor\"" } else { "style=\"fill: none\" stroke=\"currentColor\" stroke-width=\"1.5\"" }
+    "<svg aria-hidden=\"true\" focusable=\"false\" height=\"$size\" width=\"$size\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" $look>${icon_paths(name)}</svg>\n"
+}
+
+priv fn has_icons(env: AdminEnv) -> bool { env.assets.version.is_7_2_or_newer }
+
+// ---------------------------------------------------------------------------
+// Menu
+// ---------------------------------------------------------------------------
+
+priv struct SubItem { title: str, file: str, class: str = "" }
+
+priv struct MenuItem {
+    position: i64
+    title: str = ""
+    file: str = ""
+    class: str = ""
+    id: str = ""
+    /// A Dashicon, or `data:` for an image; menus of core have an icon by `id` as well.
+    icon: str = ""
+    separator: bool = false
+    subs: Vec<SubItem> = []
+}
+
+/// Post types of core that show their screens somewhere else than in a menu of their own.
+priv fn has_own_menu(t: bp.core.PostTypeDef) -> bool {
+    if !t.show_ui { return false }
+    match t.slug {
+        "post" | "page" => true
+        "attachment" | "revision" | "nav_menu_item" | "custom_css" | "customize_changeset" | "oembed_cache" | "user_request" | "wp_block" | "wp_template" | "wp_template_part" | "wp_global_styles" | "wp_navigation" | "wp_font_family" | "wp_font_face" => false
+        _ => true
+    }
+}
+
+priv fn has_screens(t: bp.core.TaxonomyDef) -> bool {
+    t.show_ui && t.slug != "nav_menu" && t.slug != "link_category" && t.slug != "post_format" && t.slug != "wp_theme" && t.slug != "wp_template_part_area" && t.slug != "wp_pattern_category"
+}
+
+priv fn taxonomy_cap(slug: str) -> str { if slug == "post_tag" { "manage_post_tags" } else { "manage_categories" } }
+
+priv fn sub(mut m: MenuItem, ok: bool, title: str, file: str) {
+    if ok { m.subs.push(SubItem { title: title.clone(), file: file.clone() }) }
+}
+
+priv fn post_type_menu(env: AdminEnv, c: AdminCtx, t: bp.core.PostTypeDef, position: i64) -> MenuItem {
+    let is_core = t.slug == "post" || t.slug == "page"
+    let file = if t.slug == "post" { "edit.php" } else { "edit.php?post_type=${t.slug}" }
+    let new_file = if t.slug == "post" { "post-new.php" } else { "post-new.php?post_type=${t.slug}" }
+    let m = MenuItem {
+        position
+        title: esc(t.name)
+        file
+        class: if t.slug == "post" { "menu-top menu-icon-post open-if-no-js" } else { "menu-top menu-icon-${t.slug}" }
+        id: if is_core { "menu-${t.slug}s" } else { "menu-posts-${t.slug}" }
+        icon: if is_core { "dashicons-admin-${t.slug}" } else { t.menu_icon.clone() }
+    }
+    let caps = bp.core.post_type_caps(t.slug)
+    sub(mut m, can(c, caps.edit), "All ${esc(t.name)}", m.file.clone())
+    sub(mut m, can(c, caps.create), "Add ${esc(t.singular_name)}", new_file)
+    for tax in env.rest.registry.taxonomies {
+        if !has_screens(tax) || !tax.object_types.contains(t.slug) { continue }
+        let suffix = if t.slug == "post" { "" } else { "&amp;post_type=${t.slug}" }
+        sub(mut m, can(c, taxonomy_cap(tax.slug)), esc(tax.name), "edit-tags.php?taxonomy=${tax.slug}$suffix")
+    }
+    m
+}
+
+priv fn awaiting(n: i64) -> str {
+    "${num(n)} ${plural(n, "Comment", "Comments")} in moderation"
+}
+
+/// The menu this user sees, in order, with separators.
+priv fn build_menu(env: AdminEnv, c: AdminCtx) -> Vec<MenuItem> {
+    let out: Vec<MenuItem> = []
+    let home = MenuItem { position: 2, title: "Dashboard", file: "index.php", class: "menu-top menu-top-first menu-icon-dashboard", id: "menu-dashboard", icon: "dashicons-dashboard" }
+    sub(mut home, true, "Home", "index.php")
+    sub(mut home, can(c, "update_core"), "Updates <span class=\"update-plugins count-0\"><span class=\"update-count\">0</span></span>", "update-core.php")
+    out.push(home)
+    out.push(MenuItem { position: 4, separator: true, class: "wp-menu-separator" })
+    if can(c, "upload_files") {
+        let m = MenuItem { position: 10, title: "Media", file: "upload.php", class: "menu-top menu-icon-media", id: "menu-media", icon: "dashicons-admin-media" }
+        sub(mut m, true, "Library", "upload.php")
+        sub(mut m, true, "Add Media File", "media-new.php")
+        out.push(m)
+    }
+    if can(c, "edit_posts") {
+        let n = c.pending_comments
+        let title = "Comments <span class=\"awaiting-mod count-$n\"><span class=\"pending-count\" aria-hidden=\"true\">${num(n)}</span><span class=\"comments-in-moderation-text screen-reader-text\">${awaiting(n)}</span></span>"
+        out.push(MenuItem { position: 25, title, file: "edit-comments.php", class: "menu-top menu-icon-comments", id: "menu-comments", icon: "dashicons-admin-comments" })
+    }
+    out.push(MenuItem { position: 59, separator: true, class: "wp-menu-separator" })
+    site_menus(env, c, mut out)
+    let last: i64 = 25
+    for t in env.rest.registry.post_types {
+        if !has_own_menu(t) || !can(c, bp.core.post_type_caps(t.slug).edit) { continue }
+        let at = if t.slug == "post" { 5 } else if t.slug == "page" { 20 } else if t.menu_position > 0 { t.menu_position } else {
+            last += 1
+            last
+        }
+        while menu_taken(out, at) { at += 1 }
+        out.push(post_type_menu(env, c, t, at))
+    }
+    add_plugin_menus(c, mut out)
+    out.sort_by { a, b => a.position.cmp(b.position) }
+    finish_menu(mut out)
+    out
+}
+
+priv fn menu_taken(xs: [MenuItem], at: i64) -> bool {
+    // Positions core keeps, whether this user sees those menus or not.
+    let core: [i64; 13] = [2, 4, 5, 10, 20, 25, 59, 60, 65, 70, 75, 80, 99]
+    for p in core {
+        if p == at && at != 5 && at != 20 { return true }
+    }
+    for x in xs {
+        if x.position == at { return true }
+    }
+    false
+}
+
+/// Appearance, Plugins, Users, Tools and Settings.
+priv fn site_menus(env: AdminEnv, c: AdminCtx, mut out: Vec<MenuItem>) {
+    if can(c, "switch_themes") || can(c, "edit_theme_options") {
+        let m = MenuItem { position: 60, title: "Appearance", file: "themes.php", class: "menu-top menu-icon-appearance", id: "menu-appearance", icon: "dashicons-admin-appearance" }
+        sub(mut m, true, "Themes <span class=\"update-plugins count-0\"><span class=\"theme-count\">0</span></span>", "themes.php")
+        if can(c, "install_themes") { m.subs.push(SubItem { title: "Add Theme", file: "theme-install.php", class: "hide-if-no-js" }) }
+        sub(mut m, can(c, "edit_theme_options"), "Editor", "site-editor.php")
+        sub(mut m, can(c, "edit_theme_options") && has_icons(env), "Fonts", "font-library.php")
+        out.push(m)
+    }
+    if can(c, "activate_plugins") {
+        let m = MenuItem { position: 65, title: "Plugins <span class=\"update-plugins count-0\"><span class=\"plugin-count\">0</span></span>", file: "plugins.php", class: "menu-top menu-icon-plugins", id: "menu-plugins", icon: "dashicons-admin-plugins" }
+        sub(mut m, true, "Installed Plugins", "plugins.php")
+        sub(mut m, can(c, "install_plugins"), "Add Plugin", "plugin-install.php")
+        out.push(m)
+    }
+    if can(c, "list_users") {
+        let m = MenuItem { position: 70, title: "Users", file: "users.php", class: "menu-top menu-icon-users", id: "menu-users", icon: "dashicons-admin-users" }
+        sub(mut m, true, "All Users", "users.php")
+        sub(mut m, can(c, "create_users"), "Add User", "user-new.php")
+        sub(mut m, true, "Profile", "profile.php")
+        out.push(m)
+    } else {
+        out.push(MenuItem { position: 70, title: "Profile", file: "profile.php", class: "menu-top menu-icon-users", id: "menu-users", icon: "dashicons-admin-users" })
+    }
+    if can(c, "edit_posts") {
+        let m = MenuItem { position: 75, title: "Tools", file: "tools.php", class: "menu-top menu-icon-tools", id: "menu-tools", icon: "dashicons-admin-tools" }
+        sub(mut m, true, "Available Tools", "tools.php")
+        sub(mut m, can(c, "import"), "Import", "import.php")
+        sub(mut m, can(c, "export"), "Export", "export.php")
+        sub(mut m, can(c, "view_site_health_checks"), "Site Health <span class=\"menu-counter site-health-counter count-0\"><span class=\"count\">0</span></span>", "site-health.php")
+        out.push(m)
+    }
+    if can(c, "manage_options") {
+        let m = MenuItem { position: 80, title: "Settings", file: "options-general.php", class: "menu-top menu-icon-settings", id: "menu-settings", icon: "dashicons-admin-settings" }
+        for (title, file) in SETTINGS_SCREENS { sub(mut m, true, title, file) }
+        out.push(m)
+    }
+}
+
+/// Drops separators with nothing on one side, and marks the first and last menu of each group.
+priv fn finish_menu(mut xs: Vec<MenuItem>) {
+    let i: u64 = 0
+    while i < xs.len() {
+        let useless = xs[i].separator && (i + 1 >= xs.len() || i == 0 || xs[i - 1].separator)
+        if useless {
+            let _ = try xs.remove(i)
+        } else {
+            i += 1
+        }
+    }
+    for k in 0..xs.len() {
+        // A lone entry that leads where its menu leads is not worth a submenu.
+        if xs[k].subs.len() == 1 && xs[k].subs[0].file == xs[k].file { xs[k].subs.clear() }
+        if xs[k].separator { continue }
+        if k > 0 && xs[k - 1].separator { xs[k].class = "${xs[k].class} menu-top-first" }
+        if k + 1 >= xs.len() || xs[k + 1].separator { xs[k].class = "${xs[k].class} menu-top-last" }
+    }
+}
+
+priv fn menu_image(env: AdminEnv, m: MenuItem) -> str {
+    if has_icons(env) && !icon_paths(m.id).is_empty() {
+        return "<div class='wp-menu-image dashicons-before svg-icon' aria-hidden='true'>${icon(m.id, 24)}</div>"
+    }
+    if m.icon.starts_with("dashicons-") { return "<div class='wp-menu-image dashicons-before ${esc(m.icon)}' aria-hidden='true'><br /></div>" }
+    if m.icon.starts_with("data:image/svg+xml;base64,") { return "<div class='wp-menu-image svg' style=\"background-image:url('${esc(m.icon)}')\" aria-hidden='true'><br /></div>" }
+    if m.icon.is_empty() || m.icon == "none" || m.icon == "div" { return "<div class='wp-menu-image dashicons-before' aria-hidden='true'><br /></div>" }
+    "<div class='wp-menu-image dashicons-before' aria-hidden='true'><img src=\"${esc_foreign_url(m.icon)}\" alt=\"\" /></div>"
+}
+
+priv fn push_menu_item(mut h: bp.core.HtmlBuf, env: AdminEnv, page: AdminPage, m: MenuItem, first: bool) {
+    let cls: Vec<str> = []
+    if first { cls.push("wp-first-item") }
+    if !m.subs.is_empty() { cls.push("wp-has-submenu") }
+    let aria = ""
+    let here = m.file == page.parent_file || (page.post_type.is_empty() && m.file == page.hook)
+    if here && !m.separator {
+        if m.subs.is_empty() {
+            cls.push("current")
+            aria = "aria-current=\"page\""
+        } else {
+            cls.push("wp-has-current-submenu wp-menu-open")
+        }
+    } else {
+        cls.push("wp-not-current-submenu")
+        if !m.subs.is_empty() { aria = "data-ariahaspopup" }
+    }
+    cls.push(m.class.clone())
+    let class = "class=\"${std.text.join(cls, " ")}\""
+    if m.separator {
+        h.raw("\n\t<li $class aria-hidden=\"true\"><div class=\"separator\"></div></li>")
+        return
+    }
+    let target = if m.subs.is_empty() { m.file.clone() } else { m.subs[0].file.clone() }
+    h.raw("\n\t<li $class id=\"${m.id}\">\n\t<a href='$target' $class $aria>${menu_image(env, m)}<div class='wp-menu-name'>${m.title}</div></a>")
+    if !m.subs.is_empty() {
+        h.raw("\n\t<ul class='wp-submenu wp-submenu-wrap'><li class='wp-submenu-head' aria-hidden='true'>${m.title}</li>")
+        let lead = true
+        for s in m.subs {
+            push_sub_item(mut h, page, s, lead)
+            lead = false
+        }
+        h.raw("</ul>")
+    }
+    h.raw("</li>")
+}
+
+priv fn push_sub_item(mut h: bp.core.HtmlBuf, page: AdminPage, s: SubItem, lead: bool) {
+    let cls: Vec<str> = []
+    if lead { cls.push("wp-first-item") }
+    let here = if page.submenu_file.is_empty() { s.file == page.hook } else { s.file == page.submenu_file }
+    if here { cls.push("current") }
+    if !s.class.is_empty() { cls.push(s.class.clone()) }
+    let class = if cls.is_empty() { "" } else { " class=\"${std.text.join(cls, " ")}\"" }
+    let aria = if here { " aria-current=\"page\"" } else { "" }
+    h.raw("<li$class><a href='${s.file}'$class$aria>${s.title}</a></li>")
+}
+
+priv fn push_menu(mut h: bp.core.HtmlBuf, env: AdminEnv, page: AdminPage, menu: [MenuItem]) {
+    h.raw("\n<div id=\"adminmenumain\" role=\"navigation\" aria-label=\"Main menu\">\n<a href=\"#wpbody-content\" class=\"screen-reader-shortcut\">Skip to main content</a>\n<a href=\"#wp-toolbar\" class=\"screen-reader-shortcut\">Skip to toolbar</a>\n<div id=\"adminmenuback\"></div>\n<div id=\"adminmenuwrap\">\n<ul id=\"adminmenu\">\n\n")
+    let first = true
+    for m in menu {
+        push_menu_item(mut h, env, page, m, first)
+        first = false
+    }
+    let arrow = if has_icons(env) { icon("collapse", 24) } else { "" }
+    h.raw("<li id=\"collapse-menu\" class=\"hide-if-no-js\"><button type=\"button\" id=\"collapse-button\" aria-label=\"Collapse Main Menu\" aria-expanded=\"true\"><span class=\"collapse-button-icon\" aria-hidden=\"true\">$arrow</span><span class=\"collapse-button-label\">Collapse Menu</span></button></li></ul>\n</div>\n</div>\n")
+}
+
+// ---------------------------------------------------------------------------
+// Toolbar
+// ---------------------------------------------------------------------------
+
+priv fn bar_icon(env: AdminEnv, name: str) -> str {
+    if has_icons(env) { "<span class=\"ab-icon svg-icon\" aria-hidden=\"true\">${icon(name, 24)}</span>" } else { "<span class=\"ab-icon\" aria-hidden=\"true\"></span>" }
+}
+
+/// `title` is markup.
+priv fn bar_link(id: str, title: str, url: str) -> str {
+    "<li role='group' id='wp-admin-bar-$id'><a class='ab-item' role=\"menuitem\" href='${esc_url(url)}'>$title</a></li>"
+}
+
+/// The WordPress logo, the site's name, the command palette and the comments bubble.
+priv fn push_bar_start(mut h: bp.core.HtmlBuf, env: AdminEnv, c: AdminCtx) {
+    h.raw("<li role='group' id='wp-admin-bar-menu-toggle'><a class='ab-item' role=\"menuitem\" href='#'>${bar_icon(env, "bar-menu-toggle")}<span class=\"screen-reader-text\">Menu</span></a></li>")
+    let about = esc_url(admin_url(env, "about.php"))
+    h.raw("<li role='group' id='wp-admin-bar-wp-logo' class=\"menupop\"><a class='ab-item' role=\"menuitem\" aria-expanded=\"false\" href='$about'>${bar_icon(env, "bar-wp-logo")}<span class=\"screen-reader-text\">About WordPress</span></a><div class=\"ab-sub-wrapper\"><ul role='menu' aria-label='About WordPress' id='wp-admin-bar-wp-logo-default' class=\"ab-submenu\">")
+    h.raw(bar_link("about", "About WordPress", admin_url(env, "about.php")))
+    h.raw(bar_link("contribute", "Get Involved", admin_url(env, "contribute.php")))
+    h.raw("</ul><ul role='menu' aria-label='About WordPress' id='wp-admin-bar-wp-logo-external' class=\"ab-sub-secondary ab-submenu\">")
+    h.raw(bar_link("wporg", "WordPress.org", "https://wordpress.org/"))
+    h.raw(bar_link("documentation", "Documentation", "https://wordpress.org/documentation/"))
+    h.raw(bar_link("learn", "Learn WordPress", "https://learn.wordpress.org/"))
+    h.raw(bar_link("support-forums", "Support", "https://wordpress.org/support/forums/"))
+    h.raw(bar_link("feedback", "Feedback", "https://wordpress.org/support/forum/requests-and-feedback"))
+    h.raw("</ul></div></li>")
+    let name = esc(blog_name(c, env))
+    let home = "${home_url(env)}/"
+    h.raw("<li role='group' id='wp-admin-bar-site-name' class=\"menupop\"><a class='ab-item' role=\"menuitem\" aria-expanded=\"false\" href='${esc_url(home)}'>${if has_icons(env) { bar_icon(env, "bar-site-name") } else { "" }}$name</a><div class=\"ab-sub-wrapper\"><ul role='menu' aria-label='$name' id='wp-admin-bar-site-name-default' class=\"ab-submenu\">")
+    h.raw(bar_link("view-site", "Visit Site", home))
+    h.raw("</ul></div></li>")
+    h.raw("<li role='group' id='wp-admin-bar-command-palette' class=\"hide-if-no-js\"><a class='ab-item' role=\"menuitem\" href='#' onclick='wp.data.dispatch( &quot;core/commands&quot; ).open(); return false;'>${bar_icon(env, "bar-command-palette")}<span class=\"ab-label\"><kbd>Ctrl+K</kbd><span class=\"screen-reader-text\"> Open command palette</span></span></a>$PALETTE_JS</li>")
+    if can(c, "edit_posts") {
+        let n = c.pending_comments
+        h.raw(bar_link("comments", "${bar_icon(env, "menu-comments")}<span class=\"ab-label awaiting-mod pending-count count-$n\" aria-hidden=\"true\">${num(n)}</span><span class=\"screen-reader-text comments-in-moderation-text\">${awaiting(n)}</span>", admin_url(env, "edit-comments.php")))
+    }
+}
+
+/// "New" and what this user may add.
+priv fn push_bar_new(mut h: bp.core.HtmlBuf, env: AdminEnv, c: AdminCtx) {
+    let items: Vec<(str, str, str)> = []
+    if can(c, bp.core.post_type_caps("post").create) { items.push(("new-post", "Post", "post-new.php")) }
+    if can(c, "upload_files") { items.push(("new-media", "Media", "media-new.php")) }
+    if can(c, bp.core.post_type_caps("page").create) { items.push(("new-page", "Page", "post-new.php?post_type=page")) }
+    for t in env.rest.registry.post_types {
+        if t.slug == "post" || t.slug == "page" || !has_own_menu(t) || !can(c, bp.core.post_type_caps(t.slug).create) { continue }
+        items.push(("new-${t.slug}", esc(t.singular_name), "post-new.php?post_type=${t.slug}"))
+    }
+    if can(c, "create_users") { items.push(("new-user", "User", "user-new.php")) }
+    if items.is_empty() { return }
+    h.raw("<li role='group' id='wp-admin-bar-new-content' class=\"menupop\"><a class='ab-item' role=\"menuitem\" aria-expanded=\"false\" href='${esc_url(admin_url(env, items[0].2))}'>${bar_icon(env, "bar-new-content")}<span class=\"ab-label\">New</span></a><div class=\"ab-sub-wrapper\"><ul role='menu' aria-label='New' id='wp-admin-bar-new-content-default' class=\"ab-submenu\">")
+    for i in items { h.raw(bar_link(i.0, i.1, admin_url(env, i.2))) }
+    h.raw("</ul></div></li>")
+}
+
+priv fn push_admin_bar(mut h: bp.core.HtmlBuf, env: AdminEnv, c: AdminCtx, view_link: Option<(str, str)>) {
+    h.raw("\t\t<div id=\"wpadminbar\" class=\"nojq nojs\">\n\t\t\t\t\t\t<div class=\"quicklinks\" id=\"wp-toolbar\" role=\"navigation\" aria-label=\"Toolbar\">\n\t\t\t\t<ul role='menu' id='wp-admin-bar-root-default' class=\"ab-top-menu\">")
+    push_bar_start(mut h, env, c)
+    push_bar_new(mut h, env, c)
+    if view_link is .Some(v) { h.raw(bar_link("view", esc(v.0), v.1)) }
+    let name = esc(c.user.display_name)
+    let login = esc(c.user.user_login)
+    let profile = esc_url(admin_url(env, "profile.php"))
+    let howdy = if has_icons(env) { "<span class=\"display-name user-display-name\">$name</span>" } else { "Howdy, <span class=\"display-name\">$name</span>" }
+    h.raw("</ul><ul role='menu' id='wp-admin-bar-top-secondary' class=\"ab-top-secondary ab-top-menu\"><li role='group' id='wp-admin-bar-my-account' class=\"menupop with-avatar\"><a class='ab-item' role=\"menuitem\" aria-expanded=\"false\" href='$profile'>$howdy${avatar(c.user.user_email, 28)}</a><div class=\"ab-sub-wrapper\"><ul role='menu' aria-label='$name' id='wp-admin-bar-user-actions' class=\"ab-submenu\"><li role='group' id='wp-admin-bar-user-info'><a class='ab-item' role=\"menuitem\" href='$profile'>${avatar(c.user.user_email, 64)}<span class='display-name howdy'>Howdy, <span class='user-display-name'>$name</span></span><span class='username'${if login == name { " hidden" } else { "" }}>$login</span><span class='display-name edit-profile'>Edit Profile</span></a></li>")
+    h.raw(bar_link("logout", "Log Out", logout_url(env, c)))
+    h.raw("</ul></div></li></ul>\t\t\t</div>\n\t\t\t\t\t</div>\n\n\t\t")
+}
+
+/// The address that ends the session, not escaped.
+priv fn logout_url(env: AdminEnv, c: AdminCtx) -> str {
+    "${site_url(env)}/wp-login.php?action=logout&_wpnonce=${nonce(env, c, "log-out")}"
+}
+
+// ---------------------------------------------------------------------------
+// Script data
+// ---------------------------------------------------------------------------
+
+/// The data WordPress prints before a script (`wp_localize_script()`), empty for none.
+priv fn script_extra(env: AdminEnv, c: AdminCtx, handle: str) -> str {
+    let ajax = "${site_path(env)}wp-admin/admin-ajax.php"
+    match handle {
+        "utils" => "var userSettings = {\"url\":${js_str(site_path(env))},\"uid\":\"${c.user.id}\",\"time\":\"${c.now}\",\"secure\":\"${if c.req.is_secure { "1" } else { "" }}\"};"
+        "common" => "var bulkActionObserverIds = {\"bulk_action\":\"action\",\"changeit\":\"new_role\"};"
+        "heartbeat" => "var heartbeatSettings = {\"nonce\":\"${nonce(env, c, "heartbeat-nonce")}\"};"
+        "wp-util" => "var _wpUtilSettings = {\"ajax\":{\"url\":${js_str(ajax)}}};"
+        "wp-api-request" => "var wpApiSettings = {\"root\":${js_str(rest_root(env))},\"nonce\":\"${nonce(env, c, "wp_rest")}\",\"versionString\":\"wp/v2/\"};"
+        "wp-ajax-response" => "var wpAjax = {\"noPerm\":\"Sorry, you are not allowed to do that.\",\"broken\":\"An error occurred while processing your request. Please try again later.\"};"
+        "admin-comments" => "var adminCommentsSettings = {\"hotkeys_highlight_first\":\"${esc(get_arg(c, "hotkeys_highlight_first"))}\",\"hotkeys_highlight_last\":\"${esc(get_arg(c, "hotkeys_highlight_last"))}\"};"
+        "updates" => "var _wpUpdatesSettings = {\"ajax_nonce\":\"${nonce(env, c, "updates")}\"};"
+        "user-profile" => "var userProfileL10n = {\"user_id\":\"0\",\"nonce\":\"${nonce(env, c, "reset-password-for-0")}\"};"
+        "zxcvbn-async" => "var _zxcvbnSettings = {\"src\":${js_str("${site_url(env)}/wp-includes/js/zxcvbn.min.js")}};"
+        "password-strength-meter" => PWS_L10N
+        "quicktags" => QUICKTAGS_L10N
+        "wplink" => WPLINK_L10N
+        "mce-view" => MCE_VIEW_L10N
+        "mediaelement" => MEJS_SETTINGS
+        "plupload-handlers" => PLUPLOAD_L10N
+        "wp-plupload" => "$PLUPLOAD_L10N\n${fill(env, c, PLUPLOAD_SETTINGS, max_upload_vals())}"
+        "media-models" => "var _wpMediaModelsL10n = {\"settings\":{\"ajaxurl\":${js_str(ajax)},\"post\":{\"id\":0}}};"
+        "media-grid" => "var _wpMediaGridSettings = {\"adminUrl\":${js_str("${site_path(env)}wp-admin/")},\"queryVars\":{}};"
+        "media-views" => media_views_extra(env, c, "{\"id\":0}", [])
+        "thickbox" => "var thickboxL10n = {\"next\":\"Next \\u003E\",\"prev\":\"\\u003C Prev\",\"image\":\"Image\",\"of\":\"of\",\"close\":\"Close\",\"noiframes\":\"This feature requires inline frames. You have iframes disabled or your browser does not support them.\",\"loadingAnimation\":${js_str("${site_url(env)}/wp-includes/js/thickbox/loadingAnimation.gif")}};"
+        _ => ""
+    }
+}
+
+priv fn max_upload_vals() -> Map<str, str> {
+    let v: Map<str, str> = Map.new()
+    v.insert("max_upload", "$MAX_UPLOAD_BYTES")
+    v
+}
+
+/// `post` is a JSON object with the post media is added to.
+priv fn media_views_extra(env: AdminEnv, c: AdminCtx, post: str, months: [bp.core.MonthCount]) -> str {
+    let ms: Vec<str> = []
+    for m in months { ms.push("{\"year\":\"${m.year}\",\"month\":\"${m.month}\",\"text\":\"${month_name(m.month)} ${m.year}\"}") }
+    let docs = "\"application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.ms-word.document.macroEnabled.12,application/vnd.ms-word.template.macroEnabled.12,application/vnd.oasis.opendocument.text,application/vnd.apple.pages,application/pdf,application/vnd.ms-xpsdocument,application/oxps,application/rtf,application/wordperfect,application/octet-stream\":\"Documents\",\"application/vnd.apple.numbers,application/vnd.oasis.opendocument.spreadsheet,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel.sheet.macroEnabled.12,application/vnd.ms-excel.sheet.binary.macroEnabled.12\":\"Spreadsheets\",\"application/x-gzip,application/rar,application/x-tar,application/zip,application/x-7z-compressed\":\"Archives\""
+    let embed = "\"embedExts\":[\"mp3\",\"ogg\",\"flac\",\"m4a\",\"wav\",\"mp4\",\"m4v\",\"webm\",\"ogv\",\"flv\"],\"embedMimes\":{\"mp3\":\"audio/mpeg\",\"ogg\":\"audio/ogg\",\"flac\":\"audio/flac\",\"m4a\":\"audio/mpeg\",\"wav\":\"audio/wav\",\"mp4\":\"video/mp4\",\"m4v\":\"video/mp4\",\"webm\":\"video/webm\",\"ogv\":\"video/ogg\",\"flv\":\"video/x-flv\"}"
+    let align = js_str(option(c, "image_default_align"))
+    let size = js_str(option(c, "image_default_size"))
+    let settings = "{\"tabs\":[],\"tabUrl\":${js_str(admin_url(env, "media-upload.php?chromeless=1"))},\"mimeTypes\":{\"image\":\"Images\",\"audio\":\"Audio\",\"video\":\"Video\",$docs},\"captions\":true,\"nonce\":{\"sendToEditor\":\"${nonce(env, c, "media-send-to-editor")}\",\"setAttachmentThumbnail\":\"${nonce(env, c, "set-attachment-thumbnail")}\"},\"post\":$post,\"defaultProps\":{\"link\":${js_str(option(c, "image_default_link_type"))},\"align\":$align,\"size\":$size},\"attachmentCounts\":{\"audio\":1,\"video\":1},\"oEmbedProxyUrl\":${js_str("${rest_root(env)}oembed/1.0/proxy")},$embed,\"contentWidth\":null,\"months\":[${std.text.join(ms, ",")}],\"mediaTrash\":0,\"infiniteScrolling\":1}"
+    MEDIA_VIEWS_L10N.replace("[[raw:settings]]", settings)
+}
+
+pub fn rest_root(env: AdminEnv) -> str { "${home_url(env)}/wp-json/" }
+
+priv const MONTHS_JS: str = "\"months\":[\"January\",\"February\",\"March\",\"April\",\"May\",\"June\",\"July\",\"August\",\"September\",\"October\",\"November\",\"December\"],\"monthsShort\":[\"Jan\",\"Feb\",\"Mar\",\"Apr\",\"May\",\"Jun\",\"Jul\",\"Aug\",\"Sep\",\"Oct\",\"Nov\",\"Dec\"],\"weekdays\":[\"Sunday\",\"Monday\",\"Tuesday\",\"Wednesday\",\"Thursday\",\"Friday\",\"Saturday\"],\"weekdaysShort\":[\"Sun\",\"Mon\",\"Tue\",\"Wed\",\"Thu\",\"Fri\",\"Sat\"]"
+
+/// Hours as WordPress prints them: 2, -3.5.
+priv fn hours(offset: i64) -> str {
+    let s = ""
+    std.text.push_f64_shortest_compact(mut s, offset.to_f64() / 3600.0)
+    std.text.strip_suffix(s, ".0") ?? s
+}
+
+priv fn hours_formatted(offset: i64) -> str {
+    let minutes = (if offset < 0 { 0 - offset } else { offset }) % 3600 / 60
+    if minutes == 0 { hours(offset) } else { "${offset / 3600}:${two(minutes)}" }
+}
+
+/// The code attached to scripts on every screen, after the text core attaches itself.
+priv fn default_inlines(env: AdminEnv, c: AdminCtx, menu: [MenuItem]) -> Vec<InlineScript> needs { bp.rest.RestIo } {
+    let date = js_str(option(c, "date_format"))
+    let time = js_str(option(c, "time_format"))
+    let both = js_str("${option(c, "date_format")} ${option(c, "time_format")}")
+    let dow = to_id(option(c, "start_of_week"))
+    let zone = option(c, "timezone_string")
+    let abbr = if zone == "UTC" { "UTC" } else { "" }
+    let prefs = (try bp.db.get_usermeta(env.rest.db, c.user.id, "${env.rest.config.table_prefix}persisted_preferences")).ok() ?? []
+    if prefs.is_empty() { prefs = (try bp.db.get_usermeta(env.rest.db, c.user.id, "persisted_preferences")).ok() ?? [] }
+    let saved = if prefs.is_empty() { "[]" } else { prefs[0].clone() }
+    let server_data = if bp.blocks.J.parse(saved) is .Some(j) && j.is_arr() { script_json(j.encode()) } else { "[]" }
+    let root = js_str(rest_root(env))
+    let out: Vec<InlineScript> = [
+        InlineScript { handle: "wp-i18n", after: ["wp.i18n.setLocaleData( { 'text direction\\u0004ltr': [ 'ltr' ] } );"] },
+        InlineScript { handle: "mediaelement-core", before: [MEJS_L10N] },
+        InlineScript { handle: "moment", after: ["moment.updateLocale( 'en_US', {$MONTHS_JS,\"week\":{\"dow\":$dow},\"longDateFormat\":{\"LT\":$time,\"LTS\":null,\"L\":null,\"LL\":$date,\"LLL\":$both,\"LLLL\":null}} );"] },
+        InlineScript { handle: "wp-date", after: ["wp.date.setSettings( {\"l10n\":{\"locale\":\"en_US\",$MONTHS_JS,\"meridiem\":{\"am\":\"am\",\"pm\":\"pm\",\"AM\":\"AM\",\"PM\":\"PM\"},\"relative\":{\"future\":\"%s from now\",\"past\":\"%s ago\",\"s\":\"a second\",\"ss\":\"%d seconds\",\"m\":\"a minute\",\"mm\":\"%d minutes\",\"h\":\"an hour\",\"hh\":\"%d hours\",\"d\":\"a day\",\"dd\":\"%d days\",\"M\":\"a month\",\"MM\":\"%d months\",\"y\":\"a year\",\"yy\":\"%d years\"},\"startOfWeek\":$dow},\"formats\":{\"time\":$time,\"date\":$date,\"datetime\":$both,\"datetimeAbbreviated\":\"M j, Y g:i a\"},\"timezone\":{\"offset\":${hours(c.tz_offset)},\"offsetFormatted\":\"${hours_formatted(c.tz_offset)}\",\"string\":${js_str(zone)},\"abbr\":\"$abbr\"}} );"] },
+        InlineScript { handle: "wp-data", after: ["( function() {\n\tvar userId = ${c.user.id};\n\tvar storageKey = \"WP_DATA_USER_\" + userId;\n\twp.data\n\t\t.use( wp.data.plugins.persistence, { storageKey: storageKey } );\n} )();"] },
+        InlineScript { handle: "wp-api-fetch", after: ["wp.apiFetch.use( wp.apiFetch.createRootURLMiddleware( $root ) );\nwp.apiFetch.nonceMiddleware = wp.apiFetch.createNonceMiddleware( \"${nonce(env, c, "wp_rest")}\" );\nwp.apiFetch.use( wp.apiFetch.nonceMiddleware );\nwp.apiFetch.use( wp.apiFetch.mediaUploadMiddleware );\nwp.apiFetch.nonceEndpoint = ${js_str(admin_url(env, "admin-ajax.php?action=rest-nonce"))};"] },
+        InlineScript { handle: "wp-preferences", after: ["( function() {\n\t\t\t\tvar serverData = $server_data;\n\t\t\t\tvar userId = \"${c.user.id}\";\n\t\t\t\tvar persistenceLayer = wp.preferencesPersistence.__unstableCreatePersistenceLayer( serverData, userId );\n\t\t\t\tvar preferencesStore = wp.preferences.store;\n\t\t\t\twp.data.dispatch( preferencesStore ).setPersistenceLayer( persistenceLayer );\n\t\t\t} ) ();"] },
+        InlineScript { handle: "wp-core-commands", after: ["wp.coreCommands.initializeCommandPalette( {\"is_network_admin\":false,\"menu_commands\":${menu_commands(menu)}} );"] },
+    ]
+    out
+}
+
+/// Every menu entry as a command for the palette.
+priv fn menu_commands(menu: [MenuItem]) -> str {
+    let out: Vec<str> = []
+    for m in menu {
+        if m.separator { continue }
+        let title = menu_label(m.title)
+        out.push("{\"label\":${js_str(title)},\"url\":${js_str(m.file)},\"name\":${js_str(m.file)}}")
+        for s in m.subs {
+            let url = s.file.replace("&amp;", "&")
+            out.push("{\"label\":${js_str("$title > ${menu_label(s.title)}")},\"url\":${js_str(url)},\"name\":${js_str("${m.file}-$url")}}")
+        }
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// The words of a menu title, without its counter.
+priv fn menu_label(title: str) -> str {
+    bp.core.decode_entities(title[..title.find("<") ?? title.len()].trim())
+}
+
+// ---------------------------------------------------------------------------
+// Cached parts
+// ---------------------------------------------------------------------------
+//
+// Large parts of a page are the same on every request. They are kept in the object cache, under
+// keys that name everything the part is made from, so a change gives a new key instead of a stale
+// page. Nothing that belongs to a person or a session (nonces, ids, times) may go in.
+
+/// Raise this when a cached part changes its form: a shared Redis outlives the program.
+priv const PARTS_FORMAT: str = "1"
+
+priv const ASSETS_LIFE: u64 = 300_000_000_000
+
+/// One key for a list of texts. The lengths keep different lists apart whatever the texts hold.
+pub fn key_of(parts: [str]) -> str {
+    let out = ""
+    for p in parts { out.push("${p.len()}:$p,") }
+    out
+}
+
+/// A short stand-in for a long text. Not for texts that decide what someone may see.
+priv fn digest(text: str) -> str {
+    let b = std.bytes.of_str(text)
+    "${b.len()}.${std.hash.xxh64(b, 0)}.${std.hash.xxh64(b, 1)}"
+}
+
+/// The program, the WordPress files, the theme and the addresses that cached markup is made from.
+priv fn release_key(env: AdminEnv, c: AdminCtx) -> str {
+    let a = env.assets
+    key_of([PARTS_FORMAT, bp.core.VERSION, a.version.version.clone(), "${a.scripts.len()}.${a.styles.len()}.${a.modules.len()}", site_url(env), home_url(env), env.rest.config.wp_assets_dir.clone(), env.rest.config.theme_dir.clone(), theme_slug(env, c)])
+}
+
+/// The stylesheets, import map and script tags of a page.
+priv struct PageAssets {
+    /// Up to the colour scheme.
+    styles: str = ""
+    late_styles: str = ""
+    fonts: str = ""
+    prefetch: str = ""
+    modules: str = ""
+    /// Finished tags and the handles of scripts with data of their own, in turn; see `tag_runs`.
+    head: Vec<str> = []
+    foot: Vec<str> = []
+}
+
+priv fn PageAssets.pack(a: PageAssets) -> str {
+    let parts: Vec<str> = [a.styles.clone(), a.late_styles.clone(), a.fonts.clone(), a.prefetch.clone(), a.modules.clone(), "${a.head.len()}"]
+    for x in a.head { parts.push(x.clone()) }
+    for x in a.foot { parts.push(x.clone()) }
+    std.text.join(parts, "\0")
+}
+
+priv fn PageAssets.unpack(text: str) -> Option<PageAssets> {
+    let parts = text.split("\0")
+    if parts.len() < 6 { return .None }
+    let n = std.num.parse_u64(parts[5]) ?? return .None
+    if n > parts.len() - 6 { return .None }
+    let out = PageAssets { styles: parts[0].clone(), late_styles: parts[1].clone(), fonts: parts[2].clone(), prefetch: parts[3].clone(), modules: parts[4].clone() }
+    for i in 6..parts.len() { if i < 6 + n { out.head.push(parts[i].clone()) } else { out.foot.push(parts[i].clone()) } }
+    .Some(out)
+}
+
+/// Splits the tags of `scripts` at those that get data or code on this page: finished markup, a
+/// handle, finished markup, a handle, and so on. `own` names the scripts the page adds code to.
+priv fn tag_runs(env: AdminEnv, c: AdminCtx, scripts: [ScriptDef], own: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let run = ""
+    for s in scripts {
+        if in_list(own, s.handle) || !script_extra(env, c, s.handle).is_empty() {
+            out.push(run)
+            out.push(s.handle.clone())
+            run = ""
+        } else {
+            run.push(render_scripts_html(env.assets, [s.clone()], [], site_url(env)))
+        }
+    }
+    out.push(run)
+    out
+}
+
+/// `@wordpress/a11y` speaks through these.
+priv const A11Y_REGIONS: str = "<div style=\"position:absolute;margin:-1px;padding:0;height:1px;width:1px;overflow:hidden;clip-path:inset(50%);border:0;word-wrap:normal !important;\"><p id=\"a11y-speak-intro-text\" class=\"a11y-speak-intro-text\" hidden>Notifications</p><div id=\"a11y-speak-assertive\" class=\"a11y-speak-region\" aria-live=\"assertive\" aria-relevant=\"additions text\" aria-atomic=\"true\"></div><div id=\"a11y-speak-polite\" class=\"a11y-speak-region\" aria-live=\"polite\" aria-relevant=\"additions text\" aria-atomic=\"true\"></div></div>"
+
+/// The import map, the modules the page starts and what they need in the page. `imported` are
+/// modules that scripts import by names they get from the server.
+priv fn modules_html(env: AdminEnv, reg: AssetRegistry, handles: [str], page: AdminPage) -> str {
+    let roots: Vec<str> = []
+    for id in page.modules { roots.push(id.clone()) }
+    let map = reg.resolve_import_map(handles, roots)
+    // `resolve_import_map` leaves out the modules it is given, as they usually get a tag.
+    let known: Vec<str> = [m.id.clone() for m in map]
+    for m in env.assets.resolve_import_map([], page.imported) { if !known.contains(m.id) { map.push(m.clone()) } }
+    for id in page.imported { if env.assets.module(id) is .Some(m) { map.push(m) } }
+    let out = render_import_map_html(map, site_url(env))
+    for id in page.modules {
+        if env.assets.module(id) is .Some(m) { out.push("<script id=\"${esc(m.id)}-js-module\" src=\"${esc_url(asset_url(site_url(env), m.src, m.ver))}\" type=\"module\"></script>\n") }
+    }
+    for m in map { if m.id == "@wordpress/a11y" { return "$out$A11Y_REGIONS" } }
+    out
+}
+
+/// WordPress's scripts and styles together with those of the page; none when those are all.
+priv fn page_registry(env: AdminEnv, c: AdminCtx, page: AdminPage) -> Option<AssetRegistry> needs { std.sys.Fs } {
+    let classic = page.is_block_editor && page.hook != "site-editor.php" && is_classic_layout(env, c)
+    if !classic && page.more_scripts.is_empty() && page.more_styles.is_empty() { return .None }
+    let reg = env.assets.clone()
+    if classic { let _ = reg.add_style_deps("wp-edit-blocks", classic_block_styles(env)) }
+    for s in page.more_scripts { let _ = reg.add_script(s.clone()) }
+    for s in page.more_styles { let _ = reg.add_style(s.clone()) }
+    .Some(reg)
+}
+
+priv fn make_assets(env: AdminEnv, reg: AssetRegistry, c: AdminCtx, page: AdminPage, handles: [str], sheets: [str], own: [str]) -> PageAssets {
+    let scripts = reg.resolve_scripts(handles)
+    let styles = reg.resolve_styles(sheets)
+    set_admin_color(mut styles, c.user.admin_color)
+    let inline: Vec<InlineScript> = [InlineScript { handle: "admin-bar", after: ["@media print { #wpadminbar { display:none; } }"] }]
+    for s in page.inline_styles { inline.push(s.clone()) }
+    // The transitions come right after the colours, before the styles that are asked for late.
+    let early: Vec<StyleDef> = []
+    let late: Vec<StyleDef> = []
+    let past = false
+    for s in styles {
+        if past { late.push(s.clone()) } else { early.push(s.clone()) }
+        past = past || s.handle == "colors"
+    }
+    PageAssets {
+        styles: render_styles_html(early, inline, site_url(env))
+        late_styles: render_styles_html(late, inline, site_url(env))
+        fonts: font_faces(env, c)
+        prefetch: if has_icons(env) && (page.hook == "index.php" || page.hook == "edit.php") { prefetch_html(env, styles) } else { "" }
+        modules: modules_html(env, reg, handles, page)
+        head: tag_runs(env, c, scripts_in_group(scripts, false), own)
+        foot: tag_runs(env, c, scripts_in_group(scripts, true), own)
+    }
+}
+
+/// Everything `make_assets` makes something from.
+priv fn assets_key(env: AdminEnv, c: AdminCtx, page: AdminPage, handles: [str], sheets: [str], own: [str]) -> str {
+    let styles: Vec<str> = []
+    for s in page.inline_styles {
+        styles.push(s.handle.clone())
+        for x in s.after { styles.push(x.clone()) }
+    }
+    let more: Vec<str> = []
+    more.push("${c.classic_layout}")
+    for s in page.more_scripts { more.push(key_of([s.handle.clone(), s.src.clone(), s.ver.clone(), key_of(s.deps)])) }
+    for s in page.more_styles { more.push(key_of([s.handle.clone(), s.src.clone(), s.ver.clone(), key_of(s.deps)])) }
+    digest(key_of([release_key(env, c), page.hook.clone(), c.user.admin_color.clone(), key_of(handles), key_of(sheets), key_of(own), key_of(page.modules), key_of(page.imported), key_of(styles), key_of(more)]))
+}
+
+priv fn page_assets(env: AdminEnv, c: AdminCtx, page: AdminPage, handles: [str], sheets: [str], own: [str]) -> PageAssets needs { bp.rest.RestIo } {
+    let key = "${page.hook}.${assets_key(env, c, page, handles, sheets, own)}"
+    let now = std.sys.Clock.now()
+    if env.rest.cache.get("admin_assets", key, now) is .Some(text) { if PageAssets.unpack(text) is .Some(a) { return a } }
+    let made = if page_registry(env, c, page) is .Some(reg) { make_assets(env, reg, c, page, handles, sheets, own) } else { make_assets(env, env.assets, c, page, handles, sheets, own) }
+    env.rest.cache.set("admin_assets", key, made.pack(), ASSETS_LIFE, now)
+    made
+}
+
+// ---------------------------------------------------------------------------
+// The page
+// ---------------------------------------------------------------------------
+
+/// `<script>` tags with each script's data in front of it.
+priv fn scripts_html(env: AdminEnv, c: AdminCtx, scripts: [ScriptDef], extras: [(str, str)], inlines: [InlineScript]) -> str {
+    let h = bp.core.HtmlBuf.new()
+    for s in scripts { push_script(mut h, env, c, s, extras, inlines, []) }
+    h.into_str()
+}
+
+priv fn push_script(mut h: bp.core.HtmlBuf, env: AdminEnv, c: AdminCtx, s: ScriptDef, extras: [(str, str)], inlines: [InlineScript], ready: [ReadyScript]) {
+    let data = if has_field(extras, s.handle) { field(extras, s.handle) } else { script_extra(env, c, s.handle) }
+    if !data.is_empty() {
+        h.raw("<script id=\"${s.handle}-js-extra\">\n")
+        push_js(mut h.buf, data)
+        h.raw("\n//# sourceURL=${s.handle}-js-extra\n</script>\n")
+    }
+    let long: Option<u64> = .None
+    for i in 0..ready.len() { if ready[i].handle == s.handle { long = .Some(i) } }
+    let .Some(at) = long else {
+        h.raw(render_scripts_html(env.assets, [s.clone()], inlines, site_url(env)))
+        return
+    }
+    // As `render_scripts_html` prints it, with the finished code behind the rest.
+    push_inline_script(mut h, env.assets, inlines, s.handle, InlineSlot.Before)
+    if !s.src.is_empty() { h.raw("<script id=\"${esc(s.handle)}-js\" src=\"${esc(asset_url(site_url(env), s.src, s.ver))}\"></script>\n") }
+    h.raw("<script id=\"${esc(s.handle)}-js-after\">\n")
+    for code in [inline_code(env.assets.inline_scripts, s.handle, InlineSlot.After), inline_code(inlines, s.handle, InlineSlot.After)] {
+        if code.is_empty() { continue }
+        push_js(mut h.buf, code)
+        h.raw("\n")
+    }
+    for x in ready[at].pieces { h.raw(x) }
+    h.raw("\n//# sourceURL=${s.handle}-js-after\n</script>\n")
+}
+
+/// A script of WordPress, or one of the page's own.
+priv fn page_script(env: AdminEnv, page: AdminPage, handle: str) -> Option<ScriptDef> {
+    if env.assets.script(handle) is .Some(s) { return .Some(s) }
+    for s in page.more_scripts { if s.handle == handle { return .Some(s.clone()) } }
+    .None
+}
+
+/// Prints what `tag_runs` made.
+priv fn push_runs(mut h: bp.core.HtmlBuf, env: AdminEnv, c: AdminCtx, page: AdminPage, runs: [str], inlines: [InlineScript]) {
+    for i in 0..runs.len() {
+        if i % 2 == 0 { h.raw(runs[i]) } else if page_script(env, page, runs[i]) is .Some(s) { push_script(mut h, env, c, s, page.extras, inlines, page.ready_js) }
+    }
+}
+
+priv fn body_classes(env: AdminEnv, c: AdminCtx, page: AdminPage) -> str {
+    let v = env.assets.version.clone()
+    let out = "wp-admin wp-core-ui no-js "
+    if !page.body_class.is_empty() { out.push("${page.body_class} ") }
+    out.push(page.hook.replace(".", "-"))
+    let settings = user_settings(c)
+    if field(settings, "mfold") == "f" { out.push(" folded") }
+    if field(settings, "unfold") != "1" { out.push(" auto-fold") }
+    out.push(" admin-bar")
+    if !page.post_type.is_empty() { out.push(" post-type-${page.post_type}") }
+    if !page.taxonomy.is_empty() { out.push(" taxonomy-${page.taxonomy}") }
+    let color = if admin_color_src(c.user.admin_color) == admin_color_src("modern") { "modern" } else { c.user.admin_color.clone() }
+    out.push(" branch-${v.major}-${v.minor} version-${version_class(v.version)} admin-color-$color locale-en-us no-customize-support svg")
+    if page.is_block_editor { out.push(" block-editor-page wp-embed-responsive") }
+    out.push(" wp-theme-${clean_key(theme_slug(env, c))}")
+    out
+}
+
+/// "7.1.5" as "7-1-5", without a suffix such as "-RC1".
+priv fn version_class(v: str) -> str { v[..v.find("-") ?? v.len()].clone().replace(".", "-") }
+
+priv fn theme_slug(env: AdminEnv, c: AdminCtx) -> str {
+    let s = option(c, "stylesheet")
+    if s.is_empty() { env.rest.config.active_theme.clone() } else { s }
+}
+
+/// The interface settings the browser keeps in `wp-settings-{id}`.
+priv fn user_settings(c: AdminCtx) -> Vec<(str, str)> {
+    let raw = cookie_of(c.req, "wp-settings-${c.user.id}") ?? ""
+    bp.core.parse_query(bp.core.url_decode(raw))
+}
+
+/// Everything from the doctype to `</head>`.
+priv fn push_head(mut h: bp.core.HtmlBuf, env: AdminEnv, c: AdminCtx, page: AdminPage, assets: PageAssets, inlines: [InlineScript]) {
+    h.raw("<!DOCTYPE html>\n<html class=\"wp-toolbar\"\n\tlang=\"${esc(page.language)}\">\n<head>\n<meta http-equiv=\"Content-Type\" content=\"text/html; charset=UTF-8\" />\n\t<title>")
+    h.raw(esc(page.title))
+    h.raw(" &lsaquo; ${esc(blog_name(c, env))} &#8212; WordPress</title>\n")
+    h.raw(LOAD_EVENT_JS)
+    let ajax = js_str("${site_path(env)}wp-admin/admin-ajax.php")
+    h.raw("<script>\nObject.assign( window, {\"ajaxurl\":$ajax,\"pagenow\":${js_str(page.screen_id)},\"typenow\":${js_str(page.post_type)},\"adminpage\":${js_str(page.hook.replace(".", "-"))},\"thousandsSeparator\":\",\",\"decimalPoint\":\".\",\"isRtl\":0} );\n</script>\n")
+    h.raw(assets.styles)
+    if has_icons(env) {
+        h.raw("<style id=\"wp-view-transitions-admin-inline-css\">\n$VIEW_TRANSITIONS_CSS\n/*# sourceURL=wp-view-transitions-admin-inline-css */\n</style>\n")
+    }
+    h.raw(assets.late_styles)
+    h.raw(EMOJI_CSS)
+    h.raw(page.head_extra)
+    h.raw(assets.fonts)
+    push_runs(mut h, env, c, page, assets.head, inlines)
+    if has_icons(env) { h.raw("<link rel=\"expect\" href=\"#wpcontent\" blocking=\"render\" media=\"(prefers-reduced-motion: no-preference)\">\n") }
+    h.raw("<script>var _wpColorScheme = ${scheme_icons(c.user.admin_color)};</script>\n")
+    if !is_post(c) {
+        let here = "${site_scheme_host(env)}${request_uri(c)}"
+        h.raw("\t<link id=\"wp-admin-canonical\" rel=\"canonical\" href=\"${esc_url(here)}\" />\n\t<script>\n\t\tif ( window.history.replaceState ) {\n\t\t\twindow.history.replaceState( null, null, document.getElementById( 'wp-admin-canonical' ).href + window.location.hash );\n\t\t}\n\t</script>\n")
+    }
+    h.raw("\t<meta name=\"viewport\" content=\"width=device-width,initial-scale=1.0\">")
+    h.raw(page.head_js)
+    h.raw(assets.prefetch)
+    h.raw("</head>\n")
+}
+
+priv fn scheme_icons(scheme: str) -> str {
+    let (base, focus, current) = match scheme {
+        "fresh" => ("#c3c4c7", "#72aee6", "#fff")
+        "light" => ("#999", "#ccc", "#ccc")
+        "blue" => ("#e5f8ff", "#fff", "#fff")
+        "coffee" => ("#f3f2f1", "#fff", "#fff")
+        "ectoplasm" => ("#ece6f6", "#fff", "#fff")
+        "midnight" => ("#f1f2f3", "#fff", "#fff")
+        "ocean" => ("#f2fcff", "#fff", "#fff")
+        _ => ("#f3f1f1", "#fff", "#fff")
+    }
+    "{\"icons\":{\"base\":\"$base\",\"focus\":\"$focus\",\"current\":\"$current\"}}"
+}
+
+/// Lets the browser fetch the editor's stylesheets before someone opens it.
+priv fn prefetch_html(env: AdminEnv, have: [StyleDef]) -> str {
+    prefetch_links(env, "", ["wp-edit-post", "wp-block-directory", "wp-format-library", "editor-buttons", "media-views", "imgareaselect"], have)
+}
+
+/// `<link rel=prefetch>` for stylesheets the page does not have, after those in `first`.
+priv fn prefetch_links(env: AdminEnv, first: str, handles: [str], have: [StyleDef]) -> str {
+    let out = first.clone()
+    for s in env.assets.resolve_styles(handles) {
+        let known = s.src.is_empty()
+        for x in have { known = known || x.handle == s.handle }
+        if !known { out.push("<link rel='prefetch' href='${esc_url(asset_url(site_url(env), s.src, s.ver))}' as='style' />\n") }
+    }
+    "$out$PREFETCH_JS"
+}
+
+/// "Screen Options" and "Help" above the page.
+priv fn push_screen_meta(mut h: bp.core.HtmlBuf, env: AdminEnv, c: AdminCtx, page: AdminPage) {
+    let help = help_markup(if page.help_id.is_empty() { page.screen_id.clone() } else { page.help_id.clone() })
+    let side = if help.contains("contextual-help-sidebar") { "" } else { " no-sidebar" }
+    h.raw("\t\t<div id=\"screen-meta\" class=\"metabox-prefs\">\n\n\t\t\t<div id=\"contextual-help-wrap\" class=\"hidden$side\" tabindex=\"-1\" aria-label=\"Contextual Help Tab\">\n\t\t\t\t")
+    if help.is_empty() {
+        h.raw("<div id=\"contextual-help-back\"></div>\n\t\t\t\t<div id=\"contextual-help-columns\">\n\t\t\t\t\t<div class=\"contextual-help-tabs\">\n\t\t\t\t\t\t<ul>\n\t\t\t\t\t\t\t\t\t\t\t\t</ul>\n\t\t\t\t\t</div>\n\n\t\t\t\t\t\n\t\t\t\t\t<div class=\"contextual-help-tabs-wrap\">\n\t\t\t\t\t\t\t\t\t\t\t</div>\n\t\t\t\t</div>\n")
+    } else {
+        h.raw(fill(env, c, help, Map.new()))
+    }
+    h.raw("\t\t\t</div>\n\t\t")
+    if !page.screen_options.is_empty() {
+        h.raw("<div id=\"screen-options-wrap\" class=\"hidden\" tabindex=\"-1\" aria-label=\"Screen Options Tab\">\n<form id='adv-settings' method='post'>\n${page.screen_options}\n<input type=\"hidden\" id=\"screenoptionnonce\" name=\"screenoptionnonce\" value=\"${nonce(env, c, "screen-options-nonce")}\" />\n</form>\n</div>")
+    }
+    h.raw("\t\t</div>\n\t\t")
+    if help.is_empty() && page.screen_options.is_empty() { return }
+    h.raw("\t\t<div id=\"screen-meta-links\">\n\t\t\t\t\t")
+    if !page.screen_options.is_empty() {
+        h.raw("<div id=\"screen-options-link-wrap\" class=\"hide-if-no-js screen-meta-toggle\">\n\t\t\t<button type=\"button\" id=\"show-settings-link\" class=\"button button-compact show-settings\" aria-controls=\"screen-options-wrap\" aria-expanded=\"false\">Screen Options</button>\n\t\t\t</div>\n\t\t\t\t\t\t")
+    }
+    if !help.is_empty() {
+        h.raw("<div id=\"contextual-help-link-wrap\" class=\"hide-if-no-js screen-meta-toggle\">\n\t\t\t<button type=\"button\" id=\"contextual-help-link\" class=\"button button-compact show-settings\" aria-controls=\"contextual-help-wrap\" aria-expanded=\"false\">Help</button>\n\t\t\t</div>\n\t\t\t\t")
+    }
+    h.raw("</div>\n\t\t")
+}
+
+/// Loads the emoji fallback in browsers that need it, with the loader WordPress ships.
+priv fn emoji_html(env: AdminEnv, c: AdminCtx) -> str needs { bp.rest.RestIo } {
+    let key = "emoji.${digest(release_key(env, c))}"
+    let now = std.sys.Clock.now()
+    if env.rest.cache.get("admin_assets", key, now) is .Some(html) { return html }
+    let html = make_emoji_html(env)
+    // An empty one is a file that could not be read, which may be there next time.
+    if !html.is_empty() { env.rest.cache.set("admin_assets", key, html, ASSETS_LIFE, now) }
+    html
+}
+
+priv fn make_emoji_html(env: AdminEnv) -> str needs { std.sys.Fs } {
+    let loader = asset_text(env.rest.config.wp_assets_dir, "/wp-includes/js/wp-emoji-loader.min.js")
+    if loader.is_empty() { return "" }
+    let site = site_url(env)
+    let release = js_str("$site/wp-includes/js/wp-emoji-release.min.js?ver=${env.assets.version.version}")
+    "<script id=\"wp-emoji-settings\" type=\"application/json\">\n{\"baseUrl\":\"https://s.w.org/images/core/emoji/17.0.2/72x72/\",\"ext\":\".png\",\"svgUrl\":\"https://s.w.org/images/core/emoji/17.0.2/svg/\",\"svgExt\":\".svg\",\"source\":{\"concatemoji\":$release}}\n</script>\n<script type=\"module\">\n${loader.trim()}\n//# sourceURL=$site/wp-includes/js/wp-emoji-loader.min.js\n</script>\n"
+}
+
+/// A whole admin page around `page.content`: what `admin-header.php` and `admin-footer.php` print.
+pub fn render_admin_page(env: AdminEnv, c: AdminCtx, page: AdminPage) -> http.Response needs { bp.rest.RestIo } {
+    let menu = build_menu(env, c)
+    let inlines = default_inlines(env, c, menu)
+    for i in page.inlines { inlines.push(i.clone()) }
+
+    let handles: Vec<str> = ["jquery", "utils", "common", "admin-bar"]
+    for s in page.scripts { handles.push(s.clone()) }
+    for s in ["svg-painter", "heartbeat", "wp-auth-check", "wp-commands", "wp-core-commands"] { handles.push(s.clone()) }
+    for s in page.late_scripts { handles.push(s.clone()) }
+
+    let sheets: Vec<str> = ["admin-bar"]
+    for s in page.styles { sheets.push(s.clone()) }
+    for s in ["colors", "wp-auth-check", "wp-commands"] { sheets.push(s.clone()) }
+    for s in page.late_styles { sheets.push(s.clone()) }
+    let own: Vec<str> = []
+    for x in inlines { own.push(x.handle.clone()) }
+    for x in page.extras { own.push(x.0.clone()) }
+    for x in page.ready_js { own.push(x.handle.clone()) }
+    let assets = page_assets(env, c, page, handles, sheets, own)
+
+    let size = 131072 + page.content.len() + page.footer.len()
+    for x in page.ready_js { for piece in x.pieces { size += piece.len() } }
+    let h = bp.core.HtmlBuf.with_capacity(size)
+    push_head(mut h, env, c, page, assets, inlines)
+    h.raw("<body class=\"${body_classes(env, c, page)}\">\n<script>\ndocument.body.className = document.body.className.replace( 'no-js', 'js' );\n</script>\n")
+    if can(c, "customize") { h.raw(CUSTOMIZE_JS) }
+    h.raw("\n<div id=\"wpwrap\">\n")
+    push_menu(mut h, env, page, menu)
+    h.raw("<div id=\"wpcontent\">\n\n")
+    push_admin_bar(mut h, env, c, page.view_link)
+    h.raw("\n<div id=\"wpbody\" role=\"main\">\n\n<div id=\"wpbody-content\">\n")
+    push_screen_meta(mut h, env, c, page)
+    h.raw(page.content)
+    h.raw("\n<div class=\"clear\"></div></div><!-- wpbody-content -->\n<div class=\"clear\"></div></div><!-- wpbody -->\n<div class=\"clear\"></div></div><!-- wpcontent -->\n\n<div id=\"wpfooter\" role=\"contentinfo\">\n\t\t<p id=\"footer-left\" class=\"alignleft\">\n\t\t<span id=\"footer-thankyou\">Thank you for creating with <a href=\"https://wordpress.org/\">WordPress</a>.</span>\t</p>\n\t<p id=\"footer-upgrade\" class=\"alignright\">\n\t\t${if can(c, "update_core") { "Version ${esc(env.assets.version.version)}" } else { "" }}\t</p>\n\t<div class=\"clear\"></div>\n</div>\n")
+    h.raw(page.footer)
+    h.raw(fill(env, c, AUTH_CHECK, Map.new()))
+    h.raw(assets.modules)
+    push_runs(mut h, env, c, page, assets.foot, inlines)
+    // `edit-form-blocks.php` is the one screen that switches it off.
+    if !page.is_block_editor || page.hook == "site-editor.php" { h.raw(emoji_html(env, c)) }
+    h.raw(page.after_scripts)
+    h.raw("\n<div class=\"clear\"></div></div><!-- wpwrap -->\n<script>\nif ( typeof wpOnload === 'function' ) {\n\twpOnload();\n}\n</script>\n</body>\n</html>\n")
+    html_page(200, h.into_str())
+}
+
+/// A notice above a page. `html` is markup.
+pub fn notice(kind: str, html: str) -> str {
+    "<div id=\"message\" class=\"notice notice-$kind is-dismissible\"><p>$html</p></div>\n"
+}
+
+// ---- Markup of WordPress 7.2 (GPL-2.0-or-later) ----
+
+/// The icons of WordPress 7.2, without the `<svg>` tag they share.
+priv fn icon_paths(name: str) -> str {
+    match name {
+        "bar-command-palette" => r#"
+	<path d="M5 19L9.28769 14.7123M18.25 11C18.25 13.8995 15.8995 16.25 13 16.25C10.1005 16.25 7.75 13.8995 7.75 11C7.75 8.10051 10.1005 5.75 13 5.75C15.8995 5.75 18.25 8.10051 18.25 11Z" />
+"#
+        "bar-menu-toggle" => r#"
+	<path d="M5 12H19M5 18.25H19M5 5.75H19" />
+"#
+        "bar-new-content" => r#"
+	<path d="M12 18V6M18 12H6" />
+"#
+        "bar-site-name" => r#"
+	<path d="M13.75 19.25H19.25V8.5L12 5L4.75 8.5V19.25H10.25M13.75 19.25V13.7H10.25V19.25M13.75 19.25H10.25" />
+"#
+        "bar-wp-logo" => r#"
+	<path d="M 22 12 C 22 6.49 17.51 2 12 2 C 6.48 2 2 6.49 2 12 C 2 17.52 6.48 22 12 22 C 17.51 22 22 17.52 22 12 M 9.78 17.37 L 6.37 8.22 C 6.92 8.2 7.54 8.14 7.54 8.14 C 8.04 8.08 7.98 7.01 7.48 7.03 C 7.48 7.03 6.03 7.14 5.11 7.14 C 4.93 7.14 4.74 7.14 4.53 7.13 C 6.12 4.69 8.87 3.11 12 3.11 C 14.33 3.11 16.45 3.98 18.05 5.45 C 17.37 5.34 16.4 5.84 16.4 7.03 C 16.4 7.77 16.85 8.39 17.3 9.13 C 17.65 9.74 17.85 10.49 17.85 11.59 C 17.85 13.08 16.45 16.59 16.45 16.59 L 13.42 8.22 C 13.96 8.2 14.24 8.05 14.24 8.05 C 14.74 8 14.68 6.8 14.18 6.83 C 14.18 6.83 12.74 6.95 11.8 6.95 C 10.93 6.95 9.47 6.83 9.47 6.83 C 8.97 6.8 8.91 8.03 9.41 8.05 L 10.33 8.13 L 11.59 11.54 L 9.78 17.37 M 19.41 12 C 19.65 11.36 20.15 10.13 19.84 7.75 C 20.54 9.04 20.89 10.46 20.89 12 C 20.89 15.29 19.16 18.24 16.49 19.78 C 17.46 17.19 18.43 14.58 19.41 12 M 8.1 20.09 C 5.12 18.65 3.11 15.53 3.11 12 C 3.11 10.7 3.34 9.52 3.83 8.41 C 5.25 12.3 6.67 16.2 8.1 20.09 M 12.13 13.46 L 14.71 20.44 C 13.85 20.73 12.95 20.89 12 20.89 C 11.21 20.89 10.43 20.78 9.71 20.56 C 10.52 18.18 11.33 15.82 12.13 13.46 L 12.13 13.46" />
+"#
+        "collapse" => r#"
+	<path d="M14 6.5L9 12L14 17.5" />
+"#
+        "comments-moderate" => r#"
+	<path d="M12.5 4H6C5.30964 4 4.75 4.5596 4.75 5.25V10.541V12.6662C4.75 13.1282 5.32306 13.343 5.6268 12.9948L7.76724 10.541H12.5C13.1904 10.541 13.75 9.9813 13.75 9.291V5.25C13.75 4.5596 13.1904 4 12.5 4Z" />
+	<path d="M12 13H18.5C19.1904 13 19.75 13.5596 19.75 14.25V19.541V21.6662C19.75 22.1282 19.1769 22.343 18.8732 21.9948L16.7328 19.541H12C11.3096 19.541 10.75 18.9813 10.75 18.291V14.25C10.75 13.5596 11.3096 13 12 13Z" />
+"#
+        "menu-appearance" => r#"
+	<path d="M17 15.25L17.5858 14.6642C18.3668 13.8832 18.3668 12.6168 17.5858 11.8358L16.7071 10.9571C16.3166 10.5666 16.3166 9.93342 16.7071 9.54289L20 6.25C20.5523 5.69772 20.5523 4.80228 20 4.25C19.4477 3.69772 18.5523 3.69771 18 4.25L14.7071 7.54289C14.3166 7.93342 13.6834 7.93342 13.2929 7.54289L12.4142 6.66421C11.6332 5.88316 10.3668 5.88316 9.58579 6.66421L9 7.25M17 15.25L14.1213 18.1287C12.9497 19.3003 11.0503 19.3003 9.87868 18.1287L8 16.25M17 15.25L9 7.25M9 7.25L4 12.25L6 14.25M6 14.25L8 12.25M6 14.25L8 16.25M8 16.25L10 14.25" />
+"#
+        "menu-comments" => r#"
+	<path d="M18 5.5H6C5.30964 5.5 4.75 6.05964 4.75 6.75V16V18.4096C4.75 18.8725 5.32471 19.0869 5.62784 18.7371L8 16H18C18.6904 16 19.25 15.4404 19.25 14.75V6.75C19.25 6.05964 18.6904 5.5 18 5.5Z" />
+"#
+        "menu-dashboard" => r#"
+	<path d="M18 6L12.5303 11.4697M12.5303 11.4697C12.3946 11.3339 12.2071 11.25 12 11.25C11.5858 11.25 11.25 11.5858 11.25 12C11.25 12.4142 11.5858 12.75 12 12.75C12.4142 12.75 12.75 12.4142 12.75 12C12.75 11.7929 12.6661 11.6054 12.5303 11.4697ZM18.2798 8.37444C18.8968 9.44094 19.25 10.6792 19.25 12C19.25 14.002 18.4385 15.8145 17.1266 17.1265M15.6256 5.72029C14.5591 5.1032 13.3208 4.75 12 4.75C7.99594 4.75 4.75 7.99594 4.75 12C4.75 14.002 5.5615 15.8146 6.87351 17.1266" stroke-linejoin="round" />
+"#
+        "menu-media" => r#"
+	<path d="M14 12.375V6.51534C14 6.21609 13.7879 5.95882 13.4941 5.9018L11.8239 5.57758C11.5677 5.52784 11.341 5.37988 11.1924 5.1653L10.3985 4.01913C10.2818 3.85057 10.0898 3.75 9.88474 3.75H8.11526C7.91022 3.75 7.71822 3.85057 7.60147 4.01913L6.80758 5.1653C6.65896 5.37988 6.43232 5.52784 6.17608 5.57758L4.5059 5.9018C4.21213 5.95882 4 6.21609 4 6.51534V12.375C4 12.7202 4.27982 13 4.625 13H13.375C13.7202 13 14 12.7202 14 12.375Z" />
+	<circle cx="9" cy="9" r="1" fill="currentColor" />
+	<path d="M20 17.25V9" />
+	<path d="M17 10H20V9H17V10Z" fill="currentColor" />
+	<path d="M11.75 18.5C12.4404 18.5 13 17.9404 13 17.25V16H11.75C11.0596 16 10.5 16.5596 10.5 17.25C10.5 17.9404 11.0596 18.5 11.75 18.5Z" fill="currentColor" />
+	<path d="M18.75 18.5C19.4404 18.5 20 17.9404 20 17.25V16H18.75C18.0596 16 17.5 16.5596 17.5 17.25C17.5 17.9404 18.0596 18.5 18.75 18.5Z" fill="currentColor" />
+"#
+        "menu-pages" => r#"
+	<path d="M8.5 8.25H15.5M8.5 11.75H15.5M8.5 15.25H15.5M18.25 18V6C18.25 5.30964 17.6904 4.75 17 4.75H7C6.30964 4.75 5.75 5.30964 5.75 6L5.75 18C5.75 18.6904 6.30964 19.25 7 19.25H17C17.6904 19.25 18.25 18.6904 18.25 18Z" />
+"#
+        "menu-plugins" => r#"
+	<path d="M15.3995 11.5711L12.2175 8.38909L10.273 6.44454L7.67678 9.04074C7.3017 9.41581 7.09099 9.92452 7.09099 10.455L7.09099 13.455C7.09099 13.7202 6.98563 13.9745 6.7981 14.1621L5.14645 15.8137C4.95118 16.009 4.95118 16.3256 5.14645 16.5208L7.26777 18.6421C7.46303 18.8374 7.77961 18.8374 7.97487 18.6421L9.62652 16.9905C9.81406 16.8029 10.0684 16.6976 10.3336 16.6976H13.3336C13.8641 16.6976 14.3728 16.4869 14.7478 16.1118L17.344 13.5156L15.3995 11.5711ZM12.2175 8.38909L16.1066 4.5M15.3995 11.5711L19.2886 7.68198" />
+"#
+        "menu-posts" => r#"
+	<path d="M5 19L10 14M13.5355 17.5355L6.46447 10.4645C7.731 9.19794 9.50794 8.75292 11.1332 9.12941L14.5 4.50002L19.5 9.50002L14.8706 12.8669C15.2471 14.4921 14.8021 16.269 13.5355 17.5355Z" />
+"#
+        "menu-settings" => r#"
+	<path d="M5 8H19M19 16H5M10.75 8C10.75 8.82843 10.0784 9.5 9.25 9.5C8.42157 9.5 7.75 8.82843 7.75 8C7.75 7.17157 8.42157 6.5 9.25 6.5C10.0784 6.5 10.75 7.17157 10.75 8ZM16.25 16C16.25 16.8284 15.5784 17.5 14.75 17.5C13.9216 17.5 13.25 16.8284 13.25 16C13.25 15.1716 13.9216 14.5 14.75 14.5C15.5784 14.5 16.25 15.1716 16.25 16Z" />
+"#
+        "menu-tools" => r#"
+	<path d="M14.5 13.25C16.5711 13.25 18.25 11.5711 18.25 9.5C18.25 9.03597 18.1657 8.59162 18.0116 8.18143C17.9867 8.11497 17.9017 8.09828 17.8515 8.14848L15.7071 10.2929C15.3166 10.6834 14.6834 10.6834 14.2929 10.2929L13.7071 9.70711C13.3166 9.31658 13.3166 8.68342 13.7071 8.29289L15.8515 6.14848C15.9017 6.09828 15.885 6.01334 15.8186 5.98838C15.4084 5.83428 14.964 5.75 14.5 5.75C12.4289 5.75 10.75 7.42893 10.75 9.5C10.75 10.0166 10.8545 10.5088 11.0434 10.9566L5.70711 16.2929C5.31658 16.6834 5.31658 17.3166 5.70711 17.7071L6.2929 18.2929C6.68342 18.6834 7.31658 18.6834 7.70711 18.2929L13.0434 12.9566C13.4912 13.1455 13.9834 13.25 14.5 13.25Z" />
+"#
+        "menu-users" => r#"
+	<path d="M4.5 17V15C4.5 13.8954 5.39543 13 6.5 13H10.5C11.6046 13 12.5 13.8954 12.5 15V17M15 13H17.5C18.6046 13 19.5 13.8954 19.5 15V17M10.25 8.5C10.25 9.4665 9.4665 10.25 8.5 10.25C7.5335 10.25 6.75 9.4665 6.75 8.5C6.75 7.5335 7.5335 6.75 8.5 6.75C9.4665 6.75 10.25 7.5335 10.25 8.5ZM17.25 8.5C17.25 9.4665 16.4665 10.25 15.5 10.25C14.5335 10.25 13.75 9.4665 13.75 8.5C13.75 7.5335 14.5335 6.75 15.5 6.75C16.4665 6.75 17.25 7.5335 17.25 8.5Z" />
+"#
+        _ => ""
+    }
+}
+
+priv const HELP_DASHBOARD: str = r##"<div id="contextual-help-back"></div>
+				<div id="contextual-help-columns">
+					<div class="contextual-help-tabs">
+						<ul>
+						
+							<li id="tab-link-overview" class="active">
+								<a href="#tab-panel-overview" aria-controls="tab-panel-overview">
+									Overview								</a>
+							</li>
+							
+							<li id="tab-link-help-navigation">
+								<a href="#tab-panel-help-navigation" aria-controls="tab-panel-help-navigation">
+									Navigation								</a>
+							</li>
+							
+							<li id="tab-link-help-layout">
+								<a href="#tab-panel-help-layout" aria-controls="tab-panel-help-layout">
+									Layout								</a>
+							</li>
+							
+							<li id="tab-link-help-content">
+								<a href="#tab-panel-help-content" aria-controls="tab-panel-help-content">
+									Content								</a>
+							</li>
+													</ul>
+					</div>
+
+										<div class="contextual-help-sidebar">
+						<p><strong>For more information:</strong></p><p><a href="https://wordpress.org/documentation/article/dashboard-screen/">Documentation on Dashboard</a></p><p><a href="https://wordpress.org/support/forums/">Support forums</a></p><p><a href="https://wordpress.org/documentation/wordpress-version/version-7-2/">Version 7.2</a></p>					</div>
+					
+					<div class="contextual-help-tabs-wrap">
+						
+							<div id="tab-panel-overview" class="help-tab-content active">
+								<p>Welcome to your WordPress Dashboard!</p><p>The Dashboard is the first place you will come to every time you log into your site. It is where you will find all your WordPress tools. If you need help, just click the &#8220;Help&#8221; tab above the screen title.</p>							</div>
+							
+							<div id="tab-panel-help-navigation" class="help-tab-content">
+								<p>The left-hand navigation menu provides links to all of the WordPress administration screens, with submenu items displayed on hover. You can minimize this menu to a narrow icon strip by clicking on the Collapse Menu arrow at the bottom.</p><p>Links in the Toolbar at the top of the screen connect your dashboard and the front end of your site, and provide access to your profile and helpful WordPress information.</p>							</div>
+							
+							<div id="tab-panel-help-layout" class="help-tab-content">
+								<p>You can use the following controls to arrange your Dashboard screen to suit your workflow. This is true on most other administration screens as well.</p><p><strong>Screen Options</strong> &mdash; Use the Screen Options tab to choose which Dashboard boxes to show.</p><p><strong>Drag and Drop</strong> &mdash; To rearrange the boxes, drag and drop by clicking on the title bar of the selected box and releasing when you see a gray dotted-line rectangle appear in the location you want to place the box.</p><p><strong>Box Controls</strong> &mdash; Click the title bar of the box to expand or collapse it. Some boxes added by plugins may have configurable content, and will show a &#8220;Configure&#8221; link in the title bar if you hover over it.</p>							</div>
+							
+							<div id="tab-panel-help-content" class="help-tab-content">
+								<p>The boxes on your Dashboard screen are:</p><p><strong>Welcome</strong> &mdash; Shows links for some of the most common tasks when setting up a new site.</p><p><strong>Site Health Status</strong> &mdash; Informs you of any potential issues that should be addressed to improve the performance or security of your website.</p><p><strong>At a Glance</strong> &mdash; Displays a summary of the content on your site and identifies which theme and version of WordPress you are using.</p><p><strong>Activity</strong> &mdash; Shows the upcoming scheduled posts, recently published posts, and the most recent comments on your posts and allows you to moderate them.</p><p><strong>Quick Draft</strong> &mdash; Allows you to create a new post and save it as a draft. Also displays links to the 3 most recent draft posts you've started.</p><p><strong>WordPress Events and News</strong> &mdash; Upcoming events near you as well as the latest news from the official WordPress project and the <a href="https://planet.wordpress.org/">WordPress Planet</a>.</p>							</div>
+												</div>
+				</div>
+"##
+
+priv const HELP_EDIT_POST: str = r##"<div id="contextual-help-back"></div>
+				<div id="contextual-help-columns">
+					<div class="contextual-help-tabs">
+						<ul>
+						
+							<li id="tab-link-overview" class="active">
+								<a href="#tab-panel-overview" aria-controls="tab-panel-overview">
+									Overview								</a>
+							</li>
+							
+							<li id="tab-link-screen-content">
+								<a href="#tab-panel-screen-content" aria-controls="tab-panel-screen-content">
+									Screen Content								</a>
+							</li>
+							
+							<li id="tab-link-action-links">
+								<a href="#tab-panel-action-links" aria-controls="tab-panel-action-links">
+									Available Actions								</a>
+							</li>
+							
+							<li id="tab-link-bulk-actions">
+								<a href="#tab-panel-bulk-actions" aria-controls="tab-panel-bulk-actions">
+									Bulk actions								</a>
+							</li>
+													</ul>
+					</div>
+
+										<div class="contextual-help-sidebar">
+						<p><strong>For more information:</strong></p><p><a href="https://wordpress.org/documentation/article/posts-screen/">Documentation on Managing Posts</a></p><p><a href="https://wordpress.org/support/forums/">Support forums</a></p>					</div>
+					
+					<div class="contextual-help-tabs-wrap">
+						
+							<div id="tab-panel-overview" class="help-tab-content active">
+								<p>This screen provides access to all of your posts. You can customize the display of this screen to suit your workflow.</p>							</div>
+							
+							<div id="tab-panel-screen-content" class="help-tab-content">
+								<p>You can customize the display of this screen&#8217;s contents in a number of ways:</p><ul><li>You can hide/display columns based on your needs and decide how many posts to list per screen using the Screen Options tab.</li><li>You can filter the list of posts by post status using the text links above the posts list to only show posts with that status. The default view is to show all posts.</li><li>You can view posts in a simple title list or with an excerpt using the Screen Options tab.</li><li>You can refine the list to show only posts in a specific category or from a specific month by using the dropdown menus above the posts list. Click the Filter button after making your selection. You also can refine the list by clicking on the post author, category or tag in the posts list.</li></ul>							</div>
+							
+							<div id="tab-panel-action-links" class="help-tab-content">
+								<p>Hovering over a row in the posts list will display action links that allow you to manage your post. You can perform the following actions:</p><ul><li><strong>Edit</strong> takes you to the editing screen for that post. You can also reach that screen by clicking on the post title.</li><li><strong>Quick Edit</strong> provides inline access to the metadata of your post, allowing you to update post details without leaving this screen.</li><li><strong>Trash</strong> removes your post from this list and places it in the Trash, from which you can permanently delete it.</li><li><strong>Preview</strong> will show you what your draft post will look like if you publish it. View will take you to your live site to view the post. Which link is available depends on your post&#8217;s status.</li></ul>							</div>
+							
+							<div id="tab-panel-bulk-actions" class="help-tab-content">
+								<p>You can also edit or move multiple posts to the Trash at once. Select the posts you want to act on using the checkboxes, then select the action you want to take from the Bulk actions menu and click Apply.</p><p>When using Bulk Edit, you can change the metadata (categories, author, etc.) for all selected posts at once. To remove a post from the grouping, just click the <span class="dashicons dashicons-dismiss" aria-hidden="true" style="font-size: 16px; width: 16px; vertical-align: middle;"></span><span class="screen-reader-text">remove</span> button next to its name in the Bulk Edit area that appears.</p>							</div>
+												</div>
+				</div>
+"##
+
+priv const HELP_EDIT_PAGE: str = r##"<div id="contextual-help-back"></div>
+				<div id="contextual-help-columns">
+					<div class="contextual-help-tabs">
+						<ul>
+						
+							<li id="tab-link-overview" class="active">
+								<a href="#tab-panel-overview" aria-controls="tab-panel-overview">
+									Overview								</a>
+							</li>
+							
+							<li id="tab-link-managing-pages">
+								<a href="#tab-panel-managing-pages" aria-controls="tab-panel-managing-pages">
+									Managing Pages								</a>
+							</li>
+													</ul>
+					</div>
+
+										<div class="contextual-help-sidebar">
+						<p><strong>For more information:</strong></p><p><a href="https://wordpress.org/documentation/article/pages-screen/">Documentation on Managing Pages</a></p><p><a href="https://wordpress.org/support/forums/">Support forums</a></p>					</div>
+					
+					<div class="contextual-help-tabs-wrap">
+						
+							<div id="tab-panel-overview" class="help-tab-content active">
+								<p>Pages are similar to posts in that they have a title, body text, and associated metadata, but they are different in that they are not part of the chronological blog stream, kind of like permanent posts. Pages are not categorized or tagged, but can have a hierarchy. You can nest pages under other pages by making one the &#8220;Parent&#8221; of the other, creating a group of pages.</p>							</div>
+							
+							<div id="tab-panel-managing-pages" class="help-tab-content">
+								<p>Managing pages is very similar to managing posts, and the screens can be customized in the same way.</p><p>You can also perform the same types of actions, including narrowing the list by using the filters, acting on a page using the action links that appear when you hover over a row, or using the Bulk actions menu to edit the metadata for multiple pages at once.</p>							</div>
+												</div>
+				</div>
+"##
+
+priv const HELP_UPLOAD_GRID: str = r##"<div id="contextual-help-back"></div>
+				<div id="contextual-help-columns">
+					<div class="contextual-help-tabs">
+						<ul>
+						
+							<li id="tab-link-overview" class="active">
+								<a href="#tab-panel-overview" aria-controls="tab-panel-overview">
+									Overview								</a>
+							</li>
+							
+							<li id="tab-link-attachment-details">
+								<a href="#tab-panel-attachment-details" aria-controls="tab-panel-attachment-details">
+									Attachment Details								</a>
+							</li>
+													</ul>
+					</div>
+
+										<div class="contextual-help-sidebar">
+						<p><strong>For more information:</strong></p><p><a href="https://wordpress.org/documentation/article/media-library-screen/">Documentation on Media Library</a></p><p><a href="https://wordpress.org/support/forums/">Support forums</a></p>					</div>
+					
+					<div class="contextual-help-tabs-wrap">
+						
+							<div id="tab-panel-overview" class="help-tab-content active">
+								<p>All the files you&#8217;ve uploaded are listed in the Media Library, with the most recent uploads listed first.</p><p>You can view your media in a simple visual grid or a list with columns. Switch between these views using the icons to the left above the media.</p><p>To delete media items, click the <strong>Bulk select</strong> button at the top of the screen. Select any items you wish to delete, then click the <strong>Delete permanently</strong> button. Clicking the <strong>Cancel</strong> button takes you back to viewing your media.</p>							</div>
+							
+							<div id="tab-panel-attachment-details" class="help-tab-content">
+								<p>Clicking an item will display an Attachment Details dialog, which allows you to preview media and make quick edits. Any changes you make to the attachment details will be automatically saved.</p><p>Use the buttons at the top of the dialog, or <code>alt</code>/<code>option</code> plus the left or right arrow keys on your keyboard, to navigate between media items quickly.</p><p>You can also delete individual items and access the extended edit screen from the details dialog.</p>							</div>
+												</div>
+				</div>
+"##
+
+priv const HELP_UPLOAD: str = r##"<div id="contextual-help-back"></div>
+				<div id="contextual-help-columns">
+					<div class="contextual-help-tabs">
+						<ul>
+						
+							<li id="tab-link-overview" class="active">
+								<a href="#tab-panel-overview" aria-controls="tab-panel-overview">
+									Overview								</a>
+							</li>
+							
+							<li id="tab-link-actions-links">
+								<a href="#tab-panel-actions-links" aria-controls="tab-panel-actions-links">
+									Available Actions								</a>
+							</li>
+							
+							<li id="tab-link-attaching-files">
+								<a href="#tab-panel-attaching-files" aria-controls="tab-panel-attaching-files">
+									Attaching Files								</a>
+							</li>
+													</ul>
+					</div>
+
+										<div class="contextual-help-sidebar">
+						<p><strong>For more information:</strong></p><p><a href="https://wordpress.org/documentation/article/media-library-screen/">Documentation on Media Library</a></p><p><a href="https://wordpress.org/support/forums/">Support forums</a></p>					</div>
+					
+					<div class="contextual-help-tabs-wrap">
+						
+							<div id="tab-panel-overview" class="help-tab-content active">
+								<p>All the files you&#8217;ve uploaded are listed in the Media Library, with the most recent uploads listed first. You can use the Screen Options tab to customize the display of this screen.</p><p>You can narrow the list by file type/status or by date using the dropdown menus above the media table.</p><p>You can view your media in a simple visual grid or a list with columns. Switch between these views using the icons to the left above the media.</p>							</div>
+							
+							<div id="tab-panel-actions-links" class="help-tab-content">
+								<p>Hovering over a row reveals action links that allow you to manage media items. You can perform the following actions:</p><ul><li><strong>Edit</strong> takes you to a simple screen to edit that individual file&#8217;s metadata. You can also reach that screen by clicking on the media file name or thumbnail.</li><li><strong>Delete Permanently</strong> will delete the file from the media library (as well as from any posts to which it is currently attached).</li><li><strong>View</strong> will take you to a public display page for that file.</li><li><strong>Copy URL</strong> copies the URL for the media file to your clipboard.</li><li><strong>Download file</strong> downloads the original media file to your device.</li></ul>							</div>
+							
+							<div id="tab-panel-attaching-files" class="help-tab-content">
+								<p>If a media file has not been attached to any content, you will see that in the Uploaded To column, and can click on Attach to launch a small popup that will allow you to search for existing content and attach the file.</p>							</div>
+												</div>
+				</div>
+"##
+
+priv const HELP_MEDIA: str = r##"<div id="contextual-help-back"></div>
+				<div id="contextual-help-columns">
+					<div class="contextual-help-tabs">
+						<ul>
+						
+							<li id="tab-link-overview" class="active">
+								<a href="#tab-panel-overview" aria-controls="tab-panel-overview">
+									Overview								</a>
+							</li>
+													</ul>
+					</div>
+
+										<div class="contextual-help-sidebar">
+						<p><strong>For more information:</strong></p><p><a href="https://wordpress.org/documentation/article/media-add-new-screen/">Documentation on Uploading Media Files</a></p><p><a href="https://wordpress.org/support/forums/">Support forums</a></p>					</div>
+					
+					<div class="contextual-help-tabs-wrap">
+						
+							<div id="tab-panel-overview" class="help-tab-content active">
+								<p>You can upload media files here without creating a post first. This allows you to upload files to use with posts and pages later and/or to get a web link for a particular file that you can share. There are three options for uploading files:</p><ul><li><strong>Drag and drop</strong> your files into the area below. Multiple files are allowed.</li><li>Clicking <strong>Select Files</strong> opens a navigation window showing you files in your operating system. Selecting <strong>Open</strong> after clicking on the file you want activates a progress bar on the uploader screen.</li><li>Revert to the <strong>Browser Uploader</strong> by clicking the link below the drag and drop box.</li></ul>							</div>
+												</div>
+				</div>
+"##
+
+priv const HELP_EDIT_COMMENTS: str = r##"<div id="contextual-help-back"></div>
+				<div id="contextual-help-columns">
+					<div class="contextual-help-tabs">
+						<ul>
+						
+							<li id="tab-link-overview" class="active">
+								<a href="#tab-panel-overview" aria-controls="tab-panel-overview">
+									Overview								</a>
+							</li>
+							
+							<li id="tab-link-moderating-comments">
+								<a href="#tab-panel-moderating-comments" aria-controls="tab-panel-moderating-comments">
+									Moderating Comments								</a>
+							</li>
+													</ul>
+					</div>
+
+										<div class="contextual-help-sidebar">
+						<p><strong>For more information:</strong></p><p><a href="https://wordpress.org/documentation/article/comments-screen/">Documentation on Comments</a></p><p><a href="https://wordpress.org/documentation/article/understand-comment-spam/">Documentation on Comment Spam</a></p><p><a href="https://wordpress.org/documentation/article/keyboard-shortcuts-classic-editor/#keyboard-shortcuts-for-comments">Documentation on Keyboard Shortcuts</a></p><p><a href="https://wordpress.org/support/forums/">Support forums</a></p>					</div>
+					
+					<div class="contextual-help-tabs-wrap">
+						
+							<div id="tab-panel-overview" class="help-tab-content active">
+								<p>You can manage comments made on your site similar to the way you manage posts and other content. This screen is customizable in the same ways as other management screens, and you can act on comments using the on-hover action links or the bulk actions.</p>							</div>
+							
+							<div id="tab-panel-moderating-comments" class="help-tab-content">
+								<p>A red bar on the left means the comment is waiting for you to moderate it.</p><p>In the <strong>Author</strong> column, in addition to the author&#8217;s name, email address, and site URL, the commenter&#8217;s IP address is shown. Clicking on this link will show you all the comments made from this IP address.</p><p>In the <strong>Comment</strong> column, hovering over any comment gives you options to approve, reply (and approve), quick edit, edit, spam mark, or trash that comment.</p><p>In the <strong>In response to</strong> column, there are three elements. The text is the name of the post that inspired the comment, and links to the post editor for that entry. The View Post link leads to that post on your live site. The small bubble with the number in it shows the number of approved comments that post has received. If there are pending comments, a red notification circle with the number of pending comments is displayed. Clicking the notification circle will filter the comments screen to show only pending comments on that post.</p><p>In the <strong>Submitted on</strong> column, the date and time the comment was left on your site appears. Clicking on the date/time link will take you to that comment on your live site.</p><p>Many people take advantage of keyboard shortcuts to moderate their comments more quickly. Use the link to the side to learn more.</p>							</div>
+												</div>
+				</div>
+"##
+
+priv const HELP_USERS: str = r##"<div id="contextual-help-back"></div>
+				<div id="contextual-help-columns">
+					<div class="contextual-help-tabs">
+						<ul>
+						
+							<li id="tab-link-overview" class="active">
+								<a href="#tab-panel-overview" aria-controls="tab-panel-overview">
+									Overview								</a>
+							</li>
+							
+							<li id="tab-link-screen-content">
+								<a href="#tab-panel-screen-content" aria-controls="tab-panel-screen-content">
+									Screen Content								</a>
+							</li>
+							
+							<li id="tab-link-action-links">
+								<a href="#tab-panel-action-links" aria-controls="tab-panel-action-links">
+									Available Actions								</a>
+							</li>
+													</ul>
+					</div>
+
+										<div class="contextual-help-sidebar">
+						<p><strong>For more information:</strong></p><p><a href="https://wordpress.org/documentation/article/users-screen/">Documentation on Managing Users</a></p><p><a href="https://wordpress.org/documentation/article/roles-and-capabilities/">Descriptions of Roles and Capabilities</a></p><p><a href="https://wordpress.org/support/forums/">Support forums</a></p>					</div>
+					
+					<div class="contextual-help-tabs-wrap">
+						
+							<div id="tab-panel-overview" class="help-tab-content active">
+								<p>This screen lists all the existing users for your site. Each user has one of five defined roles as set by the site admin: Site Administrator, Editor, Author, Contributor, or Subscriber. Users with roles other than Administrator will see fewer options in the dashboard navigation when they are logged in, based on their role.</p><p>To add a new user for your site, click the Add User button at the top of the screen or Add User in the Users menu section.</p>							</div>
+							
+							<div id="tab-panel-screen-content" class="help-tab-content">
+								<p>You can customize the display of this screen in a number of ways:</p><ul><li>You can hide/display columns based on your needs and decide how many users to list per screen using the Screen Options tab.</li><li>You can filter the list of users by User Role using the text links above the users list to show All, Administrator, Editor, Author, Contributor, or Subscriber. The default view is to show all users. Unused User Roles are not listed.</li><li>You can view all posts made by a user by clicking on the number under the Posts column.</li></ul>							</div>
+							
+							<div id="tab-panel-action-links" class="help-tab-content">
+								<p>Hovering over a row in the users list will display action links that allow you to manage users. You can perform the following actions:</p><ul><li><strong>Edit</strong> takes you to the editable profile screen for that user. You can also reach that screen by clicking on the username.</li><li><strong>Delete</strong> brings you to the Delete Users screen for confirmation, where you can permanently remove a user from your site and delete their content. You can also delete multiple users at once by using bulk actions.</li><li><strong>View</strong> takes you to a public author archive which lists all the posts published by the user.</li><li><strong>Send password reset</strong> sends the user an email with a link to set a new password.</li></ul>							</div>
+												</div>
+				</div>
+"##
+
+priv const HELP_USER: str = r##"<div id="contextual-help-back"></div>
+				<div id="contextual-help-columns">
+					<div class="contextual-help-tabs">
+						<ul>
+						
+							<li id="tab-link-overview" class="active">
+								<a href="#tab-panel-overview" aria-controls="tab-panel-overview">
+									Overview								</a>
+							</li>
+							
+							<li id="tab-link-user-roles">
+								<a href="#tab-panel-user-roles" aria-controls="tab-panel-user-roles">
+									User Roles								</a>
+							</li>
+													</ul>
+					</div>
+
+										<div class="contextual-help-sidebar">
+						<p><strong>For more information:</strong></p><p><a href="https://wordpress.org/documentation/article/users-add-new-screen/">Documentation on Adding New Users</a></p><p><a href="https://wordpress.org/support/forums/">Support forums</a></p>					</div>
+					
+					<div class="contextual-help-tabs-wrap">
+						
+							<div id="tab-panel-overview" class="help-tab-content active">
+								<p>To add a new user to your site, fill in the form on this screen and click the Add User button at the bottom.</p><p>New users are automatically assigned a password, which they can change after logging in. You can view or edit the assigned password by clicking the Show Password button. The username cannot be changed once the user has been added.</p><p>By default, new users will receive an email letting them know they&#8217;ve been added as a user for your site. This email will also contain a password reset link. Uncheck the box if you do not want to send the new user a welcome email.</p><p>Remember to click the Add User button at the bottom of this screen when you are finished.</p>							</div>
+							
+							<div id="tab-panel-user-roles" class="help-tab-content">
+								<p>Here is a basic overview of the different user roles and the permissions associated with each one:</p><ul><li>Subscribers can read comments/comment/receive newsletters, etc. but cannot create regular site content.</li><li>Contributors can write and manage their posts but not publish posts or upload media files.</li><li>Authors can publish and manage their own posts, and are able to upload files.</li><li>Editors can publish posts, manage posts as well as manage other people&#8217;s posts, etc.</li><li>Administrators have access to all the administration features.</li></ul>							</div>
+												</div>
+				</div>
+"##
+
+priv const HELP_PROFILE: str = r##"<div id="contextual-help-back"></div>
+				<div id="contextual-help-columns">
+					<div class="contextual-help-tabs">
+						<ul>
+						
+							<li id="tab-link-overview" class="active">
+								<a href="#tab-panel-overview" aria-controls="tab-panel-overview">
+									Overview								</a>
+							</li>
+													</ul>
+					</div>
+
+										<div class="contextual-help-sidebar">
+						<p><strong>For more information:</strong></p><p><a href="https://wordpress.org/documentation/article/users-your-profile-screen/">Documentation on User Profiles</a></p><p><a href="https://wordpress.org/support/forums/">Support forums</a></p>					</div>
+					
+					<div class="contextual-help-tabs-wrap">
+						
+							<div id="tab-panel-overview" class="help-tab-content active">
+								<p>Your profile contains information about you (your &#8220;account&#8221;) as well as some personal options related to using WordPress.</p><p>You can change your password, turn on keyboard shortcuts, change the color scheme of your WordPress administration screens, and turn off the WYSIWYG (Visual) editor, among other things. You can hide the Toolbar (formerly called the Admin Bar) from the front end of your site, however it cannot be disabled on the admin screens.</p><p>You can select the language you wish to use while using the WordPress administration screen without affecting the language site visitors see.</p><p>Your username cannot be changed, but you can use other fields to enter your real name or a nickname, and change which name to display on your posts.</p><p>You can log out of other devices, such as your phone or a public computer, by clicking the Log Out Everywhere Else button.</p><p>Required fields are indicated; the rest are optional. Profile information will only be displayed if your theme is set up to do so.</p><p>Remember to click the Update Profile button when you are finished.</p>							</div>
+												</div>
+				</div>
+"##
+
+priv const HELP_THEMES: str = r##"<div id="contextual-help-back"></div>
+				<div id="contextual-help-columns">
+					<div class="contextual-help-tabs">
+						<ul>
+						
+							<li id="tab-link-overview" class="active">
+								<a href="#tab-panel-overview" aria-controls="tab-panel-overview">
+									Overview								</a>
+							</li>
+							
+							<li id="tab-link-adding-themes">
+								<a href="#tab-panel-adding-themes" aria-controls="tab-panel-adding-themes">
+									Adding Themes								</a>
+							</li>
+							
+							<li id="tab-link-customize-preview-themes">
+								<a href="#tab-panel-customize-preview-themes" aria-controls="tab-panel-customize-preview-themes">
+									Previewing and Customizing								</a>
+							</li>
+							
+							<li id="tab-link-plugins-themes-auto-updates">
+								<a href="#tab-panel-plugins-themes-auto-updates" aria-controls="tab-panel-plugins-themes-auto-updates">
+									Auto-updates								</a>
+							</li>
+													</ul>
+					</div>
+
+										<div class="contextual-help-sidebar">
+						<p><strong>For more information:</strong></p><p><a href="https://wordpress.org/documentation/article/work-with-themes/">Documentation on Using Themes</a></p><p><a href="https://wordpress.org/documentation/article/appearance-themes-screen/">Documentation on Managing Themes</a></p><p><a href="https://wordpress.org/documentation/article/plugins-themes-auto-updates/">Documentation on Auto-updates</a></p><p><a href="https://wordpress.org/support/forums/">Support forums</a></p>					</div>
+					
+					<div class="contextual-help-tabs-wrap">
+						
+							<div id="tab-panel-overview" class="help-tab-content active">
+								<p>This screen is used for managing your installed themes. Aside from the default theme(s) included with your WordPress installation, themes are designed and developed by third parties.</p><p>From this screen you can:</p><ul><li>Hover or tap to see Activate and Live Preview buttons.</li><li>Click Customize for the active theme or Live Preview for any other theme to see a live preview.</li><li>Click on a theme to open the Theme Details dialog and see the theme name, version, author, description, tags, and the Delete link.</li><li>Use the buttons at the top of the dialog, or <code>alt</code>/<code>option</code> plus the left or right arrow keys on your keyboard, to navigate between themes quickly.</li></ul><p>The active theme is displayed highlighted as the first theme.</p><p>The search for installed themes will search for terms in their name, description, author, or tag. <span id="live-search-desc">The search results will be updated as you type.</span></p>							</div>
+							
+							<div id="tab-panel-adding-themes" class="help-tab-content">
+								<p>If you would like to see more themes to choose from, click on the &#8220;Add Theme&#8221; button and you will be able to browse or search for additional themes from the <a href="https://wordpress.org/themes/">WordPress Theme Directory</a>. Themes in the WordPress Theme Directory are designed and developed by third parties, and are compatible with the license WordPress uses. Oh, and they are free!</p>							</div>
+							
+							<div id="tab-panel-customize-preview-themes" class="help-tab-content">
+								<p>Tap or hover on any theme then click the Live Preview button to see a live preview of that theme and change theme options in a separate, full-screen view. You can also find a Live Preview button at the bottom of the theme details screen. Any installed theme can be previewed and customized in this way.</p><p>The theme being previewed is fully interactive &mdash; navigate to different pages to see how the theme handles posts, archives, and other page templates. The settings may differ depending on what theme features the theme being previewed supports. To accept the new settings and activate the theme all in one step, click the Activate &amp; Publish button above the menu.</p><p>When previewing on smaller monitors, you can use the collapse icon at the bottom of the left-hand pane. This will hide the pane, giving you more room to preview your site in the new theme. To bring the pane back, click on the collapse icon again.</p>							</div>
+							
+							<div id="tab-panel-plugins-themes-auto-updates" class="help-tab-content">
+								<p>Auto-updates can be enabled or disabled for each individual theme. Themes with auto-updates enabled will display the estimated date of the next auto-update. Auto-updates depends on the WP-Cron task scheduling system.</p><p>Please note: Third-party themes and plugins, or custom code, may override WordPress scheduling.</p>							</div>
+												</div>
+				</div>
+"##
+
+priv const HELP_PLUGINS: str = r##"<div id="contextual-help-back"></div>
+				<div id="contextual-help-columns">
+					<div class="contextual-help-tabs">
+						<ul>
+						
+							<li id="tab-link-overview" class="active">
+								<a href="#tab-panel-overview" aria-controls="tab-panel-overview">
+									Overview								</a>
+							</li>
+							
+							<li id="tab-link-compatibility-problems">
+								<a href="#tab-panel-compatibility-problems" aria-controls="tab-panel-compatibility-problems">
+									Troubleshooting								</a>
+							</li>
+							
+							<li id="tab-link-plugins-themes-auto-updates">
+								<a href="#tab-panel-plugins-themes-auto-updates" aria-controls="tab-panel-plugins-themes-auto-updates">
+									Auto-updates								</a>
+							</li>
+							
+							<li id="tab-link-plugins-dependencies">
+								<a href="#tab-panel-plugins-dependencies" aria-controls="tab-panel-plugins-dependencies">
+									Dependencies								</a>
+							</li>
+													</ul>
+					</div>
+
+										<div class="contextual-help-sidebar">
+						<p><strong>For more information:</strong></p><p><a href="https://wordpress.org/documentation/article/manage-plugins/">Documentation on Managing Plugins</a></p><p><a href="https://wordpress.org/documentation/article/plugins-themes-auto-updates/">Documentation on Auto-updates</a></p><p><a href="https://wordpress.org/support/forums/">Support forums</a></p>					</div>
+					
+					<div class="contextual-help-tabs-wrap">
+						
+							<div id="tab-panel-overview" class="help-tab-content active">
+								<p>Plugins extend and expand the functionality of WordPress. Once a plugin is installed, you may activate it or deactivate it here.</p><p>The search for installed plugins will search for terms in their name, description, or author. <span id="live-search-desc" class="hide-if-no-js">The search results will be updated as you type.</span></p><p>If you would like to see more plugins to choose from, click on the &#8220;Add Plugin&#8221; button and you will be able to browse or search for additional plugins from the <a href="https://wordpress.org/plugins/">WordPress Plugin Directory</a>. Plugins in the WordPress Plugin Directory are designed and developed by third parties, and are compatible with the license WordPress uses. Oh, and they are free!</p>							</div>
+							
+							<div id="tab-panel-compatibility-problems" class="help-tab-content">
+								<p>Most of the time, plugins play nicely with the core of WordPress and with other plugins. Sometimes, though, a plugin&#8217;s code will get in the way of another plugin, causing compatibility issues. If your site starts doing strange things, this may be the problem. Try deactivating all your plugins and re-activating them in various combinations until you isolate which one(s) caused the issue.</p><p>If something goes wrong with a plugin and you cannot use WordPress, delete or rename that file in the <code>/var/www/html/wp-content/plugins</code> directory and it will be automatically deactivated.</p>							</div>
+							
+							<div id="tab-panel-plugins-themes-auto-updates" class="help-tab-content">
+								<p>Auto-updates can be enabled or disabled for each individual plugin. Plugins with auto-updates enabled will display the estimated date of the next auto-update. Auto-updates depends on the WP-Cron task scheduling system.</p><p>Auto-updates are only available for plugins recognized by WordPress.org, or that include a compatible update system.</p><p>Please note: Third-party themes and plugins, or custom code, may override WordPress scheduling.</p>							</div>
+							
+							<div id="tab-panel-plugins-dependencies" class="help-tab-content">
+								<p>Plugin Dependencies aims to make the process of installing and activating add-ons (dependents) and the plugins they rely on (dependencies) consistent and easy.</p><p>If a required plugin is deleted, a notice will be displayed on the Plugin administration screen informing the user that there is some missing dependencies to install and/or activate. Additionally, each plugin whose dependencies are not met will have an error notice on their plugin row.</p><p>If a dependent plugin is missing some dependencies, its activation button will be disabled until the required dependencies are activated.</p>							</div>
+												</div>
+				</div>
+"##
+
+priv const HELP_TOOLS: str = r##"<div id="contextual-help-back"></div>
+				<div id="contextual-help-columns">
+					<div class="contextual-help-tabs">
+						<ul>
+						
+							<li id="tab-link-converter" class="active">
+								<a href="#tab-panel-converter" aria-controls="tab-panel-converter">
+									Categories and Tags Converter								</a>
+							</li>
+													</ul>
+					</div>
+
+										<div class="contextual-help-sidebar">
+						<p><strong>For more information:</strong></p><p><a href="https://wordpress.org/documentation/article/tools-screen/">Documentation on Tools</a></p><p><a href="https://wordpress.org/support/forums/">Support forums</a></p>					</div>
+					
+					<div class="contextual-help-tabs-wrap">
+						
+							<div id="tab-panel-converter" class="help-tab-content active">
+								<p>Categories have hierarchy, meaning that you can nest sub-categories. Tags do not have hierarchy and cannot be nested. Sometimes people start out using one on their posts, then later realize that the other would work better for their content.</p><p>The Categories and Tags Converter link on this screen will take you to the Import screen, where that Converter is one of the plugins you can install. Once that plugin is installed, the Activate Plugin &amp; Run Importer link will take you to a screen where you can choose to convert tags into categories or vice versa.</p>							</div>
+												</div>
+				</div>
+"##
+
+priv const HELP_IMPORT: str = r##"<div id="contextual-help-back"></div>
+				<div id="contextual-help-columns">
+					<div class="contextual-help-tabs">
+						<ul>
+						
+							<li id="tab-link-overview" class="active">
+								<a href="#tab-panel-overview" aria-controls="tab-panel-overview">
+									Overview								</a>
+							</li>
+													</ul>
+					</div>
+
+										<div class="contextual-help-sidebar">
+						<p><strong>For more information:</strong></p><p><a href="https://wordpress.org/documentation/article/tools-import-screen/">Documentation on Import</a></p><p><a href="https://wordpress.org/support/forums/">Support forums</a></p>					</div>
+					
+					<div class="contextual-help-tabs-wrap">
+						
+							<div id="tab-panel-overview" class="help-tab-content active">
+								<p>This screen lists links to plugins to import data from blogging/content management platforms. Choose the platform you want to import from, and click Install Now when you are prompted in the popup window. If your platform is not listed, click the link to search the plugin directory for other importer plugins to see if there is one for your platform.</p><p>In previous versions of WordPress, all importers were built-in. They have been turned into plugins since most people only use them once or infrequently.</p>							</div>
+												</div>
+				</div>
+"##
+
+priv const HELP_EXPORT: str = r##"<div id="contextual-help-back"></div>
+				<div id="contextual-help-columns">
+					<div class="contextual-help-tabs">
+						<ul>
+						
+							<li id="tab-link-overview" class="active">
+								<a href="#tab-panel-overview" aria-controls="tab-panel-overview">
+									Overview								</a>
+							</li>
+													</ul>
+					</div>
+
+										<div class="contextual-help-sidebar">
+						<p><strong>For more information:</strong></p><p><a href="https://wordpress.org/documentation/article/tools-export-screen/">Documentation on Export</a></p><p><a href="https://wordpress.org/support/forums/">Support forums</a></p>					</div>
+					
+					<div class="contextual-help-tabs-wrap">
+						
+							<div id="tab-panel-overview" class="help-tab-content active">
+								<p>You can export a file of your site&#8217;s content in order to import it into another installation or platform. The export file will be an XML file format called WXR. Posts, pages, comments, custom fields, categories, and tags can be included. You can choose for the WXR file to include only certain posts or pages by setting the dropdown filters to limit the export by category, author, date range by month, or publishing status.</p><p>Once generated, your WXR file can be imported by another WordPress site or by another blogging platform able to access this format.</p>							</div>
+												</div>
+				</div>
+"##
+
+priv const HELP_SITE_HEALTH: str = r##"<div id="contextual-help-back"></div>
+				<div id="contextual-help-columns">
+					<div class="contextual-help-tabs">
+						<ul>
+						
+							<li id="tab-link-overview" class="active">
+								<a href="#tab-panel-overview" aria-controls="tab-panel-overview">
+									Overview								</a>
+							</li>
+													</ul>
+					</div>
+
+										<div class="contextual-help-sidebar">
+						<p><strong>For more information:</strong></p><p><a href="https://wordpress.org/documentation/article/site-health-screen/">Documentation on Site Health tool</a></p>					</div>
+					
+					<div class="contextual-help-tabs-wrap">
+						
+							<div id="tab-panel-overview" class="help-tab-content active">
+								<p>This screen allows you to obtain a health diagnosis of your site, and displays an overall rating of the status of your installation.</p><p>In the Status tab, you can see critical information about your WordPress configuration, along with anything else that requires your attention.</p><p>In the Info tab, you will find all the details about the configuration of your WordPress site, server, and database. There is also an export feature that allows you to copy all of the information about your site to the clipboard, to help solve problems on your site when obtaining support.</p>							</div>
+												</div>
+				</div>
+"##
+
+priv const HELP_OPTIONS_GENERAL: str = r##"<div id="contextual-help-back"></div>
+				<div id="contextual-help-columns">
+					<div class="contextual-help-tabs">
+						<ul>
+						
+							<li id="tab-link-overview" class="active">
+								<a href="#tab-panel-overview" aria-controls="tab-panel-overview">
+									Overview								</a>
+							</li>
+													</ul>
+					</div>
+
+										<div class="contextual-help-sidebar">
+						<p><strong>For more information:</strong></p><p><a href="https://wordpress.org/documentation/article/settings-general-screen/">Documentation on General Settings</a></p><p><a href="https://wordpress.org/support/forums/">Support forums</a></p>					</div>
+					
+					<div class="contextual-help-tabs-wrap">
+						
+							<div id="tab-panel-overview" class="help-tab-content active">
+								<p>The fields on this screen determine some of the basics of your site setup.</p><p>Most themes show the site title at the top of every page, in the title bar of the browser, and as the identifying name for syndicated feeds. Many themes also show the tagline.</p><p>Two terms you will want to know are the WordPress URL and the site URL. The WordPress URL is where the core WordPress installation files are, and the site URL is the address a visitor uses in the browser to go to your site.</p><p>Though the terms refer to two different concepts, in practice, they can be the same address or different. For example, you can have the core WordPress installation files in the root directory (<code>https://example.com</code>), in which case the two URLs would be the same. Or the <a href="https://developer.wordpress.org/advanced-administration/server/wordpress-in-directory/">WordPress files can be in a subdirectory</a> (<code>https://example.com/wordpress</code>). In that case, the WordPress URL and the site URL would be different.</p><p>Both WordPress URL and site URL can start with either <code>http://</code> or <code>https://</code>. A URL starting with <code>https://</code> requires an SSL certificate, so be sure that you have one before changing to <code>https://</code>. With <code>https://</code>, a padlock will appear next to the address in the browser address bar. Both <code>https://</code> and the padlock signal that your site meets some basic security requirements, which can build trust with your visitors and with search engines.</p><p>If you want site visitors to be able to register themselves, check the membership box. If you want the site administrator to register every new user, leave the box unchecked. In either case, you can set a default user role for all new users.</p><p>You can set the language, and WordPress will automatically download and install the translation files (available if your filesystem is writable).</p><p>UTC means Coordinated Universal Time.</p><p>You must click the Save Changes button at the bottom of the screen for new settings to take effect.</p>							</div>
+												</div>
+				</div>
+"##
+
+priv const HELP_OPTIONS_WRITING: str = r##"<div id="contextual-help-back"></div>
+				<div id="contextual-help-columns">
+					<div class="contextual-help-tabs">
+						<ul>
+						
+							<li id="tab-link-overview" class="active">
+								<a href="#tab-panel-overview" aria-controls="tab-panel-overview">
+									Overview								</a>
+							</li>
+							
+							<li id="tab-link-options-postemail">
+								<a href="#tab-panel-options-postemail" aria-controls="tab-panel-options-postemail">
+									Post Via Email								</a>
+							</li>
+							
+							<li id="tab-link-options-services">
+								<a href="#tab-panel-options-services" aria-controls="tab-panel-options-services">
+									Update Services								</a>
+							</li>
+													</ul>
+					</div>
+
+										<div class="contextual-help-sidebar">
+						<p><strong>For more information:</strong></p><p><a href="https://wordpress.org/documentation/article/settings-writing-screen/">Documentation on Writing Settings</a></p><p><a href="https://wordpress.org/support/forums/">Support forums</a></p>					</div>
+					
+					<div class="contextual-help-tabs-wrap">
+						
+							<div id="tab-panel-overview" class="help-tab-content active">
+								<p>You can submit content in several different ways; this screen holds the settings for all of them. The top section controls the editor within the dashboard, while the rest control external publishing methods. For more information on any of these methods, use the documentation links.</p><p>You must click the Save Changes button at the bottom of the screen for new settings to take effect.</p>							</div>
+							
+							<div id="tab-panel-options-postemail" class="help-tab-content">
+								<p>Post via email settings allow you to send your WordPress installation an email with the content of your post. You must set up a secret email account with POP3 access to use this, and any mail received at this address will be posted, so it&#8217;s a good idea to keep this address very secret.</p>							</div>
+							
+							<div id="tab-panel-options-services" class="help-tab-content">
+								<p>If desired, WordPress will automatically alert various services of your new posts.</p>							</div>
+												</div>
+				</div>
+"##
+
+priv const HELP_OPTIONS_READING: str = r##"<div id="contextual-help-back"></div>
+				<div id="contextual-help-columns">
+					<div class="contextual-help-tabs">
+						<ul>
+						
+							<li id="tab-link-overview" class="active">
+								<a href="#tab-panel-overview" aria-controls="tab-panel-overview">
+									Overview								</a>
+							</li>
+							
+							<li id="tab-link-site-visibility">
+								<a href="#tab-panel-site-visibility" aria-controls="tab-panel-site-visibility">
+									Search engine visibility								</a>
+							</li>
+													</ul>
+					</div>
+
+										<div class="contextual-help-sidebar">
+						<p><strong>For more information:</strong></p><p><a href="https://wordpress.org/documentation/article/settings-reading-screen/">Documentation on Reading Settings</a></p><p><a href="https://wordpress.org/support/forums/">Support forums</a></p>					</div>
+					
+					<div class="contextual-help-tabs-wrap">
+						
+							<div id="tab-panel-overview" class="help-tab-content active">
+								<p>This screen contains the settings that affect the display of your content.</p><p>You can choose what&#8217;s displayed on the homepage of your site. It can be posts in reverse chronological order (classic blog), or a fixed/static page. To set a static homepage, you first need to create two <a href="post-new.php?post_type=page">Pages</a>. One will become the homepage, and the other will be where your posts are displayed.</p><p>You can also control the display of your content in RSS feeds, including the maximum number of posts to display and whether to show full text or an excerpt. <a href="https://developer.wordpress.org/advanced-administration/wordpress/feeds/">Learn more about feeds</a>.</p><p>You must click the Save Changes button at the bottom of the screen for new settings to take effect.</p>							</div>
+							
+							<div id="tab-panel-site-visibility" class="help-tab-content">
+								<p>You can choose whether or not your site will be crawled by robots, ping services, and spiders. If you want those services to ignore your site, click the checkbox next to &#8220;Discourage search engines from indexing this site&#8221; and click the Save Changes button at the bottom of the screen.</p><p>Note that even when set to discourage search engines, your site is still visible on the web and not all search engines adhere to this directive.</p><p>When this setting is in effect, a reminder is shown in the At a Glance box of the Dashboard that says, &#8220;Search engines discouraged&#8221;, to remind you that you have directed search engines to not crawl your site.</p>							</div>
+												</div>
+				</div>
+"##
+
+priv const HELP_OPTIONS_DISCUSSION: str = r##"<div id="contextual-help-back"></div>
+				<div id="contextual-help-columns">
+					<div class="contextual-help-tabs">
+						<ul>
+						
+							<li id="tab-link-overview" class="active">
+								<a href="#tab-panel-overview" aria-controls="tab-panel-overview">
+									Overview								</a>
+							</li>
+													</ul>
+					</div>
+
+										<div class="contextual-help-sidebar">
+						<p><strong>For more information:</strong></p><p><a href="https://wordpress.org/documentation/article/settings-discussion-screen/">Documentation on Discussion Settings</a></p><p><a href="https://wordpress.org/support/forums/">Support forums</a></p>					</div>
+					
+					<div class="contextual-help-tabs-wrap">
+						
+							<div id="tab-panel-overview" class="help-tab-content active">
+								<p>This screen provides many options for controlling the management and display of comments and links to your posts/pages. So many, in fact, they will not all fit here! :) Use the documentation links to get information on what each discussion setting does.</p><p>You must click the Save Changes button at the bottom of the screen for new settings to take effect.</p>							</div>
+												</div>
+				</div>
+"##
+
+priv const HELP_OPTIONS_MEDIA: str = r##"<div id="contextual-help-back"></div>
+				<div id="contextual-help-columns">
+					<div class="contextual-help-tabs">
+						<ul>
+						
+							<li id="tab-link-overview" class="active">
+								<a href="#tab-panel-overview" aria-controls="tab-panel-overview">
+									Overview								</a>
+							</li>
+													</ul>
+					</div>
+
+										<div class="contextual-help-sidebar">
+						<p><strong>For more information:</strong></p><p><a href="https://wordpress.org/documentation/article/settings-media-screen/">Documentation on Media Settings</a></p><p><a href="https://wordpress.org/support/forums/">Support forums</a></p>					</div>
+					
+					<div class="contextual-help-tabs-wrap">
+						
+							<div id="tab-panel-overview" class="help-tab-content active">
+								<p>You can set maximum sizes for images inserted into your written content; you can also insert an image as Full Size.</p><p>You must click the Save Changes button at the bottom of the screen for new settings to take effect.</p>							</div>
+												</div>
+				</div>
+"##
+
+priv const HELP_OPTIONS_PERMALINK: str = r##"<div id="contextual-help-back"></div>
+				<div id="contextual-help-columns">
+					<div class="contextual-help-tabs">
+						<ul>
+						
+							<li id="tab-link-overview" class="active">
+								<a href="#tab-panel-overview" aria-controls="tab-panel-overview">
+									Overview								</a>
+							</li>
+							
+							<li id="tab-link-permalink-settings">
+								<a href="#tab-panel-permalink-settings" aria-controls="tab-panel-permalink-settings">
+									Permalink Settings								</a>
+							</li>
+							
+							<li id="tab-link-custom-structures">
+								<a href="#tab-panel-custom-structures" aria-controls="tab-panel-custom-structures">
+									Custom Structures								</a>
+							</li>
+													</ul>
+					</div>
+
+										<div class="contextual-help-sidebar">
+						<p><strong>For more information:</strong></p><p><a href="https://wordpress.org/documentation/article/settings-permalinks-screen/">Documentation on Permalinks Settings</a></p><p><a href="https://wordpress.org/documentation/article/customize-permalinks/">Documentation on Using Permalinks</a></p><p><a href="https://wordpress.org/support/forums/">Support forums</a></p>					</div>
+					
+					<div class="contextual-help-tabs-wrap">
+						
+							<div id="tab-panel-overview" class="help-tab-content active">
+								<p>Permalinks are the permanent URLs to your individual pages and blog posts, as well as your category and tag archives. A permalink is the web address used to link to your content. The URL to each post should be permanent, and never change &#8212; hence the name permalink.</p><p>This screen allows you to choose your permalink structure. You can choose from common settings or create custom URL structures.</p><p>You must click the Save Changes button at the bottom of the screen for new settings to take effect.</p>							</div>
+							
+							<div id="tab-panel-permalink-settings" class="help-tab-content">
+								<p>Permalinks can contain useful information, such as the post date, title, or other elements. You can choose from any of the suggested permalink formats, or you can craft your own if you select Custom Structure.</p><p>If you pick an option other than Plain, your general URL path with structure tags (terms surrounded by <code>%</code>) will also appear in the custom structure field and your path can be further modified there.</p><p>When you assign multiple categories or tags to a post, only one can show up in the permalink: the lowest numbered category. This applies if your custom structure includes <code>%category%</code> or <code>%tag%</code>.</p><p>You must click the Save Changes button at the bottom of the screen for new settings to take effect.</p>							</div>
+							
+							<div id="tab-panel-custom-structures" class="help-tab-content">
+								<p>The Optional fields let you customize the &#8220;category&#8221; and &#8220;tag&#8221; base names that will appear in archive URLs. For example, the page listing all posts in the &#8220;Uncategorized&#8221; category could be <code>/topics/uncategorized</code> instead of <code>/category/uncategorized</code>.</p><p>You must click the Save Changes button at the bottom of the screen for new settings to take effect.</p>							</div>
+												</div>
+				</div>
+"##
+
+priv const HELP_OPTIONS_PRIVACY: str = r##"<div id="contextual-help-back"></div>
+				<div id="contextual-help-columns">
+					<div class="contextual-help-tabs">
+						<ul>
+						
+							<li id="tab-link-overview" class="active">
+								<a href="#tab-panel-overview" aria-controls="tab-panel-overview">
+									Overview								</a>
+							</li>
+													</ul>
+					</div>
+
+										<div class="contextual-help-sidebar">
+						<p><strong>For more information:</strong></p><p><a href="https://wordpress.org/documentation/article/settings-privacy-screen/">Documentation on Privacy Settings</a></p>					</div>
+					
+					<div class="contextual-help-tabs-wrap">
+						
+							<div id="tab-panel-overview" class="help-tab-content active">
+								<p>The Privacy screen lets you either build a new privacy-policy page or choose one you already have to show.</p><p>This screen includes suggestions to help you write your own privacy policy. However, it is your responsibility to use these resources correctly, to provide the information required by your privacy policy, and to keep this information current and accurate.</p>							</div>
+												</div>
+				</div>
+"##
+
+priv const HELP_EDIT_CATEGORY: str = r##"<div id="contextual-help-back"></div>
+				<div id="contextual-help-columns">
+					<div class="contextual-help-tabs">
+						<ul>
+						
+							<li id="tab-link-overview" class="active">
+								<a href="#tab-panel-overview" aria-controls="tab-panel-overview">
+									Overview								</a>
+							</li>
+							
+							<li id="tab-link-adding-terms">
+								<a href="#tab-panel-adding-terms" aria-controls="tab-panel-adding-terms">
+									Adding Categories								</a>
+							</li>
+													</ul>
+					</div>
+
+										<div class="contextual-help-sidebar">
+						<p><strong>For more information:</strong></p><p><a href="https://wordpress.org/documentation/article/posts-categories-screen/">Documentation on Categories</a></p><p><a href="https://wordpress.org/support/forums/">Support forums</a></p>					</div>
+					
+					<div class="contextual-help-tabs-wrap">
+						
+							<div id="tab-panel-overview" class="help-tab-content active">
+								<p>You can use categories to define sections of your site and group related posts. The default category is &#8220;Uncategorized&#8221; until you change it in your <a href="options-writing.php">writing settings</a>.</p><p>What&#8217;s the difference between categories and tags? Normally, tags are ad-hoc keywords that identify important information in your post (names, subjects, etc) that may or may not recur in other posts, while categories are pre-determined sections. If you think of your site like a book, the categories are like the Table of Contents and the tags are like the terms in the index.</p>							</div>
+							
+							<div id="tab-panel-adding-terms" class="help-tab-content">
+								<p>When adding a new category on this screen, you&#8217;ll fill in the following fields:</p><ul><li><strong>Name</strong> &mdash; The name is how it appears on your site.</li><li><strong>Slug</strong> &mdash; The &#8220;slug&#8221; is the URL-friendly version of the name. It is usually all lowercase and contains only letters, numbers, and hyphens.</li><li><strong>Parent</strong> &mdash; Categories, unlike tags, can have a hierarchy. You might have a Jazz category, and under that have child categories for Bebop and Big Band. Totally optional. To create a subcategory, just choose another category from the Parent dropdown.</li><li><strong>Description</strong> &mdash; The description is not prominent by default; however, some themes may display it.</li></ul><p>You can change the display of this screen using the Screen Options tab to set how many items are displayed per screen and to display/hide columns in the table.</p>							</div>
+												</div>
+				</div>
+"##
+
+priv const HELP_EDIT_POST_TAG: str = r##"<div id="contextual-help-back"></div>
+				<div id="contextual-help-columns">
+					<div class="contextual-help-tabs">
+						<ul>
+						
+							<li id="tab-link-overview" class="active">
+								<a href="#tab-panel-overview" aria-controls="tab-panel-overview">
+									Overview								</a>
+							</li>
+							
+							<li id="tab-link-adding-terms">
+								<a href="#tab-panel-adding-terms" aria-controls="tab-panel-adding-terms">
+									Adding Tags								</a>
+							</li>
+													</ul>
+					</div>
+
+										<div class="contextual-help-sidebar">
+						<p><strong>For more information:</strong></p><p><a href="https://wordpress.org/documentation/article/posts-tags-screen/">Documentation on Tags</a></p><p><a href="https://wordpress.org/support/forums/">Support forums</a></p>					</div>
+					
+					<div class="contextual-help-tabs-wrap">
+						
+							<div id="tab-panel-overview" class="help-tab-content active">
+								<p>You can assign keywords to your posts using <strong>tags</strong>. Unlike categories, tags have no hierarchy, meaning there is no relationship from one tag to another.</p><p>What&#8217;s the difference between categories and tags? Normally, tags are ad-hoc keywords that identify important information in your post (names, subjects, etc) that may or may not recur in other posts, while categories are pre-determined sections. If you think of your site like a book, the categories are like the Table of Contents and the tags are like the terms in the index.</p>							</div>
+							
+							<div id="tab-panel-adding-terms" class="help-tab-content">
+								<p>When adding a new tag on this screen, you&#8217;ll fill in the following fields:</p><ul><li><strong>Name</strong> &mdash; The name is how it appears on your site.</li><li><strong>Slug</strong> &mdash; The &#8220;slug&#8221; is the URL-friendly version of the name. It is usually all lowercase and contains only letters, numbers, and hyphens.</li><li><strong>Description</strong> &mdash; The description is not prominent by default; however, some themes may display it.</li></ul><p>You can change the display of this screen using the Screen Options tab to set how many items are displayed per screen and to display/hide columns in the table.</p>							</div>
+												</div>
+				</div>
+"##
+
+/// The help panel of a screen, empty for screens without help.
+priv fn help_markup(screen_id: str) -> str {
+    match screen_id {
+        "dashboard" => HELP_DASHBOARD
+        "edit-post" => HELP_EDIT_POST
+        "edit-page" => HELP_EDIT_PAGE
+        "upload-grid" => HELP_UPLOAD_GRID
+        "upload" => HELP_UPLOAD
+        "media" => HELP_MEDIA
+        "edit-comments" => HELP_EDIT_COMMENTS
+        "users" => HELP_USERS
+        "user" => HELP_USER
+        "profile" => HELP_PROFILE
+        "themes" => HELP_THEMES
+        "plugins" => HELP_PLUGINS
+        "tools" => HELP_TOOLS
+        "import" => HELP_IMPORT
+        "export" => HELP_EXPORT
+        "site-health" => HELP_SITE_HEALTH
+        "options-general" => HELP_OPTIONS_GENERAL
+        "options-writing" => HELP_OPTIONS_WRITING
+        "options-reading" => HELP_OPTIONS_READING
+        "options-discussion" => HELP_OPTIONS_DISCUSSION
+        "options-media" => HELP_OPTIONS_MEDIA
+        "options-permalink" => HELP_OPTIONS_PERMALINK
+        "options-privacy" => HELP_OPTIONS_PRIVACY
+        "edit-category" => HELP_EDIT_CATEGORY
+        "edit-post_tag" => HELP_EDIT_POST_TAG
+        _ => ""
+    }
+}
+
+/// The dialog that opens when the session has expired.
+priv const AUTH_CHECK: str = r#"	<div id="wp-auth-check-wrap" class="hidden">
+	<div id="wp-auth-check-bg"></div>
+	<div id="wp-auth-check">
+	<button type="button" class="wp-auth-check-close button-link"><span class="screen-reader-text">
+		Close dialog	</span></button>
+			<div id="wp-auth-check-form" class="loading" data-src="[[site]]/wp-login.php?interim-login=1&#038;wp_lang=en_US"></div>
+			<div class="wp-auth-fallback">
+		<p><b class="wp-auth-fallback-expired" tabindex="0">Session expired</b></p>
+		<p><a href="[[site]]/wp-login.php" target="_blank">Please log in again.</a>
+		The login page will open in a new tab. After logging in you can close it and return to this page.</p>
+	</div>
+	</div>
+	</div>
+"#
+
+priv const PREFETCH_JS: str = r#"<script>
+( /**
+ * Prefetches the page's rel=prefetch links with fetch() in browsers that do not support rel=prefetch.
+ *
+ * @link https://caniuse.com/link-rel-prefetch
+ */
+() => {
+	if ( document.createElement( 'link' ).relList?.supports?.( 'prefetch' ) ) {
+		return;
+	}
+
+	const prefetch = () => {
+		for ( const link of /** @type {NodeListOf<HTMLLinkElement>} */ ( document.querySelectorAll( 'link[rel~="prefetch"][href]' ) ) ) {
+			fetch( link.href, { mode: 'no-cors', credentials: 'include', priority: 'low' } )
+				.then( ( response ) => response.blob() )
+				.catch( () => {} );
+		}
+	};
+
+	const schedule = () => {
+		if ( 'requestIdleCallback' in window ) {
+			window.requestIdleCallback( prefetch );
+		} else {
+			setTimeout( prefetch, 0 );
+		}
+	};
+
+	if ( 'complete' === document.readyState ) {
+		schedule();
+	} else {
+		window.addEventListener( 'load', schedule, { once: true } );
+	}
+} )();
+//# sourceURL=wp_prefetch_admin_assets
+</script>
+"#
+
+priv const CUSTOMIZE_JS: str = r#"<script>
+		(function() {
+			var request, b = document.body, c = 'className', cs = 'customize-support', rcs = new RegExp('(^|\\s+)(no-)?'+cs+'(\\s+|$)');
+
+				request = true;
+	
+			b[c] = b[c].replace( rcs, ' ' );
+			// The customizer requires postMessage and CORS (if the site is cross domain).
+			b[c] += ( window.postMessage && request ? ' ' : ' no-' ) + cs;
+		}());
+	
+//# sourceURL=wp_customize_support_script
+</script>
+"#
+
+priv const PALETTE_JS: str = r#"<script>
+( 	( applePattern, appleOSLabel ) => {
+		if ( ! ( new RegExp( applePattern, 'i' ) ).test( navigator.userAgent ) ) {
+			return;
+		}
+		const kbd = document.querySelector( '#wp-admin-bar-command-palette .ab-label kbd' );
+		if ( kbd ) {
+			kbd.textContent = appleOSLabel;
+		}
+	} )( "Macintosh|Mac OS X|Mac_PowerPC", "\u2318K" );
+//# sourceURL=wp_admin_bar_command_palette_menu
+</script>
+"#
+
+priv const LOAD_EVENT_JS: str = r#"<script>
+function addLoadEvent( func ) {
+	if ( typeof jQuery !== 'undefined' ) {
+		jQuery( function () {
+			func();
+		} );
+	} else if ( typeof wpOnload !== 'function' ) {
+		window.wpOnload = func;
+	} else {
+		const oldOnload = window.wpOnload;
+		window.wpOnload = function () {
+			oldOnload();
+			func();
+		};
+	}
+}
+</script>
+"#
+
+priv const VIEW_TRANSITIONS_CSS: str = r#"/*! This file is auto-generated */
+@media (prefers-reduced-motion:no-preference){@view-transition{navigation:auto}#adminmenu>.menu-top{view-transition-name:attr(id type(<custom-ident>),none);view-transition-class:wp-menu-top}#collapse-menu{view-transition-name:collapse-menu}::view-transition-image-pair(.wp-menu-top){overflow:clip}@media screen and (min-width:783px){#adminmenu>.wp-not-current-submenu.opensub>.wp-submenu,#adminmenu>.wp-not-current-submenu>a.menu-top:focus+.wp-submenu,.folded #adminmenu>.menu-top>a.menu-top:focus+.wp-submenu,.folded #adminmenu>.opensub>.wp-submenu{view-transition-name:match-element;view-transition-group:nearest}}@media screen and (min-width:783px) and (max-width:960px){.auto-fold #adminmenu>.menu-top>a.menu-top:focus+.wp-submenu,.auto-fold #adminmenu>.opensub>.wp-submenu{view-transition-name:match-element;view-transition-group:nearest}}}"#
+
+priv const EMOJI_CSS: str = r#"<style id="wp-emoji-styles-inline-css">
+
+	img.wp-smiley, img.emoji {
+		display: inline !important;
+		border: none !important;
+		box-shadow: none !important;
+		height: 1em !important;
+		width: 1em !important;
+		margin: 0 0.07em !important;
+		vertical-align: -0.1em !important;
+		background: none !important;
+		padding: 0 !important;
+	}
+/*# sourceURL=wp-emoji-styles-inline-css */
+</style>
+"#
+
+priv const MEJS_L10N: str = r#"var mejsL10n = {"language":"en","strings":{"mejs.download-file":"Download File","mejs.install-flash":"You are using a browser that does not have Flash player enabled or installed. Please turn on your Flash player plugin or download the latest version from https://get.adobe.com/flashplayer/","mejs.fullscreen":"Fullscreen","mejs.play":"Play","mejs.pause":"Pause","mejs.time-slider":"Time Slider","mejs.time-help-text":"Use Left/Right Arrow keys to advance one second, Up/Down arrows to advance ten seconds.","mejs.live-broadcast":"Live Broadcast","mejs.volume-help-text":"Use Up/Down Arrow keys to increase or decrease volume.","mejs.unmute":"Unmute","mejs.mute":"Mute","mejs.volume-slider":"Volume Slider","mejs.video-player":"Video Player","mejs.audio-player":"Audio Player","mejs.captions-subtitles":"Captions/Subtitles","mejs.captions-chapters":"Chapters","mejs.none":"None","mejs.afrikaans":"Afrikaans","mejs.albanian":"Albanian","mejs.arabic":"Arabic","mejs.belarusian":"Belarusian","mejs.bulgarian":"Bulgarian","mejs.catalan":"Catalan","mejs.chinese":"Chinese","mejs.chinese-simplified":"Chinese (Simplified)","mejs.chinese-traditional":"Chinese (Traditional)","mejs.croatian":"Croatian","mejs.czech":"Czech","mejs.danish":"Danish","mejs.dutch":"Dutch","mejs.english":"English","mejs.estonian":"Estonian","mejs.filipino":"Filipino","mejs.finnish":"Finnish","mejs.french":"French","mejs.galician":"Galician","mejs.german":"German","mejs.greek":"Greek","mejs.haitian-creole":"Haitian Creole","mejs.hebrew":"Hebrew","mejs.hindi":"Hindi","mejs.hungarian":"Hungarian","mejs.icelandic":"Icelandic","mejs.indonesian":"Indonesian","mejs.irish":"Irish","mejs.italian":"Italian","mejs.japanese":"Japanese","mejs.korean":"Korean","mejs.latvian":"Latvian","mejs.lithuanian":"Lithuanian","mejs.macedonian":"Macedonian","mejs.malay":"Malay","mejs.maltese":"Maltese","mejs.norwegian":"Norwegian","mejs.persian":"Persian","mejs.polish":"Polish","mejs.portuguese":"Portuguese","mejs.romanian":"Romanian","mejs.russian":"Russian","mejs.serbian":"Serbian","mejs.slovak":"Slovak","mejs.slovenian":"Slovenian","mejs.spanish":"Spanish","mejs.swahili":"Swahili","mejs.swedish":"Swedish","mejs.tagalog":"Tagalog","mejs.thai":"Thai","mejs.turkish":"Turkish","mejs.ukrainian":"Ukrainian","mejs.vietnamese":"Vietnamese","mejs.welsh":"Welsh","mejs.yiddish":"Yiddish"}};"#
+
+priv const QUICKTAGS_L10N: str = r#"var quicktagsL10n = {"closeAllOpenTags":"Close all open tags","closeTags":"close tags","enterURL":"Enter the URL","enterImageURL":"Enter the URL of the image","enterImageDescription":"Enter a description of the image","textdirection":"text direction","toggleTextdirection":"Switch Editor Text Direction","dfw":"Distraction-free writing mode","strong":"Bold","strongClose":"Close bold tag","em":"Italic","emClose":"Close italic tag","link":"Insert link","blockquote":"Blockquote","blockquoteClose":"Close blockquote tag","del":"Deleted text (strikethrough)","delClose":"Close deleted text tag","ins":"Inserted text","insClose":"Close inserted text tag","image":"Insert image","ul":"Bulleted list","ulClose":"Close bulleted list tag","ol":"Numbered list","olClose":"Close numbered list tag","li":"List item","liClose":"Close list item tag","code":"Code","codeClose":"Close code tag","more":"Insert Read More tag"};"#
+
+priv const WPLINK_L10N: str = r#"var wpLinkL10n = {"title":"Insert/edit link","update":"Update","save":"Add Link","noTitle":"(no title)","noMatchesFound":"No results found.","linkSelected":"Link selected.","linkInserted":"Link inserted.","minInputLength":"3"};"#
+
+priv const PWS_L10N: str = r#"var pwsL10n = {"unknown":"Password strength unknown","short":"Very weak","bad":"Weak","good":"Medium","strong":"Strong","mismatch":"Mismatch"};"#
+
+priv const MCE_VIEW_L10N: str = r#"var mceViewL10n = {"shortcodes":["wp_caption","caption","gallery","playlist","audio","video","embed"]};"#
+
+priv const MEJS_SETTINGS: str = r#"var _wpmejsSettings = {"pluginPath":"/wp-includes/js/mediaelement/","classPrefix":"mejs-","stretching":"responsive","audioShortcodeLibrary":"mediaelement","videoShortcodeLibrary":"mediaelement"};"#
+
+priv const PLUPLOAD_L10N: str = r#"var pluploadL10n = {"queue_limit_exceeded":"You have attempted to queue too many files.","file_exceeds_size_limit":"%s exceeds the maximum upload size for this site.","zero_byte_file":"This file is empty. Please try another.","invalid_filetype":"This file cannot be processed by the web server.","not_an_image":"This file is not an image. Please try another.","image_memory_exceeded":"Memory exceeded. Please try another smaller file.","image_dimensions_exceeded":"This is larger than the maximum size. Please try another.","default_error":"An error occurred in the upload. Please try again later.","missing_upload_url":"There was a configuration error. Please contact the server administrator.","upload_limit_exceeded":"You may only upload 1 file.","http_error":"Unexpected response from the server. The file may have been uploaded successfully. Check in the Media Library or reload the page.","http_error_image":"The server cannot process the image. This can happen if the server is busy or does not have enough resources to complete the task. Uploading a smaller image may help. Suggested maximum size is 2560 pixels.","upload_failed":"Upload failed.","big_upload_failed":"Please try uploading this file with the %1$sbrowser uploader%2$s.","big_upload_queued":"%s exceeds the maximum upload size for the multi-file uploader when used in your browser.","io_error":"IO error.","security_error":"Security error.","file_cancelled":"File canceled.","upload_stopped":"Upload stopped.","dismiss":"Dismiss","crunching":"Crunching\u2026","deleted":"moved to the Trash.","error_uploading":"\u201c%s\u201d has failed to upload.","unsupported_image":"The server cannot process HEIC images. Convert it to JPEG before uploading.","noneditable_image":"The web server cannot generate responsive image sizes for this image. Convert it to JPEG or PNG before uploading.","file_url_copied":"The file URL has been copied to your clipboard"};"#
+
+priv const PLUPLOAD_SETTINGS: str = r#"var _wpPluploadSettings = {"defaults":{"file_data_name":"async-upload","url":"/wp-admin/async-upload.php","filters":{"max_file_size":"[[raw:max_upload]]b","mime_types":[{"extensions":"jpg,jpeg,jpe,gif,png,bmp,tiff,tif,webp,avif,ico,heic,heif,heics,heifs,asf,asx,wmv,wmx,wm,avi,divx,flv,mov,qt,mpeg,mpg,mpe,mp4,m4v,ogv,webm,mkv,3gp,3gpp,3g2,3gp2,txt,asc,c,cc,h,srt,csv,tsv,ics,rtx,css,htm,html,vtt,dfxp,mp3,m4a,m4b,aac,ra,ram,wav,x-wav,ogg,oga,flac,mid,midi,wma,wax,mka,rtf,js,pdf,class,tar,zip,gz,gzip,rar,7z,psd,xcf,doc,pot,pps,ppt,wri,xla,xls,xlt,xlw,mdb,mpp,docx,docm,dotx,dotm,xlsx,xlsm,xlsb,xltx,xltm,xlam,pptx,pptm,ppsx,ppsm,potx,potm,ppam,sldx,sldm,onetoc,onetoc2,onetmp,onepkg,oxps,xps,odt,odp,ods,odg,odc,odb,odf,wp,wpd,key,numbers,pages"}]},"multipart_params":{"action":"upload-attachment","_wpnonce":"[[nonce:media-form]]"}},"browser":{"mobile":false,"supported":true},"limitExceeded":false};"#
+
+priv const MEDIA_VIEWS_L10N: str = r#"var _wpMediaViewsL10n = {"mediaFrameDefaultTitle":"Media","url":"URL","addMedia":"Add media","search":"Search","select":"Select","cancel":"Cancel","update":"Update","replace":"Replace","remove":"Remove","back":"Back","selected":"%d selected","dragInfo":"Drag and drop to reorder media files.","uploadFilesTitle":"Upload files","uploadImagesTitle":"Upload images","mediaLibraryTitle":"Media Library","insertMediaTitle":"Add media","createNewGallery":"Create a new gallery","createNewPlaylist":"Create a new playlist","createNewVideoPlaylist":"Create a new video playlist","returnToLibrary":"\u2190 Go to library","allMediaItems":"All media items","allDates":"All dates","noItemsFound":"No items found.","insertIntoPost":"Insert into post","unattached":"Unattached","mine":"Mine","trash":"Trash","uploadedToThisPost":"Uploaded to this post","warnDelete":"You are about to permanently delete this item from your site.\nThis action cannot be undone.\n 'Cancel' to stop, 'OK' to delete.","warnBulkDelete":"You are about to permanently delete these items from your site.\nThis action cannot be undone.\n 'Cancel' to stop, 'OK' to delete.","warnBulkTrash":"You are about to trash these items.\n  'Cancel' to stop, 'OK' to delete.","bulkSelect":"Bulk select","trashSelected":"Move to Trash","restoreSelected":"Restore from Trash","deletePermanently":"Delete permanently","errorDeleting":"Error in deleting the attachment.","apply":"Apply","filterByDate":"Filter by date","filterByType":"Filter by type","searchLabel":"Search media","searchMediaLabel":"Search media","searchMediaPlaceholder":"Search media items...","mediaFound":"Number of media items found: %d","noMedia":"No media items found.","noMediaTryNewSearch":"No media items found. Try a different search.","mediaItemViewed":"Viewing media item: %s","attachmentDetails":"Attachment details","insertFromUrlTitle":"Insert from URL","setFeaturedImageTitle":"Featured image","setFeaturedImage":"Set featured image","createGalleryTitle":"Create gallery","editGalleryTitle":"Edit gallery","cancelGalleryTitle":"\u2190 Cancel gallery","insertGallery":"Insert gallery","updateGallery":"Update gallery","addToGallery":"Add to gallery","addToGalleryTitle":"Add to gallery","reverseOrder":"Reverse order","imageDetailsTitle":"Image details","imageReplaceTitle":"Replace image","imageDetailsCancel":"Cancel edit","editImage":"Edit image","chooseImage":"Choose image","selectAndCrop":"Select and crop","skipCropping":"Skip cropping","cropImage":"Crop image","cropYourImage":"Crop your image","cropping":"Cropping\u2026","suggestedDimensions":"Suggested image dimensions: %1$s by %2$s pixels.","cropError":"There has been an error cropping your image.","audioDetailsTitle":"Audio details","audioReplaceTitle":"Replace audio","audioAddSourceTitle":"Add audio source","audioDetailsCancel":"Cancel edit","videoDetailsTitle":"Video details","videoReplaceTitle":"Replace video","videoAddSourceTitle":"Add video source","videoDetailsCancel":"Cancel edit","videoSelectPosterImageTitle":"Select poster image","videoAddTrackTitle":"Add subtitles","playlistDragInfo":"Drag and drop to reorder tracks.","createPlaylistTitle":"Create audio playlist","editPlaylistTitle":"Edit audio playlist","cancelPlaylistTitle":"\u2190 Cancel audio playlist","insertPlaylist":"Insert audio playlist","updatePlaylist":"Update audio playlist","addToPlaylist":"Add to audio playlist","addToPlaylistTitle":"Add to Audio Playlist","videoPlaylistDragInfo":"Drag and drop to reorder videos.","createVideoPlaylistTitle":"Create video playlist","editVideoPlaylistTitle":"Edit video playlist","cancelVideoPlaylistTitle":"\u2190 Cancel video playlist","insertVideoPlaylist":"Insert video playlist","updateVideoPlaylist":"Update video playlist","addToVideoPlaylist":"Add to video playlist","addToVideoPlaylistTitle":"Add to video Playlist","filterAttachments":"Filter media","attachmentsList":"Media list","settings":[[raw:settings]]};"#
+
+priv const DIE_CSS: str = r#"<style>
+		html {
+			background: #f1f1f1;
+		}
+		body {
+			background: #fff;
+			border: 1px solid #ccd0d4;
+			color: #444;
+			font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen-Sans, Ubuntu, Cantarell, "Helvetica Neue", sans-serif;
+			margin: 2em auto;
+			padding: 1em 2em;
+			max-width: 700px;
+			-webkit-box-shadow: 0 1px 1px rgba(0, 0, 0, .04);
+			box-shadow: 0 1px 1px rgba(0, 0, 0, .04);
+		}
+		h1 {
+			border-bottom: 1px solid #dadada;
+			clear: both;
+			color: #666;
+			font-size: 24px;
+			margin: 30px 0 0 0;
+			padding: 0;
+			padding-bottom: 7px;
+		}
+		#error-page {
+			margin-top: 50px;
+		}
+		#error-page p,
+		#error-page .wp-die-message {
+			font-size: 14px;
+			line-height: 1.5;
+			margin: 25px 0 20px;
+		}
+		#error-page code {
+			font-family: Consolas, Monaco, monospace;
+		}
+		ul li {
+			margin-bottom: 10px;
+			font-size: 14px ;
+		}
+		a {
+			color: #3858e9;
+		}
+		a:hover,
+		a:active {
+			color: #183ad6;
+		}
+		a:focus {
+			color: #183ad6;
+			box-shadow: 0 0 0 var(--wp-admin-border-width-focus, 1.5px) var(--wp-admin-theme-color, #3858e9);
+			outline: 2px solid transparent;
+		}
+		.button {
+			background: #f3f5f6;
+			border: 1px solid #016087;
+			color: #016087;
+			display: inline-block;
+			text-decoration: none;
+			font-size: 13px;
+			line-height: 2;
+			height: 28px;
+			margin: 0;
+			padding: 0 10px 1px;
+			cursor: pointer;
+			-webkit-border-radius: 3px;
+			-webkit-appearance: none;
+			border-radius: 3px;
+			white-space: nowrap;
+			-webkit-box-sizing: border-box;
+			-moz-box-sizing:    border-box;
+			box-sizing:         border-box;
+
+			vertical-align: top;
+		}
+
+		.button.button-large {
+			line-height: 2.30769231;
+			min-height: 32px;
+			padding: 0 12px;
+		}
+
+		.button:hover,
+		.button:focus {
+			background: #f1f1f1;
+		}
+
+		.button:focus {
+			background: #f3f5f6;
+			border-color: #007cba;
+			-webkit-box-shadow: 0 0 0 1px #007cba;
+			box-shadow: 0 0 0 1px #007cba;
+			color: #016087;
+			outline: 2px solid transparent;
+			outline-offset: 0;
+		}
+
+		.button:active {
+			background: #f3f5f6;
+			border-color: #7e8993;
+			-webkit-box-shadow: none;
+			box-shadow: none;
+		}
+	</style>
+"#

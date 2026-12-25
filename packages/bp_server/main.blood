@@ -1,0 +1,389 @@
+namespace bp.server
+
+// The program: `bloodpress serve`, `bloodpress init-db`, `bloodpress seed-news` and
+// `bloodpress es-reindex`.
+
+priv const USAGE: str = """
+    bloodpress - WordPress, native
+
+    usage:
+      bloodpress [serve]                                               serve the site
+      bloodpress init-db [SITE_URL] [ADMIN_USER] [ADMIN_PASS] [ADMIN_EMAIL]
+                                                                       create the tables and a new site
+      bloodpress seed-news COUNT                                       add news articles for load tests
+      bloodpress es-reindex [--batch=2000] [--limit=0] [--recreate]    copy the published articles to Elasticsearch;
+                                                                       --limit=0 is all, --recreate empties the index first
+
+    environment:
+      HOST PORT WORKERS                                                127.0.0.1 8080 16
+      DB_HOST DB_PORT DB_USER DB_PASSWORD DB_NAME DB_MAX_CONNS DB_SCHEMA
+      REDIS_HOST REDIS_PORT                                            no REDIS_HOST: no Redis
+      REDIS_PASSWORD REDIS_DB                                          REDIS_DB from 0 to 15
+      REDIS_FRESH_MS                                                   how long a cached read may be behind; 0 asks Redis each time
+      ELASTICSEARCH_URL, or else EP_HOST                               neither: PostgreSQL does the searching
+      ELASTICSEARCH_INDEX ELASTICSEARCH_TIMEOUT_MS                     bloodpress_posts 3000
+      ELASTICSEARCH_USER ELASTICSEARCH_PASSWORD, or ELASTICSEARCH_API_KEY
+      WP_ASSETS_DIR UPLOADS_DIR SCHEMA_DIR
+      THEME_DIR PLUGINS_DIR                                            all themes and all plugins, when not in WP_ASSETS_DIR
+      SITE_URL HOME_URL ACTIVE_THEME                                   instead of the site's options
+      PERMALINK_STRUCTURE                                              for a site whose option is empty, such as /%postname%/
+      PLACEHOLDER_IMAGES=1                                             a grey picture for uploads that are not on this machine
+      SEARCH_PRIVATE_BLOCKS                                            blocks kept out of Elasticsearch: acme/notes,other/
+      JWT_SECRET AUTH_KEY AUTH_SALT ...                                as in wp-config.php
+      PLUGIN_SECRET_...                                                keys for the plugins of this site
+    """
+
+/// BloodPress as it is, without plugins.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { NoPlugins } { run_with_plugins(std.os.args()) } }
+}
+
+/// The whole program with the plugins of a site; `args` are those of the command line. See `plugins.blood`.
+pub fn run_with_plugins(args: Vec<str>) -> u8 needs { SiteIo, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, Plugins } { run(args) }
+
+/// Why the program cannot go on.
+priv struct Stop { message: str }
+
+priv fn run(args: Vec<str>) -> u8 needs { SiteIo, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, Plugins } {
+    let command = args.get_cloned(0) ?? "serve"
+    if command == "help" || command == "--help" || command == "-h" {
+        say(USAGE)
+        return 0
+    }
+    if command == "version" || command == "--version" {
+        say("bloodpress ${bp.core.VERSION}\n")
+        return 0
+    }
+    if command != "serve" && command != "init-db" && command != "seed-news" && command != "es-reindex" {
+        std.sys.Stdio.eprintln("bloodpress: unknown command \"$command\"\n\n$USAGE")
+        return 2
+    }
+    try {
+        let config = ServerConfig.from_env(std.sys.Env.snapshot()) catch { ConfigError { message } => fail Stop { message } }
+        match command {
+            "init-db" => init_db(config, args)?
+            "seed-news" => seed_news(config, args)?
+            "es-reindex" => es_reindex(config, args)?
+            _ => serve(config)?
+        }
+        0
+    } catch {
+        Stop { message } => {
+            std.sys.Stdio.eprintln("bloodpress: $message")
+            1
+        }
+    }
+}
+
+priv fn say(s: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(s) }
+
+priv fn stop(what: str, e: bp.core.BpError) -> Stop { Stop { message: "$what: ${e.message()}" } }
+
+// ---------------------------------------------------------------------------
+// The database
+// ---------------------------------------------------------------------------
+
+priv fn database(c: ServerConfig) -> str { "${c.db.host}:${c.db.port}/${c.db.database}${if c.db.schema.is_empty() { "" } else { " (schema ${c.db.schema})" }}" }
+
+priv fn open_for_admin(c: ServerConfig) -> bp.db.Db needs { bp.db.Io } fails { Stop } {
+    let cfg = c.db.clone()
+    cfg.max_conns = 2
+    cfg.min_idle = 1
+    bp.db.Db.open(cfg) catch { e => fail stop("cannot use the database ${database(c)}", e) }
+}
+
+priv fn read_schema(c: ServerConfig, name: str) -> str needs { std.sys.Fs } fails { Stop } {
+    let path = std.path.join(c.schema_dir, name)
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => fail Stop { message: "cannot read $path; set SCHEMA_DIR to the schema directory of BloodPress" }
+    }
+}
+
+/// Creates what is missing and leaves everything else alone.
+priv fn init_db(c: ServerConfig, args: Vec<str>) needs { bp.db.Io, std.sys.Fs, std.sys.Stdio, SitePlugins } fails { Stop } {
+    if args.len() > 5 { fail Stop { message: "init-db takes at most SITE_URL, ADMIN_USER, ADMIN_PASS and ADMIN_EMAIL" } }
+    let given = args.get_cloned(1) ?? c.site_url
+    let url = if given.is_empty() { "http://${if c.host == "0.0.0.0" { "127.0.0.1" } else { c.host }}:${c.port}" } else { bare(given) }
+    if !url.starts_with("http://") && !url.starts_with("https://") { fail Stop { message: "SITE_URL must start with http:// or https://, not \"$url\"" } }
+    let user = args.get_cloned(2) ?? "admin"
+    let email = args.get_cloned(4) ?? "admin@example.com"
+    if user.trim().is_empty() || !email.contains("@") { fail Stop { message: "ADMIN_USER must not be empty and ADMIN_EMAIL must be an address" } }
+    // Without a password one is made, never a well-known one.
+    let made = args.len() < 4
+    let password = if made { bp.core.random_hex(12) catch { std.os.Errno { .. } => fail Stop { message: "no random numbers" } } } else { args[3].clone() }
+    if password.is_empty() { fail Stop { message: "ADMIN_PASS must not be empty" } }
+    let core = read_schema(c, "001_core.sql")?
+    let hash = bp.core.hash_wp_password(password) catch { std.os.Errno { .. } => fail Stop { message: "no random numbers" } }
+    if hash == "*" { fail Stop { message: "ADMIN_PASS is too long" } }
+
+    let db = open_for_admin(c)?
+    defer db.close()
+    if !c.db.schema.is_empty() {
+        // The name was checked when the pool was opened.
+        let _ = db.simple_query("CREATE SCHEMA IF NOT EXISTS ${c.db.schema}") catch { e => fail stop("cannot create the schema", e) }
+    }
+    bp.db.apply_schema(db, core, SitePlugins.extra_schemas()) catch { e => fail stop("cannot create the tables", e) }
+    let had = (try { bp.db.get_user_by_login(db, user)? } catch { e => fail stop("cannot read the users", e) }).is_some()
+    bp.db.seed_default_site(db, url, "BloodPress", user, hash, email) catch { e => fail stop("cannot create the site", e) }
+    say("database  ${database(c)}\nsite      $url\n")
+    if had { say("user      $user (existed already; the password was not changed)\n") } else { say("user      $user\n${if made { "password  $password\n" } else { "" }}") }
+}
+
+priv fn seed_news(c: ServerConfig, args: Vec<str>) needs { bp.db.Io, std.sys.Stdio } fails { Stop } {
+    let count = std.num.parse_i64(args.get_cloned(1) ?? "") ?? 0
+    if count <= 0 || count > 50_000_000 { fail Stop { message: "seed-news needs the number of articles, from 1 to 50000000" } }
+    let db = open_for_admin(c)?
+    defer db.close()
+    let start = std.sys.Clock.now()
+    bp.db.seed_news_benchmark(db, count) catch { e => fail stop("cannot add the articles", e) }
+    say("added $count articles to ${database(c)} in ${(std.sys.Clock.now() - start) / 1_000_000} ms\n")
+}
+
+// ---------------------------------------------------------------------------
+// Elasticsearch
+// ---------------------------------------------------------------------------
+
+/// What `es-reindex` is asked to do.
+priv struct ReindexAsk {
+    batch: i64 = 2_000
+    /// 0 for every article.
+    limit: i64 = 0
+    recreate: bool = false
+}
+
+/// Reads the flags of `es-reindex`; `args[0]` is the command itself.
+priv fn reindex_ask(args: [str]) -> ReindexAsk fails { Stop } {
+    let out = ReindexAsk {}
+    for i in 1..args.len() {
+        let a = args[i].clone()
+        if a == "--recreate" { out.recreate = true } else if a.starts_with("--batch=") { out.batch = flag_number(a, 1, 10_000)? } else if a.starts_with("--limit=") { out.limit = flag_number(a, 0, 50_000_000)? } else { fail Stop { message: "es-reindex takes --batch=N, --limit=N and --recreate, not \"$a\"" } }
+    }
+    out
+}
+
+/// The number of a flag such as `--batch=500`.
+priv fn flag_number(flag: str, low: i64, high: i64) -> i64 fails { Stop } {
+    let at = flag.find("=") ?? 0
+    let n = std.num.parse_i64(flag[at + 1..].clone()) ?? -1
+    if n < low || n > high { fail Stop { message: "${flag[..at]} must be a number from $low to $high" } }
+    n
+}
+
+priv fn es_reindex(c: ServerConfig, args: Vec<str>) needs { bp.db.Io, std.sys.Stdio } fails { Stop } {
+    let ask = reindex_ask(args)?
+    if !c.es.is_enabled() { fail Stop { message: "there is no Elasticsearch to fill; set ELASTICSEARCH_URL or EP_HOST first" } }
+    let db = open_for_admin(c)?
+    defer db.close()
+    // Before `--recreate` can empty the index for the articles of another site.
+    need_schema(db, c.db.schema) catch { e => fail stop("cannot use the database ${database(c)}", e) }
+    let done = bp.search.es_reindex_all(db, c.es, ask.batch, ask.limit, ask.recreate) catch { e => fail stop("cannot fill the index ${c.es.index} at ${c.es.url}", e) }
+    say("indexed     ${done.indexed}\nfailed      ${done.failed}\nbatches     ${done.batches}\nelapsed_ms  ${done.elapsed_ms}\nindex       ${c.es.index}\nurl         ${c.es.url}\n")
+    if done.failed > 0 { fail Stop { message: "Elasticsearch did not take ${done.failed} articles" } }
+}
+
+// ---------------------------------------------------------------------------
+// The server
+// ---------------------------------------------------------------------------
+
+/// What a form or an upload may hold: a file of the largest size and the fields around it.
+priv const MAX_FORM_BYTES: u64 = 69_206_016
+/// Requests that may wait for a worker. Past that the server says 503 instead of growing.
+priv const MAX_WAITING: u64 = 2048
+
+priv const TICK_NS: u64 = 10_000_000_000
+
+priv layer SiteExchange(live: Live): http.Exchange needs { SiteIo, std.sys.Stdio, Plugins } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { add_routes(mut b)? }
+
+    /// Only for what has no route, such as an unknown method; everything else goes to a worker.
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == http.NO_ROUTE { return .Reply(http.Response.status(if meta.match_status == 0 { 404 } else { meta.match_status })) }
+        .Reply(live.handle(req))
+    }
+}
+
+/// Stands before the worker pool and answers what `Live.quick` can on the thread that reads the
+/// sockets, as a job that is done at once. A cached page then waits for no worker, however busy they
+/// are. `Exchange.check_head` could answer as early, but it closes the connection each time.
+priv layer QuickLane(live: Live): http.WorkerLane needs { http.WorkerLane, SiteIo } {
+    let ready: Mutex<QuickQueue> = Mutex.new(QuickQueue { wake: http.OffloadWake.none() })
+    defer drop_queue(move ready)
+
+    fn is_active() -> bool { http.WorkerLane.is_active() }
+    fn is_closed() -> bool { http.WorkerLane.is_closed() }
+    fn max_response_bytes() -> u64 { http.WorkerLane.max_response_bytes() }
+    fn in_flight() -> u64 { http.WorkerLane.in_flight() }
+
+    fn claim_reactor(reactor_id: u64, move wake: http.OffloadWake) -> bool {
+        set_wake(ready, wake.share())
+        http.WorkerLane.claim_reactor(reactor_id, move wake)
+    }
+
+    fn release_reactor(reactor_id: u64) {
+        set_wake(ready, http.OffloadWake.none())
+        http.WorkerLane.release_reactor(reactor_id)
+    }
+
+    fn try_submit(reactor_id: u64, conn: http.ConnId, meta: http.RequestMeta, move req: http.Request, move body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
+        let quick = live.quick(req)
+        if move quick is .Some(r) {
+            push_done(ready, conn, move r)
+            return .Ok(())
+        }
+        http.WorkerLane.try_submit(reactor_id, conn, meta, move req, move body)
+    }
+
+    fn drain_into(reactor_id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+        take_done(ready, mut out) + http.WorkerLane.drain_into(reactor_id, mut out)
+    }
+}
+
+/// Answers on their way back to the thread that reads the sockets, and how to wake it.
+priv struct QuickQueue {
+    done: Vec<http.OffloadResult<http.Outcome>> = []
+    wake: http.OffloadWake
+}
+
+priv fn drop_queue(move q: Mutex<QuickQueue>) {
+    let QuickQueue { wake, .. } = Mutex.into_inner(move q)
+    wake.release()
+}
+
+priv fn set_wake(q: Mutex<QuickQueue>, move wake: http.OffloadWake) {
+    let old = Mutex.with(q, { mut s => std.mem.replace(mut s.wake, move wake) })
+    old.release()
+}
+
+priv fn push_done(q: Mutex<QuickQueue>, conn: http.ConnId, move r: http.Response) {
+    Mutex.with(q, { mut s =>
+        s.done.push(http.OffloadResult { conn, value: http.Outcome.Reply(move r) })
+        // A pipelined request can arrive while the finished ones are being sent.
+        s.wake.signal()
+    })
+}
+
+priv fn take_done(q: Mutex<QuickQueue>, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+    let done = Mutex.with(q, { mut s => std.mem.replace(mut s.done, []) })
+    let n = done.len()
+    out.append_move(move done)
+    n
+}
+
+priv layer SiteWorker(live: Live): http.WorkerHandler needs { SiteIo, std.sys.Stdio, Plugins } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let start = std.sys.Clock.now()
+        let r = live.handle(req)
+        if r.status >= 500 {
+            // The query is left out, since it may hold a secret.
+            std.sys.Stdio.eprintln("bloodpress: ${r.status} ${http.method_name(req.method())} ${std.text.from_utf8_lossy(req.path())} ${(std.sys.Clock.now() - start) / 1_000_000} ms")
+        }
+        .Reply(r)
+    }
+}
+
+/// All paths go to the workers; only those that take files accept large bodies.
+priv fn add_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    let id: u32 = 1
+    let methods: [http.Method; 7] = [.Get, .Head, .Post, .Put, .Patch, .Delete, .Options]
+    for m in methods {
+        for pattern in ["/", "/*path"] {
+            b.add_with_plan(m, pattern, id, .Worker { max_bytes: .Some(1_048_576) })?
+            id += 1
+        }
+        for pattern in ["/wp-admin/*path", "/wp-json/*path"] {
+            b.add_with_plan(m, pattern, id, .Worker { max_bytes: .Some(MAX_FORM_BYTES) })?
+            id += 1
+        }
+    }
+}
+
+/// Opens the site with a message that says what to do about the usual reasons it cannot be.
+priv fn open_live(c: ServerConfig) -> Live needs { SiteIo, SitePlugins } fails { Stop } {
+    if c.wp_assets_dir.is_empty() { fail Stop { message: "set WP_ASSETS_DIR to a WordPress directory" } }
+    Live.open(c) catch {
+        e => {
+            let m = e.message()
+            // 42P01: undefined_table.
+            if m == NO_SCHEMA || m.contains("42P01") { fail Stop { message: "the database ${database(c)} has no site yet; run: bloodpress init-db" } }
+            if e is .Db(_) { fail stop("cannot use the database ${database(c)}", e) }
+            fail stop("cannot load WordPress from WP_ASSETS_DIR ${c.wp_assets_dir}", e)
+        }
+    }
+}
+
+priv fn redis_line(c: ServerConfig) -> str { if c.db.redis_host.is_empty() { "off" } else { "${c.db.redis_host}:${c.db.redis_port} (db ${c.db.redis_db})" } }
+
+priv fn search_line(c: ServerConfig) -> str { if c.es.is_enabled() { "Elasticsearch (${c.es.url} / ${c.es.index})" } else { "PostgreSQL full-text search" } }
+
+priv fn banner(c: ServerConfig, live: Live, port: u16) -> str needs { SiteIo } {
+    let s = live.state()
+    let text = Shared.with(s, { state =>
+        let site = state.site()
+        "BloodPress ${bp.core.VERSION}\n  listening  http://${c.host}:$port\n  site       ${site.home_url}\n  WordPress  ${site.wp_version} (${c.wp_assets_dir})\n  theme      ${site.active_theme}\n  database   ${database(c)}, up to ${c.db.max_conns} connections\n  Redis      ${redis_line(c)}\n  Search     ${search_line(c)}\n  workers    ${c.workers}\n"
+    })
+    drop_state(move s)
+    text
+}
+
+priv fn serve(c: ServerConfig) needs { SiteIo, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, Plugins } fails { Stop } {
+    let addr = bind_address(c.host) catch { ConfigError { message } => fail Stop { message } }
+    // Before any thread starts, so that all of them leave these signals to the watcher.
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { e => fail Stop { message: "cannot watch for signals: $e" } }
+    defer { let _ = try std.sys.Signals.close(move signals) }
+    let live = open_live(c)?
+    defer live.close()
+    let limits = http.Config { max_body: MAX_FORM_BYTES, max_requests: 0, idle_ms: 75_000, read_progress_ms: 20_000 }
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr, port: c.port, config: limits, drain_ms: 10_000 }) catch {
+        e => fail Stop { message: "cannot listen on ${c.host}:${c.port}: $e" }
+    }
+    defer handle.release()
+    say(banner(c, live, handle.port()))
+    let fault = serve_live(live, move server, c.workers, signals)
+    if !fault.is_empty() { fail Stop { message: fault } }
+    say("bloodpress: stopped\n")
+}
+
+/// Serves until a signal or `server`'s handle stops it, and returns what went wrong, or "".
+priv fn serve_live(live: Live, move server: http.BoundServer, workers: u64, signals: std.sys.SignalWatcher) -> str needs { SiteIo, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, Plugins } {
+    let limits = http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: workers + MAX_WAITING }, workers, max_response_bytes: MAX_FORM_BYTES }
+    let pool = http.WorkerPool.new(limits) catch {
+        http.WorkerLimitExceeded { limit, .. } => {
+            server.close()
+            return "WORKERS is $workers, but this machine allows $limit"
+        }
+    }
+    defer pool.release()
+    let done = std.sync.WaitFlag.new()
+    defer done.close()
+    provide { http.SseHub.None, SiteWorker(live) } {
+        scope {
+            let working = fork { pool.run() }
+            let caring = fork { care(live, done) }
+            let fault = provide { http.WorkerLane.FromPool(pool), QuickLane(live) } {
+                provide { SiteExchange(live), http.Ticker.None, http.PipeLane.None } {
+                    try {
+                        server.run_on_signals(signals)?
+                        ""
+                    } catch {
+                        std.sys.IoError { kind, .. } => "the server stopped: $kind"
+                        e => "two routes conflict: $e"
+                    }
+                }
+            }
+            done.notify_all()
+            pool.close()
+            working.join_ok()
+            caring.join_ok()
+            fault
+        }
+    }
+}
+
+/// Background work until `done`.
+priv fn care(live: Live, done: std.sync.WaitFlag) needs { SiteIo, std.sys.Stdio, SitePlugins } {
+    let round: u64 = 1
+    while !done.wait_timeout(TICK_NS) {
+        live.tick(round % 6 == 0)
+        round += 1
+    }
+}

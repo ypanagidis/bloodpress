@@ -1,0 +1,244 @@
+namespace bp.admin
+
+// What a site can add to the admin side without a change to this package.
+//
+// A site writes a layer of `AdminPlugins` with the operations it wants; every other one has a default
+// that adds nothing. `AdminPlugins.None` is the admin side of plain WordPress. docs/ARCHITECTURE.md
+// shows a whole site.
+
+/// Hooks of the admin side. `env` and `c` are the site and the request with its user; `can(c, ..)`,
+/// `need_nonce(env, c, ..)` and the other helpers of this package work in every hook.
+pub shareable service AdminPlugins default AdminPlugins.None {
+    /// The rows of `plugins.php`.
+    fn plugins_list() -> Vec<PluginDescriptor> { [] }
+
+    /// Entries for the admin menu, asked for with every screen. Those whose capability the user lacks
+    /// are left out.
+    fn admin_menu_items(_env: AdminEnv, _c: AdminCtx) -> Vec<AdminMenuItem> { [] }
+
+    /// Answers an admin address with `?page=...`, both to show it and to take its form. For a page that
+    /// `admin_menu_items()` lists, the capability has been checked; nonces are the hook's to check.
+    /// `.None` when the page is not this plugin's.
+    fn handle_admin_page(_env: AdminEnv, _c: AdminCtx, _page: str) -> Option<http.Response> fails { bp.core.BpError } { .None }
+
+    /// Answers an action of `admin-ajax.php`, before WordPress's own. A visitor has `c.user.id` 0.
+    /// `.None` when the action is not this plugin's.
+    fn handle_ajax(_env: AdminEnv, _c: AdminCtx, _action: str) -> Option<http.Response> fails { bp.core.BpError } { .None }
+
+    /// Stylesheets, scripts, blocks and settings for the block editor of a post.
+    fn editor_assets(_env: AdminEnv, _c: AdminCtx, _post: bp.core.Post) -> EditorPluginAssets fails { bp.core.BpError } { EditorPluginAssets {} }
+
+    /// Boxes beside and below the block editor of a post.
+    fn editor_metaboxes(_env: AdminEnv, _c: AdminCtx, _post: bp.core.Post) -> Vec<EditorMetaBox> fails { bp.core.BpError } { [] }
+
+    /// Saves what those boxes hold, from `c.req.post`. The nonce of the form and `edit_post` have been
+    /// checked. The editor sends all boxes at once, after it has saved the post itself.
+    fn save_metaboxes(_env: AdminEnv, _c: AdminCtx, _post: bp.core.Post) fails { bp.core.BpError } {}
+}
+
+/// Plain WordPress.
+pub layer AdminPlugins.None: AdminPlugins {}
+
+/// A plugin as `plugins.php` lists it. Plugins are compiled into the server, so the switch there only
+/// writes the option `active_plugins`; ask `plugin_is_active()` where that should matter.
+pub struct PluginDescriptor {
+    /// `seo/seo.php`: how WordPress names a plugin.
+    pub file: str
+    /// Files that the same plugin has in an imported site. When one of them is active, so is this.
+    pub aliases: Vec<str> = []
+    pub name: str = ""
+    pub description: str = ""
+    pub version: str = "1.0.0"
+    /// Shown as active whatever the option says.
+    pub always_on: bool = false
+}
+
+/// One entry of the admin menu.
+pub struct AdminMenuItem {
+    /// The `page` in its address.
+    pub slug: str
+    /// Plain text.
+    pub title: str = ""
+    pub capability: str = "manage_options"
+    /// The menu to stand in: a file such as `options-general.php`, or the slug of another item. Empty
+    /// for a menu of its own.
+    pub parent: str = ""
+    /// A Dashicon, an address, or `data:image/svg+xml;base64,...`. Only for a menu of its own.
+    pub icon: str = "dashicons-admin-generic"
+    /// Where a menu of its own stands: posts are at 5, comments at 25, settings at 80.
+    pub position: i64 = 100
+    /// A number in a circle, such as of things that wait; 0 for none.
+    pub count: i64 = 0
+}
+
+/// What a plugin adds to the block editor. An address that starts with `/` belongs to this site.
+pub struct EditorPluginAssets {
+    /// Scripts that go beside those of the media library, and those for the end of the page. Their
+    /// `deps` may name any script of WordPress.
+    pub scripts: Vec<ScriptDef> = []
+    pub late_scripts: Vec<ScriptDef> = []
+    /// Stylesheets of the page around the editor.
+    pub styles: Vec<StyleDef> = []
+    /// Stylesheets of the frame in which the content is edited.
+    pub frame_styles: Vec<StyleDef> = []
+    /// `wp_localize_script()`: JavaScript before the script with this handle, by handle.
+    pub script_data: Vec<(str, str)> = []
+    /// `wp_add_inline_script()`, also around scripts of WordPress.
+    pub inline_scripts: Vec<InlineScript> = []
+    /// What PHP would tell the editor about blocks that a script registers: a JSON object of `block.json`
+    /// contents by block name.
+    pub block_definitions_json: str = "{}"
+    /// A JSON object of editor settings that replace those of BloodPress, such as `allowedBlockTypes`.
+    pub settings_json: str = "{}"
+    /// Lay the content out as for a classic theme: one column and only the theme's editor styles.
+    pub classic_layout: bool = false
+    /// Members of a JavaScript object, in place of the four toolbars of TinyMCE in the Classic block:
+    /// `toolbar1:"bold,italic",toolbar2:""`.
+    pub classic_toolbar_js: str = ""
+    /// The `lang` of the page; empty for English.
+    pub language: str = ""
+    /// Takes the panel for custom fields away, as a plugin with boxes of its own does.
+    pub hides_custom_fields: bool = false
+}
+
+/// A box beside or below the block editor.
+pub struct EditorMetaBox {
+    pub id: str
+    /// Markup, as in WordPress.
+    pub title: str = ""
+    /// `side`, `normal` or `advanced`.
+    pub context: str = "normal"
+    /// `high`, `core`, `default` or `low`.
+    pub priority: str = "default"
+    /// More classes for the box.
+    pub class: str = ""
+    /// The fields. The form around them is the editor's.
+    pub html: str = ""
+}
+
+// ---------------------------------------------------------------------------
+// The menu
+// ---------------------------------------------------------------------------
+
+/// The address of a page below `wp-admin/`.
+priv fn plugin_page_file(item: AdminMenuItem) -> str {
+    let page = "page=${bp.core.url_encode(item.slug)}"
+    if !item.parent.contains(".php") { return "admin.php?$page" }
+    if item.parent.contains("?") { "${item.parent}&$page" } else { "${item.parent}?$page" }
+}
+
+priv fn plugin_menu_title(item: AdminMenuItem) -> str {
+    if item.count <= 0 { return esc(item.title) }
+    "${esc(item.title)} <span class=\"awaiting-mod count-${item.count}\"><span class=\"pending-count\">${num(item.count)}</span></span>"
+}
+
+/// Puts the items of plugins into the menu this user sees.
+priv fn add_plugin_menus(c: AdminCtx, mut out: Vec<MenuItem>) {
+    let mine = [i.clone() for i in c.menu_items if !i.slug.is_empty() && can(c, i.capability)]
+    for i in mine {
+        if !i.parent.is_empty() { continue }
+        let at = i.position
+        while menu_taken(out, at) { at += 1 }
+        let m = MenuItem { position: at, title: plugin_menu_title(i), file: esc(plugin_page_file(i)), class: "menu-top menu-icon-generic", id: "toplevel_page_${clean_key(i.slug)}", icon: i.icon.clone() }
+        // With entries below it, a menu leads to itself first.
+        if mine.any({ x => x.parent == i.slug }) { m.subs.push(SubItem { title: esc(i.title), file: m.file.clone() }) }
+        out.push(m)
+    }
+    for i in mine {
+        if i.parent.is_empty() { continue }
+        let home = if i.parent.contains(".php") { esc(i.parent) } else { esc(plugin_page_file(AdminMenuItem { slug: i.parent.clone() })) }
+        for m in mut out { if m.file == home && !m.separator { m.subs.push(SubItem { title: plugin_menu_title(i), file: esc(plugin_page_file(i)) }) } }
+    }
+}
+
+/// The frame of the screen `?page=slug`, with its place in the menu. `content` is markup.
+pub fn plugin_page(c: AdminCtx, title: str, content: str) -> AdminPage {
+    let slug = get_arg(c, "page")
+    let page = AdminPage { title: title.clone(), screen_id: "page_${clean_key(slug)}", hook: "admin.php", content: "\n<div class=\"wrap\">\n<h1>${esc(title)}</h1>\n$content\n</div>\n" }
+    for i in c.menu_items {
+        if i.slug != slug { continue }
+        page.submenu_file = esc(plugin_page_file(i))
+        page.parent_file = if i.parent.is_empty() { page.submenu_file.clone() } else if i.parent.contains(".php") { esc(i.parent) } else { esc(plugin_page_file(AdminMenuItem { slug: i.parent.clone() })) }
+    }
+    page
+}
+
+/// Answers `?page=...`; `.None` when no plugin knows the page.
+priv fn plugin_screen(env: AdminEnv, c: AdminCtx) -> Option<http.Response> needs { bp.rest.RestIo, AdminPlugins } fails { bp.core.BpError } {
+    let page = get_arg(c, "page")
+    if page.is_empty() { return .None }
+    for i in c.menu_items { if i.slug == page { need_cap(c, i.capability)? } }
+    AdminPlugins.handle_admin_page(env, c, page)?
+}
+
+// ---------------------------------------------------------------------------
+// plugins.php
+// ---------------------------------------------------------------------------
+
+/// Whether a plugin is switched on, by the option `active_plugins` in `options`.
+pub fn plugin_is_active(options: Map<str, str>, p: PluginDescriptor) -> bool {
+    if p.always_on { return true }
+    let active = plugin_files(options.lookup_str("active_plugins") ?? "")
+    active.contains(p.file) || p.aliases.any({ a => active.contains(a) })
+}
+
+priv fn plugin_files(saved: str) -> Vec<str> {
+    if bp.blocks.J.parse(saved) is .Some(j) { [x.text.clone() for x in j.items] } else { [] }
+}
+
+// ---------------------------------------------------------------------------
+// The editor
+// ---------------------------------------------------------------------------
+
+/// Tells the editor about a plugin's blocks, as WordPress does for its own.
+priv fn plugin_blocks_js(more: EditorPluginAssets) -> str {
+    let blocks = json_const(more.block_definitions_json)
+    if blocks.is_empty() || blocks.kind != .Obj { "" } else { safe_js("\nwp.blocks.unstable__bootstrapServerSideBlockDefinitions(${blocks.encode()});") }
+}
+
+/// The settings a plugin changes, as members that follow the editor's own: of two with one name,
+/// JavaScript takes the later.
+priv fn plugin_settings(more: EditorPluginAssets) -> str {
+    let own = json_const(more.settings_json)
+    if own.is_empty() || own.kind != .Obj { "" } else { ",${members_of(own)}" }
+}
+
+/// `plain` is what WordPress says about the Classic block; a plugin may have other toolbars for it.
+priv fn classic_block_js(more: EditorPluginAssets, plain: str) -> str {
+    if more.classic_toolbar_js.is_empty() { return plain.clone() }
+    let from = plain.find("toolbar1:") ?? return plain.clone()
+    let to = plain.find_from("},\n", from) ?? return plain.clone()
+    "${plain[..from]}${safe_js(more.classic_toolbar_js)}${plain[to..]}"
+}
+
+/// Puts everything a plugin adds into the page of the editor.
+priv fn add_editor_assets(mut page: AdminPage, more: EditorPluginAssets) {
+    if !more.language.is_empty() { page.language = more.language.clone() }
+    for s in more.scripts { page.more_scripts.push(s.clone()) }
+    for s in more.late_scripts {
+        page.more_scripts.push(s.clone())
+        page.late_scripts.push(s.handle.clone())
+    }
+    for s in more.styles {
+        page.more_styles.push(s.clone())
+        page.late_styles.push(s.handle.clone())
+    }
+    for x in more.inline_scripts { page.inlines.push(x.clone()) }
+    for x in more.script_data { page.extras.push(x.clone()) }
+    for r in mut page.ready_js { if r.handle == "wp-blocks" { r.pieces.push(plugin_blocks_js(more)) } }
+}
+
+/// The dependencies and version that `wp-scripts` writes beside a bundle, as `index.asset.php`:
+/// `<?php return array('dependencies' => array('wp-hooks'), 'version' => 'abc');`. The version is "" when
+/// there is no such file.
+pub fn bundle_facts(path: str) -> (Vec<str>, str) needs { std.sys.Fs } {
+    let toks = php_lex(text_file(path))
+    let known: Map<str, PhpVal> = Map.new()
+    for i in 0..toks.len() {
+        if !is_word(toks, i, "return") { continue }
+        let at = i + 1
+        let facts = parse_primary(toks, mut at, known)
+        return (strings_of(entry_of(facts, "dependencies")), string_of(entry_of(facts, "version")))
+    }
+    ([], "")
+}

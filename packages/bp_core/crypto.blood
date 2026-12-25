@@ -1,0 +1,509 @@
+namespace bp.core
+
+// WordPress-compatible hashing, passwords, nonces, auth cookies and JWTs.
+// Behaviour follows wp-includes/pluggable.php (7.2) and class-phpass.php.
+
+/// HTTP cookies and forms never need longer passwords; WordPress refuses them too.
+const MAX_PASSWORD_BYTES: u64 = 4096
+/// Half of DAY_IN_SECONDS: how long one nonce tick lasts.
+const NONCE_TICK_SECONDS: i64 = 43200
+const BCRYPT_COST: u32 = 10
+const BCRYPT_ALPHABET: str = "./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+const PHPASS_ALPHABET: str = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+// ---- Digests ----
+
+pub fn hex_lower(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    for b in bytes { out.push_hex(b.to_u64(), 2, .Lower) }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn md5_hex(data: [u8]) -> str {
+    let digest = std.crypto.md5(data)
+    hex_lower(digest)
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    hex_lower(digest)
+}
+
+/// RFC 2104 HMAC over MD5, the hash behind `wp_hash()`.
+pub fn hmac_md5(key: [u8], data: [u8]) -> [u8; 16] {
+    let block: [u8; 64] = [0; 64]
+    if key.len() > 64 {
+        let digest = std.crypto.md5(key)
+        for i in 0..16 { block[i] = digest[i] }
+    } else {
+        for i in 0..key.len() { block[i] = key[i] }
+    }
+    let inner = std.bytes.Bytes.with_capacity(64 + data.len())
+    for b in block { inner.push_byte(b ^ 0x36) }
+    inner.push_bytes(data)
+    let inner_digest = std.crypto.md5(inner.view_of())
+    let outer = std.bytes.Bytes.with_capacity(80)
+    for b in block { outer.push_byte(b ^ 0x5c) }
+    outer.push_bytes(inner_digest)
+    std.crypto.md5(outer.view_of())
+}
+
+/// Same argument order as `hmac_md5`: key first, unlike PHP's `hash_hmac`.
+pub fn hmac_md5_hex(key: str, data: str) -> str {
+    let digest = hmac_md5(std.bytes.of_str(key), std.bytes.of_str(data))
+    hex_lower(digest)
+}
+
+/// `n_bytes` from the system's secure generator, as `2 * n_bytes` hex digits.
+pub fn random_hex(n_bytes: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(n_bytes)?
+    hex_lower(bytes)
+}
+
+// ---- bcrypt ----
+
+/// One 16-round Blowfish block encryption.
+@overflow(wrap)
+priv fn bf_encrypt(p: [u32; 18], s: [u32; 1024], left: u32, right: u32) -> (u32, u32) {
+    let l = left ^ p[0]
+    let r = right
+    let i: u64 = 1
+    while i < 17 {
+        r ^= (((s[(l >> 24).to_u64()] + s[256 + ((l >> 16) & 255).to_u64()]) ^ s[512 + ((l >> 8) & 255).to_u64()]) + s[768 + (l & 255).to_u64()]) ^ p[i]
+        l ^= (((s[(r >> 24).to_u64()] + s[256 + ((r >> 16) & 255).to_u64()]) ^ s[512 + ((r >> 8) & 255).to_u64()]) + s[768 + (r & 255).to_u64()]) ^ p[i + 1]
+        i += 2
+    }
+    (r ^ p[17], l)
+}
+
+/// Mixes `key` into the subkeys, then refills every table from the cipher, xoring in `salt`.
+priv fn bf_expand(mut p: [u32; 18], mut s: [u32; 1024], key: [u32; 18], salt: [u32; 4]) {
+    for i in 0..18 { p[i] = p[i] ^ key[i] }
+    let l: u32 = 0
+    let r: u32 = 0
+    let at: u64 = 0
+    let i: u64 = 0
+    while i < 18 {
+        let (a, b) = bf_encrypt(p, s, l ^ salt[at], r ^ salt[at + 1])
+        l = a
+        r = b
+        at = 2 - at
+        p[i] = l
+        p[i + 1] = r
+        i += 2
+    }
+    i = 0
+    while i < 1024 {
+        let (a, b) = bf_encrypt(p, s, l ^ salt[at], r ^ salt[at + 1])
+        l = a
+        r = b
+        at = 2 - at
+        s[i] = l
+        s[i + 1] = r
+        i += 2
+    }
+}
+
+/// The raw 23-byte bcrypt digest. `password` must hold no NUL byte; bytes past 72 are ignored,
+/// as in every `$2y$` implementation.
+priv fn bcrypt_raw(password: [u8], salt: [u8; 16], cost: u32) -> [u8; 23] {
+    let key: [u32; 18] = [0; 18]
+    let at: u64 = 0
+    for i in 0..18 {
+        let word: u32 = 0
+        for _ in 0..4 {
+            let b: u8 = if at < password.len() { password[at] } else { 0 }
+            word = (word << 8) | b.to_u32()
+            // The key repeats with its terminating NUL included.
+            at = if at >= password.len() { 0 } else { at + 1 }
+        }
+        key[i] = word
+    }
+    let salt_words: [u32; 4] = [0; 4]
+    for i in 0..4 {
+        salt_words[i] = (salt[i * 4].to_u32() << 24) | (salt[i * 4 + 1].to_u32() << 16) | (salt[i * 4 + 2].to_u32() << 8) | salt[i * 4 + 3].to_u32()
+    }
+    let salt_key: [u32; 18] = [0; 18]
+    for i in 0..18 { salt_key[i] = salt_words[i % 4] }
+    let no_salt: [u32; 4] = [0; 4]
+
+    let p: [u32; 18] = BLOWFISH_P
+    let s: [u32; 1024] = BLOWFISH_S
+    bf_expand(mut p, mut s, key, salt_words)
+    let rounds = 1u64 << cost.to_u64()
+    for _ in 0..rounds {
+        bf_expand(mut p, mut s, key, no_salt)
+        bf_expand(mut p, mut s, salt_key, no_salt)
+    }
+
+    // "OrpheanBeholderScryDoubt"
+    let text: [u32; 6] = [0x4f727068, 0x65616e42, 0x65686f6c, 0x64657253, 0x63727944, 0x6f756274]
+    for _ in 0..64 {
+        for j in 0..3 {
+            let (a, b) = bf_encrypt(p, s, text[j * 2], text[j * 2 + 1])
+            text[j * 2] = a
+            text[j * 2 + 1] = b
+        }
+    }
+    let out: [u8; 23] = [0; 23]
+    for i in 0..23 {
+        out[i] = ((text[i / 4] >> (24 - 8 * (i % 4)).to_u32()) & 255).to_u8()
+    }
+    out
+}
+
+/// bcrypt's own base64: big-endian bit order, `BCRYPT_ALPHABET`, no padding.
+priv fn push_bcrypt64(mut out: std.bytes.Bytes, data: [u8]) {
+    let acc: u32 = 0
+    let bits: u32 = 0
+    for b in data {
+        acc = ((acc << 8) | b.to_u32()) & 0xffff
+        bits += 8
+        while bits >= 6 {
+            bits -= 6
+            out.push_byte(BCRYPT_ALPHABET.byte(((acc >> bits) & 63).to_u64()))
+        }
+    }
+    if bits > 0 { out.push_byte(BCRYPT_ALPHABET.byte(((acc << (6 - bits)) & 63).to_u64())) }
+}
+
+priv fn alphabet_index(alphabet: str, c: u8) -> Option<u32> {
+    for i in 0..alphabet.len() {
+        if alphabet.byte(i) == c { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+/// The 16 salt bytes in 22 characters of bcrypt base64.
+priv fn bcrypt_salt(text: [u8]) -> Option<[u8; 16]> {
+    if text.len() != 22 { return .None }
+    let out: [u8; 16] = [0; 16]
+    let acc: u32 = 0
+    let bits: u32 = 0
+    let n: u64 = 0
+    for c in text {
+        let .Some(v) = alphabet_index(BCRYPT_ALPHABET, c) else { return .None }
+        acc = ((acc << 6) | v) & 0xffff
+        bits += 6
+        if bits >= 8 && n < 16 {
+            bits -= 8
+            out[n] = ((acc >> bits) & 255).to_u8()
+            n += 1
+        }
+    }
+    .Some(out)
+}
+
+/// The 60-character `$2y$` string for `password`.
+priv fn bcrypt_hash(password: [u8], salt: [u8; 16], cost: u32) -> str {
+    let digest = bcrypt_raw(password, salt, cost)
+    let out = std.bytes.Bytes.with_capacity(60)
+    out.push_str("$$2y$$")
+    if cost < 10 { out.push_byte('0') }
+    out.push_u64(cost.to_u64())
+    out.push_byte('$')
+    push_bcrypt64(mut out, salt)
+    push_bcrypt64(mut out, digest)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Checks `password` against a plain `$2y$`, `$2a$` or `$2b$` hash.
+priv fn bcrypt_verify(password: [u8], stored: [u8]) -> bool {
+    if stored.len() != 60 || stored[0] != '$' || stored[1] != '2' || stored[3] != '$' || stored[6] != '$' { return false }
+    if stored[2] != 'y' && stored[2] != 'a' && stored[2] != 'b' { return false }
+    if !std.text.is_ascii_digit(stored[4]) || !std.text.is_ascii_digit(stored[5]) { return false }
+    let cost = (stored[4] - '0').to_u32() * 10 + (stored[5] - '0').to_u32()
+    if cost < 4 || cost > 31 { return false }
+    // C implementations stop at a NUL, which would let "a\0b" match "a".
+    if std.bytes.find_byte_opt(password, 0) is .Some(_) { return false }
+    let .Some(salt) = bcrypt_salt(stored[7..29]) else { return false }
+    let digest = bcrypt_raw(password, salt, cost)
+    let text = std.bytes.Bytes.with_capacity(31)
+    push_bcrypt64(mut text, digest)
+    std.crypto.ct_eq(text.view_of(), stored[29..60])
+}
+
+// ---- phpass ----
+
+priv fn phpass_encode(digest: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(22)
+    let i: u64 = 0
+    while i < digest.len() {
+        let left = digest.len() - i
+        let value = digest[i].to_u32()
+        if left > 1 { value |= digest[i + 1].to_u32() << 8 }
+        if left > 2 { value |= digest[i + 2].to_u32() << 16 }
+        let chars: u64 = if left > 2 { 4 } else { left + 1 }
+        for k in 0..chars { out.push_byte(PHPASS_ALPHABET.byte(((value >> (6 * k).to_u32()) & 63).to_u64())) }
+        i += 3
+    }
+    out
+}
+
+/// Iterated salted MD5 (`$P$` from WordPress, `$H$` from phpBB).
+priv fn phpass_verify(password: [u8], stored: [u8]) -> bool {
+    if stored.len() != 34 { return false }
+    let .Some(log2) = alphabet_index(PHPASS_ALPHABET, stored[3]) else { return false }
+    if log2 < 7 || log2 > 30 { return false }
+    let first = std.bytes.Bytes.with_capacity(8 + password.len())
+    first.push_bytes(stored[4..12])
+    first.push_bytes(password)
+    let digest = std.crypto.md5(first.view_of())
+    let round = std.bytes.Bytes.with_capacity(16 + password.len())
+    round.push_bytes(digest)
+    round.push_bytes(password)
+    let count = 1u64 << log2.to_u64()
+    for _ in 0..count {
+        digest = std.crypto.md5(round.view_of())
+        for i in 0..16 { round.set(i, digest[i]) }
+    }
+    let text = phpass_encode(digest)
+    std.crypto.ct_eq(text.view_of(), stored[12..34])
+}
+
+// ---- WordPress passwords ----
+
+/// PHP's `trim()`: space, tab, newline, carriage return, NUL and vertical tab.
+priv fn php_trim(d: [u8]) -> [u8] {
+    let from: u64 = 0
+    let to = d.len()
+    while from < to && is_php_trim(d[from]) { from += 1 }
+    while to > from && is_php_trim(d[to - 1]) { to -= 1 }
+    d[from..to]
+}
+
+priv fn is_php_trim(c: u8) -> bool {
+    c == ' ' || (c >= 9 && c <= 11) || c == 13 || c == 0
+}
+
+/// base64(HMAC-SHA384("wp-sha384", password)): keeps bcrypt's 72-byte limit from cutting
+/// long passwords and separates the hash from plain bcrypt.
+priv fn wp_prehash(password: [u8]) -> str {
+    let mac = std.crypto.hmac_sha384(b"wp-sha384", password)
+    std.enc.base64_str(mac, .Standard)
+}
+
+priv fn hash_wp_password_with(password: str, salt: [u8; 16], cost: u32) -> str {
+    let bytes = std.bytes.of_str(password)
+    let prehash = wp_prehash(php_trim(bytes))
+    let hash = bcrypt_hash(std.bytes.of_str(prehash), salt, cost)
+    "$$wp$hash"
+}
+
+/// `wp_hash_password()`: `$wp$2y$10$...`. A password over 4096 bytes gives `*`, which never verifies.
+pub fn hash_wp_password(password: str) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    if password.len() > MAX_PASSWORD_BYTES { return "*" }
+    let bytes = std.sys.Random.bytes(16)?
+    let salt: [u8; 16] = [0; 16]
+    for i in 0..16 { salt[i] = bytes[i] }
+    hash_wp_password_with(password, salt, BCRYPT_COST)
+}
+
+/// `wp_check_password()`: `$wp$2y$`, phpass `$P$`/`$H$`, plain bcrypt and legacy MD5.
+/// Like WordPress it does not trim `password`; login forms trim before calling.
+pub fn verify_wp_password(password: str, stored_hash: str) -> bool {
+    if password.len() > MAX_PASSWORD_BYTES { return false }
+    let pass = std.bytes.of_str(password)
+    let stored = std.bytes.of_str(stored_hash)
+    if stored.len() <= 32 {
+        return std.crypto.ct_eq(std.bytes.of_str(md5_hex(pass)), stored)
+    }
+    if stored_hash.starts_with("$$wp") {
+        return bcrypt_verify(std.bytes.of_str(wp_prehash(pass)), stored.view_of()[3..stored.len()])
+    }
+    if stored_hash.starts_with("$$P$$") || stored_hash.starts_with("$$H$$") {
+        return phpass_verify(pass, stored)
+    }
+    bcrypt_verify(pass, stored)
+}
+
+/// `wp_password_needs_rehash()`: true for every format but `$wp$2y$`, and for one of those with
+/// a lower cost than new hashes get. Stronger hashes, such as PHP 8.4's cost 12, stay.
+pub fn wp_password_needs_rehash(stored_hash: str) -> bool {
+    let d = std.bytes.of_str(stored_hash)
+    if !stored_hash.starts_with("$$wp$$2y$$") || d.len() != 63 { return true }
+    if !is_digit(d[7]) || !is_digit(d[8]) { return true }
+    (d[7] - '0').to_u32() * 10 + (d[8] - '0').to_u32() < BCRYPT_COST
+}
+
+// ---- Salts, nonces ----
+
+/// `wp_salt()`: the key and salt of a scheme, joined. Unknown schemes derive their salt from
+/// the auth key, as WordPress does from `secret_key`.
+pub fn wp_salt(cfg: SiteConfig, scheme: str) -> str {
+    match scheme {
+        "auth" => "${cfg.auth_key}${cfg.auth_salt}"
+        "secure_auth" => "${cfg.secure_auth_key}${cfg.secure_auth_salt}"
+        "logged_in" => "${cfg.logged_in_key}${cfg.logged_in_salt}"
+        "nonce" => "${cfg.nonce_key}${cfg.nonce_salt}"
+        _ => "${cfg.auth_key}${hmac_md5_hex(cfg.auth_key, scheme)}"
+    }
+}
+
+/// `wp_hash()`: HMAC-MD5 of `data` under the scheme's salt.
+pub fn wp_hash(cfg: SiteConfig, data: str, scheme: str) -> str {
+    hmac_md5_hex(wp_salt(cfg, scheme), data)
+}
+
+/// `ceil(now / 43200)`.
+pub fn wp_nonce_tick(now_unix: i64) -> i64 {
+    let whole = now_unix / NONCE_TICK_SECONDS
+    if now_unix % NONCE_TICK_SECONDS > 0 { whole + 1 } else { whole }
+}
+
+priv fn nonce_for_tick(cfg: SiteConfig, tick: i64, action: str, user_id: i64, token: str) -> str {
+    // substr($hash, -12, 10) of 32 hex digits.
+    let hash = wp_hash(cfg, "$tick|$action|$user_id|$token", "nonce")
+    hash[20..30].clone()
+}
+
+pub fn wp_create_nonce(cfg: SiteConfig, action: str, user_id: i64, token: str, now_unix: i64) -> str {
+    nonce_for_tick(cfg, wp_nonce_tick(now_unix), action, user_id, token)
+}
+
+/// 1 for a nonce from the current 12-hour tick, 2 for the one before, 0 when invalid.
+pub fn wp_verify_nonce(cfg: SiteConfig, nonce: str, action: str, user_id: i64, token: str, now_unix: i64) -> i64 {
+    if nonce.len() != 10 { return 0 }
+    let given = std.bytes.of_str(nonce)
+    let tick = wp_nonce_tick(now_unix)
+    if std.crypto.ct_eq(std.bytes.of_str(nonce_for_tick(cfg, tick, action, user_id, token)), given) { return 1 }
+    if std.crypto.ct_eq(std.bytes.of_str(nonce_for_tick(cfg, tick - 1, action, user_id, token)), given) { return 2 }
+    0
+}
+
+// ---- Auth cookies ----
+
+/// `COOKIEHASH`: MD5 of the `siteurl` option.
+pub fn cookie_hash(site_url: str) -> str {
+    if site_url.is_empty() { return "" }
+    md5_hex(std.bytes.of_str(site_url))
+}
+
+pub fn logged_in_cookie_name(site_url: str) -> str {
+    "wordpress_logged_in_${cookie_hash(site_url)}"
+}
+
+/// `AUTH_COOKIE`, sent over plain HTTP (scheme `auth`).
+pub fn auth_cookie_name(site_url: str) -> str {
+    "wordpress_${cookie_hash(site_url)}"
+}
+
+/// `SECURE_AUTH_COOKIE`, sent over HTTPS (scheme `secure_auth`).
+pub fn secure_auth_cookie_name(site_url: str) -> str {
+    "wordpress_sec_${cookie_hash(site_url)}"
+}
+
+/// Four characters of the stored hash, so changing the password ends every session.
+/// phpass and plain bcrypt use characters 8..12; `$wp$2y$` and all others use the last four.
+priv fn pass_frag(user_pass: str) -> str {
+    let bytes = std.bytes.of_str(user_pass)
+    let n = bytes.len()
+    let from: u64 = if n > 4 { n - 4 } else { 0 }
+    let to = n
+    if user_pass.starts_with("$$P$$") || user_pass.starts_with("$$2y$$") {
+        from = if n > 8 { 8 } else { n }
+        to = if n > 12 { 12 } else { n }
+    }
+    std.text.from_utf8_lossy(bytes.view_of()[from..to])
+}
+
+/// The value of an auth cookie, `login|expiration|token|hmac`, before URL encoding.
+/// `scheme` is `auth`, `secure_auth` or `logged_in`.
+pub fn build_auth_cookie(cfg: SiteConfig, user: User, expiration: i64, token: str, scheme: str) -> str {
+    let login: view str = user.user_login
+    let key = wp_hash(cfg, "$login|${pass_frag(user.user_pass)}|$expiration|$token", scheme)
+    let mac = std.crypto.hmac_sha256(std.bytes.of_str(key), std.bytes.of_str("$login|$expiration|$token"))
+    "$login|$expiration|$token|${hex_lower(mac)}"
+}
+
+/// Splits a cookie into `(login, expiration, token, hmac)` without checking it. Accepts the
+/// value as the browser sends it (`%7C` for `|`) or already decoded.
+pub fn parse_auth_cookie(raw: str) -> Option<(str, i64, str, str)> {
+    let text = if raw.contains("|") { raw.clone() } else { url_decode_path(raw) }
+    let parts = text.split("|")
+    if parts.len() != 4 { return .None }
+    let expiration = try { std.num.parse_i64(parts[1])? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some((parts[0].clone(), expiration, parts[2].clone(), parts[3].clone()))
+}
+
+/// The session token when the cookie is genuine, belongs to `user` and has not expired.
+/// The caller must still look the token up in the user's sessions, as WordPress does.
+pub fn verify_auth_cookie(cfg: SiteConfig, raw: str, user: User, scheme: str, now_unix: i64) -> Option<str> {
+    verify_auth_cookie_grace(cfg, raw, user, scheme, now_unix, 0)
+}
+
+/// `verify_auth_cookie` that also accepts a cookie expired for at most `grace_sec`. WordPress
+/// gives POST and Ajax requests an hour (3600) so a long edit is not lost.
+pub fn verify_auth_cookie_grace(cfg: SiteConfig, raw: str, user: User, scheme: str, now_unix: i64, grace_sec: i64) -> Option<str> {
+    let .Some(parts) = parse_auth_cookie(raw) else { return .None }
+    let (login, expiration, token, _) = parts
+    if user.id <= 0 || login.is_empty() || login != user.user_login { return .None }
+    if expiration < now_unix - grace_sec { return .None }
+    let want = build_auth_cookie(cfg, user, expiration, token, scheme)
+    let given = if raw.contains("|") { raw.clone() } else { url_decode_path(raw) }
+    if !std.crypto.ct_eq(std.bytes.of_str(want), std.bytes.of_str(given)) { return .None }
+    .Some(token)
+}
+
+// ---- JWT (jwt-auth/v1) ----
+
+const JWT_HEADER: str = "{\"typ\":\"JWT\",\"alg\":\"HS256\"}"
+
+/// An HS256 token with the payload of `jwt-authentication-for-wp-rest-api`:
+/// `iss`, `iat`, `nbf`, `exp` and `data.user.id` (a string, as PHP emits it).
+/// An empty secret gives an empty string: the plugin refuses to sign without one.
+pub fn sign_jwt(secret: str, user_id: i64, iss: str, now_unix: i64, ttl_sec: i64) -> str {
+    if secret.is_empty() { return "" }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("iss")
+    w.str(iss)
+    w.key("iat")
+    w.i64(now_unix)
+    w.key("nbf")
+    w.i64(now_unix)
+    w.key("exp")
+    w.i64(now_unix + ttl_sec)
+    w.key("data")
+    w.begin_object()
+    w.key("user")
+    w.begin_object()
+    w.key("id")
+    w.str("$user_id")
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    let payload = std.json.Writer.finish(move w)
+    let head = std.enc.base64_str(std.bytes.of_str(JWT_HEADER), .UrlNoPad)
+    let body = std.enc.base64_str(std.bytes.of_str(payload), .UrlNoPad)
+    let mac = std.crypto.hmac_sha256(std.bytes.of_str(secret), std.bytes.of_str("$head.$body"))
+    "$head.$body.${std.enc.base64_str(mac, .UrlNoPad)}"
+}
+
+/// The user id of a genuine HS256 token that is valid at `now_unix`.
+pub fn verify_jwt(secret: str, token: str, now_unix: i64) -> Option<i64> {
+    try { jwt_user_id(secret, token, .None, now_unix)? } catch { std.json.Bad { .. } | std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+/// `verify_jwt` that also requires `iss`, which the plugin compares with the site URL.
+pub fn verify_jwt_issuer(secret: str, token: str, iss: str, now_unix: i64) -> Option<i64> {
+    try { jwt_user_id(secret, token, .Some(iss.clone()), now_unix)? } catch { std.json.Bad { .. } | std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+priv fn jwt_user_id(secret: str, token: str, iss: Option<str>, now_unix: i64) -> Option<i64> fails { std.json.Bad, std.Malformed, std.Overflow } {
+    if secret.is_empty() || token.len() > 16384 { return .None }
+    let parts = token.split(".")
+    if parts.len() != 3 { return .None }
+    let mac = std.enc.base64_decode_vec(std.bytes.of_str(parts[2]), .UrlNoPad)?
+    if !std.crypto.hmac_sha256_verify(std.bytes.of_str(secret), std.bytes.of_str("${parts[0]}.${parts[1]}"), mac) { return .None }
+    let header = std.enc.base64_decode_vec(std.bytes.of_str(parts[0]), .UrlNoPad)?
+    if std.json.Cursor.new(header).field("alg")?.as_str()? != "HS256" { return .None }
+    let body = std.enc.base64_decode_vec(std.bytes.of_str(parts[1]), .UrlNoPad)?
+    let claims = std.json.Cursor.new(body)
+    if now_unix >= claims.field("exp")?.as_i64()? { return .None }
+    if claims.i64_or("nbf", 0)? > now_unix || claims.i64_or("iat", 0)? > now_unix { return .None }
+    if iss is .Some(want) && claims.field("iss")?.as_str()? != want { return .None }
+    let id = claims.field("data")?.field("user")?.field("id")?
+    let user_id = if id.kind()? is .Str { std.num.parse_i64(id.as_str()?)? } else { id.as_i64()? }
+    if user_id > 0 { .Some(user_id) } else { .None }
+}

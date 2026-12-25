@@ -1,0 +1,292 @@
+namespace bp.db
+
+// Users, user meta, login sessions and application passwords.
+
+priv fn user_cols() -> str {
+    "u.id, u.user_login, u.user_pass, u.user_nicename, u.user_email, u.user_url, ${ts_col("u.user_registered")}, u.user_status, u.display_name, u.first_name, u.last_name, u.nickname, u.description, u.locale, u.roles, u.extra_caps::text, u.admin_color, u.rich_editing, u.syntax_highlighting, u.show_admin_bar_front, u.meta::text"
+}
+
+priv fn user_from_row(r: [Option<Vec<u8>>]) -> bp.core.User {
+    bp.core.User {
+        id: col_i64(r, 0),
+        user_login: col_str(r, 1),
+        user_pass: col_str(r, 2),
+        user_nicename: col_str(r, 3),
+        user_email: col_str(r, 4),
+        user_url: col_str(r, 5),
+        user_registered: col_str(r, 6),
+        user_status: col_i64(r, 7),
+        display_name: col_str(r, 8),
+        first_name: col_str(r, 9),
+        last_name: col_str(r, 10),
+        nickname: col_str(r, 11),
+        description: col_str(r, 12),
+        locale: col_str(r, 13),
+        roles: col_strs(r, 14),
+        extra_caps_json: col_str(r, 15),
+        admin_color: col_str(r, 16),
+        rich_editing: col_bool(r, 17),
+        syntax_highlighting: col_bool(r, 18),
+        show_admin_bar_front: col_bool(r, 19),
+        meta_json: col_str(r, 20),
+    }
+}
+
+priv fn first_user(res: pg.QueryResult) -> Option<bp.core.User> {
+    if res.rows.len() == 0 { .None } else { .Some(user_from_row(res.rows[0])) }
+}
+
+// ---------------------------------------------------------------------------
+// Reads
+// ---------------------------------------------------------------------------
+
+pub fn get_user(db: Db, id: i64) -> Option<bp.core.User> needs { Io } fails { bp.core.BpError } {
+    first_user(db.query("SELECT ${user_cols()} FROM bp_users u WHERE u.id = $1", [p_i64(id)], 0)?)
+}
+
+/// Logins are compared exactly.
+pub fn get_user_by_login(db: Db, login: str) -> Option<bp.core.User> needs { Io } fails { bp.core.BpError } {
+    first_user(db.query("SELECT ${user_cols()} FROM bp_users u WHERE u.user_login = $1", [p_str(login)], 0)?)
+}
+
+/// Email addresses are compared without regard to case. An empty address matches nobody.
+pub fn get_user_by_email(db: Db, email: str) -> Option<bp.core.User> needs { Io } fails { bp.core.BpError } {
+    if email.len() == 0 { return .None }
+    first_user(db.query("SELECT ${user_cols()} FROM bp_users u WHERE lower(u.user_email) = lower($1) ORDER BY u.id LIMIT 1", [p_str(email)], 0)?)
+}
+
+/// Finds a user by `user_nicename`, the name in author URLs.
+pub fn get_user_by_slug(db: Db, slug: str) -> Option<bp.core.User> needs { Io } fails { bp.core.BpError } {
+    first_user(db.query("SELECT ${user_cols()} FROM bp_users u WHERE u.user_nicename = $1", [p_str(slug)], 0)?)
+}
+
+pub struct UserQuery {
+    /// Part of the login, slug, email or display name, ignoring case and accents.
+    pub search: Option<str> = .None
+    /// Users with any of these roles.
+    pub roles: Vec<str> = []
+    pub include: Vec<i64> = []
+    pub exclude: Vec<i64> = []
+    pub slug: Option<str> = .None
+    /// Only users who have a published post, which is all that anonymous visitors may see.
+    pub has_published_posts: bool = false
+    pub orderby: str = "name"      // name | id | login | slug | email | url | registered_date | include
+    pub order: str = "asc"
+    pub page: i64 = 1
+    pub per_page: i64 = 10
+}
+
+priv fn user_conds(mut ps: Vec<pg.Param>, q: UserQuery) -> str {
+    let out = "true"
+    if q.search is .Some(text) {
+        let t = text.trim()
+        if t.len() > 0 {
+            let n = bind(mut ps, p_str(like_escape(t)))
+            let like = "LIKE '%' || bp_norm_text($n) || '%'"
+            out.push(" AND (bp_norm_text(u.display_name) $like OR lower(u.user_login) $like OR lower(u.user_nicename) $like OR lower(u.user_email) $like)")
+        }
+    }
+    if q.roles.len() > 0 { out.push(" AND u.roles && ${bind(mut ps, p_strs(q.roles))}::text[]") }
+    if q.include.len() > 0 { out.push(cond_ids(mut ps, "u.id", q.include)) }
+    if q.exclude.len() > 0 { out.push(" AND u.id <> ALL(${bind(mut ps, p_ids(q.exclude))}::bigint[])") }
+    if q.slug is .Some(s) { out.push(" AND u.user_nicename = ${bind(mut ps, p_str(s))}") }
+    if q.has_published_posts {
+        out.push(" AND u.id IN (SELECT post_author FROM bp_post_author_counts WHERE post_status = 'publish' AND total > 0)")
+    }
+    out
+}
+
+pub fn list_users(db: Db, q: UserQuery) -> bp.core.PageResult<bp.core.User> needs { Io } fails { bp.core.BpError } {
+    let ps: Vec<pg.Param> = []
+    let cond = user_conds(mut ps, q)
+    let count_params = ps.clone()
+    let dir = if q.order == "desc" || q.order == "DESC" { "DESC" } else { "ASC" }
+    let key = match q.orderby {
+        "id" | "ID" => "u.id"
+        "login" => "u.user_login"
+        "slug" | "nicename" => "u.user_nicename"
+        "email" => "u.user_email"
+        "url" => "u.user_url"
+        "registered_date" | "registered" => "u.user_registered"
+        "include" => "array_position(${bind(mut ps, p_ids(q.include))}::bigint[], u.id)"
+        _ => "bp_norm_text(u.display_name)"
+    }
+    let w = window_of(bp.core.PostQuery { page: q.page, per_page: q.per_page })
+    let sql = "SELECT ${user_cols()} FROM bp_users u WHERE $cond ORDER BY $key $dir, u.id $dir${limit_sql(mut ps, w)}"
+    let res = db.query(sql, ps, 0)?
+    let items = [user_from_row(r) for r in res.rows]
+    let got = items.len().to_i64()
+    let total = std.i64.saturating_add(w.offset, got)
+    if got == w.limit || (got == 0 && w.offset > 0) {
+        total = first_i64(db.query("SELECT count(*) FROM bp_users u WHERE $cond", count_params, 0)?)
+    }
+    bp.core.PageResult<bp.core.User> { items, total, total_pages: page_count(total, w.limit) }
+}
+
+// ---------------------------------------------------------------------------
+// Writes
+// ---------------------------------------------------------------------------
+
+/// Parameters `$1`..`$18` shared by INSERT and UPDATE.
+priv fn user_params(u: bp.core.User) -> Vec<pg.Param> {
+    [
+        p_str(u.user_pass), p_str(or_else(u.user_nicename, u.user_login)), p_str(u.user_email), p_str(u.user_url), p_i64(u.user_status),
+        p_str(or_else(u.display_name, u.user_login)), p_str(u.first_name), p_str(u.last_name), p_str(or_else(u.nickname, u.user_login)),
+        p_str(u.description), p_str(u.locale), p_strs(u.roles), p_str(u.extra_caps_json), p_str(u.admin_color),
+        p_bool(u.rich_editing), p_bool(u.syntax_highlighting), p_bool(u.show_admin_bar_front), p_str(u.meta_json),
+    ]
+}
+
+priv fn or_else(s: str, fallback: str) -> str {
+    if s.len() > 0 { s.clone() } else { fallback.clone() }
+}
+
+priv const USER_WRITE_COLS: str = "user_pass, user_nicename, user_email, user_url, user_status, display_name, first_name, last_name, nickname, description, locale, roles, extra_caps, admin_color, rich_editing, syntax_highlighting, show_admin_bar_front, meta"
+
+/// WordPress refuses two accounts with one email address, and no unique index does it here.
+priv fn claim_email(mut c: pg.Conn, email: str, except_id: i64) needs { std.sys.Net, std.sys.Poll } fails { bp.core.BpError } {
+    if email.len() == 0 { return }
+    let _ = conn_query(mut c, "SELECT pg_advisory_xact_lock(hashtextextended('bp_user_email:' || lower($1), 0))", [p_str(email)], 0)?
+    let res = conn_query(mut c, "SELECT 1 FROM bp_users WHERE lower(user_email) = lower($1) AND id <> $2 LIMIT 1", [p_str(email), p_i64(except_id)], 0)?
+    if res.rows.len() > 0 { fail .Conflict("this email address is already registered") }
+}
+
+/// Creates a user; `user_pass` must already be hashed. Slug, display name and nickname default to
+/// the login. Fails with `Conflict` when the login, slug or email is taken.
+pub fn create_user(db: Db, user: bp.core.User) -> bp.core.User needs { Io } fails { bp.core.BpError } {
+    tx_on(db, [], { c => conn_create_user(mut c, user)? })?
+}
+
+priv fn conn_create_user(mut c: pg.Conn, user: bp.core.User) -> bp.core.User needs { std.sys.Net, std.sys.Poll } fails { bp.core.BpError } {
+    if user.user_login.len() == 0 { fail .BadRequest("a user needs a login") }
+    claim_email(mut c, user.user_email, 0)?
+    let params = user_params(user)
+    params.push(p_str(user.user_login))
+    params.push(p_date(user.user_registered)?)
+    let sql = "INSERT INTO bp_users AS u ($USER_WRITE_COLS, user_login, user_registered) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, COALESCE(NULLIF($13::text, ''), '{}')::jsonb, $14, $15, $16, $17, COALESCE(NULLIF($18::text, ''), '{}')::jsonb, $19, COALESCE(${sql_ts(20)} AT TIME ZONE 'UTC', now())) RETURNING ${user_cols()}"
+    first_user(conn_query(mut c, sql, params, 0)?) ?? fail .Db("user insert returned no row")
+}
+
+/// Saves a user. The login and registration date never change, and an empty `user_pass` keeps the
+/// current password.
+pub fn update_user(db: Db, user: bp.core.User) -> bp.core.User needs { Io } fails { bp.core.BpError } {
+    tx_on(db, [], { c => conn_update_user(mut c, user)? })?
+}
+
+priv fn conn_update_user(mut c: pg.Conn, user: bp.core.User) -> bp.core.User needs { std.sys.Net, std.sys.Poll } fails { bp.core.BpError } {
+    claim_email(mut c, user.user_email, user.id)?
+    let params = user_params(user)
+    params.push(p_i64(user.id))
+    let sql = "UPDATE bp_users AS u SET ($USER_WRITE_COLS, updated_at) = ROW(COALESCE(NULLIF($1::text, ''), u.user_pass), COALESCE(NULLIF($2::text, ''), u.user_nicename), $3, $4, $5::int, $6, $7, $8, $9, $10, $11, $12::text[], COALESCE(NULLIF($13::text, ''), '{}')::jsonb, $14, $15::boolean, $16::boolean, $17::boolean, COALESCE(NULLIF($18::text, ''), '{}')::jsonb, now()) WHERE u.id = $19 RETURNING ${user_cols()}"
+    first_user(conn_query(mut c, sql, params, 0)?) ?? fail .NotFound("no such user: ${user.id}")
+}
+
+/// Deletes a user with their meta, sessions and application passwords. Their posts go to
+/// `reassign`. With `.None`, a user who still has posts is not deleted (`Conflict`).
+pub fn delete_user(db: Db, id: i64, reassign: Option<i64>) needs { Io } fails { bp.core.BpError } {
+    tx_on(db, new_post_groups(), { c => conn_delete_user(mut c, id, reassign)? })?
+}
+
+priv fn conn_delete_user(mut c: pg.Conn, id: i64, reassign: Option<i64>) needs { std.sys.Net, std.sys.Poll } fails { bp.core.BpError } {
+    if reassign is .Some(to) {
+        if to == id { fail .BadRequest("cannot reassign posts to the user being deleted") }
+        let known = conn_query(mut c, "SELECT 1 FROM bp_users WHERE id = $1 FOR KEY SHARE", [p_i64(to)], 0)?
+        if known.rows.len() == 0 { fail .NotFound("no such user: $to") }
+        let sql = "WITH moved AS (UPDATE bp_posts SET post_author = $2 WHERE post_author = $1 RETURNING post_type, post_status), n AS (SELECT post_type, post_status, count(*) AS n FROM moved GROUP BY 1, 2) INSERT INTO bp_post_author_counts AS t (post_type, post_status, post_author, total) SELECT n.post_type, n.post_status, d.author, d.sign * n.n FROM n CROSS JOIN (VALUES ($1::bigint, -1), ($2::bigint, 1)) AS d(author, sign) ORDER BY 1, 2, 3 ON CONFLICT (post_type, post_status, post_author) DO UPDATE SET total = GREATEST(0, t.total + EXCLUDED.total)"
+        let _ = conn_exec(mut c, sql, [p_i64(id), p_i64(to)], 0)?
+    } else {
+        let left = conn_query(mut c, "SELECT 1 FROM bp_post_author_counts WHERE post_author = $1 AND total > 0 LIMIT 1", [p_i64(id)], 0)?
+        if left.rows.len() > 0 { fail .Conflict("user $id still has posts; choose who gets them") }
+    }
+    if conn_exec(mut c, "DELETE FROM bp_users WHERE id = $1", [p_i64(id)], 0)? == 0 { fail .NotFound("no such user: $id") }
+}
+
+// ---------------------------------------------------------------------------
+// User meta
+// ---------------------------------------------------------------------------
+
+/// Every value stored under `key`, oldest first.
+pub fn get_usermeta(db: Db, user_id: i64, key: str) -> Vec<str> needs { Io } fails { bp.core.BpError } {
+    meta_get(db, .User, user_id, key)?
+}
+
+pub fn get_all_usermeta(db: Db, user_id: i64) -> Vec<bp.core.MetaEntry> needs { Io } fails { bp.core.BpError } {
+    meta_get_all(db, .User, user_id)?
+}
+
+pub fn set_usermeta(db: Db, user_id: i64, key: str, val: str) needs { Io } fails { bp.core.BpError } {
+    meta_set(db, .User, user_id, key, val)?
+}
+
+/// Removes every row under `key` and returns how many there were.
+pub fn delete_usermeta(db: Db, user_id: i64, key: str) -> i64 needs { Io } fails { bp.core.BpError } {
+    meta_delete(db, .User, user_id, key)?
+}
+
+// ---------------------------------------------------------------------------
+// Sessions
+// ---------------------------------------------------------------------------
+
+/// Stores a session. `token_hash` is the hash of the token in the cookie, never the token itself.
+pub fn create_session(db: Db, s: bp.core.UserSession) needs { Io } fails { bp.core.BpError } {
+    if s.token_hash.len() == 0 { fail .BadRequest("a session needs a token") }
+    let sql = "INSERT INTO bp_user_sessions (token_hash, user_id, ip, user_agent, login_at, expires_at) VALUES ($1, $2, $3, $4, $5, $6)"
+    let _ = db.exec(sql, [p_str(s.token_hash), p_i64(s.user_id), p_str(s.ip), p_str(s.user_agent), p_i64(s.login_at), p_i64(s.expires_at)], 0)?
+}
+
+/// The session with this token hash, unless it has expired by `now_sec`.
+pub fn get_session(db: Db, token_hash: str, now_sec: i64) -> Option<bp.core.UserSession> needs { Io } fails { bp.core.BpError } {
+    let sql = "SELECT token_hash, user_id, ip, user_agent, login_at, expires_at FROM bp_user_sessions WHERE token_hash = $1 AND expires_at > $2"
+    let res = db.query(sql, [p_str(token_hash), p_i64(now_sec)], 0)?
+    if res.rows.len() == 0 { return .None }
+    let r = res.rows[0].view_of()
+    .Some(bp.core.UserSession { token_hash: col_str(r, 0), user_id: col_i64(r, 1), ip: col_str(r, 2), user_agent: col_str(r, 3), login_at: col_i64(r, 4), expires_at: col_i64(r, 5) })
+}
+
+/// Returns whether there was such a session.
+pub fn delete_session(db: Db, token_hash: str) -> bool needs { Io } fails { bp.core.BpError } {
+    db.exec("DELETE FROM bp_user_sessions WHERE token_hash = $1", [p_str(token_hash)], 0)? > 0
+}
+
+/// "Log out everywhere else". Returns how many sessions ended.
+pub fn delete_user_sessions_except(db: Db, user_id: i64, keep_token_hash: str) -> i64 needs { Io } fails { bp.core.BpError } {
+    db.exec("DELETE FROM bp_user_sessions WHERE user_id = $1 AND token_hash <> $2", [p_i64(user_id), p_str(keep_token_hash)], 0)?
+}
+
+pub fn delete_all_user_sessions(db: Db, user_id: i64) -> i64 needs { Io } fails { bp.core.BpError } {
+    db.exec("DELETE FROM bp_user_sessions WHERE user_id = $1", [p_i64(user_id)], 0)?
+}
+
+/// Housekeeping: removes the sessions of all users that expired by `now_sec`.
+pub fn purge_expired_sessions(db: Db, now_sec: i64) -> i64 needs { Io } fails { bp.core.BpError } {
+    db.exec("DELETE FROM bp_user_sessions WHERE expires_at <= $1", [p_i64(now_sec)], 0)?
+}
+
+// ---------------------------------------------------------------------------
+// Application passwords
+// ---------------------------------------------------------------------------
+
+pub fn create_app_password(db: Db, a: bp.core.ApplicationPassword) needs { Io } fails { bp.core.BpError } {
+    if a.uuid.len() == 0 || a.name.len() == 0 { fail .BadRequest("an application password needs a uuid and a name") }
+    let sql = "INSERT INTO bp_application_passwords (uuid, user_id, app_id, name, password_hash, created_at, last_used, last_ip) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"
+    let _ = db.exec(sql, [p_str(a.uuid), p_i64(a.user_id), p_str(a.app_id), p_str(a.name), p_str(a.password_hash), p_i64(a.created_at), p_opt_i64(a.last_used), p_opt_str(a.last_ip)], 0)?
+}
+
+/// A user's application passwords, oldest first.
+pub fn list_app_passwords(db: Db, user_id: i64) -> Vec<bp.core.ApplicationPassword> needs { Io } fails { bp.core.BpError } {
+    let sql = "SELECT uuid, user_id, app_id, name, password_hash, created_at, last_used, last_ip FROM bp_application_passwords WHERE user_id = $1 ORDER BY created_at, uuid"
+    let res = db.query(sql, [p_i64(user_id)], 0)?
+    [bp.core.ApplicationPassword { uuid: col_str(r, 0), user_id: col_i64(r, 1), app_id: col_str(r, 2), name: col_str(r, 3), password_hash: col_str(r, 4), created_at: col_i64(r, 5), last_used: col_opt_i64(r, 6), last_ip: col_opt_str(r, 7) } for r in res.rows]
+}
+
+/// Deletes one of `user_id`'s application passwords. Returns whether there was one.
+pub fn delete_app_password(db: Db, user_id: i64, uuid: str) -> bool needs { Io } fails { bp.core.BpError } {
+    db.exec("DELETE FROM bp_application_passwords WHERE uuid = $1 AND user_id = $2", [p_str(uuid), p_i64(user_id)], 0)? > 0
+}
+
+/// Notes that an application password was used. Writes at most once a day per password, as
+/// WordPress does, so that API traffic does not turn into database writes.
+pub fn touch_app_password(db: Db, uuid: str, ip: str, now_sec: i64) needs { Io } fails { bp.core.BpError } {
+    let sql = "UPDATE bp_application_passwords SET last_used = $2, last_ip = $3 WHERE uuid = $1 AND (last_used IS NULL OR last_used <= $2::bigint - 86400)"
+    let _ = db.exec(sql, [p_str(uuid), p_i64(now_sec), p_str(ip)], 0)?
+}

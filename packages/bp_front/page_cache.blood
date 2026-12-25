@@ -1,0 +1,245 @@
+namespace bp.front
+
+// Finished pages for visitors who are not logged in, kept in the server's memory.
+//
+// Every page carries tags for what is on it: `post:12`, `term:3`, `home`, `feed`. Saving a post
+// marks its tags with a new number from one counter, and a page is stale when any of its tags was
+// marked after its rendering began. That is one atomic write per tag, however many pages there are,
+// and a page that was being rendered during the save is stale from the start.
+
+@derive(Copy)
+pub struct PageCacheConfig {
+    pub max_entries: u64 = 100_000
+    pub max_bytes: u64 = 536_870_912
+    /// A power of two.
+    pub shards: u64 = 64
+    /// How long a page may live when nothing marks it. It bounds what another server's saves and
+    /// posts that become public by their date can leave behind.
+    pub ttl_ms: u64 = 60_000
+}
+
+/// One finished response, compressed ahead of time.
+pub struct CachedPage {
+    pub status: u16 = 200
+    pub content_type: str = ""
+    /// Extra header lines, each ending in CRLF.
+    pub headers: str = ""
+    pub body: Vec<u8> = []
+    /// Empty when compressing does not make it smaller.
+    pub gzip: Vec<u8> = []
+    pub etag: str = ""
+    priv slots: Vec<u64> = []
+    priv epoch: u64 = 0
+}
+
+/// What a request accepts, from its headers.
+pub struct PageRequest {
+    pub gzip: bool = false
+    pub if_none_match: str = ""
+    pub head: bool = false
+}
+
+/// Tags hash onto slots. Two that share one are marked together, which costs a few extra renders
+/// and never shows an old page.
+priv const TAG_SLOTS: u64 = 16_384
+
+pub struct PageCache {
+    priv pages: cache.ShardedCache<str, CachedPage>
+    /// The last mark of each slot.
+    priv marks: Vec<Atomic<u64>>
+    /// The last number given out.
+    priv epoch: Atomic<u64>
+    /// Pages rendered before this are all stale.
+    priv floor: Atomic<u64>
+    /// Moves on with everything that changes lists of articles, unlike `epoch` not with comments.
+    priv lists: Atomic<u64>
+    /// Mixed into every key, because visitors choose the paths and the cache's own hash is public.
+    priv seed: str
+}
+
+pub fn PageCache.open(cfg: PageCacheConfig) -> PageCache needs { std.sys.Random } fails { bp.core.BpError } {
+    let seed = try { bp.core.random_hex(16)? } catch { _ => fail .Internal("no random numbers") }
+    let conf = cache.Config { max_entries: cfg.max_entries, max_weight: cfg.max_bytes, policy: .TinyLfu, ttl_ns: cfg.ttl_ms * 1_000_000 }
+    let pages = try { cache.ShardedCache.new<str, CachedPage>(conf, cfg.shards)? } catch { _ => fail .BadRequest("invalid page cache configuration") }
+    PageCache {
+        pages: move pages,
+        marks: std.Vec.zeroed_atomic_u64(TAG_SLOTS),
+        epoch: Atomic.new(1),
+        floor: Atomic.new(0),
+        lists: Atomic.new(1),
+        seed,
+    }
+}
+
+pub fn PageCache.close(move c: PageCache) {
+    let PageCache { pages, .. } = move c
+    cache.ShardedCache.close(move pages)
+}
+
+pub fn PageCache.stats(c: PageCache) -> cache.Stats { c.pages.stats() }
+
+/// Take this before reading anything the page shows, and give it to `put`.
+pub fn PageCache.begin(c: PageCache) -> u64 { c.epoch.load(.SeqCst) }
+
+/// Goes into the keys of what `kept.blood` keeps: another text after a post was published or changed or
+/// a setting saved. The seed keeps servers that share a Redis apart, whose numbers mean different things.
+fn PageCache.lists_mark(c: PageCache) -> str { "${c.seed} ${c.lists.load(.SeqCst)}" }
+
+/// The same for what depends on one post alone.
+fn PageCache.post_mark(c: PageCache, id: i64) -> str { "${c.seed} ${c.floor.load(.SeqCst)} ${mark_of(c.marks, tag_slot("post:$id"))}" }
+
+priv fn PageCache.key(c: PageCache, key: str) -> str { bp.core.sha256_hex(std.bytes.of_str("${c.seed}$key")) }
+
+priv fn tag_slot(tag: str) -> u64 { std.hash.mix64(std.Hash.hash(tag)) % TAG_SLOTS }
+
+/// The number of a slot. The slots are few enough that bounds never matter, but a wrong index must
+/// not stop the server.
+priv fn mark_of(marks: [Atomic<u64>], i: u64) -> u64 { if i < marks.len() { marks[i].load(.SeqCst) } else { 0 } }
+
+priv fn is_fresh(p: CachedPage, marks: [Atomic<u64>], floor: u64) -> bool {
+    if p.epoch < floor { return false }
+    for s in p.slots { if mark_of(marks, s) > p.epoch { return false } }
+    true
+}
+
+/// The stored response for `key`, as a 304 when the visitor has it already. `now_ns` is a reading
+/// of `std.sys.Clock.now()`.
+pub fn PageCache.get(c: PageCache, key: str, req: PageRequest, now_ns: u64) -> Option<http.Response> {
+    let k = c.key(key)
+    let floor = c.floor.load(.SeqCst)
+    let hit = Mutex.with(c.pages.shard_for(k), { mut s => s.with_get_mut_at(k, now_ns, { p => if is_fresh(p, c.marks, floor) { Option<http.Response>.Some(p.respond(req)) } else { Option<http.Response>.None } }) })
+    match move hit {
+        .Some(found) => {
+            if found is .None { let _ = Mutex.with(c.pages.shard_for(k), { mut s => s.remove(k) }) }
+            found
+        }
+        .None => .None
+    }
+}
+
+/// Stores a page made since `epoch`.
+pub fn PageCache.put(c: PageCache, key: str, move page: CachedPage, tags: [str], epoch: u64, now_ns: u64) {
+    page.epoch = epoch
+    page.slots = []
+    for t in tags {
+        let s = tag_slot(t)
+        if !page.slots.contains(s) { page.slots.push(s) }
+    }
+    if !is_fresh(page, c.marks, c.floor.load(.SeqCst)) { return }
+    let weight = page.body.len() + page.gzip.len() + page.headers.len() + 8 * page.slots.len() + 256
+    let k = c.key(key)
+    let _ = Mutex.with(c.pages.shard_for(k), { mut s => s.put_weighted_at(k.clone(), page.clone(), weight, now_ns) })
+}
+
+priv fn set_mark(marks: [Atomic<u64>], i: u64, n: u64) { if i < marks.len() { marks[i].store(n, .SeqCst) } }
+
+/// Makes every page with one of these tags stale at once.
+pub fn PageCache.invalidate(c: PageCache, tags: [str]) {
+    let n = c.epoch.fetch_add(1, .SeqCst) + 1
+    for t in tags { set_mark(c.marks, tag_slot(t), n) }
+}
+
+/// Makes every page stale: for a change of theme, menus or options.
+pub fn PageCache.purge(c: PageCache) {
+    let n = c.epoch.fetch_add(1, .SeqCst) + 1
+    c.floor.store(n, .SeqCst)
+    let _ = c.lists.fetch_add(1, .SeqCst)
+}
+
+/// Call after a post is published, changed, unpublished or deleted, with the terms it has and the
+/// ones it had, and the terms above them: its page, the archives it is or was in, the home page,
+/// feeds, sitemaps and pages that were not found are rendered again. "Recent posts" beside other
+/// articles follow when those pages expire.
+pub fn PageCache.invalidate_post(c: PageCache, post: bp.core.Post, term_ids: [i64]) {
+    let tags: Vec<str> = ["post:${post.id}", "home", "list", "missing", "feed", "sitemap", "author:${post.post_author}", "type:${post.post_type}"]
+    for t in term_ids { tags.push("term:$t") }
+    c.invalidate(tags)
+    let _ = c.lists.fetch_add(1, .SeqCst)
+}
+
+/// Call after a comment on a post is approved, changed or removed.
+pub fn PageCache.invalidate_comments(c: PageCache, post_id: i64) { c.invalidate(["post:$post_id", "comments"]) }
+
+/// Compresses and fingerprints a response body.
+pub fn CachedPage.make(status: u16, content_type: str, headers: str, move body: Vec<u8>) -> CachedPage {
+    let packed: Vec<u8> = []
+    if body.len() > 512 {
+        packed = std.compress.gzip.compress(body)
+        if packed.len() + 64 > body.len() { packed = [] }
+    }
+    let etag = "W/\"${part(bp.core.sha256_hex(body), 0, 24)}\""
+    CachedPage { status, content_type: content_type.clone(), headers: headers.clone(), body, gzip: packed, etag }
+}
+
+/// The response for one visitor.
+pub fn CachedPage.respond(p: CachedPage, req: PageRequest) -> http.Response {
+    // Shared caches and browsers ask each time, so that a change shows at once; most get a 304.
+    let headers = "${p.headers}ETag: ${p.etag}\r\nCache-Control: public, max-age=0, must-revalidate\r\nVary: Accept-Encoding, Cookie\r\n"
+    if p.status == 200 && etag_matches(req.if_none_match, p.etag) { return http.Response { status: 304, content_type: "", headers, body: .Empty } }
+    let packed = req.gzip && p.gzip.len() > 0
+    if packed { headers.push("Content-Encoding: gzip\r\n") }
+    let body: http.Body = if req.head { .SizedEmpty(if packed { p.gzip.len() } else { p.body.len() }) } else { .Bytes(if packed { p.gzip.clone() } else { p.body.clone() }) }
+    http.Response { status: p.status, content_type: p.content_type.clone(), headers, body }
+}
+
+/// `If-None-Match` compares weakly.
+priv fn etag_matches(header: str, etag: str) -> bool {
+    if header.len() == 0 { return false }
+    if header.trim_view() == "*" { return true }
+    let own = etag.strip_prefix("W/") catch { NotFound { .. } => etag.clone() }
+    for one in header.split(",") {
+        let t = one.trim()
+        if t == own || t == "W/$own" { return true }
+    }
+    false
+}
+
+// Requests.
+
+priv fn header_of(headers: [(str, str)], name: str) -> str {
+    for h in headers { if std.text.eq_ignore_ascii_case(h.0, name) { return h.1.clone() } }
+    ""
+}
+
+pub fn PageRequest.from_headers(method: str, headers: [(str, str)]) -> PageRequest {
+    PageRequest { gzip: accepts_gzip(header_of(headers, "accept-encoding")), if_none_match: header_of(headers, "if-none-match"), head: method == "HEAD" }
+}
+
+priv fn accepts_gzip(header: str) -> bool {
+    for one in header.split(",") {
+        let bits = one.split(";")
+        let name = std.text.ascii_lower_str(bits[0].trim())
+        if name != "gzip" && name != "*" { continue }
+        let refused = false
+        for i in 1..bits.len() {
+            let q = bits[i].replace(" ", "")
+            if q.starts_with("q=0") && !q.contains("1") && !q.contains("2") && !q.contains("3") && !q.contains("4") && !q.contains("5") && !q.contains("6") && !q.contains("7") && !q.contains("8") && !q.contains("9") { refused = true }
+        }
+        return !refused
+    }
+    false
+}
+
+/// Query parameters that change what a page shows. The rest, such as `utm_source`, are left out of
+/// the key, so that they neither split the cache nor get around it.
+const KEY_PARAMS: [str; 14] = ["p", "page_id", "attachment_id", "post_type", "s", "feed", "paged", "cat", "tag", "author", "author_name", "m", "name", "sitemap"]
+
+/// The cache key of a request, or `.None` when its answer is not for everyone.
+pub fn page_key(method: str, path: str, query: str, headers: [(str, str)]) -> Option<str> {
+    if method != "GET" && method != "HEAD" { return .None }
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.0, "authorization") { return .None }
+        if !std.text.eq_ignore_ascii_case(h.0, "cookie") { continue }
+        for c in h.1.split(";") {
+            let name = c.trim()
+            if name.starts_with("wordpress_logged_in_") || name.starts_with("wordpress_sec_") || name.starts_with("wp-postpass_") || name.starts_with("comment_author_") { return .None }
+        }
+    }
+    let kept: Vec<str> = []
+    for q in bp.core.parse_query(query) {
+        if q.0 == "preview" || q.0 == "preview_id" || q.0 == "preview_nonce" || q.0 == "public_preview" || q.0 == "customize_changeset_uuid" { return .None }
+        if in_list(KEY_PARAMS, q.0) || (q.0.starts_with("query-") && q.0.ends_with("page")) { kept.push("${q.0}=${bp.core.url_encode(q.1)}") }
+    }
+    kept.sort()
+    .Some("$path?${std.text.join(kept, "&")}")
+}

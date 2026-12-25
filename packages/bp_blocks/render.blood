@@ -1,0 +1,831 @@
+namespace bp.blocks
+
+// Turns parsed blocks into the HTML of a page, as `do_blocks()` does: the saved HTML of static
+// blocks with their inner blocks in it, a renderer for each dynamic block, and then the classes and
+// styles that block supports add on the way out.
+
+/// What a block sees of the blocks around it.
+struct Scope {
+    post: Option<view bp.core.Post>
+    /// Values that blocks above provide by `providesContext`.
+    context: J = J {}
+    /// The `layout` attribute of the parent block.
+    parent_layout: J = J {}
+}
+
+/// Deeper nesting than this renders as nothing, through template parts and patterns as well.
+const MAX_RENDER_DEPTH: u64 = 120
+
+/// Renders blocks with the compiled-in block definitions and no theme. A server that renders many
+/// pages should load a `RenderEnv` once and call `render_blocks_with()`.
+pub fn render_blocks(blocks: [Block], ctx: RenderContext) -> str {
+    let st = RenderState {}
+    render_blocks_with(blocks, ctx, RenderEnv {}, mut st)
+}
+
+pub fn render_block(b: Block, ctx: RenderContext) -> str {
+    let st = RenderState {}
+    render_one(b, Scope { post: current_post(ctx) }, ctx, RenderEnv {}, mut st)
+}
+
+/// Renders blocks with a site's own definitions and theme. `st` collects the CSS they need.
+pub fn render_blocks_with(blocks: [Block], ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
+    render_list(blocks, Scope { post: current_post(ctx) }, ctx, env, mut st)
+}
+
+/// Post content as a page shows it, whether it has blocks or not: `apply_filters( 'the_content' )`.
+pub fn render_content(raw: str, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
+    content_html(raw, true, Scope { post: current_post(ctx) }, ctx, env, mut st)
+}
+
+priv fn render_list(blocks: [Block], sc: Scope, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
+    let out = ""
+    for b in blocks { out.push(render_one(b, sc, ctx, env, mut st)) }
+    out
+}
+
+priv fn current_post(ctx: RenderContext) -> Option<view bp.core.Post> {
+    match ctx.post {
+        .Some(p) => .Some(p)
+        .None => .None
+    }
+}
+
+priv fn post_id(sc: Scope) -> i64 { if sc.post is .Some(p) { p.id } else { 0 } }
+
+/// Runs the filters of post content. `paragraphs` makes them from line breaks when there are no blocks.
+priv fn content_html(raw: str, paragraphs: bool, sc: Scope, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
+    let linked = auto_embed(raw)
+    let html = if has_blocks(linked) { render_list(parse_blocks(linked), sc, ctx, env, mut st) } else if paragraphs { autop(linked) } else { linked }
+    do_shortcodes(unwrap_shortcodes(texturize(html)), post_id(sc), ctx.media, mut st.shortcodes)
+}
+
+/// Replaces links that stand on a line of their own with what they link to.
+priv fn auto_embed(s: str) -> str {
+    if !s.contains("http") { return s.clone() }
+    let lines = s.split("\n")
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if !line.starts_with("http://") && !line.starts_with("https://") { continue }
+        if oembed_html(line.replace("&amp;", "&")) is .Some(html) { lines[i] = html }
+    }
+    std.text.join(lines, "\n")
+}
+
+/// `shortcode_unautop()`: a shortcode alone in a paragraph is not a paragraph.
+priv fn unwrap_shortcodes(s: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while next_shortcode(s, at, BUILTIN_SHORTCODES) is .Some(c) {
+        let alone = !c.escaped && c.start >= 3 && std.text.matches_at(s, c.start - 3, "<p>") && c.start - 3 >= at && std.text.matches_at(s, c.end, "</p>")
+        out.push(s[at..(if alone { c.start - 3 } else { c.start })])
+        out.push(s[c.start..c.end])
+        at = if alone { c.end + 4 } else { c.end }
+    }
+    out.push(s[at..])
+    out
+}
+
+/// The saved HTML of a block with its inner blocks rendered in their places.
+priv fn inner_html(b: Block, sc: Scope, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
+    let out = ""
+    let next: u64 = 0
+    for chunk in b.inner_content {
+        match chunk {
+            .Some(html) => out.push(html)
+            .None => {
+                if b.inner_blocks.get_view(next) is .Some(inner) { out.push(render_one(inner, sc, ctx, env, mut st)) }
+                next += 1
+            }
+        }
+    }
+    out
+}
+
+priv fn render_one(b: Block, sc: Scope, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
+    if st.depth >= MAX_RENDER_DEPTH { return "" }
+    st.depth += 1
+    let out = render_any(b, sc, ctx, env, mut st)
+    st.depth -= 1
+    out
+}
+
+priv fn render_any(b: Block, sc: Scope, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
+    if b.name.len() == 0 { return inner_html(b, sc, ctx, env, mut st) }
+    if ctx.custom_rendered.len() > 0 {
+        if ctx.custom_rendered.lookup(serialize_block(b)) is .Some(html) { return html }
+        if ctx.custom_rendered.lookup(b.name) is .Some(html) { return html }
+    }
+    if env.registry.find(b.name) is .Some(d) { return render_known(b, d, sc, ctx, env, mut st) }
+    if env.registry.len() == 0 {
+        for i in 0..BUILTIN_BLOCKS.len() {
+            if !BUILTIN_BLOCKS[i].0.contains("\"name\":\"${b.name}\"") { continue }
+            if def_from_block_json(BUILTIN_BLOCKS[i].0, BUILTIN_BLOCKS[i].1) is .Some(d) { return render_known(b, d, sc, ctx, env, mut st) }
+        }
+    }
+    let inner = Scope { post: sc.post, context: sc.context.clone(), parent_layout: J {} }
+    inner_html(b, inner, ctx, env, mut st)
+}
+
+/// PHP `is_numeric()`.
+priv fn is_number(s: str) -> bool {
+    let _ = std.num.parse_f64(s) catch { std.Malformed { .. } => return false }
+    true
+}
+
+/// Whether a value fits an attribute's type in block.json.
+priv fn fits(v: J, schema: J) -> bool {
+    let types = strings(schema, "type")
+    if types.len() == 0 { return true }
+    let ok = false
+    for t in types {
+        let one = match t {
+            "string" | "rich-text" => v.kind == .Str
+            "number" => v.kind == .Num || (v.kind == .Str && is_number(v.text))
+            "integer" => v.kind == .Num || (v.kind == .Str && is_number(v.text))
+            "boolean" => v.kind == .Bool || v.text == "true" || v.text == "false" || v.text == "0" || v.text == "1"
+            "array" => v.kind == .List || v.items.len() == 0
+            "object" => v.kind == .Obj || (v.kind == .List && v.items.len() == 0)
+            "null" => v.kind == .Null
+            _ => true
+        }
+        if one { ok = true }
+    }
+    if ok { if schema.get("enum") is .Some(e) { ok = e.items.any({ x => x.text == v.text }) } }
+    ok
+}
+
+/// `prepare_attributes_for_render()`: drops values of the wrong type and fills in defaults.
+priv fn prepare_attrs(d: BlockTypeDef, attrs: J) -> J {
+    let out = if attrs.kind == .Obj { attrs.clone() } else { J.obj() }
+    for i in 0..d.attributes.keys.len() {
+        let key = d.attributes.keys[i]
+        if out.index_of(key) is .Some(at) { if !fits(out.items[at], d.attributes.items[i]) { out.remove(key) } }
+        if !out.has(key) && d.attributes.items[i].has("default") { out.set(key, d.attributes.items[i].copy_at(["default"])) }
+    }
+    out
+}
+
+/// The attribute's text, "" when it is missing.
+pub fn J.s(j: J, key: str) -> str { if j.get(key) is .Some(v) { v.scalar() } else { "" } }
+
+priv fn render_known(b: Block, d: BlockTypeDef, sc: Scope, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
+    let raw = J.parse(b.attrs_json) ?? J.obj()
+    if raw.at(["metadata", "blockVisibility"]) is .Some(v) { if v.kind == .Bool && !v.is_true() { return "" } }
+    link_colors(d, mut raw, mut st)
+    style_variation(d, mut raw, env, mut st)
+    let attrs = prepare_attrs(d, raw)
+    let context = sc.context.clone()
+    for i in 0..d.provides_context.keys.len() {
+        let from = d.provides_context.items[i].text.clone()
+        if attrs.index_of(from) is .Some(at) { context.set(d.provides_context.keys[i], attrs.items[at].clone()) }
+    }
+    let inner = Scope { post: sc.post, context: context, parent_layout: raw.copy_at(["layout"]) }
+    let html = if d.is_dynamic { render_dynamic(b, d, attrs, inner, ctx, env, mut st) } else { inner_html(b, inner, ctx, env, mut st) }
+    if d.name == "core/embed" && env.expand { html = auto_embed(html) }
+    add_supports(html, b, d, raw, sc, ctx, env, mut st)
+}
+
+// Block supports.
+
+/// `wp_should_skip_block_supports_serialization()`.
+priv fn skips(s: J, group: str, feature: str) -> bool {
+    let .Some(v) = s.at([group.clone(), "__experimentalSkipSerialization"]) else { return false }
+    if v.kind == .List { return v.items.any({ x => x.text == feature }) }
+    !v.is_empty()
+}
+
+priv fn default_class(name: str) -> str {
+    let n = name.replace("/", "-")
+    "wp-block-${if n.starts_with("core-") { sub(n, 5, n.len()) } else { n }}"
+}
+
+/// Classes and styles from a block's attributes.
+struct SupportOut {
+    classes: Vec<str> = []
+    css: Vec<str> = []
+}
+
+priv fn SupportOut.styles(mut out: SupportOut, group: str, move value: J, to_classes: bool) {
+    let styles = J.obj()
+    styles.set(group, value)
+    let r = style_engine(styles, to_classes)
+    for c in r.classes { out.classes.push(c.clone()) }
+    let css = css_text(r.decls)
+    if css.len() > 0 { out.css.push(css) }
+}
+
+priv fn preset_or(attrs: J, key: str, kind: str, path: [str]) -> J {
+    if attrs.get(key) is .Some(v) { return J.str("var:preset|$kind|${v.scalar()}") }
+    attrs.copy_at(path)
+}
+
+priv fn color_styles(d: BlockTypeDef, a: J, mut out: SupportOut) {
+    let s = d.supports
+    let c = color_support(s)
+    if s.copy_at(["color"]).is_arr() && skips(s, "color", "") { return }
+    let v = J.obj()
+    if c.text && !skips(s, "color", "text") { v.set("text", preset_or(a, "textColor", "color", ["style", "color", "text"])) }
+    if c.background && !skips(s, "color", "background") { v.set("background", preset_or(a, "backgroundColor", "color", ["style", "color", "background"])) }
+    let other = has_support(s, ["background", "gradient"]) && !a.copy_at(["style", "background", "gradient"]).is_empty()
+    if c.gradients && !skips(s, "color", "gradients") && !other { v.set("gradient", preset_or(a, "gradient", "gradient", ["style", "color", "gradient"])) }
+    out.styles("color", v, true)
+}
+
+const TYPOGRAPHY_STYLES: [(str, str); 9] = [
+    ("__experimentalFontStyle", "fontStyle"), ("__experimentalFontWeight", "fontWeight"), ("lineHeight", "lineHeight"),
+    ("textColumns", "textColumns"), ("__experimentalTextDecoration", "textDecoration"), ("__experimentalTextTransform", "textTransform"),
+    ("__experimentalLetterSpacing", "letterSpacing"), ("__experimentalWritingMode", "writingMode"), ("textIndent", "textIndent"),
+]
+
+priv fn typography_styles(d: BlockTypeDef, a: J, env: RenderEnv, mut out: SupportOut) {
+    let s = d.supports
+    let .Some(t) = s.get("typography") else { return }
+    if skips(s, "typography", "") { return }
+    let own = a.copy_at(["style", "typography"])
+    let v = J.obj()
+    if t.truthy("fontSize") && !skips(s, "typography", "fontSize") {
+        let size = preset_or(a, "fontSize", "font-size", ["style", "typography", "fontSize"])
+        if a.get("fontSize") is .None && !size.is_empty() { size = J.str(theme_font_size(env.theme, size.scalar())) }
+        v.set("fontSize", size)
+    }
+    if t.truthy("__experimentalFontFamily") && !skips(s, "typography", "fontFamily") {
+        let family = preset_or(a, "fontFamily", "font-family", ["style", "typography", "fontFamily"])
+        if a.get("fontFamily") is .None && family.kind == .Str { family = J.str(preset_var(family.text, "font-family")) }
+        v.set("fontFamily", family)
+    }
+    for f in TYPOGRAPHY_STYLES {
+        if t.truthy(f.0) && !skips(s, "typography", f.1) { if own.get(f.1) is .Some(x) { v.set(f.1, x.to_owned()) } }
+    }
+    if t.truthy("textShadow") && !skips(s, "typography", "textShadow") { v.set("textShadow", preset_or(a, "textShadow", "text-shadow", ["style", "typography", "textShadow"])) }
+    out.styles("typography", v, true)
+    if t.truthy("textAlign") && !skips(s, "typography", "textAlign") {
+        let align = own.str_at(["textAlign"])
+        if align.len() > 0 { out.classes.push("has-text-align-$align") }
+    }
+}
+
+priv fn with_px(v: J) -> J {
+    if (v.kind == .Num || v.kind == .Str) && is_number(v.text) { J.str("${v.text}px") } else { v.clone() }
+}
+
+/// The `border` styles object for the style engine, with only what the block supports.
+priv fn border_value(d: BlockTypeDef, a: J, all: bool) -> J {
+    let s = d.supports
+    let own = a.copy_at(["style", "border"])
+    let v = J.obj()
+    for f in ["radius", "style", "width"] {
+        if (all || (has_border_support(s, f) && !skips(s, "__experimentalBorder", f))) && own.has(f) { v.set(f, if all { own.copy_at([f.clone()]) } else { with_px(own.copy_at([f.clone()])) }) }
+    }
+    let color = all || has_border_support(s, "color")
+    if color && (all || !skips(s, "__experimentalBorder", "color")) { v.set("color", preset_or(a, "borderColor", "color", ["style", "border", "color"])) }
+    if color || has_border_support(s, "width") {
+        for side in ["top", "right", "bottom", "left"] {
+            let one = own.copy_at([side.clone()])
+            if !one.is_arr() { continue }
+            let kept = J.obj()
+            for f in ["width", "color", "style"] { if one.has(f) && (all || !skips(s, "__experimentalBorder", f)) { kept.set(f, one.copy_at([f.clone()])) } }
+            v.set(side, kept)
+        }
+    }
+    v
+}
+
+priv fn spacing_styles(d: BlockTypeDef, a: J, mut out: SupportOut) {
+    let s = d.supports
+    if !skips(s, "spacing", "") {
+        let v = J.obj()
+        for f in ["padding", "margin"] { if has_support(s, ["spacing", f.clone()]) && !skips(s, "spacing", f) { v.set(f, a.copy_at(["style", "spacing", f.clone()])) } }
+        out.styles("spacing", v, false)
+    }
+    if !skips(s, "dimensions", "") {
+        let v = J.obj()
+        for f in ["minHeight", "minWidth", "height", "width"] { if has_support(s, ["dimensions", f.clone()]) && !skips(s, "dimensions", f) { v.set(f, a.copy_at(["style", "dimensions", f.clone()])) } }
+        out.styles("dimensions", v, false)
+    }
+    if has_support(s, ["shadow"]) && !skips(s, "shadow", "") { out.styles("shadow", a.copy_at(["style", "shadow"]), false) }
+}
+
+/// `get_block_wrapper_attributes()`: the attributes of a dynamic block's outer tag, from its supports
+/// and the extra ones its renderer gives.
+priv fn wrapper(d: BlockTypeDef, a: J, class: str, extra: [(str, str)], env: RenderEnv) -> str {
+    let s = d.supports
+    let out = SupportOut {}
+    let id = ""
+    let label = ""
+    if has_support(s, ["align"]) && a.has("align") { out.classes.push("align${a.s("align")}") }
+    if has_support_by_default(s, "customClassName") && a.has("className") { out.classes.push(a.s("className")) }
+    if has_support_by_default(s, "className") { out.classes.push(default_class(d.name)) }
+    color_styles(d, a, mut out)
+    typography_styles(d, a, env, mut out)
+    if !skips(s, "border", "") { out.styles("border", border_value(d, a, false), false) }
+    spacing_styles(d, a, mut out)
+    if has_support(s, ["ariaLabel"]) && !skips(s, "ariaLabel", "") { label = a.s("ariaLabel") }
+    if has_support(s, ["anchor"]) { id = a.str_at(["anchor"]) }
+    let style = trim_end_byte(std.text.join(out.css, " ").trim(), ';')
+    let rest = ""
+    for x in extra {
+        match x.0 {
+            "style" => {
+                let more = trim_end_byte(x.1.trim(), ';')
+                if more.len() > 0 { style = if style.len() > 0 { "$style;$more" } else { more } }
+            }
+            "id" if x.1.len() > 0 => { id = x.1.clone() }
+            "aria-label" if x.1.len() > 0 => { label = x.1.clone() }
+            "id" | "aria-label" => {}
+            _ => rest.push(" ${x.0}=\"${esc(x.1)}\"")
+        }
+    }
+    let classes: Vec<str> = []
+    for group in [class.clone(), std.text.join(out.classes, " ")] {
+        for c in group.split(" ") { if c.len() > 0 && !classes.contains(c) { classes.push(c.clone()) } }
+    }
+    let all = ""
+    if style.len() > 0 { all.push(" style=\"${esc(safe_css(style))}\"") }
+    if classes.len() > 0 { all.push(" class=\"${esc(std.text.join(classes, " "))}\"") }
+    if id.len() > 0 { all.push(" id=\"${esc(id)}\"") }
+    if label.len() > 0 { all.push(" aria-label=\"${esc(label)}\"") }
+    all.push(rest)
+    if all.len() > 0 { sub(all, 1, all.len()) } else { "" }
+}
+
+/// `wp_render_elements_support_styles()`: gives a block with its own link, heading or button colors a
+/// class for their rules.
+priv fn link_colors(d: BlockTypeDef, mut raw: J, mut st: RenderState) {
+    let elements = raw.copy_at(["style", "elements"])
+    if !elements.is_arr() || elements.items.len() == 0 { return }
+    let wanted = false
+    for i in 0..elements.keys.len() {
+        let group = if elements.keys[i].starts_with("h") { "heading" } else { elements.keys[i].clone() }
+        if skips(d.supports, "color", group) { continue }
+        let e = elements.items[i]
+        if e.at(["color", "text"]) is .Some(_) || e.at([":hover", "color", "text"]) is .Some(_) { wanted = true }
+        if group != "link" && (e.at(["color", "background"]) is .Some(_) || e.at(["color", "gradient"]) is .Some(_)) { wanted = true }
+    }
+    if !wanted { return }
+    st.elements += 1
+    let class = "wp-elements-${st.elements}"
+    let own = raw.str_at(["className"])
+    raw.set("className", J.str(if own.len() > 0 { "$own $class" } else { class.clone() }))
+    if !skips(d.supports, "color", "button") { add_rule(mut st.css, "", ".$class .wp-element-button, .$class .wp-block-button__link", style_engine(elements.copy_at(["button"]), false).decls) }
+    if !skips(d.supports, "color", "link") {
+        let link = elements.copy_at(["link"])
+        add_rule(mut st.css, "", ".$class a:where(:not(.wp-element-button))", style_engine(link, false).decls)
+        add_rule(mut st.css, "", ".$class a:where(:not(.wp-element-button)):hover", style_engine(link.copy_at([":hover"]), false).decls)
+    }
+    if skips(d.supports, "color", "heading") { return }
+    add_rule(mut st.css, "", ".$class h1, .$class h2, .$class h3, .$class h4, .$class h5, .$class h6", style_engine(elements.copy_at(["heading"]), false).decls)
+    for h in ["h1", "h2", "h3", "h4", "h5", "h6"] { add_rule(mut st.css, "", ".$class $h", style_engine(elements.copy_at([h.clone()]), false).decls) }
+}
+
+/// Gives a block with an "is-style-x" class rules of its own for that variation.
+priv fn style_variation(d: BlockTypeDef, mut raw: J, env: RenderEnv, mut st: RenderState) {
+    let class = raw.str_at(["className"])
+    if !class.contains("is-style-") { return }
+    for c in class.split(" ") {
+        if !c.starts_with("is-style-") || c == "is-style-default" { continue }
+        let name = sub(c, 9, c.len())
+        let data = theme_variation(env.theme, d.name, name)
+        if data.items.len() == 0 { continue }
+        st.unique += 1
+        let instance = "$name--${st.unique}"
+        st.variation_css.push(theme_variation_css(env.theme, d.name, instance, data))
+        raw.set("className", J.str("$class is-style-$instance"))
+        return
+    }
+}
+
+/// A style added to the end of a tag's own.
+priv fn append_style(html: str, t: Tag, css: str) -> str {
+    let own = t.attr(html, "style") ?? ""
+    set_attrs(html, t, [("style", if own.len() == 0 { css.clone() } else if own.ends_with(";") { "$own$css" } else { "$own;$css" })])
+}
+
+/// The filters on `render_block`, in the order WordPress runs them.
+priv fn add_supports(move html: str, b: Block, d: BlockTypeDef, raw: J, sc: Scope, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
+    if html.len() == 0 { return html }
+    let class = raw.str_at(["className"])
+    html = fluid_sizes(move html, raw, env, mut st)
+    for c in class.split(" ") {
+        if c.starts_with("wp-elements-") {
+            html = add_classes_to_first(html, [], [c.clone()])
+            break
+        }
+    }
+    html = layout_support(move html, b, d, raw, sc, env, mut st)
+    html = position_support(move html, d, raw, env, mut st)
+    html = dimension_support(move html, d, raw)
+    html = background_support(move html, d, raw)
+    for c in class.split(" ") {
+        if c.starts_with("is-style-") && c.contains("--") {
+            html = add_classes_to_first(html, [], [c.clone()])
+            break
+        }
+    }
+    html = visibility_support(move html, d, raw, env, mut st)
+    // WordPress 7.0 began to mark paragraphs.
+    if d.name == "core/paragraph" && !ctx.site.wp_version.starts_with("6.") { html = add_classes_to_first(html, ["p"], ["wp-block-paragraph"]) }
+    html
+}
+
+/// `wp_render_typography_support()`: makes a custom font size in saved HTML fluid.
+priv fn fluid_sizes(move html: str, raw: J, env: RenderEnv, mut st: RenderState) -> str {
+    if raw.truthy("fitText") {
+        need_module(mut st, "@wordpress/block-editor/utils/fit-text-frontend")
+        let .Some(t) = find_tag(html, 0, []) else { return html }
+        html = add_classes(html, t, ["has-fit-text"])
+        let .Some(t2) = find_tag(html, 0, []) else { return html }
+        return set_attrs(html, t2, [("data-wp-context---core-fit-text", "core/fit-text::{\"fontSize\":\"\"}"), ("data-wp-init---core-fit-text", "core/fit-text::callbacks.init"), ("data-wp-style--font-size", "core/fit-text::context.fontSize"), ("data-wp-interactive", "true")])
+    }
+    let size = raw.str_at(["style", "typography", "fontSize"])
+    if size.len() == 0 { return html }
+    let fluid = theme_font_size(env.theme, size)
+    if fluid == size { return html }
+    for form in ["font-size:$size;", "font-size:$size", "font-size: $size;", "font-size: $size"] {
+        if (try html.find(form)) is .Ok(at) { return "${sub(html, 0, at)}font-size:${esc(fluid)};${sub(html, at + form.len(), html.len())}" }
+    }
+    html
+}
+
+/// `wp_sanitize_block_gap_value()`: `null` for a gap that is not usable.
+priv fn clean_gap(v: J) -> J {
+    match v.kind {
+        .Num => if (std.num.parse_f64(v.text) ?? 1.0) == 0.0 { J.str("0") } else { J.null() }
+        .Str => {
+            if v.text.trim_view().len() == 0 { return J.null() }
+            if v.text.starts_with("var(--") && v.text.ends_with(")") && !v.text.contains(" ") && !v.text.contains(";") { return v.clone() }
+            if v.text.contains("\\") || v.text.contains("(") || v.text.contains("&") || v.text.contains("=") || v.text.contains("}") || v.text.contains("/*") { return J.null() }
+            v.clone()
+        }
+        .Obj => {
+            let out = J.obj()
+            for i in 0..v.keys.len() {
+                let x = clean_gap(v.items[i])
+                if x.kind == .Str { out.set(v.keys[i], x) }
+            }
+            if out.items.len() == 0 { J.null() } else { out }
+        }
+        _ => J.null()
+    }
+}
+
+/// A class name from the values it stands for: `wp_unique_id_from_values()`.
+priv fn hashed_class(prefix: str, values: J) -> str {
+    let b = std.bytes.Bytes.new()
+    values.php_json(mut b)
+    let sum = std.crypto.md5(b.view_of())
+    "$prefix${sub(std.text.to_hex(sum.to_vec()), 0, 8)}"
+}
+
+priv fn is_child_layout_key(k: str) -> bool {
+    match k {
+        "selfStretch" | "flexSize" | "columnStart" | "columnSpan" | "rowStart" | "rowSpan" => true
+        _ => false
+    }
+}
+
+/// The class for how a block sits in a flex or grid parent, "" when nothing is set.
+priv fn child_layout(raw: J, parent: J, mut st: RenderState) -> str {
+    let own = raw.copy_at(["style", "layout"])
+    if own.is_empty() { return "" }
+    let child = J.obj()
+    for i in 0..own.keys.len() { if is_child_layout_key(own.keys[i]) { child.set(own.keys[i], own.items[i].clone()) } }
+    let around = J.obj()
+    for i in 0..parent.keys.len() { if parent.keys[i] == "minimumColumnWidth" || parent.keys[i] == "columnCount" { around.set(parent.keys[i], parent.items[i].clone()) } }
+    let input = J.obj()
+    input.set("layout", child.clone())
+    input.set("parentLayout", around)
+    let class = hashed_class("wp-container-content-", input)
+    let decls: Vec<(str, str)> = []
+    let stretch = child.str_at(["selfStretch"])
+    if (stretch == "fixed" || stretch == "fixedNoShrink") && child.get("flexSize") is .Some(f) {
+        decls.push(("flex-basis", f.scalar()))
+        if stretch == "fixedNoShrink" { decls.push(("flex-shrink", "0")) }
+        decls.push(("box-sizing", "border-box"))
+    } else if stretch == "fill" {
+        decls.push(("flex-grow", "1"))
+    }
+    for axis in [("column", "columnStart", "columnSpan"), ("row", "rowStart", "rowSpan")] {
+        let start = child.i64_or(axis.1, 0)
+        let span = child.i64_or(axis.2, 0)
+        let prop = "grid-${axis.0}"
+        if start != 0 && span != 0 { decls.push((prop, "$start / span $span")) } else if start != 0 { decls.push((prop, "$start")) } else if span != 0 { decls.push((prop, "span $span")) }
+    }
+    if decls.len() == 0 { return "" }
+    add_rule(mut st.css, "", ".$class", decls)
+    narrow_grid_child(class, child, parent, mut st)
+    class
+}
+
+/// A child that spans columns takes the whole row once the grid is too narrow for them.
+priv fn narrow_grid_child(class: str, child: J, parent: J, mut st: RenderState) {
+    let span = child.i64_or("columnSpan", 0)
+    let start = child.i64_or("columnStart", 0)
+    let least = parent.str_at(["minimumColumnWidth"])
+    if (span == 0 && start == 0) || (least.len() == 0 && parent.truthy("columnCount")) { return }
+    let width = 12.0
+    let unit = "rem"
+    if least.len() > 0 {
+        let at: u64 = 0
+        while at < least.len() && (std.text.is_ascii_digit(least.byte(at)) || least.byte(at) == '.') { at += 1 }
+        width = std.num.parse_f64(sub(least, 0, at)) ?? 0.0
+        unit = sub(least, at, least.len())
+        if unit != "px" && unit != "rem" && unit != "em" { unit = "rem" }
+    }
+    let columns = if span != 0 && start != 0 { start + span - 1 } else if span != 0 { span } else { start }.to_f64()
+    let gap = if unit == "px" { 24.0 } else { 1.5 }
+    let limit = std.f64.max(columns * width + (columns - 1.0) * gap, width * 2.0 + gap - 1.0)
+    add_rule(mut st.css, "@container (max-width: ${php_float(limit)}$unit )", ".$class", [("grid-column", if span > 1 { "1/-1" } else { "auto" }), ("grid-row", "auto")])
+}
+
+/// `wp_render_layout_support_flag()`.
+priv fn layout_support(move html: str, b: Block, d: BlockTypeDef, raw: J, sc: Scope, env: RenderEnv, mut st: RenderState) -> str {
+    let supported = has_support(d.supports, ["layout"]) || has_support(d.supports, ["__experimentalLayout"])
+    let outer = child_layout(raw, sc.parent_layout, mut st)
+    if !supported && outer.len() == 0 { return html }
+    let .Some(first) = find_tag(html, 0, []) else { return html }
+    if !supported { return add_classes(html, first, [outer]) }
+
+    let fallback = d.supports.copy_at(["layout", "default"])
+    if fallback.is_empty() { fallback = d.supports.copy_at(["__experimentalLayout", "default"]) }
+    let used = raw.copy_at(["layout"])
+    if used.is_null() { used = if fallback.is_arr() { fallback } else { J.list() } }
+    if used.truthy("inherit") || used.truthy("contentSize") { used.set("type", J.str("constrained")) }
+    let kind = used.str_at(["type"])
+    let layout_class = match kind {
+        "" | "default" => "is-layout-flow"
+        "constrained" => "is-layout-constrained"
+        "flex" => "is-layout-flex"
+        "grid" => "is-layout-grid"
+        _ => ""
+    }
+    let classes: Vec<str> = []
+    if kind == "constrained" && theme_root_padding(env.theme) { classes.push("has-global-padding") }
+    let orientation = raw.str_at(["layout", "orientation"])
+    if orientation.len() > 0 { classes.push("is-${title_slug(orientation)}") }
+    let justify = raw.str_at(["layout", "justifyContent"])
+    if justify.len() > 0 { classes.push("is-content-justification-${title_slug(justify)}") }
+    if raw.str_at(["layout", "flexWrap"]) == "nowrap" { classes.push("is-nowrap") }
+    if layout_class.len() > 0 { classes.push(layout_class.clone()) }
+
+    let gaps = theme_has_gap(env.theme)
+    let gap = clean_gap(raw.copy_at(["style", "spacing", "blockGap"]))
+    let default_gap = clean_gap(env.theme.data.copy_at(["styles", "blocks", d.name.clone(), "spacing", "blockGap"]))
+    if default_gap.is_null() { default_gap = clean_gap(env.theme.data.copy_at(["styles", "spacing", "blockGap"])) }
+    if default_gap.is_null() { default_gap = clean_gap(d.supports.copy_at(["spacing", "blockGap", "__experimentalDefault"])) }
+    if default_gap.is_null() { default_gap = J.str("0.5em") }
+    let skip = skips(d.supports, "spacing", "blockGap")
+    let spacing = raw.copy_at(["style", "spacing"])
+    let input = J.list()
+    input.items = [used.clone(), J.bool(gaps), gap.clone(), J.bool(skip), default_gap.clone(), spacing.clone()]
+    let container = hashed_class("wp-container-${title_slug(d.name.replace("/", "-"))}-is-layout-", input)
+    let rules = layout_rules(used, gaps && !skip, gap, default_gap, spacing)
+    let written = false
+    for r in rules {
+        if css_text(r.1).len() > 0 { written = true }
+        add_rule(mut st.css, "", ".$container${r.0}", r.1)
+    }
+    if written { classes.push(container) }
+    classes.push("${default_class(d.name)}-$layout_class")
+    if outer.len() > 0 { html = add_classes(html, first, [outer]) }
+
+    // The classes go on the tag that holds the inner blocks, when that is not the first.
+    let target = holder_class(b)
+    let at: u64 = 0
+    let found: Option<Tag> = .None
+    while find_tag(html, at, []) is .Some(t) {
+        at = t.resume
+        let hit = target.len() == 0 || (t.attr(html, "class") ?? "").contains(target)
+        if hit {
+            found = .Some(t)
+            break
+        }
+    }
+    match found {
+        .Some(t) => add_classes(html, t, classes)
+        .None => html
+    }
+}
+
+/// The class of the innermost tag that is open where the first inner block goes, "" without one.
+priv fn holder_class(b: Block) -> str {
+    if b.inner_content.len() < 2 { return "" }
+    let .Some(chunk) = b.inner_content[0] else { return "" }
+    let open: Vec<str> = []
+    let at: u64 = 0
+    while next_tag(chunk, at) is .Some(t) {
+        at = t.resume
+        if t.closer { let _ = try open.pop() } else if !is_void_tag(t.name) { open.push(t.attr(chunk, "class") ?? "") }
+    }
+    while (try open.pop()).ok() is .Some(c) { if c.len() > 0 { return c } }
+    ""
+}
+
+priv fn gap_text(v: J) -> str { if v.kind == .Str { preset_var(v.text, "spacing") } else { "" } }
+
+/// One or two gaps, "row column", with the fallback for a side that is not set.
+priv fn gap_pair(gap: J, fallback: J) -> str {
+    if gap.kind != .Obj { return gap_text(gap) }
+    let out: Vec<str> = []
+    for side in ["top", "left"] {
+        let v = gap.copy_at([side.clone()])
+        if v.is_null() { v = if fallback.kind == .Obj { fallback.copy_at([side.clone()]) } else { fallback.clone() } }
+        if v.is_null() && fallback.items.len() > 0 { v = fallback.items[0].clone() }
+        out.push(gap_text(v))
+    }
+    std.text.join(out, " ")
+}
+
+const NOT_ALIGNED: str = " > :where(:not(.alignleft):not(.alignright):not(.alignfull))"
+
+/// `wp_get_layout_style()`: rules as (selector after the container's class, declarations).
+priv fn layout_rules(l: J, gaps: bool, gap: J, fallback: J, spacing: J) -> Vec<(str, Vec<(str, str)>)> {
+    let out: Vec<(str, Vec<(str, str)>)> = []
+    match l.str_at(["type"]) {
+        "" | "default" => {}
+        "constrained" => constrained_rules(l, spacing, mut out)
+        "flex" => {
+            flex_rules(l, gaps, gap, fallback, mut out)
+            return out
+        }
+        "grid" => {
+            grid_rules(l, gaps, gap, fallback, mut out)
+            return out
+        }
+        _ => return out
+    }
+    let row = if gap.kind == .Obj { gap_text(gap.copy_at(["top"])) } else { gap_text(gap) }
+    if gaps && row.len() > 0 {
+        out.push((" > *", [("margin-block-start", "0"), ("margin-block-end", "0")]))
+        out.push((" > * + *", [("margin-block-start", row), ("margin-block-end", "0")]))
+    }
+    out
+}
+
+priv fn constrained_rules(l: J, spacing: J, mut out: Vec<(str, Vec<(str, str)>)>) {
+    let content = l.str_at(["contentSize"])
+    let wide = l.str_at(["wideSize"])
+    let justify = l.str_at(["justifyContent"])
+    if content.len() + wide.len() > 0 {
+        let all = safe_css((if content.len() > 0 { content.clone() } else { wide.clone() }).split(";")[0])
+        let wider = safe_css((if wide.len() > 0 { wide.clone() } else { content.clone() }).split(";")[0])
+        out.push((NOT_ALIGNED.clone(), [("max-width", all), ("margin-left", if justify == "left" { "0 !important" } else { "auto !important" }), ("margin-right", if justify == "right" { "0 !important" } else { "auto !important" })]))
+        out.push((" > .alignwide", [("max-width", wider)]))
+        out.push((" .alignfull", [("max-width", "none")]))
+    }
+    if spacing.is_arr() {
+        let styles = J.obj()
+        styles.set("spacing", spacing.clone())
+        let decls = style_engine(styles, false).decls
+        for side in ["right", "left"] {
+            for x in decls {
+                if x.0 != "padding-$side" { continue }
+                out.push((" > .alignfull", [("margin-$side", "calc(${if x.1 == "0" { "0px" } else { x.1.clone() }} * -1)")]))
+            }
+        }
+    }
+    if justify == "left" { out.push((NOT_ALIGNED.clone(), [("margin-left", "0 !important")])) }
+    if justify == "right" { out.push((NOT_ALIGNED.clone(), [("margin-right", "0 !important")])) }
+}
+
+/// The flex value for a justification, "" for one the direction does not have.
+priv fn justification(name: str, vertical: bool) -> str {
+    match name {
+        "left" => "flex-start"
+        "right" => "flex-end"
+        "center" => "center"
+        "space-between" if !vertical => "space-between"
+        "stretch" if vertical => "stretch"
+        _ => ""
+    }
+}
+
+priv fn flex_rules(l: J, gaps: bool, gap: J, fallback: J, mut out: Vec<(str, Vec<(str, str)>)>) {
+    if l.str_at(["flexWrap"]) == "nowrap" { out.push(("", [("flex-wrap", "nowrap")])) }
+    let pair = gap_pair(gap, fallback)
+    if gaps && pair.len() > 0 { out.push(("", [("gap", pair)])) }
+    let vertical = l.has("orientation") && l.str_at(["orientation"]) != "horizontal"
+    let justify = justification(l.str_at(["justifyContent"]), vertical)
+    let align = match l.str_at(["verticalAlignment"]) {
+        "top" => "flex-start"
+        "center" => "center"
+        "bottom" => "flex-end"
+        "stretch" if !vertical => "stretch"
+        "space-between" if vertical => "space-between"
+        _ => ""
+    }
+    if vertical {
+        out.push(("", [("flex-direction", "column")]))
+        out.push(("", [("align-items", if justify.len() > 0 { justify } else { "flex-start" })]))
+        if align.len() > 0 { out.push(("", [("justify-content", align)])) }
+    } else {
+        if justify.len() > 0 { out.push(("", [("justify-content", justify)])) }
+        if align.len() > 0 { out.push(("", [("align-items", align)])) }
+    }
+}
+
+priv fn grid_rules(l: J, gaps: bool, gap: J, fallback: J, mut out: Vec<(str, Vec<(str, str)>)>) {
+    let columns = l.i64_or("columnCount", 0)
+    let rows = l.i64_or("rowCount", 0)
+    let least = l.str_at(["minimumColumnWidth"])
+    let fill = if l.truthy("autoFit") { "auto-fit" } else { "auto-fill" }
+    let decls: Vec<(str, str)> = []
+    if columns > 0 && least.len() > 0 {
+        let side = if gaps && !gap.is_null() { gap } else { fallback }
+        let text = if side.kind == .Obj { gap_text(if side.has("left") { side.copy_at(["left"]) } else { side.items[0].clone() }) } else { gap_text(side) }
+        if text == "0" { text = "0px" }
+        decls.push(("grid-template-columns", "repeat($fill, minmax(max(min($least, 100%), (100% - ($text * ($columns - 1))) /$columns), 1fr))"))
+    } else if columns > 0 {
+        decls.push(("grid-template-columns", "repeat($columns, minmax(0, 1fr))"))
+    } else {
+        decls.push(("grid-template-columns", "repeat($fill, minmax(min(${if least.len() > 0 { least.clone() } else { "12rem" }}, 100%), 1fr))"))
+    }
+    if columns == 0 || least.len() > 0 { decls.push(("container-type", "inline-size")) }
+    out.push(("", decls))
+    if columns > 0 && rows > 0 { out.push(("", [("grid-template-rows", "repeat($rows, minmax(1rem, auto))")])) }
+    let pair = gap_pair(gap, fallback)
+    if gaps && pair.len() > 0 { out.push(("", [("gap", pair)])) }
+}
+
+/// `wp_render_position_support()`: sticky and fixed blocks.
+priv fn position_support(move html: str, d: BlockTypeDef, raw: J, env: RenderEnv, mut st: RenderState) -> str {
+    let p = raw.copy_at(["style", "position"])
+    if p.is_empty() || !has_support(d.supports, ["position"]) { return html }
+    st.unique += 1
+    let kind = p.str_at(["type"])
+    if kind != "sticky" && kind != "fixed" { return html }
+    if !env.theme.data.copy_at(["settings", "position", kind.clone()]).is_true() { return html }
+    let class = "wp-container-${st.unique}"
+    for side in ["top", "right", "bottom", "left"] {
+        let v = p.copy_at([side.clone()]).scalar()
+        if v.len() == 0 { continue }
+        if side == "top" { v = "calc(${if v == "0" { "0px" } else { v }} + var(--wp-admin--admin-bar--position-offset, 0px))" }
+        add_rule(mut st.css, "", ".$class", [(side.clone(), v)])
+    }
+    add_rule(mut st.css, "", ".$class", [("position", kind.clone()), ("z-index", "10")])
+    add_classes_to_first(html, [], [class, "is-position-$kind"])
+}
+
+/// `wp_render_dimensions_support()`: the aspect ratio.
+priv fn dimension_support(move html: str, d: BlockTypeDef, raw: J) -> str {
+    if !has_support(d.supports, ["dimensions", "aspectRatio"]) || skips(d.supports, "dimensions", "aspectRatio") { return html }
+    let ratio = raw.copy_at(["style", "dimensions", "aspectRatio"]).scalar()
+    let explicit = ratio.len() > 0 && ratio != "auto"
+    let css = ""
+    if explicit {
+        css = css_text([("aspect-ratio", ratio.clone()), ("height", "unset"), ("min-height", "unset")])
+    } else if raw.at(["style", "dimensions", "minHeight"]) is .Some(_) || raw.get("minHeight") is .Some(_) {
+        css = "aspect-ratio:unset;"
+    }
+    if css.len() == 0 { return html }
+    let .Some(t) = find_tag(html, 0, []) else { return html }
+    html = append_style(html, t, css)
+    if explicit { add_classes_to_first(html, [], ["has-aspect-ratio"]) } else { html }
+}
+
+/// `wp_render_background_support()`.
+priv fn background_support(move html: str, d: BlockTypeDef, raw: J) -> str {
+    let own = raw.copy_at(["style", "background"])
+    if !own.is_arr() { return html }
+    let v = J.obj()
+    let image = !own.copy_at(["backgroundImage"]).is_empty()
+    if has_support(d.supports, ["background", "backgroundImage"]) && !skips(d.supports, "background", "backgroundImage") {
+        for k in ["backgroundImage", "backgroundPosition", "backgroundRepeat", "backgroundSize", "backgroundAttachment"] { if own.get(k) is .Some(x) { v.set(k, x.to_owned()) } }
+        if image && !v.has("backgroundSize") { v.set("backgroundSize", J.str("cover")) }
+        if image && v.str_at(["backgroundSize"]) == "contain" && !v.truthy("backgroundPosition") { v.set("backgroundPosition", J.str("50% 50%")) }
+    }
+    if has_support(d.supports, ["background", "gradient"]) && !skips(d.supports, "background", "gradient") { v.set("gradient", own.copy_at(["gradient"])) }
+    if has_support(d.supports, ["background", "backgroundClip"]) && !skips(d.supports, "background", "backgroundClip") { v.set("backgroundClip", own.copy_at(["backgroundClip"])) }
+    let marks = (v.truthy("backgroundImage") || v.truthy("gradient")) && v.str_at(["backgroundClip"]) != "text"
+    let styles = J.obj()
+    styles.set("background", v)
+    let css = css_text(style_engine(styles, false).decls)
+    if css.len() == 0 { return html }
+    let .Some(t) = find_tag(html, 0, []) else { return html }
+    html = append_style(html, t, css)
+    if marks { add_classes_to_first(html, [], ["has-background"]) } else { html }
+}
+
+/// `wp_render_block_visibility_support()`: a block hidden at some widths.
+priv fn visibility_support(move html: str, d: BlockTypeDef, raw: J, env: RenderEnv, mut st: RenderState) -> str {
+    let view = raw.copy_at(["metadata", "blockVisibility", "viewport"])
+    if view.items.len() == 0 || !has_support_by_default(d.supports, "visibility") { return html }
+    let names: Vec<str> = []
+    for i in 0..view.keys.len() { if view.items[i].kind == .Bool && !view.items[i].is_true() { names.push(view.keys[i].clone()) } }
+    names.sort()
+    let sizes = theme_breakpoints(env.theme)
+    let tablet = env.theme.data.str_at(["settings", "viewport", "tablet"])
+    let classes: Vec<str> = []
+    for n in names {
+        let media = match n {
+            "mobile" => sizes[0].1.clone()
+            "tablet" => sizes[1].1.clone()
+            "desktop" => "@media (width > ${if tablet.len() > 0 { tablet.clone() } else { "782px" }})"
+            _ => ""
+        }
+        if media.len() == 0 { continue }
+        add_rule(mut st.css, media, ".wp-block-hidden-$n", [("display", "none !important")])
+        classes.push("wp-block-hidden-$n")
+    }
+    if classes.len() == 0 { html } else { add_classes_to_first(html, [], classes) }
+}

@@ -1,0 +1,747 @@
+namespace bp.rest
+
+// JSON values as WordPress's REST server sees them: request parameters in PHP's nested query syntax,
+// and validation and sanitizing by JSON Schema with WordPress's own messages.
+
+/// An error with WordPress's code and message. `data` becomes the `data` member of the response.
+priv struct RestErr {
+    code: str
+    message: str
+    status: u16
+    data: bp.blocks.J
+    /// `additional_data`, for errors that WordPress reports with more than one.
+    more: Option<bp.blocks.J> = .None
+}
+
+priv fn err(code: str, message: str, status: u16) -> RestErr {
+    let d = bp.blocks.J.obj()
+    d.set("status", bp.blocks.J.int(status.to_i64()))
+    RestErr { code: code.clone(), message: message.clone(), status, data: d }
+}
+
+/// An error found while checking a value, which has no status of its own.
+priv fn bad(code: str, message: str) -> RestErr {
+    RestErr { code: code.clone(), message: message.clone(), status: 400, data: bp.blocks.J.null() }
+}
+
+priv fn err_json(e: RestErr) -> bp.blocks.J {
+    let j = bp.blocks.J.obj()
+    j.set("code", bp.blocks.J.str(e.code))
+    j.set("message", bp.blocks.J.str(e.message))
+    j.set("data", e.data.clone())
+    if e.more is .Some(m) { j.set("additional_data", m.clone()) }
+    j
+}
+
+/// An error WordPress returns without a status, which makes it a 500.
+priv fn unplanned(code: str, message: str) -> RestErr {
+    RestErr { code: code.clone(), message: message.clone(), status: 500, data: bp.blocks.J.null() }
+}
+
+// Text.
+
+/// `s[from..to]` held inside the text, for offsets that may split a character.
+priv fn cut(s: str, from: u64, to: u64) -> str {
+    let end = std.num.min(to, s.len())
+    if from >= end { return "" }
+    std.text.from_utf8_lossy(std.bytes.of_str(s).view_of()[from..end])
+}
+
+priv fn index_of(s: str, needle: str) -> Option<u64> {
+    if (try s.find(needle)) is .Ok(i) { .Some(i) } else { .None }
+}
+
+/// The text before the first `sep`, or all of it.
+priv fn before(s: str, sep: str) -> str {
+    match index_of(s, sep) {
+        .Some(i) => cut(s, 0, i)
+        .None => s.clone()
+    }
+}
+
+priv fn after(s: str, sep: str) -> str {
+    match index_of(s, sep) {
+        .Some(i) => cut(s, i + sep.len(), s.len())
+        .None => ""
+    }
+}
+
+priv fn to_int(s: str) -> i64 { std.num.parse_i64(s.trim()) ?? 0 }
+
+/// `wp_parse_list()`: split at commas and white space.
+priv fn wp_list(s: str) -> Vec<str> { std.text.split_whitespace(s.replace(",", " ")) }
+
+/// `sanitize_text_field()`.
+priv fn text_field(s: str) -> str {
+    let plain = if s.contains("<") { bp.core.strip_all_tags(s) } else { s.clone() }
+    let out = ""
+    let gap = false
+    for c in plain.chars() {
+        if c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == 11 || c == 12 { gap = out.len() > 0 } else {
+            if gap { out.push(" ") }
+            gap = false
+            if c >= 32 { std.text.push_scalar(mut out, c) }
+        }
+    }
+    out
+}
+
+/// `sanitize_key()`.
+priv fn key_text(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(std.text.lower(s)) {
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-' { out.push_byte(b) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// `wp_sprintf( '%l' )`: "a, b, and c".
+priv fn spoken_list(items: Vec<str>) -> str {
+    let n = items.len()
+    if n == 0 { return "" }
+    if n == 1 { return items[0].clone() }
+    if n == 2 { return "${items[0]} and ${items[1]}" }
+    "${std.text.join(items.slice(0, n - 1), ", ")}, and ${items[n - 1]}"
+}
+
+// Reading JSON.
+
+/// More members than this and an object is indexed by a keyed hash instead of searched.
+priv const PLAIN_MEMBERS: u64 = 32
+priv const JSON_DEPTH: u64 = 128
+
+/// Parses a request body. Unlike `J.parse`, the time it takes does not grow with the square of the
+/// number of members, which a client chooses.
+priv fn parse_json(text: str) -> Option<bp.blocks.J> needs { std.sys.Random } {
+    try {
+        let doc = std.json.Doc.parse_with(text, std.json.ParseOptions { max_depth: JSON_DEPTH })?
+        .Some(from_node(doc.root())?)
+    } catch {
+        std.json.Bad { .. } => .None
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn from_node(n: std.json.DocNode) -> bp.blocks.J needs { std.sys.Random } fails { std.sys.IoError } {
+    match n.kind() {
+        .Null => bp.blocks.J.null()
+        .Bool => bp.blocks.J.bool(n.as_bool() ?? false)
+        .Number => bp.blocks.J.num(std.text.from_utf8_lossy(n.raw_bytes()))
+        .Str => bp.blocks.J { kind: .Str, text: n.as_str() ?? "" }
+        .Array => {
+            let out = bp.blocks.J.list()
+            let it = n.elems()
+            while it.next(n) is .Some(e) { out.items.push(from_node(e)?) }
+            out
+        }
+        .Object => object_from(n)?
+    }
+}
+
+priv fn object_from(n: std.json.DocNode) -> bp.blocks.J needs { std.sys.Random } fails { std.sys.IoError } {
+    let out = bp.blocks.J.obj()
+    let it = n.fields()
+    if n.len() <= PLAIN_MEMBERS {
+        while it.next(n) is .Some(f) { out.set(f.key_str(), from_node(f.value)?) }
+        return out
+    }
+    let seen: std.SecureMap<str, u64> = std.SecureMap.new()?
+    while it.next(n) is .Some(f) {
+        let key = f.key_str()
+        let v = from_node(f.value)?
+        match seen.get_cloned_str(key) {
+            .Some(i) => { out.items[i] = v }
+            .None => {
+                seen.insert(key.clone(), out.keys.len())
+                out.keys.push(key)
+                out.items.push(v)
+            }
+        }
+    }
+    out
+}
+
+/// PHP's `parse_str()`: `a[b][]=1` builds nested arrays. The number of pairs is limited by
+/// `bp.core.parse_query`.
+priv fn php_params(query: str) -> bp.blocks.J {
+    let out = bp.blocks.J.obj()
+    for pair in bp.core.parse_query(query) { put_param(mut out, pair.0, bp.blocks.J.str(pair.1)) }
+    out
+}
+
+/// PHP nests at most 64 levels.
+priv const PARAM_DEPTH: u64 = 64
+
+priv fn put_param(mut out: bp.blocks.J, name: str, move value: bp.blocks.J) {
+    let open = index_of(name, "[") ?? name.len()
+    // PHP turns dots and spaces of the outer name into underscores.
+    let first = cut(name, 0, open).replace(".", "_").replace(" ", "_")
+    if first.len() == 0 { return }
+    let path: Vec<str> = []
+    let rest = cut(name, open, name.len())
+    while rest.starts_with("[") && path.len() < PARAM_DEPTH {
+        let .Some(close) = index_of(rest, "]") else { break }
+        path.push(cut(rest, 1, close))
+        rest = cut(rest, close + 1, rest.len())
+    }
+    if path.len() == 0 {
+        out.set(first, move value)
+        return
+    }
+    if out.index_of(first) is .None { out.set(first, bp.blocks.J.list()) }
+    let i = out.index_of(first) ?? 0
+    if !out.items[i].is_arr() { out.items[i] = bp.blocks.J.list() }
+    put_nested(mut out.items[i], path, move value)
+}
+
+priv fn put_nested(mut at: bp.blocks.J, path: [str], move value: bp.blocks.J) {
+    let key = path[0]
+    let last = path.len() == 1
+    let next = if last { value } else { nest(path[1..], move value) }
+    if key.len() == 0 && at.kind == .List {
+        at.items.push(next)
+        return
+    }
+    if at.kind == .List && key == "${at.items.len()}" {
+        at.items.push(next)
+        return
+    }
+    if at.kind == .List { to_object(mut at) }
+    let k = if key.len() == 0 { "${at.items.len()}" } else { key.clone() }
+    match at.index_of(k) {
+        .Some(i) if !last && at.items[i].is_arr() => merge_param(mut at.items[i], next)
+        _ => at.set(k, next)
+    }
+}
+
+/// The value inside arrays for the rest of a path.
+priv fn nest(path: [str], move value: bp.blocks.J) -> bp.blocks.J {
+    let out = value
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        let one = if path[i].len() == 0 || path[i] == "0" { bp.blocks.J.list() } else { bp.blocks.J.obj() }
+        if one.kind == .List { one.items.push(out) } else { one.set(path[i], out) }
+        out = one
+    }
+    out
+}
+
+priv fn merge_param(mut at: bp.blocks.J, more: bp.blocks.J) {
+    if at.kind == .List && more.kind == .List {
+        for x in more.items { at.items.push(x.clone()) }
+        return
+    }
+    if at.kind == .List { to_object(mut at) }
+    for i in 0..more.items.len() {
+        let k = if more.kind == .Obj { more.keys[i].clone() } else { "${at.items.len()}" }
+        match at.index_of(k) {
+            .Some(j) if at.items[j].is_arr() && more.items[i].is_arr() => merge_param(mut at.items[j], more.items[i])
+            _ => at.set(k, more.items[i].clone())
+        }
+    }
+}
+
+priv fn to_object(mut j: bp.blocks.J) {
+    j.kind = .Obj
+    j.keys = []
+    for i in 0..j.items.len() { j.keys.push("$i") }
+}
+
+// PHP's loose view of values.
+
+/// `is_numeric()`.
+priv fn is_numeric(j: bp.blocks.J) -> bool {
+    if j.kind == .Num { return true }
+    if j.kind != .Str { return false }
+    let t = j.text.trim()
+    if t.len() == 0 { return false }
+    let c = t.byte(0)
+    let first_ok = (c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.'
+    first_ok && (try std.num.parse_f64(if c == '+' { cut(t, 1, t.len()) } else { t })).is_ok()
+}
+
+/// `(int)`: what follows the leading number is ignored and the result is held in range.
+priv fn as_int(j: bp.blocks.J) -> i64 {
+    match j.kind {
+        .Num | .Str => int_text(j.text)
+        .Bool => if j.text == "true" { 1 } else { 0 }
+        .List | .Obj => if j.items.len() > 0 { 1 } else { 0 }
+        .Null => 0
+    }
+}
+
+priv fn int_text(s: str) -> i64 {
+    let t = s.trim()
+    let end: u64 = 0
+    while end < t.len() {
+        let c = t.byte(end)
+        let digit = c >= '0' && c <= '9'
+        if !digit && !(end == 0 && (c == '-' || c == '+')) { break }
+        end += 1
+    }
+    if end < t.len() && (t.byte(end) == '.' || t.byte(end) == 'e' || t.byte(end) == 'E') {
+        if (try std.num.parse_f64(t)) is .Ok(x) { return x.to_i64() }
+    }
+    let digits = if t.starts_with("+") { cut(t, 1, end) } else { cut(t, 0, end) }
+    try { std.num.parse_i64(digits)? } catch {
+        std.Malformed { .. } => 0
+        std.Overflow { .. } => if digits.starts_with("-") { std.i64.MIN } else { std.i64.MAX }
+    }
+}
+
+priv fn as_num(j: bp.blocks.J) -> f64 {
+    if j.kind == .Num || j.kind == .Str { std.num.parse_f64(j.text.trim()) ?? 0.0 } else { as_int(j).to_f64() }
+}
+
+/// `rest_sanitize_boolean()`.
+priv fn as_bool(j: bp.blocks.J) -> bool {
+    if j.kind == .Str && std.text.lower(j.text) == "false" { return false }
+    !j.is_empty()
+}
+
+/// The integers of a list, also of one written "1,2,3".
+priv fn as_ints(j: bp.blocks.J) -> Vec<i64> {
+    match j.kind {
+        .List | .Obj => [as_int(x) for x in j.items]
+        .Null => []
+        _ => [int_text(x) for x in wp_list(j.scalar())]
+    }
+}
+
+priv fn as_strs(j: bp.blocks.J) -> Vec<str> {
+    match j.kind {
+        .List | .Obj => [x.scalar() for x in j.items]
+        .Null => []
+        _ => wp_list(j.scalar())
+    }
+}
+
+priv fn str_list(items: [str]) -> bp.blocks.J {
+    let out = bp.blocks.J.list()
+    for s in items { out.items.push(bp.blocks.J.str(s)) }
+    out
+}
+
+priv fn int_list(items: [i64]) -> bp.blocks.J {
+    let out = bp.blocks.J.list()
+    for n in items { out.items.push(bp.blocks.J.int(n)) }
+    out
+}
+
+/// An empty map the way PHP writes it, `[]`.
+priv fn php_map(move j: bp.blocks.J) -> bp.blocks.J {
+    if j.kind == .Obj && j.items.len() == 0 { bp.blocks.J.list() } else { j }
+}
+
+// JSON Schema.
+
+priv fn is_type(j: bp.blocks.J, t: str) -> bool {
+    match t {
+        "array" => j.kind == .List || (j.kind == .Obj && j.items.len() == 0) || j.kind == .Str || j.kind == .Num || j.kind == .Bool
+        "object" => j.is_arr() || (j.kind == .Str && j.text.len() == 0)
+        "integer" => is_integer(j)
+        "number" => is_numeric(j)
+        "boolean" => is_boolean(j)
+        "string" => j.kind == .Str
+        "null" => j.kind == .Null
+        _ => false
+    }
+}
+
+priv fn is_integer(j: bp.blocks.J) -> bool {
+    if !is_numeric(j) { return false }
+    let x = as_num(j)
+    x.floor() == x
+}
+
+priv fn is_boolean(j: bp.blocks.J) -> bool {
+    match j.kind {
+        .Bool => true
+        .Num => j.text == "0" || j.text == "1"
+        .Str => {
+            let t = std.text.lower(j.text)
+            t == "true" || t == "false" || t == "0" || t == "1"
+        }
+        _ => false
+    }
+}
+
+/// The schema's type for this value, "" when none fits.
+priv fn type_for(v: bp.blocks.J, schema: bp.blocks.J) -> str {
+    let .Some(t) = schema.get("type") else { return "any" }
+    if t.kind == .Str { return t.text.clone() }
+    let types = as_strs(t)
+    if v.kind == .Str && v.text.len() == 0 && types.contains("string") { return "string" }
+    for one in types { if is_type(v, one) { return one.clone() } }
+    ""
+}
+
+/// The elements of a value taken as an array.
+priv fn elements(v: bp.blocks.J) -> Vec<bp.blocks.J> {
+    if v.is_arr() { return v.items.clone() }
+    if v.kind == .Null { return [] }
+    [bp.blocks.J.str(s) for s in wp_list(v.scalar())]
+}
+
+/// `rest_validate_value_from_schema()`.
+priv fn validate(v: bp.blocks.J, schema: bp.blocks.J, param: str) fails { RestErr } {
+    if schema.get("oneOf") is .Some(options) { validate_one_of(v, schema, options, param)? }
+    let t = type_for(v, schema)
+    if t.len() == 0 {
+        fail bad_type(param, std.text.join(as_strs(schema.copy_at(["type"])), ","))
+    }
+    match t {
+        "null" => { if v.kind != .Null { fail bad_type(param, "null") } }
+        "boolean" => { if !is_boolean(v) { fail bad_type(param, "boolean") } }
+        "integer" => {
+            validate_number(v, schema, param, "integer")?
+            if !is_integer(v) { fail bad_type(param, "integer") }
+        }
+        "number" => validate_number(v, schema, param, "number")?
+        "string" => validate_string(v, schema, param)?
+        "array" => validate_array(v, schema, param)?
+        "object" => validate_object(v, schema, param)?
+        _ => {}
+    }
+    if schema.get("enum") is .Some(options) { validate_enum(v, t, options, param)? }
+    if t == "string" { validate_format(v.text, schema.str_at(["format"]), param)? }
+}
+
+priv fn bad_type(param: str, t: str) -> RestErr {
+    let e = bad("rest_invalid_type", "$param is not of type $t.")
+    e.data = bp.blocks.J.obj()
+    e.data.set("param", bp.blocks.J.str(param))
+    e
+}
+
+priv fn validate_one_of(v: bp.blocks.J, schema: bp.blocks.J, options: bp.blocks.J, param: str) fails { RestErr } {
+    let hits: u64 = 0
+    let first: Option<RestErr> = .None
+    let failed: u64 = 0
+    let title = ""
+    for o in options.items {
+        let merged = o.clone()
+        if !merged.has("type") { merged.set("type", schema.copy_at(["type"])) }
+        match try validate(v, merged, param) {
+            .Ok(_) => { hits += 1 }
+            .Err(e) => {
+                // A mere type mismatch says less than an option of the right type that failed inside.
+                if e.code != "rest_invalid_type" || !e.message.starts_with("$param is") {
+                    if first.is_none() {
+                        title = o.str_at(["title"])
+                        first = .Some(e.clone())
+                    }
+                    failed += 1
+                }
+            }
+        }
+    }
+    if hits == 1 { return }
+    if hits > 1 { fail bad("rest_one_of_multiple_matches", "$param matches more than one of the expected formats.") }
+    if failed == 1 {
+        if first is .Some(e) {
+            let what = if title.len() > 0 { "$param is not a valid $title. Reason: ${e.message}" } else { "$param does not match the expected format. Reason: ${e.message}" }
+            fail bad("rest_no_matching_schema", what)
+        }
+    }
+    let titles = [o.str_at(["title"]) for o in options.items]
+    if !titles.contains("") { fail bad("rest_no_matching_schema", "$param is not a valid ${spoken_list(titles)}.") }
+    fail bad("rest_no_matching_schema", "$param does not match any of the expected formats.")
+}
+
+priv fn validate_number(v: bp.blocks.J, schema: bp.blocks.J, param: str, t: str) fails { RestErr } {
+    if !is_numeric(v) { fail bad_type(param, t) }
+    let x = as_num(v)
+    let min = schema.get("minimum")
+    let max = schema.get("maximum")
+    if min is .Some(lo) {
+        if max is .Some(hi) {
+            if x < as_num(lo) || x > as_num(hi) {
+                fail bad("rest_out_of_bounds", "$param must be between ${as_int(lo)} (inclusive) and ${as_int(hi)} (inclusive)")
+            }
+        } else if x < as_num(lo) {
+            fail bad("rest_out_of_bounds", "$param must be greater than or equal to ${as_int(lo)}")
+        }
+    } else if max is .Some(hi) {
+        if x > as_num(hi) { fail bad("rest_out_of_bounds", "$param must be less than or equal to ${as_int(hi)}") }
+    }
+}
+
+priv fn char_len(s: str) -> i64 {
+    let n: i64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+priv fn plural(n: i64, one: str, many: str) -> str { if n == 1 { one.clone() } else { many.clone() } }
+
+priv fn validate_string(v: bp.blocks.J, schema: bp.blocks.J, param: str) fails { RestErr } {
+    if v.kind != .Str { fail bad_type(param, "string") }
+    if schema.get("minLength") is .Some(m) {
+        let n = as_int(m)
+        if char_len(v.text) < n { fail bad("rest_too_short", "$param must be at least $n ${plural(n, "character", "characters")} long.") }
+    }
+    if schema.get("maxLength") is .Some(m) {
+        let n = as_int(m)
+        if char_len(v.text) > n { fail bad("rest_too_long", "$param must be at most $n ${plural(n, "character", "characters")} long.") }
+    }
+    let pattern = schema.str_at(["pattern"])
+    if pattern.len() > 0 && !fits_pattern(v.text, pattern) { fail bad("rest_invalid_pattern", "$param does not match pattern $pattern.") }
+}
+
+/// The patterns WordPress uses in arguments, by hand rather than with a regular expression engine.
+priv fn fits_pattern(s: str, pattern: str) -> bool {
+    match pattern {
+        "^image/.*" => s.starts_with("image/")
+        r"[^.\/]+(?:\/[^.\/]+)?" => is_plugin_name(s)
+        r"[\w\-]+" => s.len() > 0
+        _ => true
+    }
+}
+
+/// `folder/file` or `file`, neither with a dot.
+priv fn is_plugin_name(s: str) -> bool {
+    let parts = s.split("/")
+    if s.contains(".") || parts.len() > 2 { return false }
+    for p in parts { if p.len() == 0 { return false } }
+    true
+}
+
+priv fn validate_array(v: bp.blocks.J, schema: bp.blocks.J, param: str) fails { RestErr } {
+    if !is_type(v, "array") { fail bad_type(param, "array") }
+    let items = elements(v)
+    if schema.get("items") is .Some(one) {
+        for i in 0..items.len() { validate(items[i], one, "$param[$i]")? }
+    }
+    let count = items.len().to_i64()
+    if schema.get("minItems") is .Some(m) {
+        let n = as_int(m)
+        if count < n { fail bad("rest_too_few_items", "$param must contain at least $n ${plural(n, "item", "items")}.") }
+    }
+    if schema.get("maxItems") is .Some(m) {
+        let n = as_int(m)
+        if count > n { fail bad("rest_too_many_items", "$param must contain at most $n ${plural(n, "item", "items")}.") }
+    }
+    if schema.truthy("uniqueItems") {
+        // Lists with this keyword are short; the check stops at a size no real request reaches.
+        for i in 0..std.num.min(items.len(), 1000) {
+            for k in 0..i {
+                if items[i].kind == items[k].kind && items[i].encode() == items[k].encode() { fail bad("rest_duplicate_items", "$param has duplicate items.") }
+            }
+        }
+    }
+}
+
+priv fn validate_object(v: bp.blocks.J, schema: bp.blocks.J, param: str) fails { RestErr } {
+    if !is_type(v, "object") { fail bad_type(param, "object") }
+    let props = schema.get("properties")
+    if schema.get("required") is .Some(names) {
+        if names.kind == .List { for n in as_strs(names) { if !v.has(n) { fail bad("rest_property_required", "$n is a required property of $param.") } } }
+    }
+    if props is .Some(ps) {
+        for i in 0..ps.keys.len() {
+            if ps.items[i].truthy("required") && !v.has(ps.keys[i]) {
+                fail bad("rest_property_required", "${ps.keys[i]} is a required property of $param.")
+            }
+        }
+    }
+    for i in 0..v.keys.len() {
+        let name = v.keys[i]
+        if props is .Some(ps) {
+            if ps.get(name) is .Some(one) {
+                validate(v.items[i], one, "$param[$name]")?
+                continue
+            }
+        }
+        if schema.get("additionalProperties") is .Some(more) {
+            if more.kind == .Bool && !more.is_true() { fail bad("rest_additional_properties_forbidden", "$name is not a valid property of Object.") }
+            if more.kind == .Obj { validate(v.items[i], more, "$param[$name]")? }
+        }
+    }
+}
+
+priv fn validate_enum(v: bp.blocks.J, t: str, options: bp.blocks.J, param: str) fails { RestErr } {
+    let value = match t {
+        "integer" => "${as_int(v)}"
+        "boolean" => if as_bool(v) { "1" } else { "" }
+        _ => v.scalar()
+    }
+    let names = [o.scalar() for o in options.items]
+    if names.contains(value) { return }
+    if names.len() == 1 { fail bad("rest_not_in_enum", "$param is not ${names[0]}.") }
+    fail bad("rest_not_in_enum", "$param is not one of ${spoken_list(names)}.")
+}
+
+priv fn validate_format(s: str, format: str, param: str) fails { RestErr } {
+    match format {
+        "date-time" => { if parse_when(s) is .None { fail bad("rest_invalid_date", "Invalid date.") } }
+        "email" => { if !is_email(s) { fail bad("rest_invalid_email", "Invalid email address.") } }
+        "ip" => { if !is_ip(s) { fail bad("rest_invalid_ip", "$param is not a valid IP address.") } }
+        "uuid" => { if !is_uuid(s) { fail bad("rest_invalid_uuid", "$param is not a valid UUID.") } }
+        "hex-color" => { if !is_hex_color(s) { fail bad("rest_invalid_hex_color", "Invalid hex color.") } }
+        _ => {}
+    }
+}
+
+priv fn is_hex_color(s: str) -> bool {
+    s.starts_with("#") && (s.len() == 4 || s.len() == 7) && is_hex(cut(s, 1, s.len()))
+}
+
+priv fn is_hex(s: str) -> bool {
+    for b in std.bytes.of_str(s) {
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) { return false }
+    }
+    s.len() > 0
+}
+
+priv fn is_uuid(s: str) -> bool {
+    let parts = s.split("-")
+    if parts.len() != 5 || s.len() != 36 { return false }
+    let sizes: [u64; 5] = [8, 4, 4, 4, 12]
+    for i in 0u64..5 { if parts[i].len() != sizes[i] || !is_hex(parts[i]) { return false } }
+    true
+}
+
+priv fn is_ip(s: str) -> bool {
+    if s.contains(":") { return s.len() <= 45 && is_hex(s.replace(":", "").replace(".", "0")) }
+    let parts = s.split(".")
+    if parts.len() != 4 { return false }
+    for p in parts {
+        let n = std.num.parse_u64(p) ?? 256
+        if n > 255 || p.len() > 3 { return false }
+    }
+    true
+}
+
+/// `is_email()`.
+priv fn is_email(s: str) -> bool {
+    if s.len() < 6 { return false }
+    let at = s.split("@")
+    if at.len() != 2 || at[0].len() == 0 { return false }
+    for b in std.bytes.of_str(at[0]) {
+        let word = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !word && !"!#$%&'*+/=?^_`{|}~.-".contains(std.text.from_utf8_lossy([b])) { return false }
+    }
+    let labels = at[1].split(".")
+    if labels.len() < 2 { return false }
+    for l in labels {
+        if l.len() == 0 || l.starts_with("-") || l.ends_with("-") { return false }
+        for b in std.bytes.of_str(l) {
+            if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-') { return false }
+        }
+    }
+    true
+}
+
+/// `rest_sanitize_value_from_schema()`, for a value that was found valid.
+priv fn sanitize(v: bp.blocks.J, schema: bp.blocks.J) -> bp.blocks.J {
+    let t = type_for(v, schema)
+    match t {
+        "array" => {
+            let out = bp.blocks.J.list()
+            let one = schema.get("items")
+            for x in elements(v) {
+                match one {
+                    .Some(o) => out.items.push(sanitize(x, o))
+                    .None => out.items.push(x.clone())
+                }
+            }
+            out
+        }
+        "object" => sanitize_object(v, schema)
+        "null" => bp.blocks.J.null()
+        "integer" => bp.blocks.J.int(as_int(v))
+        "number" => if v.kind == .Num { v.clone() } else { bp.blocks.J.num(v.text.trim()) }
+        "boolean" => bp.blocks.J.bool(as_bool(v))
+        "string" => match schema.str_at(["format"]) {
+            "date-time" | "email" | "ip" | "uuid" | "text-field" => bp.blocks.J.str(text_field(v.text))
+            "uri" => bp.blocks.J.str(clean_url(v.text))
+            _ => bp.blocks.J.str(v.scalar())
+        }
+        _ => v.clone()
+    }
+}
+
+priv fn sanitize_object(v: bp.blocks.J, schema: bp.blocks.J) -> bp.blocks.J {
+    // `oneOf` keeps its defaults and types in the options.
+    if schema.get("oneOf") is .Some(options) {
+        for o in options.items { if (try validate(v, o, "")).is_ok() { return sanitize(v, o) } }
+    }
+    let src = v.clone()
+    if src.kind == .List { to_object(mut src) }
+    if src.kind != .Obj { return bp.blocks.J.obj() }
+    let props = schema.get("properties")
+    for i in 0..src.keys.len() {
+        if props is .Some(ps) {
+            if ps.get(src.keys[i]) is .Some(one) {
+                src.items[i] = sanitize(src.items[i], one)
+                continue
+            }
+        }
+        if schema.get("additionalProperties") is .Some(more) {
+            if more.kind == .Obj { src.items[i] = sanitize(src.items[i], more) }
+        }
+    }
+    src
+}
+
+/// `sanitize_url()`: no spaces or control characters, and a scheme that cannot run code.
+priv fn clean_url(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(s.trim()) {
+        if b == ' ' { out.push_str("%20") } else if b > 32 && b != '"' && b != '<' && b != '>' && b != '`' && b != '\\' && b != 127 { out.push_byte(b) }
+    }
+    let url = std.text.from_utf8_lossy(out.view_of())
+    let colon = index_of(url, ":") ?? 0
+    let slash = index_of(url, "/") ?? url.len()
+    if colon > 0 && colon < slash && !url.starts_with("#") && !url.starts_with("?") {
+        let scheme = std.text.lower(cut(url, 0, colon))
+        let known: Vec<str> = ["http", "https", "ftp", "ftps", "mailto", "news", "irc", "feed", "tel", "sms", "webcal", "svn", "telnet", "xmpp", "urn"]
+        if !known.contains(scheme) { return "" }
+    }
+    url
+}
+
+// Dates.
+
+/// A date-time and the offset it was given with, `.None` for a date without a zone.
+@derive(Copy)
+priv struct When {
+    /// Seconds since 1970 of the date and time as written.
+    local: i64
+    offset: Option<i64>
+}
+
+/// `rest_parse_date()`: RFC 3339, the zone optional.
+priv fn parse_when(s: str) -> Option<When> {
+    let .Some(local) = bp.core.iso_to_unix(s) else { return .None }
+    let i: u64 = 19
+    if i < s.len() && s.byte(i) == '.' {
+        i += 1
+        let from = i
+        while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+        if i == from { return .None }
+    }
+    let zone = cut(s, i, s.len())
+    if zone.len() == 0 { return .Some(When { local, offset: .None }) }
+    if zone == "Z" { return .Some(When { local, offset: .Some(0) }) }
+    let d = std.bytes.of_str(zone)
+    let sign: i64 = if d[0] == '-' { -1 } else { 1 }
+    if d[0] != '-' && d[0] != '+' { return .None }
+    if zone.len() != 3 && !(zone.len() == 6 && d[3] == ':') { return .None }
+    let hours = std.num.parse_i64(cut(zone, 1, 3)) ?? 99
+    let minutes = if zone.len() == 6 { std.num.parse_i64(cut(zone, 4, 6)) ?? 99 } else { 0 }
+    if hours < 0 || hours > 23 || minutes < 0 || minutes > 59 { return .None }
+    .Some(When { local, offset: .Some(sign * (hours * 3600 + minutes * 60)) })
+}
+
+/// The date given to the API as (local, UTC): the half that is not known is empty and the database
+/// layer derives it from the site's time zone.
+priv fn date_halves(s: str, is_utc: bool) -> Option<(str, str)> {
+    let .Some(w) = parse_when(s) else { return .None }
+    match w.offset {
+        .Some(o) => .Some(("", bp.core.unix_to_iso(w.local - o)))
+        .None => if is_utc { .Some(("", bp.core.unix_to_iso(w.local))) } else { .Some((bp.core.unix_to_iso(w.local), "")) }
+    }
+}

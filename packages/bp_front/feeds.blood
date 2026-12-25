@@ -1,0 +1,478 @@
+namespace bp.front
+
+// RSS, Atom, XML sitemaps and robots.txt.
+
+/// XML with everything a text can hold made safe.
+struct Xml { buf: std.bytes.Bytes }
+
+priv fn xml_new() -> Xml { Xml { buf: std.bytes.Bytes.with_capacity(65_536) } }
+
+priv fn raw(mut x: Xml, s: str) { x.buf.push_str(s) }
+
+priv fn text(mut x: Xml, s: str) { xml.escape_text(mut x.buf, s) }
+
+priv fn attr(mut x: Xml, s: str) { xml.escape_attr(mut x.buf, s) }
+
+/// Characters XML allows nowhere, not even in CDATA, go; and nothing ends the section early.
+priv fn cdata(mut x: Xml, s: str) {
+    x.buf.push_str("<![CDATA[")
+    x.buf.push_str(allowed_chars(s).replace("]]>", "]]]]><![CDATA[>"))
+    x.buf.push_str("]]>")
+}
+
+priv fn allowed_chars(s: str) -> str {
+    let bad = false
+    for i in 0..s.len() { if s.byte(i) < 32 && s.byte(i) != '\n' && s.byte(i) != '\r' && s.byte(i) != '\t' { bad = true } }
+    if !bad && !s.contains("\u{FFFE}") && !s.contains("\u{FFFF}") { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 32 || c == '\n' || c == '\r' || c == '\t' { out.push_byte(c) }
+    }
+    std.text.from_utf8_lossy(out.view_of()).replace("\u{FFFE}", "").replace("\u{FFFF}", "")
+}
+
+priv fn xml_done(move x: Xml) -> str { std.text.from_utf8_lossy(x.buf.view_of()) }
+
+/// Text out of HTML, for XML that knows none of its entities.
+pub fn plain(html: str) -> str { bp.core.decode_entities(bp.core.strip_all_tags(html)).trim() }
+
+const XML_HEAD: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+
+/// What a feed is of.
+struct FeedPlan {
+    title: str = ""
+    /// Its own address.
+    url: str = ""
+    posts: Vec<bp.core.Post> = []
+    tags: Vec<str> = ["feed"]
+}
+
+/// Makes a feed, or `.None` when what it is of does not exist.
+priv fn feed(env: FrontEnv, options: SiteOptions, kind: str, scope: str, slug: str) -> Option<FrontAnswer> needs { FrontIo, BlockPlugins } fails { bp.core.BpError } {
+    if scope == "comments" || scope == "post" { return comment_feed(env, options, kind, if scope == "post" { .Some(to_i64(slug)) } else { .None })? }
+    let home = home_of(env.config)
+    let .Some(found) = feed_plan(env, options, kind, scope, slug)? else { return .None }
+    let plan = found.clone()
+    let changed = ""
+    for p in plan.posts {
+        plan.tags.push("post:${p.id}")
+        if p.post_modified_gmt > changed { changed = p.post_modified_gmt.clone() }
+    }
+    let info = PageInfo { kind: "home", url: "$home/", now: now_unix(), options: options.clone(), listing: Listing { posts: plan.posts.clone() } }
+    let facts = load_facts(env.db, env.registry, plan.posts, true)?
+    facts.media = with_home(facts.media, env.config)
+    let body = match kind {
+        "atom" => atom_xml(env, info, plan, facts, feed_contents(env, info)?, changed)
+        _ => rss_xml(env, info, plan, facts, feed_contents(env, info)?, changed)
+    }
+    .Some(FrontAnswer { content_type: if kind == "atom" { "application/atom+xml; charset=UTF-8" } else { "application/rss+xml; charset=UTF-8" }, headers: last_modified(changed), body, tags: plan.tags })
+}
+
+priv fn last_modified(gmt: str) -> str { if gmt.len() >= 19 { "Last-Modified: ${rfc2822(gmt).replace("+0000", "GMT")}\r\n" } else { "" } }
+
+priv fn feed_plan(env: FrontEnv, options: SiteOptions, kind: str, scope: str, slug: str) -> Option<FeedPlan> needs { bp.db.Io } fails { bp.core.BpError } {
+    let cfg = env.config
+    let home = home_of(cfg)
+    let site = plain(cfg.blog_name)
+    let ask = bp.core.PostQuery { per_page: std.num.clamp(to_i64(opt(options, "posts_per_rss", "10")), 1, 100), no_found_rows: true }
+    let form = if kind == "atom" { "atom" } else { "" }
+    let plan = FeedPlan { title: site.clone(), url: feed_url("$home/", form, cfg) }
+    match scope {
+        "site" => {}
+        "author" => {
+            let .Some(u) = bp.db.get_user_by_slug(env.db, slug)? else { return .None }
+            ask.author = .Some(u.id)
+            plan.title = "${u.display_name} – $site"
+            plan.url = feed_url(author_url(u.user_nicename, u.id, cfg), form, cfg)
+            plan.tags.push("author:${u.id}")
+        }
+        "search" => {
+            ask.search = .Some(slug.clone())
+            ask.post_types = public_types(env.registry)
+            plan.title = "Search Results for “$slug” – $site"
+            plan.url = bp.core.add_query_arg(bp.core.add_query_arg("$home/", "s", slug), "feed", if form.len() > 0 { form } else { "rss2" })
+        }
+        _ => {
+            let .Some(t) = bp.db.get_term_by_slug(env.db, slug, scope)? else { return .None }
+            term_query(env, t, mut ask)?
+            plan.title = "${plain(t.name)} – $site"
+            plan.url = feed_url(term_url(t, term_ancestors(env.db, [t.parent])?, cfg, env.registry), form, cfg)
+            plan.tags.push("term:${t.term_id}")
+        }
+    }
+    plan.posts = list_posts(env.db, ask)?.posts
+    .Some(plan)
+}
+
+/// `the_content()` of each post, blocks and all.
+priv fn feed_contents(env: FrontEnv, info: PageInfo) -> Vec<str> needs { bp.db.Io, BlockPlugins } fails { bp.core.BpError } {
+    let b = Build { loop_content: true }
+    let loaded = page_context(env, info, mut b, [])?
+    let posts = loaded.render.main_query ?? []
+    let out: Vec<str> = []
+    for p in posts {
+        if locked(p) {
+            out.push("<p>This content is password protected.</p>")
+            continue
+        }
+        loaded.render.post = .Some(p.clone())
+        let st = bp.blocks.RenderState.new()
+        let html = bp.blocks.render_content(p.post_content, loaded.render, env.render_env, mut st)
+        out.push(settle_classes(fill_slots(env, info, b, html, loaded.posts, loaded.links, loaded.facts)))
+    }
+    out
+}
+
+/// `the_excerpt_rss()`.
+priv fn feed_excerpt(p: bp.core.Post) -> str {
+    if locked(p) { return "There is no excerpt because this is a protected post." }
+    if p.post_excerpt.trim_view().len() > 0 { return numeric(bp.core.wptexturize(p.post_excerpt)) }
+    numeric(bp.core.wp_trim_excerpt(p.post_content, 55))
+}
+
+/// Feed readers know numbers for characters better than names.
+priv fn numeric(html: str) -> str { html.replace("&hellip;", "&#8230;").replace("&nbsp;", "&#160;") }
+
+priv fn author_name(p: bp.core.Post, f: PostFacts) -> str { if f.authors.get_view(p.post_author) is .Some(a) { a.name.clone() } else { "" } }
+
+priv fn feed_terms(p: bp.core.Post, f: PostFacts) -> Vec<str> {
+    let out: Vec<str> = []
+    if f.terms.get_view(p.id) is .Some(list) { for i in 0..list.len() { if list[i].taxonomy == "category" || list[i].taxonomy == "post_tag" { out.push(plain(list[i].name)) } } }
+    out
+}
+
+priv fn feed_image(p: bp.core.Post, f: PostFacts) -> Option<bp.blocks.Media> {
+    if p.featured_media == 0 { return .None }
+    for m in f.media { if m.id == p.featured_media { return .Some(m.clone()) } }
+    .None
+}
+
+priv fn image_type(url: str) -> str {
+    let u = std.text.ascii_lower_str(url)
+    if u.ends_with(".png") { "image/png" } else if u.ends_with(".gif") { "image/gif" } else if u.ends_with(".webp") { "image/webp" } else if u.ends_with(".avif") { "image/avif" } else if u.ends_with(".svg") { "image/svg+xml" } else { "image/jpeg" }
+}
+
+priv fn channel_head(mut x: Xml, env: FrontEnv, options: SiteOptions, title: str, own: str, link: str, changed: str, lang: bool) {
+    raw(mut x, "\t<title>")
+    text(mut x, title)
+    raw(mut x, "</title>\n\t<atom:link href=\"")
+    attr(mut x, own)
+    raw(mut x, "\" rel=\"self\" type=\"application/rss+xml\" />\n\t<link>")
+    text(mut x, link)
+    raw(mut x, "</link>\n\t<description>")
+    text(mut x, plain(env.config.blog_description))
+    raw(mut x, "</description>\n")
+    if changed.len() > 0 { raw(mut x, "\t<lastBuildDate>${rfc2822(changed)}</lastBuildDate>\n") }
+    if lang { raw(mut x, "\t<language>${esc(language(options))}</language>\n") }
+    raw(mut x, "\t<sy:updatePeriod>\n\thourly\t</sy:updatePeriod>\n\t<sy:updateFrequency>\n\t1\t</sy:updateFrequency>\n\t<generator>https://wordpress.org/?v=${esc(env.config.wp_version)}</generator>\n")
+}
+
+/// `feed-rss2.php`.
+priv fn rss_xml(env: FrontEnv, info: PageInfo, plan: FeedPlan, facts: PostFacts, contents: [str], changed: str) -> str {
+    let x = xml_new()
+    raw(mut x, "$XML_HEAD<rss version=\"2.0\"\n\txmlns:content=\"http://purl.org/rss/1.0/modules/content/\"\n\txmlns:wfw=\"http://wellformedweb.org/CommentAPI/\"\n\txmlns:dc=\"http://purl.org/dc/elements/1.1/\"\n\txmlns:atom=\"http://www.w3.org/2005/Atom\"\n\txmlns:sy=\"http://purl.org/rss/1.0/modules/syndication/\"\n\txmlns:slash=\"http://purl.org/rss/1.0/modules/slash/\"\n\txmlns:media=\"http://search.yahoo.com/mrss/\"\n\t>\n\n<channel>\n")
+    channel_head(mut x, env, info.options, plan.title, plan.url, home_of(env.config), changed, true)
+    let short = opt_on(info.options, "rss_use_excerpt", false)
+    for i in 0..plan.posts.len() { rss_item(mut x, env, plan.posts[i], facts, if short || i >= contents.len() { "" } else { contents[i].clone() }) }
+    raw(mut x, "\t</channel>\n</rss>\n")
+    xml_done(move x)
+}
+
+priv fn rss_item(mut x: Xml, env: FrontEnv, p: bp.core.Post, facts: PostFacts, content: str) {
+    let url = post_url(p, facts, env.config, env.registry)
+    let open = p.comment_status == "open" || p.comment_count > 0
+    raw(mut x, "\t<item>\n\t\t<title>")
+    text(mut x, plain_title(p))
+    raw(mut x, "</title>\n\t\t<link>")
+    text(mut x, url)
+    raw(mut x, "</link>\n")
+    if open {
+        raw(mut x, "\t\t<comments>")
+        text(mut x, comments_url(url, p))
+        raw(mut x, "</comments>\n")
+    }
+    raw(mut x, "\t\t<dc:creator>")
+    cdata(mut x, author_name(p, facts))
+    raw(mut x, "</dc:creator>\n\t\t<pubDate>${rfc2822(p.post_date_gmt)}</pubDate>\n")
+    for t in feed_terms(p, facts) {
+        raw(mut x, "\t\t<category>")
+        cdata(mut x, t)
+        raw(mut x, "</category>\n")
+    }
+    raw(mut x, "\t\t<guid isPermaLink=\"false\">")
+    text(mut x, if p.guid.contains("://") { p.guid.clone() } else { "${home_of(env.config)}/?p=${p.id}" })
+    raw(mut x, "</guid>\n\t\t<description>")
+    cdata(mut x, feed_excerpt(p))
+    raw(mut x, "</description>\n")
+    if content.trim_view().len() > 0 {
+        raw(mut x, "\t\t<content:encoded>")
+        cdata(mut x, content)
+        raw(mut x, "</content:encoded>\n")
+    }
+    if feed_image(p, facts) is .Some(m) {
+        raw(mut x, "\t\t<media:content url=\"")
+        attr(mut x, m.url)
+        raw(mut x, "\" medium=\"image\" type=\"${image_type(m.url)}\"${if m.width > 0 && m.height > 0 { " width=\"${m.width}\" height=\"${m.height}\"" } else { "" }} />\n")
+    }
+    if open {
+        raw(mut x, "\t\t<wfw:commentRss>")
+        text(mut x, feed_url(url, "", env.config))
+        raw(mut x, "</wfw:commentRss>\n\t\t<slash:comments>${p.comment_count}</slash:comments>\n")
+    }
+    raw(mut x, "\t</item>\n")
+}
+
+/// `feed-atom.php`.
+priv fn atom_xml(env: FrontEnv, info: PageInfo, plan: FeedPlan, facts: PostFacts, contents: [str], changed: str) -> str {
+    let home = home_of(env.config)
+    let x = xml_new()
+    raw(mut x, "$XML_HEAD<feed\n\txmlns=\"http://www.w3.org/2005/Atom\"\n\txml:lang=\"${esc(language(info.options))}\"\n\txmlns:thr=\"http://purl.org/syndication/thread/1.0\"\n\t>\n\t<title type=\"text\">")
+    text(mut x, plan.title)
+    raw(mut x, "</title>\n\t<subtitle type=\"text\">")
+    text(mut x, plain(env.config.blog_description))
+    // Atom requires the date even when there is nothing to date.
+    raw(mut x, "</subtitle>\n\n\t<updated>${if changed.len() >= 19 { zulu(changed) } else { "${part(bp.core.unix_to_iso(info.now), 0, 19)}Z" }}</updated>\n\n\t<link rel=\"alternate\" type=\"text/html\" href=\"")
+    attr(mut x, home)
+    raw(mut x, "\" />\n\t<id>")
+    text(mut x, plan.url)
+    raw(mut x, "</id>\n\t<link rel=\"self\" type=\"application/atom+xml\" href=\"")
+    attr(mut x, plan.url)
+    raw(mut x, "\" />\n\n\t<generator uri=\"https://wordpress.org/\" version=\"${esc(env.config.wp_version)}\">WordPress</generator>\n")
+    let short = opt_on(info.options, "rss_use_excerpt", false)
+    for i in 0..plan.posts.len() { atom_entry(mut x, env, plan.posts[i], facts, if short || i >= contents.len() { "" } else { contents[i].clone() }) }
+    raw(mut x, "</feed>\n")
+    xml_done(move x)
+}
+
+priv fn atom_entry(mut x: Xml, env: FrontEnv, p: bp.core.Post, facts: PostFacts, content: str) {
+    let home = home_of(env.config)
+    let url = post_url(p, facts, env.config, env.registry)
+    raw(mut x, "\t<entry>\n\t\t<author>\n\t\t\t<name>")
+    text(mut x, author_name(p, facts))
+    raw(mut x, "</name>\n\t\t</author>\n\t\t<title type=\"html\">")
+    cdata(mut x, numeric(title_of(p)))
+    raw(mut x, "</title>\n\t\t<link rel=\"alternate\" type=\"text/html\" href=\"")
+    attr(mut x, url)
+    raw(mut x, "\" />\n\t\t<id>")
+    text(mut x, if p.guid.contains("://") { p.guid.clone() } else { "$home/?p=${p.id}" })
+    raw(mut x, "</id>\n\t\t<updated>${zulu(p.post_modified_gmt)}</updated>\n\t\t<published>${zulu(p.post_date_gmt)}</published>\n")
+    for t in feed_terms(p, facts) {
+        raw(mut x, "\t\t<category scheme=\"")
+        attr(mut x, home)
+        raw(mut x, "\" term=\"")
+        attr(mut x, t)
+        raw(mut x, "\" />\n")
+    }
+    raw(mut x, "\t\t<summary type=\"html\">")
+    cdata(mut x, feed_excerpt(p))
+    raw(mut x, "</summary>\n")
+    if content.trim_view().len() > 0 {
+        raw(mut x, "\t\t<content type=\"html\" xml:base=\"")
+        attr(mut x, url)
+        raw(mut x, "\">")
+        cdata(mut x, content)
+        raw(mut x, "</content>\n")
+    }
+    raw(mut x, "\t\t<link rel=\"replies\" type=\"text/html\" href=\"")
+    attr(mut x, "$url#comments")
+    raw(mut x, "\" thr:count=\"${p.comment_count}\" />\n\t\t<link rel=\"replies\" type=\"application/atom+xml\" href=\"")
+    attr(mut x, feed_url(url, "atom", env.config))
+    raw(mut x, "\" thr:count=\"${p.comment_count}\" />\n\t\t<thr:total>${p.comment_count}</thr:total>\n\t</entry>\n")
+}
+
+/// `feed-rss2-comments.php`, for the site or one post.
+priv fn comment_feed(env: FrontEnv, options: SiteOptions, kind: str, post_id: Option<i64>) -> Option<FrontAnswer> needs { bp.db.Io } fails { bp.core.BpError } {
+    let home = home_of(env.config)
+    let title = "Comments for ${plain(env.config.blog_name)}"
+    let link = home.clone()
+    let own = slashed(env.config, "$home/comments/feed")
+    let tags: Vec<str> = ["comments"]
+    if post_id is .Some(id) {
+        let .Some(p) = bp.db.get_post(env.db, id)? else { return .None }
+        if p.post_status != "publish" { return .None }
+        let facts = load_facts(env.db, env.registry, [p.clone()], false)?
+        link = post_url(p, facts, env.config, env.registry)
+        own = feed_url(link, "", env.config)
+        title = "Comments on: ${plain_title(p)}"
+        tags.push("post:$id")
+    }
+    let recent = recent_comments(env, post_id, std.num.clamp(to_i64(opt(options, "posts_per_rss", "10")), 1, 100))?
+    let changed = ""
+    for c in recent.items { if c.comment_date_gmt > changed { changed = c.comment_date_gmt.clone() } }
+    let x = xml_new()
+    raw(mut x, "$XML_HEAD<rss version=\"2.0\"\n\txmlns:content=\"http://purl.org/rss/1.0/modules/content/\"\n\txmlns:dc=\"http://purl.org/dc/elements/1.1/\"\n\txmlns:atom=\"http://www.w3.org/2005/Atom\"\n\txmlns:sy=\"http://purl.org/rss/1.0/modules/syndication/\"\n\t>\n<channel>\n")
+    channel_head(mut x, env, options, title, own, link, changed, false)
+    for c in recent.items {
+        let .Some(p) = recent.posts.lookup(c.comment_post_id) else { continue }
+        let who = if c.comment_author.trim_view().len() > 0 { plain(c.comment_author) } else { "Anonymous" }
+        raw(mut x, "\t<item>\n\t\t<title>")
+        text(mut x, if post_id is .Some(_) { "By: $who" } else { "Comment on ${plain_title(p)} by $who" })
+        raw(mut x, "</title>\n\t\t<link>")
+        text(mut x, "${post_url(p, recent.facts, env.config, env.registry)}#comment-${c.comment_id}")
+        raw(mut x, "</link>\n\t\t<dc:creator>")
+        cdata(mut x, who)
+        raw(mut x, "</dc:creator>\n\t\t<pubDate>${rfc2822(c.comment_date_gmt)}</pubDate>\n\t\t<guid isPermaLink=\"false\">")
+        text(mut x, "$home/?p=${p.id}#comment-${c.comment_id}")
+        raw(mut x, "</guid>\n\t\t<description>")
+        cdata(mut x, esc(plain(c.comment_content)))
+        raw(mut x, "</description>\n\t\t<content:encoded>")
+        cdata(mut x, comment_text(c))
+        raw(mut x, "</content:encoded>\n\t</item>\n")
+    }
+    raw(mut x, "\t</channel>\n</rss>\n")
+    .Some(FrontAnswer { content_type: "application/rss+xml; charset=UTF-8", headers: last_modified(changed), body: xml_done(move x), tags: tags })
+}
+
+priv fn short_language(o: SiteOptions) -> str { language(o).split("-")[0].clone() }
+
+pub fn without_comments(s: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while (try s.find_from("<!--", at)).ok() is .Some(from) {
+        out.push(s[at..from])
+        at = std.num.min((s.find_from("-->", from) ?? s.len()) + 3, s.len())
+    }
+    out.push(s[at..])
+    out
+}
+
+pub fn without_shortcodes(s: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while bp.blocks.next_shortcode(s, at, bp.blocks.BUILTIN_SHORTCODES) is .Some(c) {
+        out.push(s[at..c.start])
+        at = c.end
+    }
+    out.push(s[at..])
+    out
+}
+
+// Sitemaps.
+
+/// `wp_sitemaps_get_max_urls()`.
+priv const SITEMAP_SIZE: i64 = 2000
+
+priv fn url_entry(mut x: Xml, url: str, changed: str) {
+    raw(mut x, "<url><loc>")
+    text(mut x, url)
+    raw(mut x, "</loc>${if changed.len() >= 19 { "<lastmod>${date_text("c", changed, 0)}</lastmod>" } else { "" }}</url>")
+}
+
+/// One sitemap, or `.None` for one without anything in it.
+priv fn sitemap(env: FrontEnv, options: SiteOptions, kind: str, page: i64) -> Option<str> needs { FrontIo } fails { bp.core.BpError } {
+    if !opt_on(options, "blog_public", true) { return .None }
+    if kind == "index" { return .Some(sitemap_index(env)?) }
+    if kind == "news" { return .Some(news_sitemap(env, options)?) }
+    let x = xml_new()
+    raw(mut x, "$XML_HEAD\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">")
+    let count: u64 = 0
+    if kind.starts_with("posts-") { count = sitemap_posts(mut x, env, part(kind, 6, kind.len()), page)? } else if kind.starts_with("taxonomies-") { count = sitemap_terms(mut x, env, part(kind, 11, kind.len()), page)? } else if kind == "users" { count = sitemap_users(mut x, env, page)? }
+    if count == 0 { return .None }
+    raw(mut x, "</urlset>\n")
+    .Some(xml_done(move x))
+}
+
+/// Public types and taxonomies, each with how many pages it fills.
+priv fn sitemap_index(env: FrontEnv) -> str needs { bp.db.Io } fails { bp.core.BpError } {
+    let home = home_of(env.config)
+    let names: Vec<(str, i64)> = []
+    for t in public_types(env.registry) {
+        let total: i64 = 0
+        for c in bp.db.get_status_counts(env.db, t)? { if c.status == "publish" { total = c.total } }
+        if t == "page" && env.config.show_on_front == "posts" { total = std.num.max(total, 1) }
+        names.push(("posts-$t", total))
+    }
+    for t in env.registry.taxonomies {
+        if !t.public || t.slug == "post_format" { continue }
+        names.push(("taxonomies-${t.slug}", bp.db.list_terms(env.db, t.slug, .None, .None, true, "id", "asc", 1, 1)?.total))
+    }
+    let users = env.db.query("SELECT count(DISTINCT post_author) FROM bp_post_author_counts WHERE post_status = 'publish' AND total > 0", [], 0)?
+    names.push(("users", bp.db.first_i64(users)))
+    let x = xml_new()
+    raw(mut x, "$XML_HEAD\n<sitemapindex xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">")
+    for n in names {
+        // The format allows 50,000 sitemaps in an index.
+        let pages = std.num.min((n.1 + SITEMAP_SIZE - 1) / SITEMAP_SIZE, 10_000)
+        let i: i64 = 1
+        while i <= pages {
+            raw(mut x, "<sitemap><loc>")
+            text(mut x, "$home/wp-sitemap-${n.0}-$i.xml")
+            raw(mut x, "</loc></sitemap>")
+            i += 1
+        }
+    }
+    raw(mut x, "</sitemapindex>\n")
+    xml_done(move x)
+}
+
+/// Posts by id, so that a page of the sitemap stays the same when others are published. Only what
+/// an address is made of is read.
+priv fn sitemap_posts(mut x: Xml, env: FrontEnv, post_type: str, page: i64) -> u64 needs { bp.db.Io } fails { bp.core.BpError } {
+    if !public_types(env.registry).contains(post_type) || page > 100_000 { return 0 }
+    let stamp = r#"to_char(COL AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS')"#
+    let sql = "SELECT id, post_name, post_parent, post_author, primary_category_id, ${stamp.replace("COL", "post_date")}, ${stamp.replace("COL", "post_modified_gmt")} FROM bp_posts WHERE post_type = $$1 AND post_status = 'publish' AND post_password = '' ORDER BY id LIMIT $SITEMAP_SIZE OFFSET $$2"
+    let res = env.db.query(sql, [bp.db.p_str(post_type), bp.db.p_i64((page - 1) * SITEMAP_SIZE)], 0)?
+    let posts: Vec<bp.core.Post> = []
+    for r in res.rows { posts.push(bp.core.Post { id: bp.db.col_i64(r, 0), post_name: bp.db.col_str(r, 1), post_parent: bp.db.col_i64(r, 2), post_author: bp.db.col_i64(r, 3), primary_category_id: bp.db.col_i64(r, 4), post_date: bp.db.col_str(r, 5), post_modified_gmt: bp.db.col_str(r, 6), post_type: post_type.clone() }) }
+    let form = structure_of(post_type, env.config, env.registry)
+    let facts = if form.contains("%category%") || form.contains("%author%") || post_type == "page" { load_facts(env.db, env.registry, posts, false)? } else { PostFacts {} }
+    let count = posts.len()
+    if post_type == "page" && page == 1 && env.config.show_on_front == "posts" {
+        let newest = env.db.query("SELECT ${stamp.replace("COL", "post_modified_gmt")} FROM bp_posts WHERE post_type = 'post' AND post_status = 'publish' ORDER BY post_modified_gmt DESC, id DESC LIMIT 1", [], 0)?
+        url_entry(mut x, "${home_of(env.config)}/", if newest.rows.len() > 0 { bp.db.col_str(newest.rows[0], 0) } else { "" })
+        count += 1
+    }
+    for p in posts { url_entry(mut x, post_url(p, facts, env.config, env.registry), p.post_modified_gmt) }
+    count
+}
+
+priv fn sitemap_terms(mut x: Xml, env: FrontEnv, taxonomy: str, page: i64) -> u64 needs { bp.db.Io } fails { bp.core.BpError } {
+    let .Some(d) = env.registry.get_taxonomy(taxonomy) else { return 0 }
+    if !d.public || page > 100_000 { return 0 }
+    let terms = bp.db.list_terms(env.db, taxonomy, .None, .None, true, "id", "asc", page, SITEMAP_SIZE)?.items
+    let parents: Vec<i64> = []
+    for t in terms { if t.parent > 0 && !parents.contains(t.parent) { parents.push(t.parent) } }
+    let up = term_ancestors(env.db, parents)?
+    for t in terms { url_entry(mut x, term_url(t, up, env.config, env.registry), "") }
+    terms.len()
+}
+
+priv fn sitemap_users(mut x: Xml, env: FrontEnv, page: i64) -> u64 needs { bp.db.Io } fails { bp.core.BpError } {
+    if page > 100_000 { return 0 }
+    let res = env.db.query("SELECT u.id, u.user_nicename FROM bp_users u WHERE EXISTS (SELECT 1 FROM bp_post_author_counts c WHERE c.post_author = u.id AND c.post_status = 'publish' AND c.total > 0) ORDER BY u.id LIMIT $1 OFFSET $2", [bp.db.p_i64(SITEMAP_SIZE), bp.db.p_i64((page - 1) * SITEMAP_SIZE)], 0)?
+    for r in res.rows { url_entry(mut x, author_url(bp.db.col_str(r, 1), bp.db.col_i64(r, 0), env.config), "") }
+    res.rows.len()
+}
+
+/// Google News: articles of the last two days, 1000 at most.
+priv fn news_sitemap(env: FrontEnv, options: SiteOptions) -> str needs { FrontIo } fails { bp.core.BpError } {
+    let since = bp.core.unix_to_iso(now_unix() + site_offset(env.config) - 172_800)
+    let posts = list_posts(env.db, bp.core.PostQuery { post_types: ["post"], after: .Some(since), per_page: 1000, no_found_rows: true })?.posts
+    posts.retain { p => !locked(p) }
+    let facts = load_facts(env.db, env.registry, posts, false)?
+    let x = xml_new()
+    raw(mut x, "$XML_HEAD\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\" xmlns:news=\"http://www.google.com/schemas/sitemap-news/0.9\">")
+    for p in posts {
+        raw(mut x, "<url><loc>")
+        text(mut x, post_url(p, facts, env.config, env.registry))
+        raw(mut x, "</loc><news:news><news:publication><news:name>")
+        text(mut x, plain(env.config.blog_name))
+        raw(mut x, "</news:name><news:language>${esc(short_language(options))}</news:language></news:publication><news:publication_date>${date_text("c", p.post_date, gap_of(p.post_date, p.post_date_gmt))}</news:publication_date><news:title>")
+        text(mut x, plain_title(p))
+        raw(mut x, "</news:title></news:news></url>")
+    }
+    raw(mut x, "</urlset>\n")
+    xml_done(move x)
+}
+
+/// `do_robots()`.
+priv fn robots_txt(env: FrontEnv, options: SiteOptions) -> str {
+    let folder = home_path(env.config)
+    let out = "User-agent: *\nDisallow: $folder/wp-admin/\nAllow: $folder/wp-admin/admin-ajax.php\n"
+    if opt_on(options, "blog_public", true) {
+        out.push("\nSitemap: ${clean_url(home_of(env.config))}/wp-sitemap.xml\n")
+        if is_news_theme(env) { out.push("Sitemap: ${clean_url(home_of(env.config))}/news-sitemap.xml\n") }
+    }
+    out
+}

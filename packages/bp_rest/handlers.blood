@@ -1,0 +1,199 @@
+namespace bp.rest
+
+// One place that knows every kind of route: what it points at, who may use it, and what answers it.
+
+priv fn load_target(x: Cx, r: Req, mut t: Target) needs { RestIo } fails { RestErr, bp.core.BpError } {
+    match r.route.kind {
+        .Post | .Autosaves | .MediaPostProcess | .MediaEdit | .MediaSideload | .MediaFinalize => { t.post = .Some(load_post(x, r, "id")?) }
+        .Revisions | .Autosave => { t.post = .Some(load_post(x, r, "parent")?) }
+        .Revision => {
+            let parent = load_post(x, r, "parent")?
+            t.rev = .Some(load_revision(x, r, parent)?)
+            t.post = .Some(parent)
+        }
+        .Term => { t.term = .Some(load_term(x, r)?) }
+        .Comment => load_comment(x, r, mut t)?
+        .FontFamily | .FontFaces | .FontFace => { t.post = .Some(load_font(x, r)?) }
+        .GlobalStyles => { t.post = .Some(load_styles(x, r, "id")?) }
+        .GlobalStylesRevisions | .GlobalStylesRevision => { t.post = .Some(load_styles(x, r, "parent")?) }
+        .User => { t.user = .Some(load_user(x, p_int(r, "id"))?) }
+        // Nobody is logged in: `GET` answers with its own error, the rest are not allowed.
+        .Me => { t.user = x.auth.user.clone() }
+        .AppPasswords | .AppPassword | .AppPasswordIntrospect => { t.user = .Some(password_owner(x, r)?) }
+        _ => {}
+    }
+    t.found = true
+}
+
+priv fn target_post(t: Target) -> bp.core.Post {
+    match t.post {
+        .Some(p) => p.clone()
+        .None => bp.core.Post {}
+    }
+}
+
+priv fn target_term(t: Target) -> bp.core.Term {
+    match t.term {
+        .Some(v) => v.clone()
+        .None => bp.core.Term {}
+    }
+}
+
+priv fn target_user(t: Target) -> bp.core.User {
+    match t.user {
+        .Some(v) => v.clone()
+        .None => bp.core.User {}
+    }
+}
+
+priv fn target_comment(t: Target) -> bp.core.Comment {
+    match t.comment {
+        .Some(v) => v.clone()
+        .None => bp.core.Comment {}
+    }
+}
+
+priv fn permit_me(x: Cx, r: Req, t: Target, method: str) needs { RestIo } fails { RestErr, bp.core.BpError } {
+    if method == "GET" { return }
+    if t.user is .None { fail err("rest_user_invalid_id", "Invalid user ID.", 404) }
+    permit_user(x, r, target_user(t), method)?
+}
+
+priv fn permit(x: Cx, r: Req, t: Target, method: str) needs { RestIo } fails { RestErr, bp.core.BpError } {
+    match r.route.kind {
+        .Posts => {
+            permit_posts(x, r, method)?
+            if method == "POST" && post_type(r.route).slug == "attachment" { permit_upload(x, r)? }
+        }
+        .MediaPostProcess | .MediaEdit | .MediaSideload | .MediaFinalize => permit_media(x, r, target_post(t))?
+        .Post => permit_post(x, r, target_post(t), method)?
+        .Revisions | .Revision => permit_revisions(x, r, target_post(t), method)?
+        .Autosaves | .Autosave => permit_autosaves(x, r, target_post(t), method)?
+        .Terms => permit_terms(x, r, method)?
+        .Term => permit_term(x, r, target_term(t), method)?
+        .MenuLocations | .MenuLocation => permit_locations(x)?
+        .Themes | .Theme => permit_themes(x, r)?
+        .Templates | .Template | .TemplateLookup => permit_templates(x, if r.route.kind is .TemplateLookup { "POST" } else { method })?
+        .TemplateRevisions | .TemplateRevision | .TemplateAutosaves | .TemplateAutosave => permit_template_history(x, r, method)?
+        .GlobalStyles => permit_styles(x, r, target_post(t), method)?
+        .GlobalStylesRevisions | .GlobalStylesRevision => permit_style_revisions(x, target_post(t))?
+        .GlobalStylesTheme | .GlobalStylesVariations => permit_theme_styles(x)?
+        .Comments => permit_comments(x, r, method)?
+        .Comment => permit_comment(x, r, target_comment(t), t.post, method)?
+        .Users => permit_users(x, r, method)?
+        .User => permit_user(x, r, target_user(t), method)?
+        .Me => permit_me(x, r, t, method)?
+        .AppPasswords | .AppPassword => permit_passwords(x, r, target_user(t), method)?
+        .AppPasswordIntrospect => if uid(x) == 0 || uid(x) != target_user(t).id { fail refuse(x, "rest_cannot_introspect_app_password_for_non_authenticated_user", "The authenticated application password can only be introspected for the current user.") }
+        .Types | .Type => permit_types(x, r)?
+        .Taxonomies | .Taxonomy => permit_taxonomies(x, r)?
+        .Statuses | .Status => permit_statuses(x, r)?
+        .FontCollections | .FontCollection | .FontFamilies | .FontFamily | .FontFaces | .FontFace => permit_fonts(x, r, method)?
+        .Sidebars | .Sidebar | .Widgets | .Widget | .WidgetTypes | .WidgetType | .WidgetEncode | .WidgetRender => permit_widgets(x, r)?
+        .Settings => if !can(x, "manage_options") { fail forbidden(x) }
+        .Plugins | .Plugin => permit_plugins(x, r, method)?
+        .HealthTest | .DirectorySizes => permit_health(x)?
+        .Abilities | .Ability | .AbilityRun | .AbilityCategories | .AbilityCategory => permit_abilities(x, r)?
+        .BlockTypes | .BlockType => permit_block_types(x, r)?
+        .BlockRenderer => permit_renderer(x, r)?
+        .Patterns => permit_editors(x, "rest_cannot_view", "Sorry, you are not allowed to view the registered block patterns.")?
+        .PatternCategories => permit_editors(x, "rest_cannot_view", "Sorry, you are not allowed to view the registered block pattern categories.")?
+        .PatternDirectory | .BlockDirectory => permit_directory(x, r)?
+        .Icons | .Icon | .IconCollections | .IconCollection => permit_icons(x, r)?
+        .ViewConfig | .EntityActions | .EntityFields => permit_entity(x, r)?
+        .UrlDetails => permit_url_details(x)?
+        .ThemeExport => if !can(x, "export") || !can(x, "edit_theme_options") { fail refuse(x, "rest_cannot_export_templates", "Sorry, you are not allowed to export templates and template parts.") }
+        .NavigationFallback => permit_fallback(x, r)?
+        .OembedProxy => permit_proxy(x)?
+        _ => {}
+    }
+}
+
+priv fn handle(x: Cx, mut r: Req, t: Target) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+    match r.route.kind {
+        .Index => index_out(x, r)?
+        .NsIndex => namespace_out(x, r)
+        .Batch => batch_out(x, r)
+        .Posts => if r.method == "POST" {
+            if post_type(r.route).slug == "nav_menu_item" { save_menu_item(x, mut r, .None)? } else if post_type(r.route).slug == "attachment" { create_media(x, mut r)? } else { create_post(x, mut r)? }
+        } else { list_posts(x, r)? }
+        .Post => match verb(r.method) {
+            "GET" => get_post_out(x, r, target_post(t))?
+            "DELETE" => delete_post(x, mut r, target_post(t))?
+            _ => if post_type(r.route).slug == "nav_menu_item" { save_menu_item(x, mut r, .Some(target_post(t)))? } else { update_post(x, mut r, target_post(t))? }
+        }
+        .MediaPostProcess => finish_media(x, mut r, target_post(t))?
+        .MediaEdit => edit_media(x, mut r, target_post(t))?
+        .MediaSideload => sideload_media(x, r, target_post(t))?
+        .MediaFinalize => finalize_media(x, mut r, target_post(t))?
+        .Revisions => list_revisions(x, r, target_post(t))?
+        .Revision => revision_out(x, r, t.rev ?? bp.core.Revision {}, "")?
+        .Autosaves => if r.method == "POST" { create_autosave(x, mut r, target_post(t))? } else { list_autosaves(x, r, target_post(t))? }
+        .Autosave => get_autosave(x, r, target_post(t))?
+        .Terms => if r.method == "POST" { create_term(x, mut r)? } else { list_terms(x, r)? }
+        .Term => match verb(r.method) {
+            "GET" => term_out(x, r, target_term(t))?
+            "DELETE" => delete_term(x, mut r, target_term(t))?
+            _ => update_term(x, mut r, target_term(t))?
+        }
+        .MenuLocations | .MenuLocation => locations_out(x, r)?
+        .Themes | .Theme => themes_out(x, r)?
+        .Templates => if r.method == "POST" { save_template(x, mut r, .None)? } else { templates_out(x, r)? }
+        .Template => if verb(r.method) == "GET" { get_template(x, r)? } else { change_template(x, mut r)? }
+        .TemplateLookup => lookup_template(x, r)?
+        .TemplateRevisions | .TemplateRevision | .TemplateAutosaves | .TemplateAutosave => template_history(x, mut r)?
+        .GlobalStyles => if verb(r.method) == "GET" { styles_out(x, r, target_post(t))? } else { save_styles(x, mut r, target_post(t))? }
+        .GlobalStylesRevisions | .GlobalStylesRevision => styles_revisions(x, r, target_post(t))?
+        .GlobalStylesTheme | .GlobalStylesVariations => theme_styles(x, r)?
+        .Comments => if r.method == "POST" { create_comment(x, mut r)? } else { list_comments(x, r)? }
+        .Comment => match verb(r.method) {
+            "GET" => comment_out(x, r, target_comment(t))?
+            "DELETE" => delete_comment(x, mut r, target_comment(t))?
+            _ => update_comment(x, mut r, target_comment(t))?
+        }
+        .Users => if r.method == "POST" { create_user(x, mut r)? } else { list_users(x, r)? }
+        .User | .Me => match verb(r.method) {
+            "GET" => {
+                if t.user is .None { fail err("rest_not_logged_in", "You are not currently logged in.", 401) }
+                user_out(x, r, target_user(t))?
+            }
+            "DELETE" => delete_user(x, mut r, target_user(t))?
+            _ => update_user(x, mut r, target_user(t))?
+        }
+        .AppPasswords => passwords_out(x, r, target_user(t))?
+        .AppPassword => password_out(x, r, target_user(t))?
+        .AppPasswordIntrospect => introspect_out(x, r, target_user(t))?
+        .JwtToken => token_out(x, r)?
+        .JwtValidate => validate_out(x)?
+        .Types | .Type => types_out(x, r)?
+        .Taxonomies | .Taxonomy => taxonomies_out(x, r)?
+        .Statuses | .Status => statuses_out(x, r)?
+        .FontCollections | .FontCollection => collections_out(x, r)?
+        .FontFamilies | .FontFamily | .FontFaces | .FontFace => fonts_out(x, mut r, target_post(t))?
+        .Sidebars | .Sidebar => sidebars_out(x, r)?
+        .Widgets | .Widget => widgets_out(x, mut r)?
+        .WidgetTypes | .WidgetType => widget_types_out(x, r)?
+        .WidgetEncode => encode_widget(x, r)?
+        .WidgetRender => render_widget(x, r)?
+        .Settings => if verb(r.method) == "GET" { settings_out(x, r)? } else { save_settings(x, r)? }
+        .Search => search_out(x, r)?
+        .Plugins | .Plugin => plugins_out(x, r)?
+        .HealthTest => health_out(x, r)
+        .DirectorySizes => directory_sizes(x, r)?
+        .Abilities | .Ability | .AbilityCategories | .AbilityCategory => abilities_out(x, r)?
+        .AbilityRun => run_ability(x, r)?
+        .BlockTypes | .BlockType => block_types_out(x, r)?
+        .BlockRenderer => block_preview(x, r)?
+        .Patterns => patterns_out(x, r)
+        .PatternCategories => pattern_categories_out(x, r)
+        .PatternDirectory | .BlockDirectory => directory_out(x, r)?
+        .Icons | .Icon | .IconCollections | .IconCollection => icons_out(x, r)?
+        .ViewConfig | .EntityActions | .EntityFields => entity_out(x, r)
+        .UrlDetails => url_details(x, r)?
+        .NavigationFallback => fallback_out(x, r)?
+        .OembedEmbed => oembed_out(x, r)?
+        .OembedProxy => oembed_proxy(x, r)?
+        // The answer of a request is text, which a ZIP file is not.
+        .ThemeExport => fail err("unable_to_create_file", "Unable to open export file (archive) for writing.", 500)
+    }
+}

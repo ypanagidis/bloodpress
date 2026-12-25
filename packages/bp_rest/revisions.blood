@@ -1,0 +1,165 @@
+namespace bp.rest
+
+// Revisions and autosaves of posts.
+
+/// A revision with its date on the site's clock.
+priv struct Rev { v: bp.core.Revision, date: str }
+
+priv fn rev_of(x: Cx, v: bp.core.Revision) -> Rev needs { RestIo } fails { bp.core.BpError } { Rev { v: v.clone(), date: site_time(x, "${v.created_at}Z")? } }
+
+priv fn permit_revisions(x: Cx, r: Req, parent: bp.core.Post, method: str) fails { RestErr } {
+    if method == "DELETE" {
+        if !can_delete(x, parent) { fail refuse(x, "rest_cannot_delete", "Sorry, you are not allowed to delete revisions of this post.") }
+        if !can_edit(x, parent) { fail refuse(x, "rest_cannot_read", "Sorry, you are not allowed to view revisions of this post.") }
+        // `delete_post` maps to `do_not_allow` for a revision in WordPress, for everyone.
+        fail refuse(x, "rest_cannot_delete", "Sorry, you are not allowed to delete this revision.")
+    }
+    if !can_edit(x, parent) { fail refuse(x, "rest_cannot_read", "Sorry, you are not allowed to view revisions of this post.") }
+}
+
+priv fn write_revision(mut s: Sink, x: Cx, r: Req, pt: bp.core.PostTypeDef, rev: Rev, preview: str) needs { RestIo } fails { bp.core.BpError } {
+    let f = r.f
+    let v = rev.v
+    s.w.begin_object()
+    put_int(mut s, f, "author", v.author_id)
+    put_date(mut s, f, "date", rev.date)
+    put_date(mut s, f, "date_gmt", v.created_at)
+    put_int(mut s, f, "id", v.id)
+    put_date(mut s, f, "modified", rev.date)
+    put_date(mut s, f, "modified_gmt", v.created_at)
+    put_int(mut s, f, "parent", v.post_id)
+    put_str(mut s, f, "slug", if v.post_id == 0 { v.post_name } else { "${v.post_id}-${if v.is_autosave { "autosave" } else { "revision" }}-v1" })
+    put_text(mut s, f, "guid", "${home_url(x)}/?p=${v.id}", "${home_url(x)}/?p=${v.id}")
+    put_text(mut s, f, "title", v.post_title, bp.core.wptexturize(v.post_title).trim())
+    if has(f, "content") {
+        let html = ""
+        if has(f, "content.rendered") {
+            let st = bp.blocks.RenderState.new()
+            let as_post = bp.core.Post { id: v.id, post_content: v.post_content.clone(), post_title: v.post_title.clone(), post_type: "revision", post_author: v.author_id }
+            let ctx = bp.blocks.RenderContext { post: .Some(as_post.clone()), site: x.env.config.clone(), now: x.now }
+            load_blocks(x, mut ctx, [as_post])?
+            html = bp.blocks.render_content(v.post_content, ctx, x.env.render_env, mut st)
+        }
+        put_text(mut s, f, "content", v.post_content, html)
+    }
+    put_text(mut s, f, "excerpt", v.post_excerpt, if v.post_excerpt.len() == 0 { "" } else { bp.core.wpautop(bp.core.wptexturize(v.post_excerpt)) })
+    if has(f, "meta") { put_j(mut s, f, "meta", meta_json(pt, v.meta_json)) }
+    put_str(mut s, f, "preview_link", preview)
+    if v.post_id > 0 { write_links(mut s, x, r, [link("parent", "${x.root}${type_base(pt)}/${v.post_id}")]) }
+    s.w.end_object()
+}
+
+/// Revisions and autosaves of a post, as `WP_Query` finds both.
+priv fn list_revisions(x: Cx, r: Req, parent: bp.core.Post) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+    let pt = post_type(r.route)
+    if p_text(r, "orderby") == "relevance" && p_text(r, "search").len() == 0 { fail err("rest_no_search_term_defined", "You need to define a search term to order by relevance.", 400) }
+    if p_text(r, "orderby") == "include" && p_ints(r, "include").len() == 0 { fail err("rest_orderby_include_missing_include", "You need to define an include parameter to order by include.", 400) }
+    let q = Sql {}
+    q.text = "post_id = ${bind(mut q, bp.db.p_i64(parent.id))}"
+    if p_ints(r, "include").len() > 0 { q.text.push(" AND id = ANY(${bind(mut q, bp.db.p_ids(p_ints(r, "include")))}::bigint[])") }
+    if p_ints(r, "exclude").len() > 0 { q.text.push(" AND id <> ALL(${bind(mut q, bp.db.p_ids(p_ints(r, "exclude")))}::bigint[])") }
+    if p_text(r, "search").len() > 0 {
+        let n = bind(mut q, bp.db.p_str(p_text(r, "search").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")))
+        q.text.push(" AND (bp_norm_text(post_title) LIKE '%' || bp_norm_text($n) || '%' OR bp_norm_text(post_content) LIKE '%' || bp_norm_text($n) || '%')")
+    }
+    let total = bp.db.first_i64(x.env.db.query("SELECT count(*) FROM bp_post_revisions WHERE ${q.text}", q.params, 0)?)
+    let dir = if p_text(r, "order") == "asc" { "ASC" } else { "DESC" }
+    let key = match p_text(r, "orderby") {
+        "id" => "id"
+        "title" => "post_title"
+        "include" => "array_position(${bind(mut q, bp.db.p_ids(p_ints(r, "include")))}::bigint[], id)"
+        _ => "created_at"
+    }
+    let per_page = p_int(r, "per_page")
+    let page = std.num.max(p_int(r, "page"), 1)
+    let offset = if given(r, "offset") { std.num.max(p_int(r, "offset"), 0) } else if per_page > 0 { std.i64.saturating_mul(page - 1, per_page) } else { 0 }
+    let pages: i64 = if per_page > 0 { pages_for(total, per_page) } else if total > 0 { 1 } else { 0 }
+    if total > 0 && p_int(r, "offset") >= total { fail err("rest_revision_invalid_offset_number", "The offset number requested is larger than or equal to the number of available revisions.", 400) }
+    if total > 0 && p_int(r, "offset") == 0 && page > pages { fail err("rest_revision_invalid_page_number", "The page number requested is larger than the number of pages available.", 400) }
+    // A thousand revisions is more than any screen shows; the rest is reached by page.
+    let limit = if per_page > 0 { per_page } else { 1000 }
+    let ids = x.env.db.query("SELECT id FROM bp_post_revisions WHERE ${q.text} ORDER BY $key $dir, id $dir LIMIT $limit OFFSET $offset", q.params, 0)?
+    let s = new_sink()
+    s.w.begin_array()
+    for row in ids.rows {
+        if bp.db.get_revision(x.env.db, bp.db.col_i64(row, 0))? is .Some(v) { write_revision(mut s, x, r, pt, rev_of(x, v)?, "")? }
+    }
+    s.w.end_array()
+    let out = Out { body: s.w.finish() }
+    page_headers(mut out, x, r, "${type_base(pt)}/${parent.id}/revisions", total, pages, page)
+    out
+}
+
+priv fn load_revision(x: Cx, r: Req, parent: bp.core.Post) -> bp.core.Revision needs { RestIo } fails { RestErr, bp.core.BpError } {
+    let .Some(v) = bp.db.get_revision(x.env.db, p_int(r, "id"))? else { fail err("rest_post_invalid_id", "Invalid revision ID.", 404) }
+    if v.post_id != parent.id { fail err("rest_revision_parent_id_mismatch", "The revision does not belong to the specified parent with id of \"${parent.id}\"", 404) }
+    v
+}
+
+priv fn revision_out(x: Cx, r: Req, v: bp.core.Revision, preview: str) -> Out needs { RestIo } fails { bp.core.BpError } {
+    let s = new_sink()
+    write_revision(mut s, x, r, post_type(r.route), rev_of(x, v)?, preview)?
+    Out { body: s.w.finish() }
+}
+
+// Autosaves.
+
+/// `get_preview_post_link()` for an autosave of `p`, or for `p` itself.
+priv fn preview_link(x: Cx, p: bp.core.Post, autosave: bool) -> str needs { RestIo } fails { bp.core.BpError } {
+    let pt = x.env.registry.get_post_type(p.post_type)
+    if pt is .Some(d) { if !d.viewable { return "" } }
+    let url = post_link(x, p)?
+    if autosave {
+        url = bp.core.add_query_arg(url, "preview_id", "${p.id}")
+        url = bp.core.add_query_arg(url, "preview_nonce", bp.core.wp_create_nonce(x.env.config, "post_preview_${p.id}", uid(x), x.auth.token, x.now))
+    }
+    bp.core.add_query_arg(url, "preview", "true")
+}
+
+priv fn list_autosaves(x: Cx, r: Req, parent: bp.core.Post) -> Out needs { RestIo } fails { bp.core.BpError } {
+    let link_to = preview_link(x, parent, true)?
+    let s = new_sink()
+    s.w.begin_array()
+    for v in bp.db.list_autosaves(x.env.db, parent.id)? { write_revision(mut s, x, r, post_type(r.route), rev_of(x, v)?, link_to)? }
+    s.w.end_array()
+    Out { body: s.w.finish() }
+}
+
+priv fn get_autosave(x: Cx, r: Req, parent: bp.core.Post) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+    let all = bp.db.list_autosaves(x.env.db, parent.id)?
+    if all.len() == 0 { fail err("rest_post_no_autosave", "There is no autosave revision for this post.", 404) }
+    let pick = all[0].clone()
+    for v in all { if v.id == p_int(r, "id") { pick = v.clone() } }
+    revision_out(x, r, pick, preview_link(x, parent, true)?)?
+}
+
+/// Saves into the user's own draft, or beside a post that is published, someone else's or locked.
+priv fn create_autosave(x: Cx, mut r: Req, parent: bp.core.Post) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+    let pt = post_type(r.route)
+    let draft = parent.post_status == "draft" || parent.post_status == "auto-draft"
+    let locked = false
+    if bp.db.get_lock(x.env.db, parent.id)? is .Some(l) { locked = l.user_id != uid(x) && l.locked_at > x.now - bp.db.LOCK_WINDOW_SEC }
+    if draft && parent.post_author == uid(x) && !locked {
+        let saved = save_post(x, r, pt, parent, false)?
+        set_context(x, mut r, "edit")
+        let as_rev = bp.core.Revision { id: saved.id, post_id: 0, author_id: saved.post_author, post_title: saved.post_title.clone(), post_content: saved.post_content.clone(), post_excerpt: saved.post_excerpt.clone(), post_name: saved.post_name.clone(), meta_json: saved.meta_json.clone(), created_at: saved.post_date_gmt.clone() }
+        return revision_out(x, r, as_rev, preview_link(x, saved, false)?)?
+    }
+    let next = apply_request(x, r, pt, parent)?
+    set_context(x, mut r, "edit")
+    let same = squeeze(next.post_title) == squeeze(parent.post_title) && squeeze(next.post_content) == squeeze(parent.post_content) && squeeze(next.post_excerpt) == squeeze(parent.post_excerpt) && next.meta_json == parent.meta_json
+    if same { for v in bp.db.list_autosaves(x.env.db, parent.id)? { if v.author_id == uid(x) { return revision_out(x, r, v, preview_link(x, parent, true)?)? } } }
+    let saved = bp.db.upsert_autosave(x.env.db, parent.id, uid(x), next.post_title, next.post_content, next.post_excerpt, next.meta_json)?
+    revision_out(x, r, saved, preview_link(x, parent, true)?)?
+}
+
+/// `normalize_whitespace()`
+priv fn squeeze(s: str) -> str { std.text.join(std.text.split_whitespace(s), " ") }
+
+priv fn permit_autosaves(x: Cx, r: Req, parent: bp.core.Post, method: str) fails { RestErr } {
+    if method == "POST" {
+        permit_update(x, r, parent)?
+        return
+    }
+    if !can_edit(x, parent) { fail refuse(x, "rest_cannot_read", "Sorry, you are not allowed to view autosaves of this post.") }
+}

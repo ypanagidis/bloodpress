@@ -1,0 +1,628 @@
+namespace bp.rest
+
+// Tests against a live PostgreSQL. Each has a schema and a theme folder of its own, which are
+// removed at the end, so they can run together and never touch a real site.
+
+priv struct Wrong { what: str }
+
+priv struct TestSite { env: RestEnv, schema: str, dir: str }
+
+priv const SITE: str = "http://127.0.0.1:8080"
+
+priv fn test_db() -> bp.db.DbConfig { bp.db.DbConfig { host: "127.0.0.1", port: 8473, user: "bloodpress", password: "bloodpress", database: "bloodpress_native", max_conns: 4, min_idle: 1 } }
+
+priv fn write_test_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write(path, std.bytes.of_str(text))? }
+
+/// A small block theme.
+priv fn write_theme(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for d in ["templates", "parts", "patterns", "styles/blocks"] { std.sys.Fs.make_dir_all("$dir/$d")? }
+    write_test_file("$dir/style.css", "/*\nTheme Name: Test Theme\nVersion: 1.0\n*/")?
+    write_test_file("$dir/theme.json", r##"{"version":3,"settings":{"color":{"palette":[{"slug":"base","color":"#ffffff","name":"Base"}]}},"styles":{"color":{"background":"#ffffff"}},"templateParts":[{"name":"header","title":"Header","area":"header"}],"customTemplates":[{"name":"wide","title":"Wide","postTypes":["page"]}]}"##)?
+    write_test_file("$dir/templates/index.html", "<!-- wp:template-part {\"slug\":\"header\"} /-->\n\n<!-- wp:pattern {\"slug\":\"test/hello\"} /-->")?
+    write_test_file("$dir/templates/single.html", "<!-- wp:post-title /-->")?
+    write_test_file("$dir/parts/header.html", "<!-- wp:site-title /-->")?
+    write_test_file("$dir/patterns/hello.php", "<?php\n/**\n * Title: Hello\n * Slug: test/hello\n * Categories: text\n */\n?>\n<!-- wp:paragraph -->\n<p><?php echo esc_html__( 'Hello & welcome', 'test' ); ?></p>\n<!-- /wp:paragraph -->")?
+    write_test_file("$dir/styles/dark.json", r##"{"version":3,"title":"Dark","styles":{"color":{"background":"#000000"}}}"##)?
+    write_test_file("$dir/styles/blocks/soft.json", r#"{"version":3,"title":"Soft","slug":"soft","blockTypes":["core/quote"],"styles":{}}"#)?
+    write_test_file("$dir/functions.php", "<?php\nfunction test_setup() {\n\tregister_sidebar( array( 'name' => 'Footer', 'id' => 'footer-1', 'before_widget' => '<section id=\"%1$$s\" class=\"%2$$s\">', 'after_widget' => '</section>', 'before_title' => '<h2>', 'after_title' => '</h2>' ) );\n\tadd_image_size( 'hero', 320, 100, true );\n}\n")?
+}
+
+priv fn open_site() -> TestSite needs { std.sys.Host } fails { bp.core.BpError, std.sys.IoError, std.Malformed } {
+    let id = cut(bp.core.sha256_hex(std.bytes.of_str(random_password() catch { std.os.Errno { .. } => "seed" })), 0, 12)
+    let schema = "bprest_$id"
+    let dir = "/tmp/bp-rest-tests/$id"
+    std.sys.Fs.make_dir_all("$dir/uploads")?
+    write_theme("$dir/theme")?
+    let core = std.sys.Fs.read_text("schema/001_core.sql")?
+    let config = bp.core.SiteConfig { site_url: SITE.clone(), home_url: SITE.clone(), blog_name: "Test Site", theme_dir: "$dir/theme", uploads_dir: "$dir/uploads", active_theme: "test" }
+    let render_env = bp.blocks.RenderEnv.load("", "$dir/theme")
+    let cache = bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 10_000_000, shards: 4 })?
+    match move try open_database(schema, core) {
+        .Ok(db) => TestSite { env: RestEnv { db, cache, config, registry: bp.core.SiteRegistry.wp_default("7.2"), render_env }, schema, dir }
+        .Err(e) => {
+            cache.close()
+            fail e
+        }
+    }
+}
+
+priv fn open_database(schema: str, core: str) -> bp.db.Db needs { std.sys.Host } fails { bp.core.BpError } {
+    let admin = bp.db.Db.open(test_db())?
+    defer admin.close()
+    let _ = admin.simple_query("CREATE SCHEMA $schema")?
+    let db = bp.db.Db.open(bp.db.DbConfig { schema: schema.clone(), ..test_db() })?
+    let ready = try prepare_database(db, core)
+    if ready is .Err(e) {
+        let _ = try db.simple_query("DROP SCHEMA $schema CASCADE")
+        db.close()
+        fail e
+    }
+    move db
+}
+
+priv fn prepare_database(db: bp.db.Db, core: str) needs { std.sys.Host } fails { bp.core.BpError } {
+    bp.db.apply_schema(db, core, [])?
+    let hash = bp.core.hash_wp_password("secret") catch { std.os.Errno { .. } => "" }
+    bp.db.seed_default_site(db, SITE, "Test Site", "admin", hash, "admin@example.org")?
+    let _ = bp.db.create_user(db, bp.core.User { user_login: "reader", user_pass: "x", user_nicename: "reader", user_email: "reader@example.org", display_name: "Reader", roles: ["subscriber"] })?
+    let _ = bp.db.create_user(db, bp.core.User { user_login: "writer", user_pass: "x", user_nicename: "writer", user_email: "writer@example.org", display_name: "Writer", roles: ["contributor"] })?
+}
+
+priv const ADMIN: i64 = 1
+priv const READER: i64 = 2
+priv const WRITER: i64 = 3
+
+priv fn close_site(move s: TestSite) needs { std.sys.Host } {
+    let TestSite { env, schema, dir } = move s
+    let RestEnv { db, cache, .. } = move env
+    let _ = try db.simple_query("SET client_min_messages = warning; DROP SCHEMA $schema CASCADE")
+    cache.close()
+    db.close()
+    if dir.starts_with("/tmp/bp-rest-tests/") { std.sys.Fs.remove_tree(dir) catch { std.sys.IoError { .. } => {} } }
+}
+
+/// "" when all went well, else what did not.
+priv fn verdict(r: Result<(), Wrong>) -> str {
+    match r {
+        .Ok(_) => ""
+        .Err(e) => e.what.clone()
+    }
+}
+
+// Asking.
+
+priv struct Reply { status: i64, j: bp.blocks.J, headers: Vec<(str, str)>, body: str }
+
+priv fn bearer(env: RestEnv, who: i64) -> Vec<(str, str)> needs { std.sys.Clock } { if who > 0 { [("Authorization", "Bearer ${bp.core.sign_jwt(env.config.jwt_secret, who, SITE, unix_now(), 600)}")] } else { [] } }
+
+priv fn send(env: RestEnv, method: str, url: str, headers: Vec<(str, str)>, body: [u8]) -> Reply needs { std.sys.Host } {
+    let kind = header_of(headers, "Content-Type") ?? (if body.len() > 0 { "application/json" } else { "" })
+    let r = handle_rest(env, RestRequest { method: method.clone(), path: before(url, "?"), query: after(url, "?"), headers: headers.clone(), body: body.to_vec(), content_type: kind })
+    Reply { status: r.status.to_i64(), j: bp.blocks.J.parse(r.body) ?? bp.blocks.J.null(), headers: r.headers.clone(), body: r.body.clone() }
+}
+
+/// Sends a request as a user, 0 for a visitor, and insists on the status.
+priv fn ask(env: RestEnv, who: i64, method: str, url: str, body: str, status: i64) -> Reply needs { std.sys.Host } fails { Wrong } {
+    let r = send(env, method, url, bearer(env, who), std.bytes.of_str(body))
+    if r.status != status { fail Wrong { what: "$method $url as $who: status ${r.status}, not $status: ${cut(r.body, 0, 400)}" } }
+    r
+}
+
+priv fn get(env: RestEnv, who: i64, url: str) -> bp.blocks.J needs { std.sys.Host } fails { Wrong } { ask(env, who, "GET", url, "", 200)?.j }
+
+/// Asks for something that has to be refused with this error.
+priv fn refused(env: RestEnv, who: i64, method: str, url: str, body: str, status: i64, code: str) needs { std.sys.Host } fails { Wrong } {
+    same("$method $url as $who", ask(env, who, method, url, body, status)?.j.str_at(["code"]), code)?
+}
+
+priv fn same(what: str, got: str, want: str) fails { Wrong } { if got != want { fail Wrong { what: "$what: got \"${cut(got, 0, 600)}\", not \"$want\"" } } }
+
+priv fn yes(what: str, ok: bool) fails { Wrong } { if !ok { fail Wrong { what: what.clone() } } }
+
+priv fn names_of(list: bp.blocks.J, key: str) -> str { std.text.join([one.copy_at([key.clone()]).scalar() for one in list.items], " ") }
+
+priv fn header_is(r: Reply, name: str, want: str) fails { Wrong } { same("header $name", header_of(r.headers, name) ?? "", want)? }
+
+// Signing in.
+
+priv fn cookie_for(env: RestEnv) -> (str, str) needs { std.sys.Host } fails { bp.core.BpError } {
+    let user = bp.db.get_user(env.db, ADMIN)? ?? bp.core.User {}
+    let now = unix_now()
+    bp.db.create_session(env.db, bp.core.UserSession { token_hash: bp.core.sha256_hex(std.bytes.of_str("test-token")), user_id: ADMIN, ip: "127.0.0.1", user_agent: "test", login_at: now, expires_at: now + 3600 })?
+    let raw = bp.core.build_auth_cookie(env.config, user, now + 3600, "test-token", "logged_in")
+    ("${bp.core.logged_in_cookie_name(SITE)}=${bp.core.url_encode(raw)}", bp.core.wp_create_nonce(env.config, "wp_rest", ADMIN, "test-token", now))
+}
+
+priv fn try_signing_in(env: RestEnv) needs { std.sys.Host } fails { Wrong } {
+    let c = cookie_for(env) catch { e => fail Wrong { what: "cookie: ${e.message()}" } }
+    let me = "/wp/v2/users/me"
+    let good = send(env, "GET", me, [("Cookie", c.0.clone()), ("X-WP-Nonce", c.1.clone())], [])
+    same("cookie and nonce", "${good.status} ${good.j.str_at(["name"])}", "200 admin")?
+    yes("a fresh nonce comes back", bp.core.wp_verify_nonce(env.config, header_of(good.headers, "X-WP-Nonce") ?? "", "wp_rest", ADMIN, "test-token", unix_now()) > 0)?
+    yes("answers to a user are not cached", (header_of(good.headers, "Cache-Control") ?? "").contains("no-store"))?
+    same("the nonce as a parameter", "${send(env, "GET", "$me?_wpnonce=${c.1}", [("Cookie", c.0.clone())], []).status}", "200")?
+    let bad = send(env, "GET", me, [("Cookie", c.0.clone()), ("X-WP-Nonce", "abcdef0123")], [])
+    same("a wrong nonce", "${bad.status} ${bad.j.str_at(["code"])}", "403 rest_cookie_invalid_nonce")?
+    // Without a nonce the cookie counts for nothing, so other sites cannot act for the user.
+    let none = send(env, "GET", me, [("Cookie", c.0.clone())], [])
+    same("no nonce", "${none.status} ${none.j.str_at(["code"])}", "401 rest_not_logged_in")?
+    same("no nonce, public route", "${send(env, "GET", "/wp/v2/posts", [("Cookie", c.0.clone())], []).status}", "200")?
+    same("no nonce, writing", "${send(env, "POST", "/wp/v2/posts", [("Cookie", c.0.clone())], b"{\"title\":\"x\"}").status}", "401")?
+
+    let token = ask(env, 0, "POST", "/jwt-auth/v1/token", r#"{"username":"admin","password":"secret"}"#, 200)?.j
+    same("token user", token.str_at(["user_nicename"]), "admin")?
+    let auth = "Bearer ${token.str_at(["token"])}"
+    same("valid token", send(env, "POST", "/jwt-auth/v1/token/validate", [("Authorization", auth.clone())], []).j.str_at(["code"]), "jwt_auth_valid_token")?
+    same("me by token", "${send(env, "GET", me, [("Authorization", auth.clone())], []).j.copy_at(["id"]).scalar()}", "1")?
+    let forged = send(env, "GET", me, [("Authorization", "${auth}x")], [])
+    same("forged token", "${forged.status} ${forged.j.str_at(["code"])}", "403 jwt_auth_invalid_token")?
+    yes("wrong password", ask(env, 0, "POST", "/jwt-auth/v1/token", r#"{"username":"admin","password":"no"}"#, 403)?.j.str_at(["code"]).contains("incorrect_password"))?
+
+    let made = ask(env, ADMIN, "POST", "$me/application-passwords", r#"{"name":"Phone"}"#, 201)?.j
+    let basic = [("Authorization", "Basic ${std.enc.base64_str(std.bytes.of_str("admin:${made.str_at(["password"])}"), .Standard)}")].to_vec()
+    same("application password", "${send(env, "GET", me, basic, []).status}", "200")?
+    same("introspect", send(env, "GET", "$me/application-passwords/introspect", basic, []).j.str_at(["name"]), "Phone")?
+    let _ = ask(env, ADMIN, "DELETE", "$me/application-passwords/${made.str_at(["uuid"])}", "", 200)?
+    same("revoked", "${send(env, "GET", me, basic, []).status}", "401")?
+}
+
+test "signing in: cookie with nonce, token, application password" {
+    provide { std.sys.Host } {
+        let s = open_site()?
+        let done = try try_signing_in(s.env)
+        close_site(move s)
+        std.test.assert_eq("signing in: ${verdict(done)}", verdict(done), "")
+    }
+}
+
+// The life of a post in the block editor.
+
+priv fn try_editing(env: RestEnv) needs { std.sys.Host } fails { Wrong } {
+    let posts = "/wp/v2/posts"
+    refused(env, 0, "POST", posts, r#"{"title":"x"}"#, 401, "rest_cannot_create")?
+    refused(env, READER, "POST", posts, r#"{"title":"x"}"#, 403, "rest_cannot_create")?
+    refused(env, WRITER, "POST", posts, r#"{"title":"x","status":"publish"}"#, 403, "rest_cannot_publish")?
+    let made = ask(env, ADMIN, "POST", posts, r#"{"title":"First & last","content":"<!-- wp:paragraph -->\n<p>One</p>\n<!-- /wp:paragraph -->","status":"draft"}"#, 201)?
+    let id = made.j.copy_at(["id"]).scalar()
+    let one = "$posts/$id"
+    header_is(made, "Location", "$SITE/wp-json$one")?
+    same("raw title", made.j.str_at(["title", "raw"]), "First & last")?
+    same("rendered title", made.j.str_at(["title", "rendered"]), "First &#038; last")?
+    refused(env, 0, "GET", one, "", 401, "rest_forbidden")?
+
+    let auto = ask(env, ADMIN, "POST", "$one/autosaves", r#"{"title":"Autosaved","content":"<!-- wp:paragraph -->\n<p>One</p>\n<!-- /wp:paragraph -->"}"#, 200)?.j
+    yes("a draft's autosave is of that post", auto.copy_at(["id"]).scalar() == id || auto.copy_at(["parent"]).scalar() == id)?
+
+    let live = ask(env, ADMIN, "PUT", one, r#"{"title":"First","status":"publish","excerpt":"Short"}"#, 200)?.j
+    same("published", "${live.str_at(["status"])} ${live.str_at(["slug"])}", "publish first")?
+    same("rendered blocks", get(env, 0, one)?.str_at(["content", "rendered"]).trim(), "<p class=\"wp-block-paragraph\">One</p>")?
+    yes("visitors get no raw text", !get(env, 0, one)?.copy_at(["content"]).has("raw"))?
+    refused(env, 0, "GET", "$one?context=edit", "", 401, "rest_forbidden_context")?
+
+    let _ = ask(env, ADMIN, "POST", one, r#"{"content":"<!-- wp:paragraph -->\n<p>Two</p>\n<!-- /wp:paragraph -->"}"#, 200)?
+    let revisions = ask(env, ADMIN, "GET", "$one/revisions", "", 200)?
+    yes("the second edit left a revision", revisions.j.items.len() >= 1)?
+    header_is(revisions, "X-WP-Total", "${revisions.j.items.len()}")?
+    let rev = revisions.j.items[0].copy_at(["id"]).scalar()
+    same("one revision", get(env, ADMIN, "$one/revisions/$rev")?.copy_at(["parent"]).scalar(), id)?
+    refused(env, 0, "GET", "$one/revisions", "", 401, "rest_cannot_read")?
+    // An autosave of a published post is kept beside it.
+    let beside = ask(env, ADMIN, "POST", "$one/autosaves", r#"{"title":"Later","content":"later"}"#, 200)?.j
+    same("autosave parent", beside.copy_at(["parent"]).scalar(), id)?
+    same("the post is as it was", get(env, 0, one)?.str_at(["title", "rendered"]), "First")?
+    yes("autosaves are listed", get(env, ADMIN, "$one/autosaves")?.items.len() >= 1)?
+
+    let few = get(env, 0, "$one?_fields=id,title.rendered")?
+    same("_fields", few.encode(), "{\"id\":$id,\"title\":{\"rendered\":\"First\"}}")?
+    same("_fields of links in a listing", std.text.join(get(env, 0, "$posts?_fields=id,_links.self")?.items[0].copy_at(["_links"]).keys, " "), "self")?
+    let full = get(env, 0, "$one?_embed")?
+    same("embedded author", full.copy_at(["_embedded", "author"]).items[0].str_at(["name"]), "admin")?
+    let author = get(env, 0, "$one?_embed=author&_fields=id,_links,_embedded")?
+    yes("_embed of one relation", author.copy_at(["_embedded"]).keys.len() == 1)?
+
+    let batch = ask(env, ADMIN, "POST", "/batch/v1", "{\"requests\":[{\"path\":\"$one\",\"method\":\"PUT\",\"body\":{\"title\":\"Batched\"}},{\"path\":\"/wp/v2/nope\"}]}", 207)?.j
+    same("batch", "${batch.copy_at(["responses"]).items[0].copy_at(["status"]).scalar()} ${batch.copy_at(["responses"]).items[1].copy_at(["status"]).scalar()}", "200 404")?
+    let strict = ask(env, ADMIN, "POST", "/batch/v1", "{\"validation\":\"require-all-validate\",\"requests\":[{\"path\":\"$one\",\"method\":\"PUT\",\"body\":{\"title\":\"No\"}},{\"path\":\"/wp/v2/nope\"}]}", 207)?.j
+    same("strict batch", strict.str_at(["failed"]), "validation")?
+    same("nothing ran", get(env, 0, one)?.str_at(["title", "rendered"]), "Batched")?
+    let many = std.text.join(["{\"path\":\"/wp/v2/posts\"}" for _ in 0..26], ",")
+    refused(env, ADMIN, "POST", "/batch/v1", "{\"requests\":[$many]}", 400, "rest_invalid_param")?
+    refused(env, ADMIN, "GET", "/batch/v1", "", 404, "rest_no_route")?
+
+    refused(env, WRITER, "DELETE", one, "", 403, "rest_cannot_delete")?
+    same("trashed", ask(env, ADMIN, "DELETE", one, "", 200)?.j.str_at(["status"]), "trash")?
+    refused(env, ADMIN, "DELETE", one, "", 410, "rest_already_trashed")?
+    let gone = ask(env, ADMIN, "DELETE", "$one?force=true", "", 200)?.j
+    same("deleted", "${gone.truthy("deleted")} ${gone.copy_at(["previous", "id"]).scalar()}", "true $id")?
+    refused(env, ADMIN, "GET", one, "", 404, "rest_post_invalid_id")?
+}
+
+test "a post from draft to deletion" {
+    provide { std.sys.Host } {
+        let s = open_site()?
+        let done = try try_editing(s.env)
+        close_site(move s)
+        std.test.assert_eq("editing: ${verdict(done)}", verdict(done), "")
+    }
+}
+
+// Terms, comments, users, settings and definitions.
+
+priv fn try_data(env: RestEnv) needs { std.sys.Host } fails { Wrong } {
+    refused(env, 0, "POST", "/wp/v2/categories", r#"{"name":"x"}"#, 401, "rest_cannot_create")?
+    let news = ask(env, ADMIN, "POST", "/wp/v2/categories", r#"{"name":"News"}"#, 201)?.j.copy_at(["id"]).scalar()
+    let child = ask(env, ADMIN, "POST", "/wp/v2/categories", "{\"name\":\"Local\",\"parent\":$news}", 201)?.j.copy_at(["id"]).scalar()
+    refused(env, ADMIN, "POST", "/wp/v2/categories", r#"{"name":"News"}"#, 400, "term_exists")?
+    let tag = ask(env, ADMIN, "POST", "/wp/v2/tags", r#"{"name":"Ελλάδα"}"#, 201)?.j
+    same("a Greek slug", tag.str_at(["slug"]), "ellada")?
+    let post = ask(env, ADMIN, "POST", "/wp/v2/posts", "{\"title\":\"Tagged\",\"status\":\"publish\",\"categories\":[$child],\"tags\":[${tag.copy_at(["id"]).scalar()}]}", 201)?.j
+    same("terms of the post", "${post.copy_at(["categories"]).encode()}${post.copy_at(["tags"]).encode()}", "[$child][${tag.copy_at(["id"]).scalar()}]")?
+    same("by category", names_of(get(env, 0, "/wp/v2/posts?categories=$child")?, "slug"), "tagged")?
+    same("children of a category", names_of(get(env, 0, "/wp/v2/posts?categories[terms]=$news&categories[include_children]=true")?, "slug"), "tagged")?
+    same("without a tag", names_of(get(env, 0, "/wp/v2/posts?tags_exclude=${tag.copy_at(["id"]).scalar()}")?, "slug"), "hello-world")?
+    same("terms of a post", names_of(get(env, 0, "/wp/v2/categories?post=${post.copy_at(["id"]).scalar()}")?, "name"), "Local")?
+    refused(env, ADMIN, "DELETE", "/wp/v2/categories/$child", "", 501, "rest_trash_not_supported")?
+    let _ = ask(env, ADMIN, "DELETE", "/wp/v2/categories/$child?force=true", "", 200)?
+
+    let page = ask(env, 0, "GET", "/wp/v2/posts?per_page=1", "", 200)?
+    header_is(page, "X-WP-Total", "2")?
+    header_is(page, "X-WP-TotalPages", "2")?
+    yes("a link to the next page", (header_of(page.headers, "Link") ?? "").contains("page=2>; rel=\"next\""))?
+    refused(env, 0, "GET", "/wp/v2/posts?page=9", "", 400, "rest_post_invalid_page_number")?
+    refused(env, 0, "GET", "/wp/v2/posts?per_page=101", "", 400, "rest_invalid_param")?
+    refused(env, 0, "GET", "/wp/v2/posts?status=draft", "", 400, "rest_invalid_param")?
+
+    let reply = ask(env, ADMIN, "POST", "/wp/v2/comments", r#"{"post":1,"content":"Nice <script>x</script>"}"#, 201)?.j
+    yes("a comment is shown", get(env, 0, "/wp/v2/comments?post=1")?.items.len() >= 1)?
+    let note = ask(env, ADMIN, "POST", "/wp/v2/comments", r#"{"post":1,"type":"note","content":"Check this"}"#, 201)?.j
+    yes("notes stay among editors", !" ${names_of(get(env, 0, "/wp/v2/comments")?, "id")} ".contains(" ${note.copy_at(["id"]).scalar()} "))?
+    let _ = ask(env, ADMIN, "DELETE", "/wp/v2/comments/${reply.copy_at(["id"]).scalar()}?force=true", "", 200)?
+
+    same("me", get(env, ADMIN, "/wp/v2/users/me?context=edit")?.copy_at(["roles"]).encode(), "[\"administrator\"]")?
+    refused(env, 0, "GET", "/wp/v2/users/me", "", 401, "rest_not_logged_in")?
+    same("visitors see authors only", names_of(get(env, 0, "/wp/v2/users")?, "slug"), "admin")?
+    refused(env, 0, "GET", "/wp/v2/users?context=edit", "", 401, "rest_forbidden_context")?
+    refused(env, READER, "POST", "/wp/v2/users/2", r#"{"roles":["administrator"]}"#, 403, "rest_cannot_edit_roles")?
+    let user = ask(env, ADMIN, "POST", "/wp/v2/users", r#"{"username":"extra","email":"extra@example.org","password":"a long one"}"#, 201)?.j.copy_at(["id"]).scalar()
+    refused(env, ADMIN, "DELETE", "/wp/v2/users/$user?force=true&reassign=x", "", 400, "rest_invalid_param")?
+    let _ = ask(env, ADMIN, "DELETE", "/wp/v2/users/$user?force=true&reassign=false", "", 200)?
+
+    refused(env, WRITER, "GET", "/wp/v2/settings", "", 403, "rest_forbidden")?
+    let set = ask(env, ADMIN, "POST", "/wp/v2/settings", r#"{"title":"New name","posts_per_page":7}"#, 200)?.j
+    same("settings", "${set.str_at(["title"])} ${set.copy_at(["posts_per_page"]).scalar()}", "New name 7")?
+    refused(env, ADMIN, "POST", "/wp/v2/settings", r#"{"posts_per_page":"many"}"#, 400, "rest_invalid_param")?
+
+    let types = get(env, 0, "/wp/v2/types")?
+    yes("types by slug", types.kind == .Obj && types.has("post") && types.has("wp_block"))?
+    same("a type", types.str_at(["page", "rest_base"]), "pages")?
+    same("taxonomies", get(env, 0, "/wp/v2/taxonomies")?.str_at(["post_tag", "rest_base"]), "tags")?
+    same("statuses", std.text.join(get(env, 0, "/wp/v2/statuses")?.keys, " "), "publish")?
+    yes("statuses for editors", get(env, ADMIN, "/wp/v2/statuses?context=edit")?.has("draft"))?
+    same("search", names_of(get(env, 0, "/wp/v2/search?search=hello")?, "title"), "Hello world!")?
+    refused(env, 0, "GET", "/wp/v2/search?type=nope", "", 400, "rest_invalid_param")?
+}
+
+test "terms, comments, users, settings and definitions" {
+    provide { std.sys.Host } {
+        let s = open_site()?
+        let done = try try_data(s.env)
+        close_site(move s)
+        std.test.assert_eq("data: ${verdict(done)}", verdict(done), "")
+    }
+}
+
+// The site editor.
+
+priv fn try_design(env: RestEnv) needs { std.sys.Host } fails { Wrong } {
+    refused(env, 0, "GET", "/wp/v2/block-types", "", 401, "rest_block_type_cannot_view")?
+    let quote = get(env, ADMIN, "/wp/v2/block-types/core/quote")?
+    yes("a block with the theme's style", names_of(quote.copy_at(["styles"]), "name").contains("soft"))?
+    yes("core blocks", get(env, ADMIN, "/wp/v2/block-types/core?_fields=name")?.items.len() > 90)?
+    refused(env, ADMIN, "GET", "/wp/v2/block-types/core/nope", "", 404, "rest_block_type_invalid")?
+
+    let archives = get(env, ADMIN, "/wp/v2/block-renderer/core/archives?context=edit")?
+    yes("a drawn block", archives.str_at(["rendered"]).starts_with("<ul class=\"wp-block-archives-list wp-block-archives\">"))?
+    let latest = ask(env, ADMIN, "POST", "/wp/v2/block-renderer/core/latest-posts?context=edit", r#"{"attributes":{"postsToShow":1}}"#, 200)?.j
+    yes("latest posts", latest.str_at(["rendered"]).contains("Hello world!"))?
+    refused(env, ADMIN, "GET", "/wp/v2/block-renderer/core/archives?context=edit&attributes[bad]=1", "", 400, "rest_invalid_param")?
+    refused(env, ADMIN, "GET", "/wp/v2/block-renderer/core/nope?context=edit", "", 404, "block_invalid")?
+    refused(env, READER, "GET", "/wp/v2/block-renderer/core/archives?context=edit", "", 403, "block_cannot_read")?
+
+    let templates = get(env, ADMIN, "/wp/v2/templates")?
+    same("templates", names_of(templates, "id"), "test//index test//single")?
+    let index = get(env, ADMIN, "/wp/v2/templates/test//index")?
+    yes("the pattern is filled in and the part has its theme", index.str_at(["content", "raw"]).contains("Hello &amp; welcome") && index.str_at(["content", "raw"]).contains("\"theme\":\"test\""))?
+    let changed = ask(env, ADMIN, "PUT", "/wp/v2/templates/test//single", r#"{"content":"<!-- wp:post-content /-->"}"#, 200)?.j
+    same("a changed template", "${changed.str_at(["source"])} ${changed.str_at(["content", "raw"])}", "custom <!-- wp:post-content /-->")?
+    let _ = ask(env, ADMIN, "DELETE", "/wp/v2/templates/test//single?force=true", "", 200)?
+    same("the theme's own again", get(env, ADMIN, "/wp/v2/templates/test//single")?.str_at(["source"]), "theme")?
+    same("lookup", get(env, ADMIN, "/wp/v2/templates/lookup?slug=page-about")?.str_at(["slug"]), "index")?
+    same("template parts", names_of(get(env, ADMIN, "/wp/v2/template-parts")?, "area"), "header")?
+    refused(env, 0, "GET", "/wp/v2/templates", "", 401, "rest_cannot_manage_templates")?
+
+    let themes = get(env, ADMIN, "/wp/v2/themes?status=active")?
+    let at = themes.items[0].copy_at(["_links", "wp:user-global-styles"]).items[0].str_at(["href"])
+    let styles = after(at, "/wp-json")
+    let saved = ask(env, ADMIN, "POST", styles, r##"{"styles":{"color":{"background":"#abcdef"}},"settings":{}}"##, 200)?.j
+    same("global styles", saved.str_at(["styles", "color", "background"]), "#abcdef")?
+    same("the theme's styles", get(env, ADMIN, "/wp/v2/global-styles/themes/test")?.str_at(["styles", "color", "background"]), "#ffffff")?
+    same("variations", names_of(get(env, ADMIN, "/wp/v2/global-styles/themes/test/variations")?, "title"), "Dark")?
+    refused(env, WRITER, "POST", styles, r#"{"styles":{}}"#, 403, "rest_cannot_edit")?
+
+    let menu = get(env, ADMIN, "/wp-block-editor/v1/navigation-fallback")?.copy_at(["id"]).scalar()
+    same("the menu to start with is made once", get(env, ADMIN, "/wp-block-editor/v1/navigation-fallback")?.copy_at(["id"]).scalar(), menu)?
+    same("view config", get(env, ADMIN, "/wp/v2/view-config?kind=postType&name=page")?.str_at(["name"]), "page")?
+    refused(env, ADMIN, "GET", "/wp/v2/view-config?kind=postType&name=zz", "", 404, "rest_view_config_invalid_entity")?
+    yes("fields", get(env, ADMIN, "/wp/v2/entity-fields?kind=postType&name=post")?.copy_at(["fields"]).items.len() > 5)?
+    yes("pattern categories", get(env, ADMIN, "/wp/v2/block-patterns/categories")?.items.len() > 5)?
+
+    let widget = ask(env, ADMIN, "POST", "/wp/v2/widgets", r#"{"id_base":"text","sidebar":"footer-1","instance":{"raw":{"title":"Hi","text":"<b>there</b>"}}}"#, 201)?.j
+    same("a widget", widget.str_at(["rendered"]), "<section id=\"text-2\" class=\"widget_text\"><h2>Hi</h2><div class=\"textwidget\"><b>there</b></div></section>")?
+    let bars = get(env, ADMIN, "/wp/v2/sidebars")?
+    same("sidebars", names_of(bars, "id"), "wp_inactive_widgets footer-1")?
+    // Settings go to the editor and back in PHP's serialized form, which only this site can sign.
+    let enc = widget.copy_at(["instance"])
+    enc.remove("raw")
+    same("encoded settings", ask(env, ADMIN, "PUT", "/wp/v2/widgets/text-2", "{\"instance\":${enc.encode()}}", 200)?.j.str_at(["instance", "raw", "title"]), "Hi")?
+    enc.set("hash", bp.blocks.J.str("0".repeat(32)))
+    refused(env, ADMIN, "PUT", "/wp/v2/widgets/text-2", "{\"instance\":${enc.encode()}}", 400, "rest_invalid_widget")?
+
+    let family = ask(env, ADMIN, "POST", "/wp/v2/font-families", r#"{"font_family_settings":"{\"name\":\"Open Sans\",\"slug\":\"open-sans\",\"fontFamily\":\"Open Sans, serif\"}"}"#, 201)?.j
+    same("a font family", family.str_at(["font_family_settings", "fontFamily"]), "\"Open Sans\", serif")?
+    refused(env, ADMIN, "POST", "/wp/v2/font-families", r#"{"font_family_settings":"{\"name\":\"X\"}"}"#, 400, "rest_invalid_param")?
+}
+
+test "the site editor: blocks, templates, styles, widgets and fonts" {
+    provide { std.sys.Host } {
+        let s = open_site()?
+        let done = try try_design(s.env)
+        close_site(move s)
+        std.test.assert_eq("design: ${verdict(done)}", verdict(done), "")
+    }
+}
+
+// Files.
+
+/// A picture whose left half is red and whose right half is blue.
+priv fn test_picture(w: u64, h: u64) -> image.Image {
+    let im = blank_image(w, h)
+    for i in 0..w * h {
+        im.pixels[i * 4 + if i % w < w / 2 { 0 } else { 2 }] = 255
+        im.pixels[i * 4 + 3] = 255
+    }
+    im
+}
+
+priv fn upload(env: RestEnv, who: i64, name: str, mime: str, bytes: [u8]) -> Reply needs { std.sys.Host } {
+    let h = bearer(env, who)
+    h.push(("Content-Type", mime.clone()))
+    h.push(("Content-Disposition", "attachment; filename=\"$name\""))
+    send(env, "POST", "/wp/v2/media", h, bytes)
+}
+
+priv fn try_files(env: RestEnv) needs { std.sys.Host } fails { Wrong } {
+    let png = encoded(test_picture(900, 600), "image/png") ?? fail Wrong { what: "no picture" }
+    let up = upload(env, ADMIN, "Sea view.png", "image/png", png)
+    same("upload", "${up.status}", "201")?
+    let id = up.j.copy_at(["id"]).scalar()
+    let details = up.j.copy_at(["media_details"])
+    same("size", "${details.copy_at(["width"]).scalar()}x${details.copy_at(["height"]).scalar()}", "900x600")?
+    same("sizes made", std.text.join(details.copy_at(["sizes"]).keys, " "), "medium thumbnail medium_large hero full")?
+    same("a cropped size", details.str_at(["sizes", "hero", "file"]), "Sea-view-320x100.png")?
+    yes("nothing is missing", up.j.copy_at(["missing_image_sizes"]).items.len() == 0)?
+    let file = after(up.j.str_at(["source_url"]), "/uploads/")
+    let there = "${env.config.uploads_dir}/${folder_of(file)}/Sea-view-300x200.png"
+    yes("the medium size is a file", picture_size(read_bytes(there)) == .Some((300, 200)))?
+    same("the same name again", base_name(upload(env, ADMIN, "Sea view.png", "image/png", png).j.str_at(["source_url"])), "Sea-view-1.png")?
+
+    let form = std.bytes.Bytes.new()
+    form.push_str("--cut\r\nContent-Disposition: form-data; name=\"alt_text\"\r\n\r\nThe sea\r\n--cut\r\nContent-Disposition: form-data; name=\"file\"; filename=\"form.png\"\r\nContent-Type: image/png\r\n\r\n")
+    for b in png { form.push_byte(b) }
+    form.push_str("\r\n--cut--\r\n")
+    let h = bearer(env, ADMIN)
+    h.push(("Content-Type", "multipart/form-data; boundary=cut"))
+    let by_form = send(env, "POST", "/wp/v2/media", h, form.view_of())
+    same("a form", "${by_form.status} ${by_form.j.str_at(["alt_text"])} ${by_form.j.str_at(["title", "raw"])}", "201 The sea form")?
+
+    let turned = ask(env, ADMIN, "POST", "/wp/v2/media/$id/edit", "{\"src\":\"${up.j.str_at(["source_url"])}\",\"modifiers\":[{\"type\":\"rotate\",\"args\":{\"angle\":90}},{\"type\":\"crop\",\"args\":{\"left\":0,\"top\":0,\"width\":100,\"height\":50}}]}", 201)?.j
+    same("turned and cut", "${turned.copy_at(["media_details", "width"]).scalar()}x${turned.copy_at(["media_details", "height"]).scalar()}", "600x450")?
+    // Turned clockwise, the red left half is on top.
+    let bytes = read_bytes("${env.config.uploads_dir}/${after(turned.str_at(["source_url"]), "/uploads/")}")
+    let im = pixels_of(bytes, 0) ?? fail Wrong { what: "the edited picture cannot be read" }
+    yes("the right way round", im.pixels[0] > 200 && im.pixels[2] < 50)?
+
+    same("no rights", "${upload(env, READER, "a.png", "image/png", png).status}", "403")?
+    same("nobody", "${upload(env, 0, "a.png", "image/png", png).status}", "401")?
+    for bad_file in [("a.php", "<?php echo 1;"), ("a.png", "<?php echo 1;"), ("a.svg", "<svg onload=\"x\"/>"), ("a.txt", "<html><script>1</script>"), ("a.exe", "MZ")] { same("refused ${bad_file.0}", "${upload(env, ADMIN, bad_file.0, "text/plain", std.bytes.of_str(bad_file.1)).status}", "500")? }
+    let away = upload(env, ADMIN, "../../../etc/x.txt", "text/plain", b"plain")
+    yes("no way out of the folder", away.status == 201 && base_name(away.j.str_at(["source_url"])) == "etcx.txt")?
+
+    same("a post's picture", ask(env, ADMIN, "POST", "/wp/v2/posts/1", "{\"featured_media\":$id}", 200)?.j.copy_at(["featured_media"]).scalar(), id)?
+    let seen = get(env, 0, "/wp/v2/posts/1?_embed=wp:featuredmedia&_fields=_links,_embedded")?
+    same("embedded picture", seen.copy_at(["_embedded", "wp:featuredmedia"]).items[0].copy_at(["id"]).scalar(), id)?
+    refused(env, ADMIN, "DELETE", "/wp/v2/media/$id", "", 501, "rest_trash_not_supported")?
+    let _ = ask(env, ADMIN, "DELETE", "/wp/v2/media/$id?force=true", "", 200)?
+    yes("its files are gone", !file_exists(there) && !file_exists("${env.config.uploads_dir}/$file"))?
+}
+
+test "media: uploads, sizes, editing and refusals" {
+    provide { std.sys.Host } {
+        let s = open_site()?
+        let done = try try_files(s.env)
+        close_site(move s)
+        std.test.assert_eq("files: ${verdict(done)}", verdict(done), "")
+    }
+}
+
+// The protocol, preloading and hostile requests.
+
+priv fn try_protocol(env: RestEnv) needs { std.sys.Host } fails { Wrong } {
+    let index = ask(env, 0, "GET", "/", "", 200)?
+    yes("routes and namespaces", index.j.copy_at(["routes"]).has("/wp/v2/posts/(?P<id>[\\d]+)") && as_strs(index.j.copy_at(["namespaces"])).contains("wp/v2"))?
+    header_is(index, "X-Content-Type-Options", "nosniff")?
+    let options = ask(env, ADMIN, "OPTIONS", "/wp/v2/posts", "", 200)?
+    header_is(options, "Allow", "GET, POST")?
+    yes("the schema and its meta", options.j.copy_at(["schema", "properties", "meta"]).has("properties"))?
+    let batch = ask(env, 0, "OPTIONS", "/batch/v1", "", 200)?.j
+    same("batch limit", batch.copy_at(["endpoints"]).items[0].copy_at(["args", "requests", "maxItems"]).scalar(), "25")?
+    header_is(ask(env, 0, "GET", "/wp/v2/posts", "", 200)?, "Allow", "GET")?
+
+    let wrapped = get(env, 0, "/wp/v2/posts/999?_envelope")?
+    same("_envelope", "${wrapped.copy_at(["status"]).scalar()} ${wrapped.str_at(["body", "code"])}", "404 rest_post_invalid_id")?
+    let head = ask(env, 0, "HEAD", "/wp/v2/posts", "", 200)?
+    same("HEAD", head.body, "")?
+    header_is(head, "X-WP-Total", "1")?
+    let as_put = send(env, "POST", "/wp/v2/posts/1", [("Authorization", bearer(env, ADMIN)[0].1.clone()), ("X-HTTP-Method-Override", "PUT")], b"{\"title\":\"Over\"}")
+    same("method override", as_put.j.str_at(["title", "raw"]), "Over")?
+    let form = send(env, "POST", "/wp/v2/posts/1?_method=PUT", [("Authorization", bearer(env, ADMIN)[0].1.clone()), ("Content-Type", "application/x-www-form-urlencoded")], b"title=By+form")
+    same("a form", form.j.str_at(["title", "raw"]), "By form")?
+    refused(env, ADMIN, "POST", "/wp/v2/posts", "{bad", 400, "rest_invalid_json")?
+
+    // What the editor gets into its page.
+    let auth = bp.core.AuthContext { user: bp.db.get_user(env.db, ADMIN) catch { e => fail Wrong { what: e.message() } } }
+    let p = preload(env, auth, "GET", "/wp/v2/posts/1?context=edit")
+    yes("preload", p.status == 200 && (bp.blocks.J.parse(p.body) ?? bp.blocks.J.obj()).str_at(["title", "raw"]) == "By form")?
+    same("preload as a visitor", "${preload(env, bp.core.AuthContext {}, "GET", "/wp/v2/posts/1?context=edit").status}", "401")?
+    let o = preload(env, auth, "OPTIONS", "/wp/v2/settings")
+    same("preload OPTIONS", header_of(o.headers, "Allow") ?? "", "GET, POST, PUT, PATCH")?
+
+    let embed = get(env, 0, "/oembed/1.0/embed?url=${bp.core.url_encode("$SITE/?p=1")}")?
+    same("oEmbed", "${embed.str_at(["type"])} ${embed.str_at(["title"])}", "rich By form")?
+    refused(env, 0, "GET", "/oembed/1.0/embed?url=http://elsewhere.example/", "", 404, "oembed_invalid_url")?
+    // The server does not fetch from its own network for anybody.
+    for url in ["http://127.0.0.1:8473/", "http://localhost/", "http://10.0.0.1/", "http://169.254.169.254/latest/meta-data", "file:///etc/passwd", "http://[::1]/"] {
+        same("url-details $url", "${send(env, "GET", "/wp-block-editor/v1/url-details?url=${bp.core.url_encode(url)}", bearer(env, ADMIN), []).status}", "404")?
+    }
+    same("health", get(env, ADMIN, "/wp-site-health/v1/tests/https-status")?.str_at(["test"]), "https_status")?
+    refused(env, WRITER, "GET", "/wp-site-health/v1/directory-sizes", "", 403, "rest_forbidden")?
+    yes("abilities", get(env, ADMIN, "/wp-abilities/v1/abilities")?.items.len() > 0)?
+}
+
+test "the protocol, preloading and embeds" {
+    provide { std.sys.Host } {
+        let s = open_site()?
+        let done = try try_protocol(s.env)
+        close_site(move s)
+        std.test.assert_eq("protocol: ${verdict(done)}", verdict(done), "")
+    }
+}
+
+/// Every pattern as a path, with `value` for its variables.
+priv fn filled(pattern: str, value: str) -> str {
+    let out = ""
+    let depth: u64 = 0
+    for part in std.bytes.of_str(pattern) {
+        if part == '(' {
+            if depth == 0 { out.push(value) }
+            depth += 1
+        } else if part == ')' {
+            if depth > 0 { depth -= 1 }
+        } else if depth == 0 && part != '?' {
+            out.push(std.text.from_utf8_lossy([part]))
+        }
+    }
+    out
+}
+
+/// Routes that ask other servers.
+priv fn goes_out(pattern: str) -> bool {
+    for p in ["directory", "block-patterns/patterns", "font-collections", "tests/", "url-details"] { if pattern.contains(p) { return true } }
+    false
+}
+
+priv fn try_hostile(env: RestEnv) needs { std.sys.Host } fails { Wrong } {
+    let deep = "{\"title\":${"[".repeat(3000)}${"]".repeat(3000)}}"
+    let bodies = ["", "null", "[]", "{\"id\":{},\"title\":[1],\"content\":{\"raw\":{}},\"meta\":7,\"status\":[],\"slug\":{},\"categories\":\"x\",\"date\":[],\"instance\":[],\"widgets\":{},\"modifiers\":3,\"src\":[],\"sub_sizes\":\"x\",\"requests\":{}}", deep]
+    let queries = ["", "?context=edit&page=-1&per_page=99999999999999999999", "?_fields[]=..&_embed[]=x&search=%25%27%22%00&include=1e999&orderby[]=x", "?slug='; DROP TABLE bp_posts; --&parent=-9223372036854775808&offset=9223372036854775807&page=9223372036854775807"]
+    for r in ROUTES {
+        if goes_out(r.0) { continue }
+        for value in ["1", "0", "99999999999999999999", "x%27%22--"] {
+            let path = filled(r.0, value)
+            for who in [ADMIN, 0] {
+                for q in queries { still_well(send(env, "GET", "$path$q", bearer(env, who), []), "GET $path$q as $who")? }
+                still_well(send(env, "OPTIONS", path, bearer(env, who), []), "OPTIONS $path")?
+            }
+            // Visitors may send anything; none of it may change the site or stop the server.
+            for body in bodies { for m in ["POST", "PUT", "DELETE"] { still_well(send(env, m, path, [("Content-Type", "application/json")], std.bytes.of_str(body)), "$m $path ${cut(body, 0, 60)}")? } }
+        }
+        // An admin's strange bodies, without deleting what the next route needs.
+        for body in bodies { still_well(send(env, "POST", filled(r.0, "77777"), bearer(env, ADMIN), std.bytes.of_str(body)), "POST ${r.0} ${cut(body, 0, 60)}")? }
+    }
+    same("the site is still there", get(env, 0, "/wp/v2/posts/1")?.str_at(["slug"]), "hello-world")?
+}
+
+/// Whatever is asked, the answer is JSON and never a failure of the server.
+priv fn still_well(r: Reply, what: str) fails { Wrong } {
+    let planned = " unable_to_create_file fs_unavailable rest_upload_sideload_error rest_upload_unknown_error font_collection_request_error rest_ability_not_available "
+    if r.status >= 500 && r.status != 501 && !planned.contains(" ${r.j.str_at(["code"])} ") { fail Wrong { what: "$what: ${r.status} ${cut(r.body, 0, 300)}" } }
+    if r.j.is_null() && r.body != "null" { fail Wrong { what: "$what: not JSON: ${cut(r.body, 0, 200)}" } }
+}
+
+test "every route survives hostile requests" {
+    provide { std.sys.Host } {
+        let s = open_site()?
+        let done = try try_hostile(s.env)
+        close_site(move s)
+        std.test.assert_eq("hostile: ${verdict(done)}", verdict(done), "")
+    }
+}
+
+// Parts that need no site.
+
+test "file names" {
+    let cases = [("My Photo (1).JPG", "My-Photo-1.JPG"), ("../../etc/passwd", "etcpasswd"), ("a.php.jpg", "a.php_.jpg"), ("Ωραία θέα.png", "Ωραία-θέα.png"), ("café.png", "cafe.png"), ("...", ""), ("a\0b.txt", "ab.txt")]
+    for c in cases { std.test.assert_eq("name of ${c.0}", clean_file_name(c.0), c.1) }
+    assert mime_of("a.JPEG") == "image/jpeg" && mime_of("a.php") == "" && mime_of("a") == "" && mime_of("a.jpg|gif") == ""
+    assert is_size_suffix("300x200") && is_size_suffix("scaled") && !is_size_suffix("x2")
+    std.test.assert_eq("edited", edited_name("2026/12/sea-edited-3.jpg"), "sea-edited.jpg")
+}
+
+test "sizes of pictures as WordPress makes them" {
+    assert constrained(4000, 3000, 2560, 2560) == (2560, 1920)
+    assert constrained(1200, 800, 1024, 1024) == (1024, 683)
+    assert constrained(1200, 800, 768, 0) == (768, 512)
+    assert fitted(200, 100, SizeDef { name: "m", w: 300, h: 300, crop: false }) is .None
+    let square = fitted(1200, 800, SizeDef { name: "t", w: 150, h: 150, crop: true }) ?? (image.Rect { x: 0, y: 0, w: 0, h: 0 }, 0, 0)
+    assert square.1 == 150 && square.2 == 150 && square.0.x == 200 && square.0.w == 800
+}
+
+test "broken pictures are read safely" {
+    let jpeg = encoded(test_picture(40, 30), "image/jpeg") ?? []
+    assert picture_size(jpeg) == .Some((40, 30))
+    for n in 0..std.num.min(jpeg.len(), 700) {
+        let short = jpeg.view_of()[0..n]
+        let _ = picture_size(short)
+        let _ = photo_meta(short)
+        let changed = jpeg.clone()
+        changed[n] = 0xff
+        let _ = photo_meta(changed)
+    }
+    let exif = b"\xff\xd8\xff\xe1\0\x40Exif\0\0MM\0*\0\0\0\x08\0\x02\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\x87\x69\0\x04\0\0\0\x01\xff\xff\xff\xff\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0"
+    std.test.assert_eq("orientation", photo_meta(exif).str_at(["orientation"]), "6")
+}
+
+test "PHP's serialized values" {
+    let j = bp.blocks.J.parse(r#"{"title":"Καλημέρα","n":3,"on":true,"list":["a",null],"none":{}}"#) ?? bp.blocks.J.null()
+    let text = ""
+    php_text(mut text, j)
+    assert text.starts_with("a:5:{s:5:\"title\";s:16:\"Καλημέρα\";s:1:\"n\";i:3;s:2:\"on\";b:1;")
+    let at: u64 = 0
+    let back = php_value(std.bytes.of_str(text), mut at, 0) ?? bp.blocks.J.null()
+    assert back.str_at(["title"]) == "Καλημέρα" && back.copy_at(["n"]).scalar() == "3" && at == text.len()
+    for bad_text in ["", "a", "a:9:{", "s:99:\"x\";", "s:18446744073709551615:\"x\";", "O:3:\"Foo\":0:{}", "a:99999999999:{}", "i:;", "a:1:{i:0;"] {
+        let from: u64 = 0
+        assert php_value(std.bytes.of_str(bad_text), mut from, 0) is .None
+    }
+}
+
+test "values are checked and cleaned by their schema" {
+    let schema = bp.blocks.J.parse(r#"{"type":"object","required":["a"],"properties":{"a":{"type":"integer","minimum":2},"b":{"type":["string","null"],"enum":["x",null]}},"additionalProperties":false}"#) ?? bp.blocks.J.null()
+    let code = [(r#"{"a":3}"#, ""), (r#"{"a":"3","b":"x"}"#, ""), (r#"{}"#, "rest_property_required"), (r#"{"a":1}"#, "rest_out_of_bounds"), (r#"{"a":2,"b":"y"}"#, "rest_not_in_enum"), (r#"{"a":2,"c":1}"#, "rest_additional_properties_forbidden"), (r#"[1]"#, "rest_property_required"), (r#""x""#, "rest_invalid_type")]
+    for c in code {
+        let got = match try validate(bp.blocks.J.parse(c.0) ?? bp.blocks.J.null(), schema, "p") {
+            .Ok(_) => ""
+            .Err(e) => e.code
+        }
+        std.test.assert_eq("checking ${c.0}", got, c.1)
+    }
+}

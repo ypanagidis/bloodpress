@@ -1,0 +1,777 @@
+namespace bp.rest
+
+// From a path to its handler and back: routing, the order of checks WordPress makes, and the
+// headers it sends.
+
+priv const NO_ROUTE: str = "No route was found matching the URL and request method."
+
+priv fn no_route() -> RestErr { err("rest_no_route", NO_ROUTE, 404) }
+
+priv fn is_digits(s: str) -> bool {
+    for b in std.bytes.of_str(s) { if b < '0' || b > '9' { return false } }
+    s.len() > 0
+}
+
+/// `[\w-]+`
+priv fn is_word(s: str) -> bool {
+    for b in std.bytes.of_str(s) {
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '-') { return false }
+    }
+    s.len() > 0
+}
+
+/// A name and value of their own.
+priv fn pair(name: str, value: str) -> (str, str) { (name.clone(), value.clone()) }
+
+priv fn plain_route(kind: Kind, spec: str) -> Option<Route> { .Some(Route { kind, spec: spec.clone() }) }
+
+priv fn var_route(kind: Kind, spec: str, vars: Vec<(str, str)>) -> Option<Route> {
+    .Some(Route { kind, spec: spec.clone(), vars: vars.clone() })
+}
+
+/// The route of a path such as "/wp/v2/posts/12". Names in the path keep their case, as ids do.
+priv fn find_route(env: RestEnv, path: str) -> Option<Route> {
+    let clean = path.clone()
+    while clean.len() > 1 && clean.ends_with("/") { clean = cut(clean, 0, clean.len() - 1) }
+    if clean == "/" || clean.len() == 0 { return plain_route(.Index, "/") }
+    if !clean.starts_with("/") { return .None }
+    let s = cut(clean, 1, clean.len()).split("/")
+    if clean == "/batch/v1" { return plain_route(.Batch, clean) }
+    if s.len() < 2 { return .None }
+    let ns = "${s[0]}/${s[1]}"
+    if s.len() == 2 {
+        if !namespaces(env).contains(ns) { return .None }
+        return .Some(Route { kind: .NsIndex, spec: "/$ns", vars: [pair("namespace", ns)] })
+    }
+    let rest = s.slice(2, s.len())
+    match ns {
+        "wp/v2" => core_route(env, clean, rest)
+        "oembed/1.0" => match clean {
+            "/oembed/1.0/embed" => plain_route(.OembedEmbed, clean)
+            "/oembed/1.0/proxy" => plain_route(.OembedProxy, clean)
+            _ => .None
+        }
+        "wp-block-editor/v1" => match rest[0] {
+            "url-details" if rest.len() == 1 => plain_route(.UrlDetails, clean)
+            "navigation-fallback" if rest.len() == 1 => plain_route(.NavigationFallback, clean)
+            "export" if rest.len() == 1 => plain_route(.ThemeExport, clean)
+            _ => .None
+        }
+        "wp-site-health/v1" => {
+            if clean == "/wp-site-health/v1/directory-sizes" { return plain_route(.DirectorySizes, clean) }
+            if rest.len() == 2 && rest[0] == "tests" && spec_index(clean).is_some() { return var_route(.HealthTest, clean, [pair("test", rest[1])]) }
+            .None
+        }
+        "wp-abilities/v1" => ability_route(clean, rest)
+        "jwt-auth/v1" => match clean {
+            "/jwt-auth/v1/token" => plain_route(.JwtToken, clean)
+            "/jwt-auth/v1/token/validate" => plain_route(.JwtValidate, clean)
+            _ => .None
+        }
+        _ => content_route(env, ns, rest)
+    }
+}
+
+priv fn ability_route(path: str, rest: Vec<str>) -> Option<Route> {
+    let p = "/wp-abilities/v1"
+    if rest[0] == "categories" {
+        if rest.len() == 1 { return plain_route(.AbilityCategories, path) }
+        if rest.len() == 2 { return var_route(.AbilityCategory, "$p/categories/(?P<slug>[a-z0-9]+(?:-[a-z0-9]+)*)", [pair("slug", rest[1])]) }
+        return .None
+    }
+    if rest[0] != "abilities" { return .None }
+    if rest.len() == 1 { return plain_route(.Abilities, path) }
+    if rest.len() > 2 && rest[rest.len() - 1] == "run" {
+        return var_route(.AbilityRun, r"/wp-abilities/v1/abilities/(?P<name>[a-zA-Z0-9\-\/]+?)/run", [("name", std.text.join(rest.slice(1, rest.len() - 1), "/"))])
+    }
+    var_route(.Ability, r"/wp-abilities/v1/abilities/(?P<name>[a-zA-Z0-9\-\/]+)", [("name", std.text.join(rest.slice(1, rest.len()), "/"))])
+}
+
+/// Routes under `/wp/v2`.
+priv fn core_route(env: RestEnv, path: str, s: Vec<str>) -> Option<Route> {
+    let n = s.len()
+    match s[0] {
+        "users" => user_route(path, s)
+        "comments" => {
+            if n == 1 { return plain_route(.Comments, path) }
+            if n == 2 && is_digits(s[1]) { return var_route(.Comment, r"/wp/v2/comments/(?P<id>[\d]+)", [pair("id", s[1])]) }
+            .None
+        }
+        "types" => keyed_route(path, s, .Types, .Type, r"/wp/v2/types/(?P<type>[\w-]+)", "type")
+        "statuses" => keyed_route(path, s, .Statuses, .Status, r"/wp/v2/statuses/(?P<status>[\w-]+)", "status")
+        "taxonomies" => keyed_route(path, s, .Taxonomies, .Taxonomy, r"/wp/v2/taxonomies/(?P<taxonomy>[\w-]+)", "taxonomy")
+        "menu-locations" => keyed_route(path, s, .MenuLocations, .MenuLocation, r"/wp/v2/menu-locations/(?P<location>[\w-]+)", "location")
+        "sidebars" => keyed_route(path, s, .Sidebars, .Sidebar, r"/wp/v2/sidebars/(?P<id>[\w-]+)", "id")
+        "widgets" => keyed_route(path, s, .Widgets, .Widget, r"/wp/v2/widgets/(?P<id>[\w\-]+)", "id")
+        "icon-collections" => keyed_route(path, s, .IconCollections, .IconCollection, r"/wp/v2/icon-collections/(?P<slug>[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?)", "slug")
+        "settings" if n == 1 => plain_route(.Settings, path)
+        "search" if n == 1 => plain_route(.Search, path)
+        "view-config" if n == 1 => plain_route(.ViewConfig, path)
+        "entity-actions" if n == 1 => plain_route(.EntityActions, path)
+        "entity-fields" if n == 1 => plain_route(.EntityFields, path)
+        "block-patterns" => match path {
+            "/wp/v2/block-patterns/patterns" => plain_route(.Patterns, path)
+            "/wp/v2/block-patterns/categories" => plain_route(.PatternCategories, path)
+            _ => .None
+        }
+        "block-directory" if path == "/wp/v2/block-directory/search" => plain_route(.BlockDirectory, path)
+        "pattern-directory" if path == "/wp/v2/pattern-directory/patterns" => plain_route(.PatternDirectory, path)
+        "themes" => {
+            if n == 1 { return plain_route(.Themes, path) }
+            if n <= 3 { return var_route(.Theme, r#"/wp/v2/themes/(?P<stylesheet>[^\/:<>\*\?"\|]+(?:\/[^\/:<>\*\?"\|]+)?)"#, [pair("stylesheet", tail(s, 1))]) }
+            .None
+        }
+        "plugins" => {
+            if n == 1 { return plain_route(.Plugins, path) }
+            if n <= 3 && !tail(s, 1).contains(".") { return var_route(.Plugin, r"/wp/v2/plugins/(?P<plugin>[^.\/]+(?:\/[^.\/]+)?)", [pair("plugin", tail(s, 1))]) }
+            .None
+        }
+        "block-types" => block_type_route(path, s)
+        "block-renderer" if n == 3 => var_route(.BlockRenderer, "/wp/v2/block-renderer/(?P<name>[a-z0-9-]+/[a-z0-9-]+)", [pair("name", tail(s, 1))])
+        "widget-types" => widget_type_route(path, s)
+        "icons" => {
+            if n == 1 { return plain_route(.Icons, path) }
+            if n == 2 { return var_route(.Icons, "/wp/v2/icons/(?P<collection>[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?)", [pair("collection", s[1])]) }
+            if n == 3 { return var_route(.Icon, "/wp/v2/icons/(?P<name>[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?/[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?)", [pair("name", tail(s, 1))]) }
+            .None
+        }
+        "font-collections" => {
+            if n == 1 { return plain_route(.FontCollections, path) }
+            var_route(.FontCollection, r"/wp/v2/font-collections/(?P<slug>[\/\w-]+)", [pair("slug", tail(s, 1))])
+        }
+        "font-families" => font_route(path, s)
+        "templates" => template_route(env, path, s, "wp_template")
+        "template-parts" => template_route(env, path, s, "wp_template_part")
+        "global-styles" => styles_route(s)
+        _ => content_route(env, "wp/v2", s)
+    }
+}
+
+/// The path segments from `from` on.
+priv fn tail(s: Vec<str>, from: u64) -> str { std.text.join(s.slice(from, s.len()), "/") }
+
+priv fn keyed_route(path: str, s: Vec<str>, all: Kind, one: Kind, spec: str, name: str) -> Option<Route> {
+    if s.len() == 1 { return plain_route(all, path) }
+    if s.len() == 2 && is_word(s[1]) { return var_route(one, spec, [pair(name, s[1])]) }
+    .None
+}
+
+priv fn user_route(path: str, s: Vec<str>) -> Option<Route> {
+    let n = s.len()
+    if n == 1 { return plain_route(.Users, path) }
+    if s[1] != "me" && !is_digits(s[1]) { return .None }
+    if n == 2 { return if s[1] == "me" { plain_route(.Me, path) } else { var_route(.User, r"/wp/v2/users/(?P<id>[\d]+)", [pair("id", s[1])]) } }
+    if s[2] != "application-passwords" || n > 4 { return .None }
+    let base = r"/wp/v2/users/(?P<user_id>(?:[\d]+|me))/application-passwords"
+    if n == 3 { return var_route(.AppPasswords, base, [pair("user_id", s[1])]) }
+    if s[3] == "introspect" { return var_route(.AppPasswordIntrospect, "$base/introspect", [pair("user_id", s[1])]) }
+    if !is_word(s[3]) { return .None }
+    let one = r"/(?P<uuid>[\w\-]+)"
+    var_route(.AppPassword, "$base$one", [pair("user_id", s[1]), pair("uuid", s[3])])
+}
+
+priv fn block_type_route(path: str, s: Vec<str>) -> Option<Route> {
+    for i in 1..s.len() { if !is_word(s[i]) { return .None } }
+    let ns = "/wp/v2/block-types/(?P<namespace>[a-zA-Z0-9_-]+)"
+    match s.len() {
+        1 => plain_route(.BlockTypes, path)
+        2 => var_route(.BlockTypes, ns, [pair("namespace", s[1])])
+        3 => var_route(.BlockType, "$ns/(?P<name>[a-zA-Z0-9_-]+)", [pair("namespace", s[1]), pair("name", s[2])])
+        _ => .None
+    }
+}
+
+priv fn widget_type_route(path: str, s: Vec<str>) -> Option<Route> {
+    let one = "/wp/v2/widget-types/(?P<id>[a-zA-Z0-9_-]+)"
+    if s.len() == 1 { return plain_route(.WidgetTypes, path) }
+    if !is_word(s[1]) { return .None }
+    if s.len() == 2 { return var_route(.WidgetType, one, [pair("id", s[1])]) }
+    if s.len() == 3 && s[2] == "encode" { return var_route(.WidgetEncode, "$one/encode", [pair("id", s[1])]) }
+    if s.len() == 3 && s[2] == "render" { return var_route(.WidgetRender, "$one/render", [pair("id", s[1])]) }
+    .None
+}
+
+priv fn font_route(path: str, s: Vec<str>) -> Option<Route> {
+    let n = s.len()
+    if n == 1 { return plain_route(.FontFamilies, path) }
+    if !is_digits(s[1]) { return .None }
+    if n == 2 { return var_route(.FontFamily, r"/wp/v2/font-families/(?P<id>[\d]+)", [pair("id", s[1])]) }
+    if s[2] != "font-faces" { return .None }
+    let base = r"/wp/v2/font-families/(?P<font_family_id>[\d]+)/font-faces"
+    if n == 3 { return var_route(.FontFaces, base, [pair("font_family_id", s[1])]) }
+    let one = r"/(?P<id>[\d]+)"
+    if n == 4 && is_digits(s[3]) { return var_route(.FontFace, "$base$one", [pair("font_family_id", s[1]), pair("id", s[3])]) }
+    .None
+}
+
+/// Template ids are "theme//slug"; browsers and proxies may shorten that to "theme/slug".
+priv const TEMPLATE_ID: str = r#"([^\/:<>\*\?"\|]+(?:\/[^\/:<>\*\?"\|]+)?)[\/\w%-]+)"#
+
+priv fn template_route(env: RestEnv, path: str, s: Vec<str>, slug: str) -> Option<Route> {
+    let pt = env.registry.get_post_type(slug)
+    let base = "/wp/v2/${s[0]}"
+    let n = s.len()
+    if n == 1 { return .Some(Route { kind: .Templates, spec: path.clone(), pt }) }
+    if n == 2 && s[1] == "lookup" { return .Some(Route { kind: .TemplateLookup, spec: path.clone(), pt }) }
+    let number = r"/(?P<id>[\d]+)"
+    for what in ["revisions", "autosaves"] {
+        let revisions = what == "revisions"
+        if n > 3 && s[n - 1] == what {
+            let id = std.text.join(s.slice(1, n - 1), "/")
+            let var = if revisions { "parent" } else { "id" }
+            return .Some(Route { kind: if revisions { .TemplateRevisions } else { .TemplateAutosaves }, spec: "$base/(?P<$var>$TEMPLATE_ID/$what", vars: [pair(var, id)], pt })
+        }
+        if n > 4 && s[n - 2] == what && is_digits(s[n - 1]) {
+            let id = std.text.join(s.slice(1, n - 2), "/")
+            return .Some(Route { kind: if revisions { .TemplateRevision } else { .TemplateAutosave }, spec: "$base/(?P<parent>$TEMPLATE_ID/$what$number", vars: [pair("parent", id), pair("id", s[n - 1])], pt })
+        }
+    }
+    if n < 3 { return .None }
+    .Some(Route { kind: .Template, spec: "$base/(?P<id>$TEMPLATE_ID", vars: [pair("id", tail(s, 1))], pt })
+}
+
+priv fn styles_route(s: Vec<str>) -> Option<Route> {
+    let n = s.len()
+    if n >= 3 && s[1] == "themes" {
+        if n > 3 && s[n - 1] == "variations" {
+            return var_route(.GlobalStylesVariations, r"/wp/v2/global-styles/themes/(?P<stylesheet>[\/\s%\w\.\(\)\[\]\@_\-]+)/variations", [("stylesheet", std.text.join(s.slice(2, n - 1), "/"))])
+        }
+        if n > 4 { return .None }
+        return var_route(.GlobalStylesTheme, r#"/wp/v2/global-styles/themes/(?P<stylesheet>[^\/:<>\*\?"\|]+(?:\/[^\/:<>\*\?"\|]+)?)"#, [pair("stylesheet", tail(s, 2))])
+    }
+    if n < 2 || !is_digits(s[1]) { return .None }
+    if n == 2 { return var_route(.GlobalStyles, r"/wp/v2/global-styles/(?P<id>[\/\d+]+)", [pair("id", s[1])]) }
+    if s[2] != "revisions" { return .None }
+    if n == 3 { return var_route(.GlobalStylesRevisions, r"/wp/v2/global-styles/(?P<parent>[\d]+)/revisions", [pair("parent", s[1])]) }
+    if n == 4 && is_digits(s[3]) { return var_route(.GlobalStylesRevision, r"/wp/v2/global-styles/(?P<parent>[\d]+)/revisions/(?P<id>[\d]+)", [pair("parent", s[1]), pair("id", s[3])]) }
+    .None
+}
+
+/// Posts of any type and terms of any taxonomy that the site shows in its API.
+priv fn content_route(env: RestEnv, ns: str, s: Vec<str>) -> Option<Route> {
+    let base = "/$ns/${s[0]}"
+    if env.registry.get_post_type_by_rest_base(s[0]) is .Some(pt) {
+        if pt.rest_namespace == ns && !has_own_routes(pt.slug) { return post_route(pt, base, s) }
+    }
+    if env.registry.get_taxonomy_by_rest_base(s[0]) is .Some(t) {
+        if t.rest_namespace != ns { return .None }
+        let family = term_family(t)
+        if s.len() == 1 { return .Some(Route { kind: .Terms, spec: family.clone(), family, base, tax: .Some(t) }) }
+        let one = r"/(?P<id>[\d]+)"
+        if s.len() == 2 && is_digits(s[1]) { return .Some(Route { kind: .Term, spec: "$family$one", family, base, vars: [pair("id", s[1])], tax: .Some(t) }) }
+    }
+    .None
+}
+
+priv fn post_route(pt: bp.core.PostTypeDef, base: str, s: Vec<str>) -> Option<Route> {
+    let family = type_family(pt)
+    let n = s.len()
+    let one = r"/(?P<id>[\d]+)"
+    let parent = r"/(?P<parent>[\d]+)"
+    let rt = Route { kind: .Posts, spec: family.clone(), family: family.clone(), base: base.clone(), pt: .Some(pt.clone()) }
+    if n == 1 { return .Some(rt) }
+    if !is_digits(s[1]) || n > 4 { return .None }
+    rt.vars = [pair("id", s[1])]
+    if n == 2 { return .Some(Route { kind: .Post, spec: "$family$one", ..rt }) }
+    if pt.slug == "attachment" {
+        if n != 3 { return .None }
+        let kind: Kind = match s[2] {
+            "post-process" => .MediaPostProcess
+            "edit" => .MediaEdit
+            "sideload" => .MediaSideload
+            "finalize" => .MediaFinalize
+            _ => return .None
+        }
+        return .Some(Route { kind, spec: "$family$one/${s[2]}", ..rt })
+    }
+    if n == 4 && !is_digits(s[3]) { return .None }
+    match s[2] {
+        "revisions" if pt.supports.contains("revisions") => {
+            rt.vars = [pair("parent", s[1])]
+            if n == 3 { return .Some(Route { kind: .Revisions, spec: "$family$parent/revisions", ..rt }) }
+            rt.vars.push(pair("id", s[3]))
+            .Some(Route { kind: .Revision, spec: "$family$parent/revisions$one", ..rt })
+        }
+        "autosaves" => {
+            if n == 3 { return .Some(Route { kind: .Autosaves, spec: "$family$one/autosaves", ..rt }) }
+            rt.vars = [pair("parent", s[1]), pair("id", s[3])]
+            .Some(Route { kind: .Autosave, spec: "$family$parent/autosaves$one", ..rt })
+        }
+        _ => .None
+    }
+}
+
+// The life of a request.
+
+priv fn parse_embed(p: bp.blocks.J) -> Embed {
+    if !p.has("_embed") { return .No }
+    let text = p.copy_at(["_embed"]).scalar()
+    let rels = as_strs(p.copy_at(["_embed"]))
+    if text == "1" || text == "true" || text == "0" || rels.len() == 0 { return .All }
+    .Only(rels)
+}
+
+/// Builds the request of a route, its parameters merged but not yet checked.
+priv fn new_req(env: RestEnv, rt: Route, method: str, path: str, query: str, move body: bp.blocks.J) -> Req {
+    let q = php_params(query)
+    let p = bp.blocks.J.obj()
+    for v in rt.vars { p.set(v.0, bp.blocks.J.str(bp.core.url_decode_path(v.1))) }
+    for i in 0..q.keys.len() { p.set(q.keys[i], q.items[i].clone()) }
+    if method != "GET" && body.kind == .Obj { for i in 0..body.keys.len() { p.set(body.keys[i], body.items[i].clone()) } }
+    Req { method: method.clone(), path: path.clone(), query: query.clone(), route: rt.clone(), q, p }
+}
+
+/// The endpoint for a method, `.None` when the route does not take it.
+priv fn endpoint_for(rt: Route, method: str) -> Option<Endpoint> {
+    for e in spec_endpoints(rt.spec) { if e.methods.contains(method) { return .Some(e.clone()) } }
+    .None
+}
+
+/// Checks the parameters and works out which fields the answer has.
+priv fn prepare(x: Cx, mut r: Req, e: Endpoint) fails { RestErr } {
+    check_args(x, mut r, args_of(x.env, r.route, e))?
+    set_context(x, mut r, context(r))
+}
+
+/// Answers to a write are in the `edit` context whatever the request said.
+priv fn set_context(x: Cx, mut r: Req, ctx: str) {
+    r.p.set("context", bp.blocks.J.str(ctx))
+    let want = if r.p.get("_fields") is .Some(v) { as_strs(v) } else { [] }
+    r.f = fields_for(context_table(x.env, r.route), ctx, want)
+}
+
+/// What the route's path points at, read once for the permission checks and the handler.
+priv struct Target {
+    found: bool = false
+    post: Option<bp.core.Post> = .None
+    rev: Option<bp.core.Revision> = .None
+    term: Option<bp.core.Term> = .None
+    user: Option<bp.core.User> = .None
+    comment: Option<bp.core.Comment> = .None
+}
+
+/// POST, PUT and PATCH do the same everywhere.
+priv fn verb(method: str) -> str {
+    match method {
+        "PUT" | "PATCH" => "POST"
+        "HEAD" => "GET"
+        _ => method.clone()
+    }
+}
+
+priv fn error_out(e: RestErr) -> Out { Out { status: e.status, body: err_json(e).encode() } }
+
+/// A failure of the database layer. Its message can hold SQL, so only what the client caused is told.
+priv fn db_error(e: bp.core.BpError) -> RestErr {
+    match e {
+        .NotFound(_) => err("rest_not_found", "The requested object does not exist.", 404)
+        .BadRequest(m) => err("rest_invalid_param", before(m, " (SQLSTATE"), 400)
+        .Conflict(m) => err("rest_conflict", before(m, " (SQLSTATE"), 409)
+        _ => err("db_error", "The database could not complete the request.", 500)
+    }
+}
+
+/// The target when it exists; `found` is false otherwise.
+priv fn target_if_any(x: Cx, r: Req) -> Target needs { RestIo } {
+    let t = Target {}
+    try { load_target(x, r, mut t)? } catch { _ => { t.found = false } }
+    t
+}
+
+/// Runs a checked request: permission, handler, then the methods the user may use here.
+priv fn respond(x: Cx, mut r: Req) -> Out needs { RestIo } {
+    let rt = r.route.clone()
+    let before_run = r.p.clone()
+    let target = Target {}
+    let out = try {
+        load_target(x, r, mut target)?
+        permit(x, r, target, verb(r.method))?
+        handle(x, mut r, target)?
+    } catch {
+        RestErr { code, message, status, data, more } => error_out(RestErr { code, message, status, data, more })
+        e => error_out(db_error(e))
+    }
+    // Handlers switch to the `edit` context; what is allowed depends on what was asked.
+    r.p = before_run
+    if target.found && !out.gone {
+        let allowed = allowed_methods(x, r, target, rt)
+        if allowed.len() > 0 { out.headers.push(("Allow", std.text.join(allowed, ", "))) }
+    }
+    out
+}
+
+priv fn allowed_methods(x: Cx, r: Req, t: Target, rt: Route) -> Vec<str> needs { RestIo } {
+    let out: Vec<str> = []
+    for e in spec_endpoints(rt.spec) {
+        let ok = try {
+            permit(x, r, t, verb(e.methods[0]))?
+            true
+        } catch { _ => false }
+        if ok { for m in e.methods { if !out.contains(m) { out.push(m.clone()) } } }
+    }
+    out
+}
+
+/// `WP_REST_Server::dispatch()` for a request made inside the server.
+priv fn dispatch(x: Cx, method: str, path: str, query: str, move body: bp.blocks.J, embed: bool) -> Out needs { RestIo } {
+    let .Some(rt) = find_route(x.env, path) else { return error_out(no_route()) }
+    if method == "OPTIONS" { return options_out(x, rt, path, query) }
+    let real = if method == "HEAD" { "GET" } else { method.clone() }
+    let .Some(e) = endpoint_for(rt, real) else { return error_out(no_route()) }
+    let r = new_req(x.env, rt, real, path, query, move body)
+    if embed { r.embed = parse_embed(r.p) }
+    run_req(x, mut r, e)
+}
+
+priv fn run_req(x: Cx, mut r: Req, e: Endpoint) -> Out needs { RestIo } {
+    match try prepare(x, mut r, e) {
+        .Ok(_) => respond(x, mut r)
+        .Err(e2) => {
+            let out = error_out(e2)
+            let target = target_if_any(x, r)
+            if target.found {
+                let allowed = allowed_methods(x, r, target, r.route)
+                if allowed.len() > 0 { out.headers.push(("Allow", std.text.join(allowed, ", "))) }
+            }
+            out
+        }
+    }
+}
+
+/// The resource at `path_and_query` as a link embeds it: in the `embed` context and with as many
+/// items as a page may have.
+priv fn inner_get(x: Cx, path_and_query: str) -> str needs { RestIo } {
+    let path = before(path_and_query, "?")
+    let query = after(path_and_query, "?")
+    let q = php_params(query)
+    if !q.has("context") { query.push(if query.len() > 0 { "&context=embed" } else { "context=embed" }) }
+    if !q.has("per_page") {
+        if find_route(x.env, path) is .Some(rt) {
+            if rt.kind is .Posts | .Terms | .Users | .Comments { query.push("&per_page=100") }
+        }
+    }
+    dispatch(x, "GET", path, query, bp.blocks.J.null(), false).body
+}
+
+priv fn options_out(x: Cx, rt: Route, path: str, query: str) -> Out needs { RestIo } {
+    let out = Out { body: describe_route(x.env, rt, x.root, true).encode() }
+    let r = new_req(x.env, rt, "OPTIONS", path, query, bp.blocks.J.null())
+    let target = target_if_any(x, r)
+    if target.found {
+        let allowed = allowed_methods(x, r, target, rt)
+        if allowed.len() > 0 { out.headers.push(("Allow", std.text.join(allowed, ", "))) }
+    }
+    out
+}
+
+// Requests from outside.
+
+/// The body's parameters, or the error of a malformed one. Files of a form go to `files`.
+priv fn read_body(req: RestRequest, mut files: Vec<Upload>) -> bp.blocks.J needs { std.sys.Random } fails { RestErr } {
+    let kind = std.text.lower(before(content_type(req), ";").trim())
+    if req.body.len() == 0 { return bp.blocks.J.null() }
+    if kind == "application/json" || kind.ends_with("+json") {
+        let text = std.text.from_utf8(req.body) catch { std.Malformed { .. } => fail bad_json(5) }
+        return parse_json(text) ?? fail bad_json(4)
+    }
+    if kind == "application/x-www-form-urlencoded" { return php_params(std.text.from_utf8_lossy(req.body)) }
+    if kind == "multipart/form-data" { return read_multipart(req.body, boundary_of(content_type(req)), mut files) }
+    bp.blocks.J.null()
+}
+
+priv fn bad_json(code: i64) -> RestErr {
+    let e = err("rest_invalid_json", "Invalid JSON body passed.", 400)
+    e.data.set("json_error_code", bp.blocks.J.int(code))
+    e.data.set("json_error_message", bp.blocks.J.str(if code == 5 { "Malformed UTF-8 characters, possibly incorrectly encoded" } else { "Syntax error" }))
+    e
+}
+
+priv fn content_type(req: RestRequest) -> str {
+    if req.content_type.len() > 0 { req.content_type.clone() } else { header_of(req.headers, "Content-Type") ?? "" }
+}
+
+priv fn boundary_of(ct: str) -> str {
+    let b = after(ct, "boundary=")
+    before(b, ";").trim().trim_matches("\"")
+}
+
+priv fn find_bytes(d: [u8], from: u64, needle: [u8]) -> Option<u64> {
+    if needle.len() == 0 || d.len() < needle.len() { return .None }
+    let last = d.len() - needle.len()
+    let i = from
+    while i <= last {
+        if d[i] == needle[0] && d[i..i + needle.len()].eq(needle) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// A form has at most this many parts; PHP's own limit on fields is the same.
+priv const MAX_PARTS: u64 = 1000
+
+priv fn read_multipart(body: Vec<u8>, boundary: str, mut files: Vec<Upload>) -> bp.blocks.J {
+    let out = bp.blocks.J.obj()
+    if boundary.len() == 0 { return out }
+    let d = body.view_of()
+    let mark = std.bytes.of_str("--$boundary")
+    let at = find_bytes(d, 0, mark) ?? return out
+    let parts: u64 = 0
+    while parts < MAX_PARTS {
+        parts += 1
+        let from = at + mark.len()
+        if from + 2 > d.len() || (d[from] == '-' && d[from + 1] == '-') { return out }
+        let head_end = find_bytes(d, from, b"\r\n\r\n") ?? return out
+        let next = find_bytes(d, head_end + 4, mark) ?? return out
+        // The line break before the boundary belongs to the boundary.
+        let end = if next >= head_end + 6 { next - 2 } else { head_end + 4 }
+        let head = std.text.from_utf8_lossy(d[from..head_end])
+        let disposition = part_header(head, "content-disposition")
+        let name = quoted_param(disposition, "name")
+        if disposition.contains("filename") {
+            let bytes: Vec<u8> = Vec.with_capacity(end - head_end - 4)
+            for b in d[head_end + 4..end] { bytes.push(b) }
+            files.push(Upload { field: name, name: quoted_param(disposition, "filename"), mime: before(part_header(head, "content-type"), ";").trim(), bytes })
+        } else if name.len() > 0 {
+            put_param(mut out, name, bp.blocks.J.str(std.text.from_utf8_lossy(d[head_end + 4..end])))
+        }
+        at = next
+    }
+    out
+}
+
+priv fn part_header(head: str, name: str) -> str {
+    for line in head.split("\r\n") { if std.text.lower(before(line, ":")).trim() == name { return after(line, ":").trim() } }
+    ""
+}
+
+/// `name="value"` of a header; also the unquoted form.
+priv fn quoted_param(header: str, name: str) -> str {
+    for part in header.split(";") {
+        let one = part.trim()
+        if before(one, "=").trim() == name { return after(one, "=").trim().trim_matches("\"") }
+    }
+    ""
+}
+
+priv const NO_CACHE: [(str, str); 2] = [
+    ("Expires", "Wed, 11 Jan 1984 05:00:00 GMT"),
+    ("Cache-Control", "no-cache, must-revalidate, max-age=0, no-store, private"),
+]
+
+priv fn handle_rest_impl(env: RestEnv, req: RestRequest) -> RestResponse needs { RestIo } {
+    let method = std.text.upper(req.method)
+    let overridden = false
+    if bp.core.query_get(req.query, "_method") is .Some(m) {
+        method = std.text.upper(m)
+    } else if header_of(req.headers, "X-HTTP-Method-Override") is .Some(m) {
+        method = std.text.upper(m)
+        overridden = true
+    }
+    let files: Vec<Upload> = []
+    let form = ""
+    let body = try read_body(req, mut files)
+    if body is .Ok(b) { form = b.str_at(["_wpnonce"]) }
+    let login = log_in(env, req.headers, req.query, form, req.is_secure, true)
+    let x = new_cx(env, login.ctx)
+    x.ip = client_ip(req.headers)
+    x.agent = header_of(req.headers, "User-Agent") ?? ""
+    let out = match login.error {
+        .Some(e) => error_out(e)
+        .None => match body {
+            .Err(e) => error_out(e)
+            .Ok(b) => outer(x, req, method, b.clone(), move files)
+        }
+    }
+    let q = php_params(req.query)
+    if q.has("_envelope") {
+        let wrapped = Out { body: envelope(out) }
+        out = wrapped
+    }
+    finish(x, req, method, out, login, overridden, q)
+}
+
+/// Dispatches a request that may carry files and ask for embedded resources.
+priv fn outer(x: Cx, req: RestRequest, method: str, move body: bp.blocks.J, move files: Vec<Upload>) -> Out needs { RestIo } {
+    let .Some(rt) = find_route(x.env, req.path) else { return error_out(no_route()) }
+    if method == "OPTIONS" { return options_out(x, rt, req.path, req.query) }
+    let real = if method == "HEAD" { "GET" } else { method.clone() }
+    let .Some(e) = endpoint_for(rt, real) else { return error_out(no_route()) }
+    let r = new_req(x.env, rt, real, req.path, req.query, move body)
+    r.embed = parse_embed(r.q)
+    r.files = files
+    r.headers = req.headers.clone()
+    r.content_type = content_type(req)
+    if rt.kind is .Posts | .MediaSideload { r.body = req.body.clone() }
+    run_req(x, mut r, e)
+}
+
+/// `{"body": .., "status": .., "headers": ..}`
+priv fn envelope(o: Out) -> str {
+    let w = std.json.Writer.with_capacity(o.body.len() + 256)
+    w.begin_object()
+    w.field_raw("body", if o.body.len() == 0 { "null" } else { o.body }) catch { std.json.Bad { .. } => w.field_null("body") }
+    w.field_i64("status", o.status.to_i64())
+    w.key("headers")
+    if o.headers.len() == 0 {
+        w.begin_array()
+        w.end_array()
+    } else {
+        w.begin_object()
+        for h in o.headers {
+            if (h.0 == "X-WP-Total" || h.0 == "X-WP-TotalPages") && is_digits(h.1) { w.field_i64(h.0, to_int(h.1)) } else { w.field_str(h.0, h.1) }
+        }
+        w.end_object()
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Adds the headers every answer has.
+priv fn finish(x: Cx, req: RestRequest, method: str, o: Out, login: Login, overridden: bool, q: bp.blocks.J) -> RestResponse {
+    let h: Vec<(str, str)> = [("X-Robots-Tag", "noindex"), ("X-Content-Type-Options", "nosniff")]
+    let linked = false
+    for one in o.headers { if one.0 == "Link" { linked = true } }
+    if !linked { h.push(("Link", "<${x.root}/>; rel=\"https://api.w.org/\"")) }
+    h.push(("Access-Control-Expose-Headers", "X-WP-Total, X-WP-TotalPages, Link"))
+    h.push(("Access-Control-Allow-Headers", "Authorization, X-WP-Nonce, Content-Disposition, Content-MD5, Content-Type"))
+    if header_of(req.headers, "Origin") is .Some(origin) {
+        h.push(("Access-Control-Allow-Origin", header_safe(if origin == "null" { origin } else { clean_url(origin) })))
+        h.push(("Access-Control-Allow-Methods", "OPTIONS, GET, POST, PUT, PATCH, DELETE"))
+        h.push(("Access-Control-Allow-Credentials", "true"))
+    }
+    h.push(("Vary", "Origin"))
+    if login.nonce.len() > 0 { h.push(("X-WP-Nonce", login.nonce.clone())) }
+    let private = x.auth.is_logged_in() || login.error.is_some() || (overridden && o.status >= 400 && o.status < 500)
+    if private { for one in NO_CACHE { h.push((one.0.clone(), one.1.clone())) } }
+    for one in o.headers { h.push((one.0.clone(), header_safe(one.1))) }
+    let out = RestResponse { status: o.status, headers: h, body: if method == "HEAD" { "" } else { o.body.clone() } }
+    if q.get("_jsonp") is .Some(cb) { return jsonp(out, cb.scalar()) }
+    out
+}
+
+/// Header values hold no line breaks, whatever a title or link in them had.
+priv fn header_safe(s: str) -> str { s.replace("\r", " ").replace("\n", " ") }
+
+priv fn jsonp(r: RestResponse, callback: str) -> RestResponse {
+    for b in std.bytes.of_str(callback) {
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '.') || callback.len() == 0 {
+            return RestResponse { status: 400, body: err_json(bad("rest_callback_invalid", "Invalid JSONP callback function.")).encode(), ..r.clone() }
+        }
+    }
+    RestResponse { content_type: "application/javascript; charset=UTF-8", body: "/**/$callback(${r.body})", ..r.clone() }
+}
+
+/// Answers a request made on the server, such as the editor's preloaded data. Its headers are the
+/// ones a preload stores: those of the route, without the fixed ones.
+priv fn preload_impl(env: RestEnv, auth: bp.core.AuthContext, method: str, path_and_query: str) -> RestResponse needs { RestIo } {
+    let x = new_cx(env, auth)
+    let path = before(path_and_query, "?")
+    let out = dispatch(x, std.text.upper(method), if path.len() == 0 { "/" } else { path }, after(path_and_query, "?"), bp.blocks.J.null(), true)
+    RestResponse { status: out.status, headers: out.headers.clone(), body: out.body }
+}
+
+// The index.
+
+priv fn index_out(x: Cx, r: Req) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+    let c = x.env.config
+    let want = r.f.want
+    let j = bp.blocks.J.obj()
+    j.set("name", bp.blocks.J.str(c.blog_name))
+    j.set("description", bp.blocks.J.str(c.blog_description))
+    j.set("url", bp.blocks.J.str(c.site_url))
+    j.set("home", bp.blocks.J.str(home_url(x)))
+    j.set("gmt_offset", bp.blocks.J.str(c.gmt_offset))
+    j.set("timezone_string", bp.blocks.J.str(c.timezone_string))
+    j.set("page_for_posts", bp.blocks.J.int(c.page_for_posts))
+    j.set("page_on_front", bp.blocks.J.int(c.page_on_front))
+    j.set("show_on_front", bp.blocks.J.str(c.show_on_front))
+    j.set("namespaces", str_list(namespaces(x.env)))
+    let how = bp.blocks.J.list()
+    if app_passwords_available(x.env, false) {
+        how = bp.blocks.J.obj()
+        how.set_at(["application-passwords", "endpoints", "authorization"], bp.blocks.J.str("${c.site_url}/wp-admin/authorize-application.php"))
+    }
+    j.set("authentication", how)
+    // The descriptions are most of the work here, and the editor asks for the index without them.
+    if wanted(want, "routes") { j.set("routes", routes_json(x.env, x.root, "")) }
+    let logo = to_int(bp.db.get_option(x.env.db, "site_logo")? ?? "0")
+    let icon = to_int(bp.db.get_option(x.env.db, "site_icon")? ?? "0")
+    j.set("site_logo", bp.blocks.J.int(logo))
+    j.set("site_icon", bp.blocks.J.int(icon))
+    j.set("site_icon_url", bp.blocks.J.str(if icon > 0 { attachment_url(x, icon)? } else { "" }))
+    let links: Vec<Link> = [link("help", "https://developer.wordpress.org/rest-api/")]
+    if can(x, "switch_themes") || can(x, "edit_posts") { links.push(link("wp:active-theme", "${x.root}/wp/v2/themes/${c.active_theme}")) }
+    for one in [(logo, "site_logo"), (icon, "site_icon")] {
+        if one.0 > 0 { links.push(Link { attrs: [("type", "\"${one.1}\"")], ..embeddable("wp:featuredmedia", "${x.root}/wp/v2/media/${one.0}") }) }
+    }
+    answer(x, r, if r.f.links { with_links(j, links) } else { j })
+}
+
+priv fn namespace_out(x: Cx, r: Req) -> Out needs { RestIo } {
+    let ns = p_text(r, "namespace")
+    let j = bp.blocks.J.obj()
+    j.set("namespace", bp.blocks.J.str(ns))
+    j.set("routes", routes_json(x.env, x.root, ns))
+    answer(x, r, if r.f.links { with_links(j, [link("up", "${x.root}/")]) } else { j })
+}
+
+// Batches.
+
+priv const BATCH_LIMIT: u64 = 25
+
+/// One request of a batch, matched and checked but not run.
+priv struct Step { r: Option<Req>, error: Option<RestErr>, matched: bool }
+
+priv fn batch_out(x: Cx, r: Req) -> Out needs { RestIo } {
+    let items = r.p.copy_at(["requests"])
+    let steps: Vec<Step> = []
+    let broken = false
+    for one in items.items {
+        let s = batch_step(x, one)
+        if s.error.is_some() { broken = true }
+        steps.push(s)
+    }
+    let strict = p_text(r, "validation") == "require-all-validate"
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if broken && strict { w.field_str("failed", "validation") }
+    w.key("responses")
+    w.begin_array()
+    for s in mut steps {
+        if broken && strict {
+            if s.error is .Some(e) { w.raw(envelope(error_out(e))) catch { std.json.Bad { .. } => w.null() } } else { w.null() }
+            continue
+        }
+        let out = match s.error {
+            .Some(e) => error_out(e)
+            .None => {
+                let one = s.r ?? Req { route: Route { kind: .Index, spec: "/" }, q: bp.blocks.J.obj(), p: bp.blocks.J.obj() }
+                respond(x, mut one)
+            }
+        }
+        w.raw(envelope(out)) catch { std.json.Bad { .. } => w.null() }
+    }
+    w.end_array()
+    w.end_object()
+    Out { status: 207, body: w.finish() }
+}
+
+priv fn batch_step(x: Cx, one: bp.blocks.J) -> Step {
+    let target = one.str_at(["path"])
+    if !target.starts_with("/") { return Step { r: .None, error: .Some(err("parse_path_failed", "Could not parse the path.", 400)), matched: false } }
+    let method = std.text.upper(p_or(one, "method", "POST"))
+    let path = before(target, "?")
+    let .Some(rt) = find_route(x.env, path) else { return Step { r: .None, error: .Some(no_route()), matched: false } }
+    let .Some(e) = endpoint_for(rt, method) else { return Step { r: .None, error: .Some(no_route()), matched: false } }
+    if !(e.batch ?? false) { return Step { r: .None, error: .Some(err("rest_batch_not_allowed", "The requested route does not support batch requests.", 400)), matched: true } }
+    let r = new_req(x.env, rt, method, path, before(after(target, "?"), "#"), one.copy_at(["body"]))
+    match try prepare(x, mut r, e) {
+        .Ok(_) => Step { r: .Some(r), error: .None, matched: true }
+        .Err(bad) => Step { r: .None, error: .Some(bad), matched: true }
+    }
+}
+
+priv fn p_or(j: bp.blocks.J, name: str, fallback: str) -> str {
+    let s = j.copy_at([name.clone()]).scalar()
+    if s.len() > 0 { s } else { fallback.clone() }
+}

@@ -1,0 +1,344 @@
+namespace bp.server
+
+// Settings: how the process runs comes from environment variables, what the site is comes from the
+// options in the database. A variable that is set wins over the option of the same meaning.
+
+/// The keys and salts of `wp-config.php`. Those left empty are filled from the database, where they
+/// are made once at random; see `fill_secrets`.
+pub struct Secrets {
+    pub auth_key: str = ""
+    pub secure_auth_key: str = ""
+    pub logged_in_key: str = ""
+    pub nonce_key: str = ""
+    pub auth_salt: str = ""
+    pub secure_auth_salt: str = ""
+    pub logged_in_salt: str = ""
+    pub nonce_salt: str = ""
+    pub jwt_secret: str = ""
+}
+
+pub struct ServerConfig {
+    pub host: str = "127.0.0.1"
+    pub port: u16 = 8080
+    /// How many requests are worked on at once. Cached pages and `/healthz` need none of them.
+    pub workers: u64 = 16
+    pub db: bp.db.DbConfig = bp.db.DbConfig { password: "bloodpress" }
+    /// Where searches go. Empty means PostgreSQL alone.
+    pub es: bp.search.EsConfig = bp.search.EsConfig {}
+    /// A WordPress directory, for its scripts, styles, blocks and themes.
+    pub wp_assets_dir: str = ""
+    pub uploads_dir: str = ""
+    /// The folder of all themes and the one of all plugins, when they are not below `wp_assets_dir`.
+    pub themes_dir: str = ""
+    pub plugins_dir: str = ""
+    /// Where the server found the content of a Bedrock site; see `find_content`.
+    pub content: ContentLayout = ContentLayout {}
+    /// Whether a grey picture stands in for uploaded ones that are not on this machine.
+    pub placeholders: bool = false
+    /// Where `init-db` finds `001_core.sql`.
+    pub schema_dir: str = "schema"
+    /// Empty when not set: then the options decide.
+    pub site_url: str = ""
+    pub home_url: str = ""
+    pub active_theme: str = ""
+    /// Stands in for the option `permalink_structure` when that is empty, for sites that set it in code.
+    pub permalinks: str = ""
+    /// `PLUGIN_SECRET_FOO=x` in the environment is `foo` here: keys that plugins need.
+    pub plugin_secrets: Map<str, str> = Map.new()
+    pub secrets: Secrets = Secrets {}
+}
+
+/// A setting that cannot be used, with what is wrong about it.
+pub struct ConfigError { pub message: str }
+
+priv const DEFAULT_ASSETS: str = ".cache/bloodpress/ref/wp-7.2"
+
+priv fn text(env: std.sys.EnvMap, name: str, fallback: str) -> str {
+    let v = (env.get(name) ?? "").trim()
+    if v.is_empty() { fallback.clone() } else { v }
+}
+
+priv fn number(env: std.sys.EnvMap, name: str, fallback: u64, low: u64, high: u64) -> u64 fails { ConfigError } {
+    let v = text(env, name, "$fallback")
+    let n = try { std.num.parse_u64(v)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail ConfigError { message: "$name must be a number, not \"$v\"" }
+    }
+    if n < low || n > high { fail ConfigError { message: "$name must be between $low and $high, not $n" } }
+    n
+}
+
+priv fn switched_on(env: std.sys.EnvMap, name: str) -> bool {
+    let v = std.text.ascii_lower_str(text(env, name, ""))
+    v == "1" || v == "true" || v == "yes" || v == "on"
+}
+
+/// A directory or address without the slashes at its end.
+priv fn bare(s: str) -> str {
+    let end = s.len()
+    while end > 1 && s.byte(end - 1) == '/' { end -= 1 }
+    s[..end].clone()
+}
+
+priv fn address(env: std.sys.EnvMap, name: str) -> str fails { ConfigError } {
+    let v = bare(text(env, name, ""))
+    if !v.is_empty() && !v.starts_with("http://") && !v.starts_with("https://") { fail ConfigError { message: "$name must start with http:// or https://, not \"$v\"" } }
+    v
+}
+
+/// Reads every setting of the server from `env`.
+pub fn ServerConfig.from_env(env: std.sys.EnvMap) -> ServerConfig fails { ConfigError } {
+    let port = number(env, "PORT", 8080, 1, 65535)?.to_u16()
+    let home = text(env, "HOME", "")
+    let assets = bare(text(env, "WP_ASSETS_DIR", if home.is_empty() { "" } else { std.path.join(home, DEFAULT_ASSETS) }))
+    let site_url = address(env, "SITE_URL")?
+    let home_url = address(env, "HOME_URL")?
+    let c = ServerConfig {
+        host: text(env, "HOST", "127.0.0.1"),
+        port,
+        workers: number(env, "WORKERS", 16, 1, 1024)?,
+        db: db_from_env(env)?,
+        es: es_from_env(env)?,
+        uploads_dir: bare(text(env, "UPLOADS_DIR", if assets.is_empty() { "" } else { "$assets/wp-content/uploads" })),
+        wp_assets_dir: assets,
+        themes_dir: bare(text(env, "THEME_DIR", "")),
+        plugins_dir: bare(text(env, "PLUGINS_DIR", "")),
+        placeholders: switched_on(env, "PLACEHOLDER_IMAGES"),
+        schema_dir: bare(text(env, "SCHEMA_DIR", "schema")),
+        home_url: if home_url.is_empty() { site_url.clone() } else { home_url },
+        site_url,
+        active_theme: text(env, "ACTIVE_THEME", ""),
+        permalinks: text(env, "PERMALINK_STRUCTURE", ""),
+        plugin_secrets: plugin_secrets(env),
+        secrets: secrets_from_env(env),
+    }
+    let _ = bind_address(c.host)?
+    if !c.active_theme.is_empty() && !is_theme_name(c.active_theme) { fail ConfigError { message: "ACTIVE_THEME is not the name of a theme: \"${c.active_theme}\"" } }
+    if !c.permalinks.is_empty() && (!c.permalinks.starts_with("/") || !c.permalinks.contains("%")) { fail ConfigError { message: "PERMALINK_STRUCTURE must look like /%postname%/, not \"${c.permalinks}\"" } }
+    c
+}
+
+/// Every variable called `PLUGIN_SECRET_...`, by the rest of its name in small letters.
+priv fn plugin_secrets(env: std.sys.EnvMap) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for e in env.entries_bytes() {
+        let name = std.text.ascii_lower_str(std.text.from_utf8_lossy(e.key.view_of()))
+        if name.starts_with("plugin_secret_") && name.len() > 14 { out.insert(name[14..].clone(), std.text.from_utf8_lossy(e.value.view_of())) }
+    }
+    out
+}
+
+priv fn db_from_env(env: std.sys.EnvMap) -> bp.db.DbConfig fails { ConfigError } {
+    bp.db.DbConfig {
+        host: text(env, "DB_HOST", "127.0.0.1"),
+        port: number(env, "DB_PORT", 5432, 1, 65535)?.to_u16(),
+        user: text(env, "DB_USER", "bloodpress"),
+        // Spaces may belong to a password.
+        password: env.get("DB_PASSWORD") ?? "bloodpress",
+        database: text(env, "DB_NAME", "bloodpress_native"),
+        max_conns: number(env, "DB_MAX_CONNS", 32, 2, 10_000)?,
+        schema: text(env, "DB_SCHEMA", ""),
+        redis_host: text(env, "REDIS_HOST", ""),
+        redis_port: number(env, "REDIS_PORT", 6379, 1, 65535)?.to_u16(),
+        redis_password: env.get("REDIS_PASSWORD") ?? "",
+        redis_db: number(env, "REDIS_DB", 0, 0, 15)?.to_u32(),
+        redis_fresh_ms: number(env, "REDIS_FRESH_MS", 0, 0, 60_000)?,
+    }
+}
+
+/// `EP_HOST` is what ElasticPress calls the address.
+priv fn es_from_env(env: std.sys.EnvMap) -> bp.search.EsConfig fails { ConfigError } {
+    let name = if text(env, "ELASTICSEARCH_URL", "").is_empty() { "EP_HOST" } else { "ELASTICSEARCH_URL" }
+    // The HTTP client takes no such address, and it would show the password in the logs.
+    if text(env, name, "").contains("@") { fail ConfigError { message: "$name must not hold a user name or password; set ELASTICSEARCH_USER and ELASTICSEARCH_PASSWORD" } }
+    bp.search.EsConfig {
+        url: address(env, name)?,
+        index: text(env, "ELASTICSEARCH_INDEX", "bloodpress_posts"),
+        username: text(env, "ELASTICSEARCH_USER", ""),
+        password: env.get("ELASTICSEARCH_PASSWORD") ?? "",
+        api_key: text(env, "ELASTICSEARCH_API_KEY", ""),
+        timeout_ms: number(env, "ELASTICSEARCH_TIMEOUT_MS", 3_000, 100, 60_000)?,
+        private_blocks: [b.trim() for b in text(env, "SEARCH_PRIVATE_BLOCKS", "").split(",") if !b.trim().is_empty()],
+    }
+}
+
+priv fn secrets_from_env(env: std.sys.EnvMap) -> Secrets {
+    Secrets {
+        auth_key: text(env, "AUTH_KEY", ""),
+        secure_auth_key: text(env, "SECURE_AUTH_KEY", ""),
+        logged_in_key: text(env, "LOGGED_IN_KEY", ""),
+        nonce_key: text(env, "NONCE_KEY", ""),
+        auth_salt: text(env, "AUTH_SALT", ""),
+        secure_auth_salt: text(env, "SECURE_AUTH_SALT", ""),
+        logged_in_salt: text(env, "LOGGED_IN_SALT", ""),
+        nonce_salt: text(env, "NONCE_SALT", ""),
+        jwt_secret: text(env, "JWT_SECRET", ""),
+    }
+}
+
+/// The IPv4 address to listen on.
+pub fn bind_address(host: str) -> u32 fails { ConfigError } {
+    if host == "localhost" { return http.LOOPBACK }
+    let parts = host.split(".")
+    let bits: u32 = 0
+    let good = parts.len() == 4
+    for p in parts {
+        let n = std.num.parse_u64(p) ?? 256
+        if n > 255 {
+            good = false
+            break
+        }
+        bits = (bits << 8) | n.to_u32()
+    }
+    if !good { fail ConfigError { message: "HOST must be an IPv4 address such as 127.0.0.1 or 0.0.0.0, not \"$host\"" } }
+    bits
+}
+
+/// The name of one directory, since it becomes part of a path.
+priv fn is_theme_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 100 || s.starts_with(".") { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == '-' || c == '_' || c == '.') { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Bedrock
+// ---------------------------------------------------------------------------
+
+/// Bedrock keeps WordPress in `web/wp` and what belongs to the site in `web/app`. For a plain WordPress all
+/// of this is empty and nothing changes.
+pub struct ContentLayout {
+    /// Whether `/app/...` and `/wp/wp-admin/...` are addresses of this site.
+    pub on: bool = false
+    pub themes: str = ""
+    pub plugins: str = ""
+    pub mu_plugins: str = ""
+    /// Stands in for uploaded pictures that are not on this machine: an SVG document.
+    pub placeholder: str = ""
+}
+
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs } { !path.is_empty() && (try std.sys.Fs.list(path)).is_ok() }
+
+/// The folder above a path, "" at the top.
+priv fn above(path: str) -> str { path[..path.rfind("/") ?? 0].clone() }
+
+/// Looks for the themes and plugins: where `THEME_DIR` and `PLUGINS_DIR` say, or else in the `app` folder
+/// beside the WordPress one, when the theme is there. `THEME_DIR` may name the folder of one theme as well.
+pub fn find_content(c: ServerConfig, theme: str) -> ContentLayout needs { std.sys.Fs } {
+    let app = "${above(c.wp_assets_dir)}/app"
+    let found = c.wp_assets_dir.ends_with("/wp") && is_folder("$app/themes/$theme")
+    let grey = if c.placeholders { PLACEHOLDER.clone() } else { "" }
+    if c.themes_dir.is_empty() && c.plugins_dir.is_empty() && !found { return ContentLayout { placeholder: grey } }
+    let themes = c.themes_dir.clone()
+    if !themes.is_empty() && (try std.sys.Fs.exists("$themes/style.css")) is .Ok(true) { themes = above(themes) }
+    if themes.is_empty() { themes = if found { "$app/themes" } else { "${c.wp_assets_dir}/wp-content/themes" } }
+    let plugins = if c.plugins_dir.is_empty() { if found { "$app/plugins" } else { "" } } else { c.plugins_dir.clone() }
+    ContentLayout { on: true, mu_plugins: if plugins.is_empty() { "" } else { "${above(plugins)}/mu-plugins" }, placeholder: grey, themes, plugins }
+}
+
+/// A quiet ground in the shape of an article's picture.
+priv const PLACEHOLDER: str = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"990\" height=\"660\" viewBox=\"0 0 990 660\" preserveAspectRatio=\"xMidYMid slice\"><path fill=\"#EEF0F4\" d=\"M0 0h990v660H0z\"/></svg>"
+
+// ---------------------------------------------------------------------------
+// Secrets
+// ---------------------------------------------------------------------------
+
+/// Fills the secrets the environment does not set from options named like WordPress names its own.
+/// A missing one is made at random the first time and kept, so that logins survive a restart and
+/// several servers of one site agree. No default from the source code is ever used: whoever knows
+/// the secrets can log in as anyone.
+pub fn fill_secrets(db: bp.db.Db, s: Secrets) -> Secrets needs { bp.db.Io } fails { bp.core.BpError } {
+    let out = s.clone()
+    fill_secret(db, "auth_key", mut out.auth_key)?
+    fill_secret(db, "secure_auth_key", mut out.secure_auth_key)?
+    fill_secret(db, "logged_in_key", mut out.logged_in_key)?
+    fill_secret(db, "nonce_key", mut out.nonce_key)?
+    fill_secret(db, "auth_salt", mut out.auth_salt)?
+    fill_secret(db, "secure_auth_salt", mut out.secure_auth_salt)?
+    fill_secret(db, "logged_in_salt", mut out.logged_in_salt)?
+    fill_secret(db, "nonce_salt", mut out.nonce_salt)?
+    fill_secret(db, "jwt_secret", mut out.jwt_secret)?
+    out
+}
+
+priv fn fill_secret(db: bp.db.Db, name: str, mut value: str) needs { bp.db.Io } fails { bp.core.BpError } {
+    if !value.is_empty() { return }
+    let made = bp.core.random_hex(32) catch { std.os.Errno { .. } => fail .Internal("no random numbers") }
+    // Of two servers starting together, the first decides.
+    let _ = db.exec("INSERT INTO bp_options AS o (option_name, option_value, autoload) VALUES ($1, $2, false) ON CONFLICT (option_name) DO UPDATE SET option_value = EXCLUDED.option_value WHERE o.option_value = ''", [bp.db.p_str(name), bp.db.p_str(made)], 0)?
+    value = bp.db.get_option(db, name)? ?? made
+}
+
+// ---------------------------------------------------------------------------
+// The site
+// ---------------------------------------------------------------------------
+
+priv fn option(options: Map<str, str>, name: str, fallback: str) -> str {
+    let v = options.lookup_str(name) ?? ""
+    if v.is_empty() { fallback.clone() } else { v }
+}
+
+priv fn option_number(options: Map<str, str>, name: str, fallback: i64) -> i64 {
+    std.num.parse_i64((options.lookup_str(name) ?? "").trim()) ?? fallback
+}
+
+/// The first of these that is not empty.
+priv fn first_of(a: str, b: str) -> str { if a.is_empty() { b.clone() } else { a.clone() } }
+
+/// The theme that will show, by the environment or else the options.
+pub fn theme_name(c: ServerConfig, options: Map<str, str>) -> str { site_config(c, Secrets {}, "", options).active_theme }
+
+/// Combines the settings of the process with the site's options.
+pub fn site_config(c: ServerConfig, s: Secrets, wp_version: str, options: Map<str, str>) -> bp.core.SiteConfig {
+    let usual = bp.core.SiteConfig {}
+    let own_url = "http://${if c.host == "0.0.0.0" { "127.0.0.1" } else { c.host }}:${c.port}"
+    let site_url = first_of(c.site_url, bare(option(options, "siteurl", own_url)))
+    let stylesheet = option(options, "stylesheet", option(options, "template", usual.active_theme))
+    // An option may hold anything, and the name becomes part of paths.
+    let theme = first_of(c.active_theme, if is_theme_name(stylesheet) { stylesheet } else { usual.active_theme })
+    let permalinks = options.lookup_str("permalink_structure") ?? usual.permalink_structure
+    if permalinks.is_empty() { permalinks = c.permalinks.clone() }
+    bp.core.SiteConfig {
+        home_url: first_of(c.home_url, bare(option(options, "home", site_url))),
+        site_url,
+        blog_name: options.lookup_str("blogname") ?? usual.blog_name,
+        blog_description: options.lookup_str("blogdescription") ?? "",
+        wp_version: wp_version.clone(),
+        wp_assets_dir: c.wp_assets_dir.clone(),
+        uploads_dir: c.uploads_dir.clone(),
+        theme_dir: "${if c.content.on { c.content.themes.clone() } else { "${c.wp_assets_dir}/wp-content/themes" }}/$theme",
+        active_theme: theme,
+        // Empty means plain addresses such as /?p=1.
+        permalink_structure: permalinks,
+        timezone_string: options.lookup_str("timezone_string") ?? usual.timezone_string,
+        gmt_offset: option(options, "gmt_offset", "0"),
+        date_format: option(options, "date_format", usual.date_format),
+        time_format: option(options, "time_format", usual.time_format),
+        posts_per_page: std.num.clamp(option_number(options, "posts_per_page", 10), 1, 100),
+        show_on_front: option(options, "show_on_front", "posts"),
+        page_on_front: option_number(options, "page_on_front", 0),
+        page_for_posts: option_number(options, "page_for_posts", 0),
+        auth_key: s.auth_key.clone(),
+        auth_salt: s.auth_salt.clone(),
+        secure_auth_key: s.secure_auth_key.clone(),
+        secure_auth_salt: s.secure_auth_salt.clone(),
+        logged_in_key: s.logged_in_key.clone(),
+        logged_in_salt: s.logged_in_salt.clone(),
+        nonce_key: s.nonce_key.clone(),
+        nonce_salt: s.nonce_salt.clone(),
+        jwt_secret: s.jwt_secret.clone(),
+        plugin_secrets: c.plugin_secrets.clone(),
+    }
+}
+
+/// Everything in a site's config that its options decide, as one text. When it differs from the
+/// options in the database, the running server has to load the site again.
+pub fn site_fingerprint(s: bp.core.SiteConfig) -> str {
+    std.text.join([
+        s.site_url.clone(), s.home_url.clone(), s.blog_name.clone(), s.blog_description.clone(), s.active_theme.clone(),
+        s.permalink_structure.clone(), s.timezone_string.clone(), s.gmt_offset.clone(), s.date_format.clone(), s.time_format.clone(),
+        "${s.posts_per_page}", s.show_on_front.clone(), "${s.page_on_front}", "${s.page_for_posts}",
+    ], "\n")
+}

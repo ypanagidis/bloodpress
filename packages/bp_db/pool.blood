@@ -1,0 +1,389 @@
+namespace bp.db
+
+// PostgreSQL 18 connection pool + typed helpers.
+//
+// `sql.pg.Pool` hands each caller an owned `pg.Conn` lease: its mutex guards only the idle list
+// (push/pop), and a semaphore bounds the number of leases. Dialling, querying and closing all
+// happen on the leased connection with no lock held, so requests never wait on each other's I/O.
+
+/// Host services every database and Redis call needs.
+pub bundle Io = {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+}
+
+pub struct DbConfig {
+    pub host: str = "127.0.0.1"
+    pub port: u16 = 5432
+    pub user: str = "bloodpress"
+    pub password: str = ""
+    pub database: str = "bloodpress_native"
+    pub max_conns: u64 = 32
+    pub min_idle: u64 = 2
+    /// Empty disables Redis; the in-process cache still works.
+    pub redis_host: str = ""
+    pub redis_port: u16 = 6379
+    pub redis_password: str = ""
+    /// The numbered Redis database.
+    pub redis_db: u32 = 0
+    /// For how long a cached read may miss a write by another pool that shares its Redis. `0` asks
+    /// Redis on every cached read, so none is missed; a little more saves that round trip.
+    pub redis_fresh_ms: u64 = 0
+    pub query_cache: QueryCache = .WithRedis
+    /// Schema searched before `public` (one database, several sites). Empty means `public` only.
+    pub schema: str = ""
+    /// How long a request waits for a free connection before failing.
+    pub acquire_timeout_ms: u64 = 5_000
+}
+
+/// When hot reads are cached (see query_cache.blood).
+///
+/// Pools hear of each other's writes through Redis only, even two pools of one process. Without it a
+/// cached read may be up to five minutes behind what another pool wrote.
+@derive(Copy)
+pub enum QueryCache {
+    /// If a Redis server is configured.
+    WithRedis
+    /// Also without Redis. Only for a site whose every write goes through this one `Db`.
+    Always
+    Never
+}
+
+/// Shared handle to the pool and to the cache of what is read through it (see query_cache.blood).
+/// Borrow it from any number of tasks; `close` it once at shutdown.
+pub struct Db {
+    priv pool: sql.pg.Pool
+    priv cache: BpCache
+    priv query_cache: bool
+}
+
+priv const STMT_CACHE_CAP: u64 = 256
+priv const IDLE_TTL_NS: u64 = 300_000_000_000
+priv const MAX_LIFETIME_NS: u64 = 3_600_000_000_000
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+priv fn server_error(e: pg.ServerError) -> bp.core.BpError {
+    let msg = "${e.message} (SQLSTATE ${e.code})"
+    if e.is_unique() { return .Conflict(msg) }
+    if e.is_foreign_key() { return .NotFound(msg) }
+    // Class 22 is bad data: a malformed date, number or JSON document from the caller.
+    if e.code.starts_with("22") || e.is_not_null() || e.is_check() { return .BadRequest(msg) }
+    .Db(msg)
+}
+
+/// Maps a driver error onto the shared error type, keeping the SQLSTATE in the message.
+pub fn map_pg_error(e: pg.Error) -> bp.core.BpError {
+    match e {
+        .Server(s) => server_error(s)
+        .Config(m) => .Db("postgres config: $m")
+        .Io(m) => .Db("postgres io: $m")
+        .Protocol(m) => .Db("postgres protocol: $m")
+        .Auth(m) => .Db("postgres auth: $m")
+        .Tls(m) => .Db("postgres tls: $m")
+        .Codec(m) => .Db("postgres codec: $m")
+        .Closed => .Db("postgres connection closed")
+        .Unsupported(m) => .Db("postgres unsupported: $m")
+    }
+}
+
+priv fn acquire_error(db: Db, e: sql.Error) -> bp.core.BpError {
+    if e is .Timeout | .Busy { return .Db("postgres pool exhausted: no free connection in time") }
+    if db.pool.last_server_error() is .Some(s) {
+        return .Db("cannot open a postgres connection: ${s.message} (SQLSTATE ${s.code})")
+    }
+    .Db("cannot open a postgres connection")
+}
+
+// ---------------------------------------------------------------------------
+// Pool
+// ---------------------------------------------------------------------------
+
+/// Opens the pool and checks that the server answers by warming up `min_idle` connections
+/// (at least one).
+pub fn Db.open(cfg: DbConfig) -> Db needs { Io } fails { bp.core.BpError } {
+    // Timestamps are stored as wall-clock values read back in UTC, whatever the server default is.
+    // Compiling a plan takes longer than any query of a page may run.
+    let options = "-c timezone=UTC -c datestyle=ISO -c jit=off"
+    if cfg.schema.len() > 0 {
+        if !is_plain_ident(cfg.schema) { fail .BadRequest("invalid schema name") }
+        options.push(" -c search_path=${cfg.schema},public")
+    }
+    let pool_cfg = sql.pg.PoolConfig {
+        pg: pg.Config {
+            host: cfg.host.clone(),
+            port: cfg.port,
+            user: cfg.user.clone(),
+            password: cfg.password.clone(),
+            database: cfg.database.clone(),
+            application_name: "bloodpress",
+            options,
+        },
+        max_size: if cfg.max_conns == 0 { 1 } else { cfg.max_conns },
+        min_idle: std.num.clamp(cfg.min_idle, 1, if cfg.max_conns == 0 { 1 } else { cfg.max_conns }),
+        idle_ttl_ns: IDLE_TTL_NS,
+        max_lifetime_ns: MAX_LIFETIME_NS,
+        acquire_timeout_ms: cfg.acquire_timeout_ms,
+        stmt_cache: .Lru { cap: STMT_CACHE_CAP },
+    }
+    let pool = try { sql.pg.Pool.open(pool_cfg)? } catch { _ => fail .Db("invalid postgres pool configuration") }
+    let kept = try BpCache.open(CacheConfig { redis_fresh_ms: cfg.redis_fresh_ms, ..CacheConfig.from_db(cfg) })
+    let opened = match move kept {
+        .Ok(c) => c
+        .Err(e) => {
+            sql.pg.Pool.close(move pool)
+            fail e
+        }
+    }
+    let db = Db { pool: move pool, cache: move opened, query_cache: cfg.query_cache is .Always || (cfg.query_cache is .WithRedis && cfg.redis_host.len() > 0) }
+    let warmed = try db.pool.warmup()
+    if warmed is .Err(e) {
+        let err = acquire_error(db, e)
+        db.close()
+        fail err
+    }
+    db
+}
+
+/// Closes every pooled connection, to Redis too. All leases must have been returned.
+pub fn Db.close(move db: Db) needs { std.sys.Net, std.sys.Poll } {
+    let Db { pool, cache, .. } = move db
+    sql.pg.Pool.close(move pool)
+    BpCache.close(move cache)
+}
+
+pub fn Db.stats(db: Db) -> pool.Stats {
+    db.pool.stats()
+}
+
+/// The cache of this pool's reads. Other packages may keep entries of their own in it, in groups
+/// whose names do not start with `db_`.
+pub fn Db.cache(db: Db) -> view BpCache from { db } {
+    db.cache
+}
+
+/// Whether a Redis server is configured.
+pub fn Db.redis_enabled(db: Db) -> bool {
+    db.cache.redis_enabled()
+}
+
+/// Whether Redis answers.
+pub fn Db.redis_ping(db: Db) -> bool needs { Io } {
+    db.cache.redis_ping()
+}
+
+/// Counters of the in-process cache; `db.cache().redis_hits()` counts what was found in Redis.
+pub fn Db.cache_stats(db: Db) -> cache.Stats {
+    db.cache.stats()
+}
+
+/// Forgets every cached read of `group`, on all servers that share the Redis. Writes through `Db` do
+/// this themselves; it is for rows changed behind its back.
+pub fn Db.flush_cache_group(db: Db, group: str) needs { Io } {
+    db.cache.flush_group(group)
+}
+
+priv fn is_plain_ident(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    if b.len() == 0 || b.len() > 63 { return false }
+    for c in b {
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn lease(db: Db) -> sql.pg.Lease needs { Io } fails { bp.core.BpError } {
+    try { db.pool.acquire()? } catch { e => fail acquire_error(db, e) }
+}
+
+/// Runs `f` with one connection checked out, returning it afterwards even when `f` fails.
+/// A connection left closed or inside a transaction is discarded instead of being reused. Since `f`
+/// may write anything, every cached read is forgotten afterwards: use `query` for plain reads.
+pub fn Db.with_conn<T>(db: Db, f: (mut pg.Conn) -> T from { f } fails E) -> T needs { Io } fails { bp.core.BpError, E } {
+    defer db.cache.flush_groups(all_groups())
+    let l = lease(db)?
+    defer db.pool.release(move l)
+    f(mut l.conn)?
+}
+
+/// Runs `f` inside `BEGIN` ... `COMMIT` on one connection, rolling back when `f` fails. Since `f`
+/// may write anything, every cached read is forgotten afterwards.
+pub fn Db.tx<T>(db: Db, f: (mut pg.Conn) -> T from { f } fails E) -> T needs { Io } fails { bp.core.BpError, E } {
+    tx_on(db, all_groups(), f)?
+}
+
+/// `Db.tx` for a transaction that changes nothing outside of these cache groups.
+priv fn tx_on<T>(db: Db, groups: [str], f: (mut pg.Conn) -> T from { f } fails E) -> T needs { Io } fails { bp.core.BpError, E } {
+    // Runs last, after the commit. A failure flushes as well: a commit whose answer got lost may
+    // have happened.
+    defer db.cache.flush_groups(groups)
+    let l = lease(db)?
+    defer db.pool.release(move l)
+    let _ = conn_simple(mut l.conn, "BEGIN")?
+    let done = false
+    defer {
+        if !done { let _ = try l.conn.simple_query("ROLLBACK") }
+    }
+    let out = f(mut l.conn)?
+    conn_commit(mut l.conn)?
+    done = true
+    out
+}
+
+priv fn conn_commit(mut c: pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { bp.core.BpError } {
+    let res = conn_simple(mut c, "COMMIT")?
+    // A failed transaction answers COMMIT with a ROLLBACK tag rather than an error.
+    if res.len() != 1 || res[0].command_tag != "COMMIT" { fail .Db("transaction was rolled back") }
+}
+
+/// Runs a prepared query. `stmt_id` names the cached statement; `0` derives it from the SQL text.
+pub fn Db.query(db: Db, sql: str, params: [pg.Param], stmt_id: u64) -> pg.QueryResult needs { Io } fails { bp.core.BpError } {
+    defer db.cache.flush_groups(groups_written(sql))
+    let l = lease(db)?
+    defer db.pool.release(move l)
+    conn_query(mut l.conn, sql, params, stmt_id)?
+}
+
+/// Runs a prepared statement and returns the number of rows it changed.
+pub fn Db.exec(db: Db, sql: str, params: [pg.Param], stmt_id: u64) -> i64 needs { Io } fails { bp.core.BpError } {
+    defer db.cache.flush_groups(groups_written(sql))
+    let l = lease(db)?
+    defer db.pool.release(move l)
+    conn_exec(mut l.conn, sql, params, stmt_id)?
+}
+
+/// Like `query`, but planned for these exact parameters every time. Use it where a cached generic
+/// plan would be wrong, such as text search.
+pub fn Db.query_unprepared(db: Db, sql: str, params: [pg.Param]) -> pg.QueryResult needs { Io } fails { bp.core.BpError } {
+    defer db.cache.flush_groups(groups_written(sql))
+    let l = lease(db)?
+    defer db.pool.release(move l)
+    try { l.conn.query(sql, params, 0, .None)? } catch { e => fail map_pg_error(e) }
+}
+
+/// Runs one or more `;`-separated statements with no parameters.
+pub fn Db.simple_query(db: Db, sql: str) -> Vec<pg.QueryResult> needs { Io } fails { bp.core.BpError } {
+    defer db.cache.flush_groups(groups_written(sql))
+    let l = lease(db)?
+    defer db.pool.release(move l)
+    conn_simple(mut l.conn, sql)?
+}
+
+// ---------------------------------------------------------------------------
+// Connection-level helpers, for use inside `with_conn` and `tx`
+// ---------------------------------------------------------------------------
+
+priv fn stmt_key(sql: str, stmt_id: u64) -> u64 {
+    if stmt_id != 0 { stmt_id } else { std.hash.wyhash(sql, 0) }
+}
+
+pub fn conn_query(mut c: pg.Conn, sql: str, params: [pg.Param], stmt_id: u64) -> pg.QueryResult needs { std.sys.Net, std.sys.Poll } fails { bp.core.BpError } {
+    try { c.query(sql, params, stmt_key(sql, stmt_id), .Auto)? } catch { e => fail map_pg_error(e) }
+}
+
+pub fn conn_exec(mut c: pg.Conn, sql: str, params: [pg.Param], stmt_id: u64) -> i64 needs { std.sys.Net, std.sys.Poll } fails { bp.core.BpError } {
+    try { c.exec(sql, params, stmt_key(sql, stmt_id), .Auto)? } catch { e => fail map_pg_error(e) }
+}
+
+pub fn conn_simple(mut c: pg.Conn, sql: str) -> Vec<pg.QueryResult> needs { std.sys.Net, std.sys.Poll } fails { bp.core.BpError } {
+    try { c.simple_query(sql)? } catch { e => fail map_pg_error(e) }
+}
+
+// ---------------------------------------------------------------------------
+// Parameters
+// ---------------------------------------------------------------------------
+
+/// Text parameter. PostgreSQL refuses NUL bytes in text, so they are dropped as WordPress does.
+pub fn p_str(s: str) -> pg.Param {
+    if s.contains("\0") { pg.Param.text(s.replace("\0", "")) } else { pg.Param.text(s) }
+}
+
+pub fn p_i64(n: i64) -> pg.Param {
+    pg.Param.text("$n")
+}
+
+pub fn p_bool(b: bool) -> pg.Param {
+    pg.Param.text(if b { "t" } else { "f" })
+}
+
+pub fn p_ids(ids: [i64]) -> pg.Param {
+    pg.Param.text(pg.encode_int_array(ids))
+}
+
+pub fn p_strs(items: [str]) -> pg.Param {
+    let v: Vec<Option<str>> = Vec.with_capacity(items.len())
+    for s in items { v.push(.Some(s.replace("\0", ""))) }
+    pg.Param.text(pg.encode_text_array(v))
+}
+
+pub fn p_opt_i64(n: Option<i64>) -> pg.Param {
+    match n {
+        .Some(v) => p_i64(v)
+        .None => pg.Param.null()
+    }
+}
+
+pub fn p_opt_str(s: Option<str>) -> pg.Param {
+    match s {
+        .Some(v) => p_str(v)
+        .None => pg.Param.null()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cell decoding. None of these trap: a missing column, NULL or malformed value gives the default.
+// ---------------------------------------------------------------------------
+
+pub fn col_opt_str(row: [Option<Vec<u8>>], i: u64) -> Option<str> {
+    if i >= row.len() { return .None }
+    match row[i] {
+        .Some(b) => .Some(std.text.from_utf8_lossy(b))
+        .None => .None
+    }
+}
+
+pub fn col_str(row: [Option<Vec<u8>>], i: u64) -> str {
+    col_opt_str(row, i) ?? ""
+}
+
+pub fn col_opt_i64(row: [Option<Vec<u8>>], i: u64) -> Option<i64> {
+    if i >= row.len() { return .None }
+    match row[i] {
+        .Some(b) => try { .Some(std.num.parse_i64_bytes(b)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+        .None => .None
+    }
+}
+
+pub fn col_i64(row: [Option<Vec<u8>>], i: u64) -> i64 {
+    col_opt_i64(row, i) ?? 0
+}
+
+pub fn col_bool(row: [Option<Vec<u8>>], i: u64) -> bool {
+    if i >= row.len() { return false }
+    match row[i] {
+        .Some(b) => b.len() > 0 && (b[0] == 't' || b[0] == '1')
+        .None => false
+    }
+}
+
+/// Decodes a PostgreSQL `text[]` cell, skipping NULL elements.
+pub fn col_strs(row: [Option<Vec<u8>>], i: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let items = try { pg.decode_text_array(col_str(row, i))? } catch { _ => return out }
+    for item in items {
+        if item is .Some(s) { out.push(s.clone()) }
+    }
+    out
+}
+
+/// First cell of the first row as an integer, or `0` when there are no rows.
+pub fn first_i64(res: pg.QueryResult) -> i64 {
+    if res.rows.len() == 0 { 0 } else { col_i64(res.rows[0], 0) }
+}

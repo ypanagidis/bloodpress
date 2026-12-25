@@ -1,0 +1,891 @@
+namespace bp.search
+
+// Search on Elasticsearch 8, for sites that have one. PostgreSQL stays the source of truth:
+// the index holds a copy of every published article, Elasticsearch ranks and counts, and the hits
+// themselves are read from PostgreSQL.
+//
+// The analyzers use only what a stock Elasticsearch carries. Accents and final sigma are folded
+// before the words are split, so "Ελλάδα", "ΕΛΛΑΔΑ" and "ελλαδα" are one word, as they are for
+// `bp_norm_text` in PostgreSQL.
+//
+// What readers may not see is not indexed: the blocks named in `EsConfig.private_blocks` are dropped,
+// and an article behind a password is indexed without its text.
+//
+// Every function needs only `bp.db.Io`, the services a database call needs.
+
+pub struct EsConfig {
+    /// `http://host:9200` or `https://...`. Empty turns Elasticsearch off.
+    pub url: str = ""
+    pub index: str = "bloodpress_posts"
+    pub username: str = ""
+    pub password: str = ""
+    /// The encoded form of an API key. Used in place of the user name when both are set.
+    pub api_key: str = ""
+    /// Limit of one search. Bulk loads and changes to the index are given longer.
+    pub timeout_ms: u64 = 3_000
+    /// Blocks whose text stays out of the index, such as notes between editors: a full name like
+    /// `acme/notes`, or `acme/` for every block of a plugin.
+    pub private_blocks: Vec<str> = []
+}
+
+pub struct EsHealth {
+    pub ok: bool = false
+    /// `green`, `yellow` or `red`.
+    pub status: str = ""
+    pub index: str = ""
+    pub doc_count: i64 = 0
+    pub error: str = ""
+}
+
+pub struct EsReindexStats {
+    pub indexed: i64 = 0
+    pub failed: i64 = 0
+    /// Bulk requests sent.
+    pub batches: i64 = 0
+    pub elapsed_ms: u64 = 0
+}
+
+/// Elasticsearch runs in the site's own network, often without TLS, at an address the
+/// administrator chose.
+priv const ES_TRANSPORT: http.ClientFetchConfig = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+/// Time for changes to the index and for one bulk request.
+priv const ES_ADMIN_MS: u64 = 30_000
+priv const ES_BULK_MS: u64 = 60_000
+priv const ES_MAX_REPLY: u64 = 33_554_432
+/// Text indexed per article, in bytes.
+priv const ES_MAX_BODY: u64 = 32_768
+/// A bulk request is sent once it has grown to this many bytes.
+priv const ES_BULK_BYTES: u64 = 8_388_608
+priv const ES_BATCH: i64 = 500
+priv const ES_MAX_BATCH: i64 = 2_000
+priv const ES_BULK_TRIES: i64 = 3
+/// After this many lost bulk requests in a row the server is taken to be gone.
+priv const ES_MAX_LOST: u64 = 3
+
+priv const ES_JSON: str = "application/json"
+priv const ES_NDJSON: str = "application/x-ndjson"
+
+/// Settings and mappings of the index. The char filter also folds the combining marks and the
+/// polytonic code points that some systems write for the same letters.
+priv const ES_INDEX_BODY: str = r#"{"settings":{"number_of_shards":1,"auto_expand_replicas":"0-1","analysis":{
+"char_filter":{"greek_fold":{"type":"mapping","mappings":[
+"ά=>α","έ=>ε","ή=>η","ί=>ι","ό=>ο","ύ=>υ","ώ=>ω","ϊ=>ι","ϋ=>υ","ΐ=>ι","ΰ=>υ","ς=>σ",
+"Ά=>Α","Έ=>Ε","Ή=>Η","Ί=>Ι","Ό=>Ο","Ύ=>Υ","Ώ=>Ω","Ϊ=>Ι","Ϋ=>Υ",
+"\u1f71=>α","\u1f73=>ε","\u1f75=>η","\u1f77=>ι","\u1f79=>ο","\u1f7b=>υ","\u1f7d=>ω","\u1fd3=>ι","\u1fe3=>υ",
+"\u0301=>","\u0308=>","\u0344=>"]}},
+"filter":{"greek_lowercase":{"type":"lowercase","language":"greek"},"greek_stop":{"type":"stop","stopwords":"_greek_"},"greek_stemmer":{"type":"stemmer","language":"greek"}},
+"analyzer":{
+"bp_greek":{"type":"custom","char_filter":["greek_fold"],"tokenizer":"standard","filter":["greek_lowercase","greek_stop","greek_stemmer"]},
+"bp_greek_exact":{"type":"custom","char_filter":["greek_fold"],"tokenizer":"standard","filter":["greek_lowercase"]}}}},
+"mappings":{"dynamic":false,"properties":{
+"id":{"type":"long"},
+"post_title":{"type":"text","analyzer":"bp_greek","fields":{"exact":{"type":"text","analyzer":"bp_greek_exact"},"keyword":{"type":"keyword","ignore_above":512}}},
+"post_excerpt":{"type":"text","analyzer":"bp_greek"},
+"post_content":{"type":"text","analyzer":"bp_greek"},
+"post_type":{"type":"keyword"},
+"post_status":{"type":"keyword"},
+"post_date":{"type":"date","format":"strict_date_optional_time||yyyy-MM-dd'T'HH:mm:ss||epoch_millis"},
+"post_date_month":{"type":"keyword"},
+"post_author":{"type":"long"},
+"author_name":{"type":"keyword"},
+"author_label":{"type":"keyword"},
+"category_ids":{"type":"long"},
+"category_labels":{"type":"keyword"},
+"tag_names":{"type":"text","analyzer":"bp_greek","fields":{"keyword":{"type":"keyword","ignore_above":512}}},
+"slug":{"type":"keyword"}}}}"#
+
+// ---------------------------------------------------------------------------
+// Configuration and requests
+// ---------------------------------------------------------------------------
+
+/// Whether the site has an Elasticsearch to ask.
+pub fn EsConfig.is_enabled(cfg: EsConfig) -> bool {
+    !es_base(cfg).is_empty() && !cfg.index.is_empty()
+}
+
+priv fn es_base(cfg: EsConfig) -> str {
+    let url = cfg.url.trim()
+    let n = url.len()
+    while n > 0 && url.byte(n - 1) == '/' { n -= 1 }
+    url[0..n].clone()
+}
+
+/// Whether a name can only mean one index. The name becomes part of the address: `*`, `_all` or
+/// an empty name in a DELETE would take every index of the server.
+priv fn es_index_ok(name: str) -> bool {
+    if name.is_empty() || name.len() > 255 || name == "." || name == ".." { return false }
+    let first = name.byte(0)
+    if first == '-' || first == '_' || first == '+' { return false }
+    for c in std.bytes.of_str(name) {
+        let plain = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+        if !plain { return false }
+    }
+    true
+}
+
+priv fn es_auth(cfg: EsConfig) -> Option<str> {
+    if !cfg.api_key.is_empty() { return .Some("ApiKey ${cfg.api_key}") }
+    if cfg.username.is_empty() { return .None }
+    .Some("Basic ${std.enc.base64_str(std.bytes.of_str("${cfg.username}:${cfg.password}"), .Standard)}")
+}
+
+priv struct EsReply {
+    status: u16 = 0
+    body: str = ""
+}
+
+priv fn EsReply.is_ok(r: EsReply) -> bool { r.status >= 200 && r.status < 300 }
+
+/// Sends one request. `path` follows the server's address. Any answer is a result, whatever its
+/// status; only silence is a failure, always `.Io`.
+priv fn es_send(cfg: EsConfig, method: http.Method, path: str, kind: str, body: str, timeout_ms: u64) -> EsReply needs { bp.db.Io } fails { bp.core.BpError } {
+    // Also `.Io`, so that a wrong setting leaves the site with the search of PostgreSQL.
+    if !es_index_ok(cfg.index) { fail .Io("the name of the Elasticsearch index is not valid") }
+    let headers: Vec<(str, str)> = [("Accept", ES_JSON.clone())]
+    if es_auth(cfg) is .Some(a) { headers.push(("Authorization", a.clone())) }
+    let content: http.ClientBody = .Empty
+    if !body.is_empty() {
+        headers.push(("Content-Type", kind.clone()))
+        content = .Text(body.clone())
+    }
+    // Zero would mean no limit at all.
+    let ms = if timeout_ms == 0 { 3_000 } else { timeout_ms }
+    let options = http.RequestOptions {
+        headers,
+        timeout: .Some(http.ClientTimeout { connect_ms: ms, headers_ms: ms, total_ms: ms, idle_ms: ms }),
+        max_response_bytes: .Some(ES_MAX_REPLY),
+    }
+    // No error text may hold the credentials.
+    let req = http.ClientRequest { method, url: "${es_base(cfg)}$path", body: content }.with_options(options) catch {
+        _ => fail .Io("the Elasticsearch credentials hold characters no header can carry")
+    }
+    provide { http.DnsLookup, http.ClientFetch(ES_TRANSPORT) } {
+        try {
+            let res = http.Client.execute(req)?
+            EsReply { status: res.status, body: std.text.from_utf8_lossy(res.bytes()) }
+        } catch {
+            e => fail .Io("Elasticsearch did not answer: ${es_fault(e)}")
+        }
+    }
+}
+
+priv fn es_fault(e: http.ClientError) -> str {
+    match e {
+        .Request { kind, .. } => match kind {
+            .InvalidUrl { .. } => "its address is not valid"
+            .Connect { detail } => "no connection ($detail)"
+            .Dns { host, .. } => "unknown host $host"
+            .Tls { detail, .. } => "TLS failed ($detail)"
+            .Timeout { .. } => "timeout"
+            _ => "the connection broke"
+        }
+        .Response { .. } => "its answer could not be read"
+    }
+}
+
+priv fn es_parse(body: str) -> std.json.Value fails { bp.core.BpError } {
+    try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => fail .Io("Elasticsearch did not answer with JSON") }
+}
+
+/// The value at a path of member names.
+priv fn es_at(v: std.json.Value, path: [str]) -> std.json.Value {
+    let here = v.clone()
+    for name in path {
+        let next = if here.get_view(name) is .Some(x) { x.to_owned() } else { return .Null }
+        here = next
+    }
+    here
+}
+
+/// The error type of an answer, such as `index_not_found_exception`, with its reason.
+priv fn es_reason(r: EsReply) -> str {
+    let doc = es_parse(r.body) catch { _ => return "status ${r.status}" }
+    let kind = es_at(doc, ["error", "type"]).as_str() ?? ""
+    let why = es_at(doc, ["error", "reason"]).as_str() ?? ""
+    if kind.is_empty() { return "status ${r.status}" }
+    let shown: view str = why[0..why.floor_char_boundary(std.num.min(why.len(), 300))]
+    "status ${r.status}, $kind: $shown"
+}
+
+priv fn es_refused(what: str, r: EsReply) -> bp.core.BpError {
+    .Io("Elasticsearch refused $what: ${es_reason(r)}")
+}
+
+/// Asks the server how it is. Never fails: what went wrong is in `error`.
+pub fn es_health(cfg: EsConfig) -> EsHealth needs { bp.db.Io } {
+    let out = EsHealth { index: cfg.index.clone() }
+    if !cfg.is_enabled() {
+        out.error = "Elasticsearch is not configured"
+        return out
+    }
+    try {
+        let health = es_send(cfg, .Get, "/_cluster/health", ES_JSON, "", cfg.timeout_ms)?
+        if !health.is_ok() { fail es_refused("the health check", health) }
+        out.status = es_at(es_parse(health.body)?, ["status"]).as_str() ?? ""
+        let count = es_send(cfg, .Get, "/${cfg.index}/_count", ES_JSON, "", cfg.timeout_ms)?
+        if !count.is_ok() { fail es_refused("the count", count) }
+        out.doc_count = es_at(es_parse(count.body)?, ["count"]).as_i64() ?? 0
+        out.ok = out.status == "green" || out.status == "yellow"
+        if !out.ok { out.error = "the cluster's status is ${out.status}" }
+    } catch {
+        e => out.error = es_message(e)
+    }
+    out
+}
+
+priv fn es_message(e: bp.core.BpError) -> str {
+    match e {
+        .NotFound(m) | .Forbidden(m) | .Unauthorized(m) | .BadRequest(m) | .Conflict(m) | .Db(m) | .Io(m) | .Internal(m) => m.clone()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The index
+// ---------------------------------------------------------------------------
+
+/// Creates the index with its Greek analyzers. True when it was created, false when it was there
+/// already. `recreate` deletes it first, with everything in it.
+pub fn es_ensure_index(cfg: EsConfig, recreate: bool) -> bool needs { bp.db.Io } fails { bp.core.BpError } {
+    let path = "/${cfg.index}"
+    let ms = std.num.max(cfg.timeout_ms, ES_ADMIN_MS)
+    if recreate {
+        let gone = es_send(cfg, .Delete, path, ES_JSON, "", ms)?
+        if !gone.is_ok() && gone.status != 404 { fail es_refused("to delete the index", gone) }
+    } else {
+        let there = es_send(cfg, .Head, path, ES_JSON, "", ms)?
+        if there.is_ok() { return false }
+        if there.status != 404 { fail es_refused("to look for the index", there) }
+    }
+    let made = es_send(cfg, .Put, path, ES_JSON, ES_INDEX_BODY, ms)?
+    if made.is_ok() { return true }
+    // Someone else created it in the meantime.
+    if es_at(es_parse(made.body)?, ["error", "type"]).as_str() == .Some("resource_already_exists_exception") { return false }
+    fail es_refused("to create the index", made)
+}
+
+// ---------------------------------------------------------------------------
+// Documents
+// ---------------------------------------------------------------------------
+
+/// Tags inside a word or a phrase. Every other tag separates words.
+priv const ES_INLINE_TAGS: [str; 26] = ["a", "abbr", "b", "bdi", "bdo", "big", "cite", "code", "del", "em", "font", "i", "ins", "kbd", "mark", "q", "s", "small", "span", "strike", "strong", "sub", "sup", "u", "var", "wbr"]
+/// An attribute longer than this is not looked through for a `>` between quotes.
+priv const ES_MAX_TAG: u64 = 65_536
+
+priv fn es_is_inline(tag: str) -> bool {
+    for known in ES_INLINE_TAGS {
+        if known == tag { return true }
+    }
+    false
+}
+
+priv fn es_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+/// The readable text of HTML: no comments, tags, scripts or styles, entities decoded, white space
+/// collapsed. At most `max` bytes, cut between words.
+priv fn es_plain_text(html: str, max: u64) -> str {
+    let d = std.bytes.of_str(html)
+    let out = std.bytes.Bytes.with_capacity(d.len())
+    let at: u64 = 0
+    while at < d.len() {
+        let open = std.bytes.find_byte(d, at, d.len(), '<')
+        out.push_bytes(d.view_of()[at..open])
+        if open >= d.len() { break }
+        let name = es_tag_name(d, open)
+        at = es_markup_end(d, open, name)
+        if at == open {
+            // A plain "less than".
+            out.push_byte('<')
+            at = open + 1
+        } else if !es_is_inline(name) {
+            out.push_byte(' ')
+        }
+    }
+    let text = bp.core.decode_entities(std.text.from_utf8_lossy(out.view_of())).replace("\0", " ")
+    let words = std.text.join(std.text.split_whitespace(text), " ")
+    if words.len() <= max { return words }
+    let cut = words.floor_char_boundary(max)
+    let back = cut
+    while back > 0 && words.byte(back) != ' ' { back -= 1 }
+    words[0..if back > 0 { back } else { cut }].clone()
+}
+
+/// The name of the tag that opens or closes at `open`, in small letters; "" for anything else.
+priv fn es_tag_name(d: [u8], open: u64) -> str {
+    let at = open + 1
+    if at < d.len() && d[at] == '/' { at += 1 }
+    let name = ""
+    if at >= d.len() || !es_letter(d[at]) { return name }
+    while at < d.len() && name.len() < 16 && (es_letter(d[at]) || (d[at] >= '0' && d[at] <= '9')) {
+        let c = d[at]
+        name.push(std.text.from_scalar(if c >= 'A' && c <= 'Z' { (c + 32).to_u32() } else { c.to_u32() }))
+        at += 1
+    }
+    name
+}
+
+/// One past the markup that starts at `open`; `open` itself when that `<` is text.
+priv fn es_markup_end(d: [u8], open: u64, name: str) -> u64 {
+    let n = d.len()
+    if name.is_empty() {
+        if open + 1 >= n { return open }
+        if es_lit_at(d, open, "<!--") { return es_after(d, open + 4, "-->") }
+        let c = d[open + 1]
+        return if c == '!' || c == '?' || c == '/' { es_after(d, open, ">") } else { open }
+    }
+    let end = es_tag_end(d, open)
+    if d[open + 1] != '/' && (name == "script" || name == "style") {
+        let i = end
+        while i < n {
+            i = std.bytes.find_byte(d, i, n, '<')
+            if es_lit_at(d, i, "</$name") { return es_after(d, i, ">") }
+            i += 1
+        }
+        return n
+    }
+    end
+}
+
+priv fn es_tag_end(d: [u8], open: u64) -> u64 {
+    let quote: u8 = 0
+    for i in open..std.num.min(d.len(), open + ES_MAX_TAG) {
+        let c = d[i]
+        if quote != 0 {
+            if c == quote { quote = 0 }
+        } else if c == '"' || c == '\'' {
+            quote = c
+        } else if c == '>' {
+            return i + 1
+        }
+    }
+    // A quote that is never closed does not take the rest of the article with it.
+    es_after(d, open, ">")
+}
+
+priv fn es_lit_at(d: [u8], at: u64, lit: str) -> bool {
+    at + lit.len() <= d.len() && std.bytes.eq_ignore_ascii_case(d, at, at + lit.len(), lit)
+}
+
+/// One past the next `lit`, or the end.
+priv fn es_after(d: [u8], from: u64, lit: str) -> u64 {
+    let last = lit.byte(lit.len() - 1)
+    let i = from
+    while i < d.len() {
+        i = std.bytes.find_byte(d, i, d.len(), last)
+        if i < d.len() && i + 1 >= from + lit.len() && es_lit_at(d, i + 1 - lit.len(), lit) { return i + 1 }
+        i += 1
+    }
+    d.len()
+}
+
+/// The text of an article as readers see it, without shortcodes and without blocks named in `private`.
+priv fn es_body_text(content: str, private: [str]) -> str {
+    es_plain_text(es_without_shortcodes(es_without_blocks(content, private)), ES_MAX_BODY)
+}
+
+/// `strip_shortcodes()`, for those WordPress has itself.
+priv fn es_without_shortcodes(s: str) -> str {
+    if !s.contains("[") { return s.clone() }
+    let out = ""
+    let at: u64 = 0
+    while bp.blocks.next_shortcode(s, at, bp.blocks.BUILTIN_SHORTCODES) is .Some(c) {
+        out.push(s[at..c.start])
+        if c.escaped { out.push(s[c.start + 1..c.end - 1]) }
+        at = c.end
+    }
+    out.push(s[at..])
+    out
+}
+
+/// Content without some of its blocks and everything in them.
+priv fn es_without_blocks(content: str, names: [str]) -> str {
+    let wanted = [n.trim() for n in names if !n.trim().is_empty()]
+    if wanted.is_empty() || !wanted.any({ n => content.contains("<!-- wp:$n") }) { return content.clone() }
+    bp.blocks.serialize_blocks(es_kept_blocks(bp.blocks.parse_blocks(content), wanted))
+}
+
+priv fn es_kept_blocks(blocks: [bp.blocks.Block], names: [str]) -> Vec<bp.blocks.Block> {
+    [b.clone() for b in blocks if !names.any({ n => b.name == n || (n.ends_with("/") && b.name.starts_with(n)) })]
+}
+
+priv struct EsDoc {
+    id: i64 = 0
+    title: str = ""
+    excerpt: str = ""
+    content: str = ""
+    post_type: str = "post"
+    /// UTC, `YYYY-MM-DDTHH:MM:SS`.
+    date: str = ""
+    author: i64 = 0
+    /// None when the author's account is gone.
+    author_name: Option<str> = .None
+    slug: str = ""
+    categories: Vec<(i64, str)> = []
+    tags: Vec<str> = []
+}
+
+/// The document on one line, as a bulk request needs it.
+priv fn es_doc_json(doc: EsDoc) -> str {
+    let w = std.json.Writer.with_capacity(doc.content.len() + 1_024)
+    w.begin_object()
+    w.field_i64("id", doc.id)
+    w.field_str("post_title", doc.title)
+    w.field_str("post_excerpt", doc.excerpt)
+    w.field_str("post_content", doc.content)
+    w.field_str("post_type", doc.post_type)
+    w.field_str("post_status", "publish")
+    w.field_str("post_date", doc.date)
+    w.field_str("post_date_month", doc.date[0..doc.date.floor_char_boundary(std.num.min(doc.date.len(), 7))])
+    w.field_i64("post_author", doc.author)
+    if doc.author_name is .Some(name) {
+        w.field_str("author_name", name)
+        w.field_str("author_label", "${doc.author}|$name")
+    }
+    w.key("category_ids")
+    w.begin_array()
+    for c in doc.categories { w.i64(c.0) }
+    w.end_array()
+    w.key("category_labels")
+    w.begin_array()
+    for c in doc.categories { w.str("${c.0}|${c.1}") }
+    w.end_array()
+    w.key("tag_names")
+    w.begin_array()
+    for t in doc.tags { w.str(t) }
+    w.end_array()
+    w.field_str("slug", doc.slug)
+    w.end_object()
+    w.finish()
+}
+
+/// Two lines of a bulk request: what to do, and the document.
+priv fn es_bulk_lines(doc: EsDoc) -> str {
+    "{\"index\":{\"_id\":\"${doc.id}\"}}\n${es_doc_json(doc)}\n"
+}
+
+/// The documents of published articles with `after < id <= upto`, by id: one query for the
+/// articles and their authors, one for all their terms.
+priv fn es_load_docs(db: bp.db.Db, private: [str], after: i64, upto: i64, limit: i64) -> Vec<EsDoc> needs { bp.db.Io } fails { bp.core.BpError } {
+    let sql = "SELECT p.id, p.post_title, CASE WHEN p.post_password = '' THEN p.post_excerpt ELSE '' END, CASE WHEN p.post_password = '' THEN p.post_content ELSE '' END, p.post_type, to_char(p.post_date AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS'), p.post_author, u.display_name, p.post_name FROM bp_posts p LEFT JOIN bp_users u ON u.id = p.post_author WHERE p.id > $1::bigint AND p.id <= $2::bigint AND p.post_status = 'publish' AND p.post_type <> ALL($INTERNAL_TYPES) ORDER BY p.id LIMIT $3::bigint"
+    let docs: Vec<EsDoc> = []
+    let ids: Vec<i64> = []
+    let place: Map<i64, u64> = Map.new()
+    for r in db.query(sql, [bp.db.p_i64(after), bp.db.p_i64(upto), bp.db.p_i64(limit)], 0)?.rows {
+        let id = bp.db.col_i64(r, 0)
+        place.insert(id, docs.len())
+        ids.push(id)
+        docs.push(EsDoc {
+            id,
+            title: es_plain_text(bp.db.col_str(r, 1), ES_MAX_BODY),
+            excerpt: es_plain_text(bp.db.col_str(r, 2), ES_MAX_BODY),
+            content: es_body_text(bp.db.col_str(r, 3), private),
+            post_type: bp.db.col_str(r, 4),
+            date: bp.db.col_str(r, 5),
+            author: bp.db.col_i64(r, 6),
+            author_name: bp.db.col_opt_str(r, 7),
+            slug: bp.db.col_str(r, 8),
+        })
+    }
+    if ids.is_empty() { return docs }
+    let terms = "SELECT r.object_id, tt.taxonomy, t.term_id, t.name FROM bp_term_relationships r JOIN bp_term_taxonomy tt ON tt.term_taxonomy_id = r.term_taxonomy_id AND tt.taxonomy IN ('category', 'post_tag') JOIN bp_terms t ON t.term_id = tt.term_id WHERE r.object_id = ANY($1::bigint[]) ORDER BY r.object_id, r.term_order, t.term_id"
+    for r in db.query(terms, [bp.db.p_ids(ids)], 0)?.rows {
+        let .Some(i) = place.lookup(bp.db.col_i64(r, 0)) else { continue }
+        let name = bp.core.decode_entities(bp.db.col_str(r, 3))
+        if bp.db.col_str(r, 1) == "category" {
+            docs[i].categories.push((bp.db.col_i64(r, 2), name))
+        } else {
+            docs[i].tags.push(name)
+        }
+    }
+    docs
+}
+
+/// Brings one article up to date in the index: written when it is published, removed when it is
+/// not. Call it after every save. False when Elasticsearch could not be told; the caller's own
+/// work is done either way.
+pub fn es_index_post(db: bp.db.Db, cfg: EsConfig, post_id: i64) -> bool needs { bp.db.Io } {
+    if !cfg.is_enabled() || post_id <= 0 { return false }
+    try {
+        let docs = es_load_docs(db, cfg.private_blocks, post_id - 1, post_id, 1)?
+        if docs.is_empty() { return es_delete_post(cfg, post_id) }
+        // Without this the first document would create an index that knows no Greek.
+        let _ = es_ensure_index(cfg, false)?
+        es_send(cfg, .Put, "/${cfg.index}/_doc/$post_id", ES_JSON, es_doc_json(docs[0]), cfg.timeout_ms)?.is_ok()
+    } catch {
+        _ => false
+    }
+}
+
+/// Removes one article from the index. True also when it was not there.
+pub fn es_delete_post(cfg: EsConfig, post_id: i64) -> bool needs { bp.db.Io } {
+    if !cfg.is_enabled() || post_id <= 0 { return false }
+    let r = es_send(cfg, .Delete, "/${cfg.index}/_doc/$post_id", ES_JSON, "", cfg.timeout_ms) catch { _ => return false }
+    r.is_ok() || r.status == 404
+}
+
+// ---------------------------------------------------------------------------
+// Bulk load
+// ---------------------------------------------------------------------------
+
+/// How many documents of a bulk answer were refused, and whether any was only told to wait.
+priv fn es_bulk_result(body: str) -> (i64, bool) fails { bp.core.BpError } {
+    let doc = es_parse(body)?
+    let .Some(errors) = es_at(doc, ["errors"]).as_bool() else { fail .Io("Elasticsearch did not answer the bulk request") }
+    if !errors { return (0, false) }
+    let failed: i64 = 0
+    let busy = false
+    let items = es_at(doc, ["items"])
+    for i in 0..items.len() {
+        let .Some(item) = items.at_view(i) else { continue }
+        let status = es_at(item, ["index", "status"]).as_i64() ?? 0
+        if status >= 200 && status < 300 { continue }
+        failed += 1
+        if status == 429 { busy = true }
+    }
+    (failed, busy)
+}
+
+/// Sends one bulk request and returns how many documents were refused. A server that is busy or
+/// away is asked again: the documents carry their ids, so sending them twice changes nothing.
+priv fn es_send_bulk(cfg: EsConfig, payload: str) -> i64 needs { bp.db.Io } fails { bp.core.BpError } {
+    let path = "/${cfg.index}/_bulk?filter_path=errors,items.*.status"
+    let ms = std.num.max(cfg.timeout_ms, ES_BULK_MS)
+    let n: i64 = 1
+    while true {
+        let last = n >= ES_BULK_TRIES
+        match try es_send(cfg, .Post, path, ES_NDJSON, payload, ms) {
+            .Ok(r) => if r.is_ok() {
+                let (failed, busy) = es_bulk_result(r.body)?
+                if !busy || last { return failed }
+            } else {
+                let passing = r.status == 429 || r.status == 502 || r.status == 503 || r.status == 504
+                if !passing || last { fail es_refused("the bulk request", r) }
+            }
+            .Err(e) => if last { fail e.clone() }
+        }
+        std.sys.Clock.sleep(std.time.millis(250 * n * n))
+        n += 1
+    }
+    0
+}
+
+/// Copies the published articles into the index, `batch_size` at a time, oldest first: all of
+/// them, or the first `limit`. With `recreate` the index starts empty; without it, articles
+/// deleted while Elasticsearch was away stay in it. Fails when the server is gone for good.
+pub fn es_reindex_all(db: bp.db.Db, cfg: EsConfig, batch_size: i64, limit: i64, recreate: bool) -> EsReindexStats needs { bp.db.Io } fails { bp.core.BpError } {
+    let started = std.sys.Clock.now()
+    let _ = es_ensure_index(cfg, recreate)?
+    let batch = if batch_size <= 0 { ES_BATCH } else { std.num.min(batch_size, ES_MAX_BATCH) }
+    let out = EsReindexStats {}
+    let last_id: i64 = 0
+    let read: i64 = 0
+    let lost: u64 = 0
+    while true {
+        let want = if limit > 0 { std.num.min(batch, limit - read) } else { batch }
+        if want <= 0 { break }
+        let docs = es_load_docs(db, cfg.private_blocks, last_id, std.i64.MAX, want)?
+        let payload = ""
+        let waiting: i64 = 0
+        for i in 0..docs.len() {
+            payload.push(es_bulk_lines(docs[i]))
+            waiting += 1
+            last_id = docs[i].id
+            if payload.len() < ES_BULK_BYTES && i + 1 < docs.len() { continue }
+            out.batches += 1
+            match try es_send_bulk(cfg, payload) {
+                .Ok(failed) => {
+                    lost = 0
+                    out.failed += failed
+                    out.indexed += waiting - failed
+                }
+                .Err(e) => {
+                    lost += 1
+                    out.failed += waiting
+                    if lost >= ES_MAX_LOST { fail e.clone() }
+                }
+            }
+            payload = ""
+            waiting = 0
+        }
+        let got = docs.len().to_i64()
+        read += got
+        if got < want { break }
+    }
+    // Elasticsearch would do this by itself within a second.
+    let _ = try es_send(cfg, .Post, "/${cfg.index}/_refresh", ES_JSON, "", std.num.max(cfg.timeout_ms, ES_ADMIN_MS))
+    out.elapsed_ms = (std.sys.Clock.now() - started) / 1_000_000
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Search
+// ---------------------------------------------------------------------------
+
+/// A search as Elasticsearch gets it: dates checked, the category with its subcategories.
+priv struct EsAsk {
+    text: str = ""
+    post_types: Vec<str> = []
+    categories: Option<Vec<i64>> = .None
+    author: Option<i64> = .None
+    /// `YYYY-MM-DDTHH:MM:SS`
+    after: Option<str> = .None
+    before: Option<str> = .None
+    by_date: bool = false
+    from: i64 = 0
+    size: i64 = 10
+    facets: bool = true
+    fuzzy: bool = false
+}
+
+priv const ES_FIELDS: [str; 5] = ["post_title.exact^6", "post_title^4", "post_excerpt^2", "tag_names^2", "post_content^1"]
+/// Similar words are looked for in what an editor wrote to be read first; in the text of a whole
+/// archive nearly every word has a neighbour.
+priv const ES_FUZZY_FIELDS: [str; 3] = ["post_title^4", "post_title.exact^6", "post_excerpt^2"]
+
+priv fn es_term_filter(mut w: std.json.Writer, field: str, value: str) {
+    w.begin_object()
+    w.key("term")
+    w.begin_object()
+    w.field_str(field, value)
+    w.end_object()
+    w.end_object()
+}
+
+/// The words, and the filters, which do not touch the score.
+priv fn es_match(mut w: std.json.Writer, a: EsAsk) {
+    w.begin_object()
+    w.key("bool")
+    w.begin_object()
+    w.key("must")
+    w.begin_array()
+    w.begin_object()
+    w.key("multi_match")
+    w.begin_object()
+    w.field_str("query", a.text)
+    // `cross_fields` finds an article with one word in the headline and the other in the text;
+    // it does not go together with fuzziness.
+    w.field_str("type", if a.fuzzy { "best_fields" } else { "cross_fields" })
+    w.field_str("operator", "and")
+    if a.fuzzy { w.field_str("fuzziness", "AUTO") }
+    w.key("fields")
+    w.begin_array()
+    if a.fuzzy {
+        for f in ES_FUZZY_FIELDS { w.str(f) }
+    } else {
+        for f in ES_FIELDS { w.str(f) }
+    }
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    w.end_array()
+    w.key("filter")
+    w.begin_array()
+    es_term_filter(mut w, "post_status", "publish")
+    if a.post_types.len() > 0 {
+        w.begin_object()
+        w.key("terms")
+        w.begin_object()
+        w.key("post_type")
+        w.begin_array()
+        for t in a.post_types { w.str(t) }
+        w.end_array()
+        w.end_object()
+        w.end_object()
+    }
+    if a.categories is .Some(ids) {
+        w.begin_object()
+        w.key("terms")
+        w.begin_object()
+        w.key("category_ids")
+        w.begin_array()
+        for id in ids { w.i64(id) }
+        w.end_array()
+        w.end_object()
+        w.end_object()
+    }
+    if a.author is .Some(id) {
+        w.begin_object()
+        w.key("term")
+        w.begin_object()
+        w.field_i64("post_author", id)
+        w.end_object()
+        w.end_object()
+    }
+    if a.after.is_some() || a.before.is_some() {
+        w.begin_object()
+        w.key("range")
+        w.begin_object()
+        w.key("post_date")
+        w.begin_object()
+        if a.after is .Some(d) { w.field_str("gte", d) }
+        if a.before is .Some(d) { w.field_str("lt", d) }
+        w.end_object()
+        w.end_object()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.end_object()
+}
+
+/// The recency boost: a new article counts up to half as much again, half of that a month later.
+/// The `weight` of 1 beside it keeps the score of old articles whole; alone, the curve would take
+/// everything past a few months to zero.
+priv const ES_RECENT: str = r#"[{"weight":1},{"gauss":{"post_date":{"origin":"now","scale":"30d","decay":0.5}},"weight":0.5}]"#
+
+/// The body of a search request.
+priv fn es_search_json(a: EsAsk) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_i64("from", a.from)
+    w.field_i64("size", a.size)
+    w.field_bool("track_total_hits", true)
+    w.field_bool("_source", false)
+    w.key("query")
+    if a.by_date {
+        es_match(mut w, a)
+    } else {
+        w.begin_object()
+        w.key("function_score")
+        w.begin_object()
+        w.key("query")
+        es_match(mut w, a)
+        es_raw(mut w, "functions", ES_RECENT)
+        w.field_str("score_mode", "sum")
+        w.field_str("boost_mode", "multiply")
+        w.end_object()
+        w.end_object()
+    }
+    es_raw(mut w, "sort", if a.by_date { r#"[{"post_date":"desc"},{"id":"desc"}]"# } else { r#"[{"_score":"desc"},{"post_date":"desc"},{"id":"desc"}]"# })
+    if a.facets {
+        let size = "\"size\":$SEARCH_FACET_SIZE"
+        es_raw(mut w, "aggs", "{\"categories\":{\"terms\":{\"field\":\"category_labels\",$size}},\"authors\":{\"terms\":{\"field\":\"author_label\",$size}},\"post_types\":{\"terms\":{\"field\":\"post_type\",$size}},\"months\":{\"terms\":{\"field\":\"post_date_month\",$size,\"order\":{\"_key\":\"desc\"}}}}")
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// A member whose JSON is written in this file.
+priv fn es_raw(mut w: std.json.Writer, name: str, json: str) {
+    w.field_raw(name, json) catch { std.json.Bad { .. } => w.field_null(name) }
+}
+
+priv struct EsFound {
+    /// Best first.
+    ids: Vec<i64> = []
+    scores: Map<i64, f64> = Map.new()
+    total: i64 = 0
+    facets: SearchFacets = SearchFacets {}
+}
+
+priv fn es_read_found(body: str) -> EsFound fails { bp.core.BpError } {
+    let doc = es_parse(body)?
+    let out = EsFound {}
+    let .Some(total) = es_at(doc, ["hits", "total", "value"]).as_i64() else { fail .Io("Elasticsearch did not answer the search") }
+    out.total = total
+    let hits = es_at(doc, ["hits", "hits"])
+    for i in 0..hits.len() {
+        let .Some(hit) = hits.at_view(i) else { continue }
+        let id = srch_id(es_at(hit, ["_id"]).as_str() ?? "")
+        if id == 0 { continue }
+        out.ids.push(id)
+        // Null when the newest come first.
+        out.scores.insert(id, es_at(hit, ["_score"]).as_f64() ?? 0.0)
+    }
+    let aggs = es_at(doc, ["aggregations"])
+    out.facets.categories = es_read_facet(aggs, "categories", true)
+    out.facets.authors = es_read_facet(aggs, "authors", true)
+    out.facets.post_types = es_read_facet(aggs, "post_types", false)
+    out.facets.months = es_read_facet(aggs, "months", false)
+    srch_sort_facet(mut out.facets.categories)
+    srch_sort_facet(mut out.facets.authors)
+    srch_sort_facet(mut out.facets.post_types)
+    out.facets.months.sort_by { a, b => b.key.cmp(a.key) }
+    out
+}
+
+/// The buckets of one facet. A labelled key is `<id>|<name>`. After a rename the articles not
+/// indexed since still carry the old name: both buckets are one value, under the commoner name.
+priv fn es_read_facet(aggs: std.json.Value, name: str, labelled: bool) -> Vec<FacetValue> {
+    let out: Vec<FacetValue> = []
+    let buckets = es_at(aggs, [name.clone(), "buckets"])
+    for i in 0..buckets.len() {
+        let .Some(b) = buckets.at_view(i) else { continue }
+        let whole = es_at(b, ["key"]).as_str() ?? ""
+        let count = es_at(b, ["doc_count"]).as_i64() ?? 0
+        let key = whole.clone()
+        let label = whole.clone()
+        if labelled {
+            let bar = whole.find("|") ?? continue
+            key = whole[0..bar].clone()
+            label = whole[bar + 1..whole.len()].clone()
+        }
+        let known = false
+        for j in 0..out.len() {
+            if out[j].key != key { continue }
+            out[j].count += count
+            known = true
+        }
+        if !known { out.push(FacetValue { key, label, count }) }
+    }
+    out
+}
+
+/// A category with everything below it.
+priv fn es_category_tree(db: bp.db.Db, term_id: i64) -> Vec<i64> needs { bp.db.Io } fails { bp.core.BpError } {
+    let sql = "WITH RECURSIVE down AS (SELECT $1::bigint AS term_id, 0 AS depth UNION SELECT tt.term_id, down.depth + 1 FROM down JOIN bp_term_taxonomy tt ON tt.parent = down.term_id AND tt.taxonomy = 'category' WHERE down.depth < 10) SELECT DISTINCT term_id FROM down ORDER BY term_id"
+    [bp.db.col_i64(r, 0) for r in db.query(sql, [bp.db.p_i64(term_id)], 0)?.rows]
+}
+
+/// `YYYY-MM-DD HH:MM:SS`, as PostgreSQL takes it, to the form of the index.
+priv fn es_date(d: Option<str>) -> Option<str> fails { bp.core.BpError } {
+    let .Some(s) = srch_date(d)? else { return .None }
+    .Some(s.replace(" ", "T"))
+}
+
+priv fn es_ask(cfg: EsConfig, a: EsAsk) -> EsFound needs { bp.db.Io } fails { bp.core.BpError } {
+    // Part of the answer would look like all of it.
+    let r = es_send(cfg, .Post, "/${cfg.index}/_search?allow_partial_search_results=false", ES_JSON, es_search_json(a), cfg.timeout_ms)?
+    if !r.is_ok() { fail es_refused("the search", r) }
+    es_read_found(r.body)?
+}
+
+/// Searches published articles in Elasticsearch. Takes the same query as `search_articles` and
+/// answers in the same form. A bad date is `.BadRequest`; anything wrong with Elasticsearch is
+/// `.Io`.
+pub fn es_search_articles(db: bp.db.Db, cfg: EsConfig, q: SearchQuery) -> SearchResult needs { bp.db.Io } fails { bp.core.BpError } {
+    let text = srch_text(q.text)
+    if text.is_empty() { return SearchResult {} }
+    let limit = std.num.clamp(q.per_page, 1, SEARCH_MAX_PER_PAGE)
+    let offset = std.i64.saturating_mul(std.num.max(q.page, 1) - 1, limit)
+    // Past the window the total and the facets are still right; there are just no hits.
+    let past = offset > SEARCH_MAX_WINDOW - limit
+    let ask = EsAsk {
+        text,
+        post_types: q.post_types.clone(),
+        author: q.author,
+        after: es_date(q.after)?,
+        before: es_date(q.before)?,
+        by_date: q.orderby == "date",
+        from: if past { 0 } else { offset },
+        size: if past { 0 } else { limit },
+        facets: q.facets,
+    }
+    if q.category is .Some(id) { ask.categories = .Some(es_category_tree(db, id)?) }
+    let found = es_ask(cfg, ask)?
+    let out = SearchResult {}
+    if found.total == 0 && q.fuzzy {
+        ask.fuzzy = true
+        found = es_ask(cfg, ask)?
+        out.fuzzy = found.total > 0
+    }
+    for p in bp.db.get_posts_by_ids(db, found.ids)? {
+        // The index may not have heard yet that an article was withdrawn.
+        if p.post_status != "publish" { continue }
+        out.hits.push(SearchHit { post: p.clone(), score: found.scores.lookup(p.id) ?? 0.0 })
+    }
+    out.total = found.total
+    out.total_pages = (std.num.min(out.total, SEARCH_MAX_WINDOW) + limit - 1) / limit
+    out.facets = found.facets
+    out
+}
