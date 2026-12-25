@@ -65,7 +65,7 @@ priv const CORE_PATTERNS: [str; 11] = ["query-standard-posts", "query-medium-pos
 priv const PATTERN_LIFE: u64 = 60_000_000_000
 
 /// Patterns of WordPress and the active theme, in the form the API gives them.
-priv fn patterns_json(x: Cx) -> bp.blocks.J needs { RestIo } {
+priv fn patterns_json(x: Cx) -> bp.blocks.J needs { RestServices } {
     let now = std.sys.Clock.now()
     let key = "${x.env.config.active_theme}:${x.root}"
     if x.env.cache.get("rest_patterns", key, now) is .Some(text) { if bp.blocks.J.parse(text) is .Some(j) { return j } }
@@ -135,7 +135,7 @@ priv fn pattern_list(s: str) -> Vec<str> {
     out
 }
 
-priv fn load_patterns(x: Cx) -> Vec<PatternDef> needs { RestIo } {
+priv fn load_patterns(x: Cx) -> Vec<PatternDef> needs { RestServices } {
     [PatternDef { name: j.str_at(["name"]), content: j.str_at(["content"]), json: j.clone() } for j in patterns_json(x).items]
 }
 
@@ -221,7 +221,7 @@ priv fn both(raw: str, rendered: str) -> bp.blocks.J {
 /// What block themes support without asking, as `theme_supports` lists it.
 priv const THEME_SUPPORTS: str = r#"{"align-wide":false,"automatic-feed-links":true,"block-templates":true,"block-template-parts":false,"custom-background":false,"custom-header":false,"custom-logo":false,"customize-selective-refresh-widgets":false,"dark-editor-style":false,"disable-custom-colors":false,"disable-custom-font-sizes":false,"disable-custom-gradients":false,"disable-layout-styles":false,"editor-color-palette":false,"editor-font-sizes":false,"editor-gradient-presets":false,"editor-spacing-sizes":false,"editor-styles":true,"html5":["comment-form","comment-list","search-form","gallery","caption","style","script","navigation-widgets"],"formats":["standard"],"post-thumbnails":true,"responsive-embeds":true,"title-tag":false,"wp-block-styles":false}"#
 
-priv fn theme_json_out(x: Cx, name: str) -> Option<bp.blocks.J> needs { RestIo } fails { bp.core.BpError } {
+priv fn theme_json_out(x: Cx, name: str) -> Option<bp.blocks.J> needs { RestServices } fails { bp.core.BpError } {
     let dir = theme_path(x, name)
     let css = read_file("$dir/style.css")
     let title = file_header(css, "Theme Name")
@@ -273,7 +273,7 @@ priv fn theme_json_out(x: Cx, name: str) -> Option<bp.blocks.J> needs { RestIo }
     .Some(with_links(j, all))
 }
 
-priv fn themes_out(x: Cx, r: Req) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn themes_out(x: Cx, r: Req) -> Out needs { RestServices } fails { RestErr, bp.core.BpError } {
     let one = p_text(r, "stylesheet")
     if one.len() > 0 {
         let j: Option<bp.blocks.J> = if is_safe_name(one) { theme_json_out(x, one)? } else { .None }

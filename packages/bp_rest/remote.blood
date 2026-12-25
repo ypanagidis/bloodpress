@@ -7,7 +7,7 @@ priv struct Fetched { status: u16, body: Vec<u8>, url: str, mime: str }
 
 priv const FETCH_MS: u64 = 5_000
 
-priv fn remote_get(x: Cx, url: str, max_bytes: u64) -> Option<Fetched> needs { RestIo } {
+priv fn remote_get(x: Cx, url: str, max_bytes: u64) -> Option<Fetched> needs { RestServices } {
     if !url.starts_with("http://") && !url.starts_with("https://") { return .None }
     let agent = "User-Agent: WordPress/${x.env.config.wp_version}; ${header_safe(home_url(x))}\r\n"
     let req = http.FetchRequest { url: url.clone(), headers: agent, max_bytes, timeout_ms: FETCH_MS, max_redirects: 5, allow_http: true, allow_private_ips: false }
@@ -70,7 +70,7 @@ priv fn attr_in(tag: Vec<(str, str)>, name: str) -> str {
     ""
 }
 
-priv fn url_details(x: Cx, r: Req) -> Out needs { RestIo } fails { RestErr } {
+priv fn url_details(x: Cx, r: Req) -> Out needs { RestServices } fails { RestErr } {
     let url = clean_url(p_text(r, "url"))
     while url.ends_with("/") { url = cut(url, 0, url.len() - 1) }
     if url.len() == 0 || !is_web_url(url) { fail err("rest_invalid_url", "Invalid URL", 404) }
@@ -126,7 +126,7 @@ priv fn permit_url_details(x: Cx) fails { RestErr } { permit_editors(x, "rest_ca
 // oEmbed.
 
 /// `url_to_postid()` for the plain and the pretty addresses of this site.
-priv fn post_from_url(x: Cx, url: str) -> Option<bp.core.Post> needs { RestIo } fails { bp.core.BpError } {
+priv fn post_from_url(x: Cx, url: str) -> Option<bp.core.Post> needs { RestServices } fails { bp.core.BpError } {
     let home = home_url(x)
     let bare = before(url, "#")
     if after(bare, "://") != after(home, "://") && !after(bare, "://").starts_with("${after(home, "://")}/") && !after(bare, "://").starts_with("${after(home, "://")}?") { return .None }
@@ -150,7 +150,7 @@ priv fn post_from_url(x: Cx, url: str) -> Option<bp.core.Post> needs { RestIo } 
 }
 
 /// `get_oembed_response_data()`
-priv fn oembed_data(x: Cx, p: bp.core.Post, max_width: i64) -> Option<bp.blocks.J> needs { RestIo } fails { bp.core.BpError } {
+priv fn oembed_data(x: Cx, p: bp.core.Post, max_width: i64) -> Option<bp.blocks.J> needs { RestServices } fails { bp.core.BpError } {
     let viewable = if x.env.registry.get_post_type(p.post_type) is .Some(pt) { pt.viewable } else { false }
     if !viewable || p.post_password.len() > 0 || (p.post_status != "publish" && !(p.post_type == "attachment" && p.post_status == "inherit")) { return .None }
     let width = std.num.clamp(max_width, 200, 600)
@@ -184,7 +184,7 @@ priv fn oembed_data(x: Cx, p: bp.core.Post, max_width: i64) -> Option<bp.blocks.
     .Some(j)
 }
 
-priv fn oembed_out(x: Cx, r: Req) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn oembed_out(x: Cx, r: Req) -> Out needs { RestServices } fails { RestErr, bp.core.BpError } {
     let width = if p_int(r, "maxwidth") > 0 { p_int(r, "maxwidth") } else { 600 }
     let found = if post_from_url(x, p_text(r, "url"))? is .Some(p) { oembed_data(x, p, width)? } else { Option<bp.blocks.J>.None }
     let .Some(j) = found else { fail err("oembed_invalid_url", "Not Found", 404) }
@@ -204,7 +204,7 @@ priv const PROVIDERS: [(str, str); 16] = [
 priv fn permit_proxy(x: Cx) fails { RestErr } { permit_editors(x, "rest_forbidden", "Sorry, you are not allowed to make proxied oEmbed requests.")? }
 
 /// What the editor shows for a link: from this site, a known provider, or one the page names.
-priv fn oembed_proxy(x: Cx, r: Req) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn oembed_proxy(x: Cx, r: Req) -> Out needs { RestServices } fails { RestErr, bp.core.BpError } {
     let url = clean_url(p_text(r, "url"))
     let invalid = err("oembed_invalid_url", "Not Found", 404)
     if !is_web_url(url) { fail invalid }
@@ -229,7 +229,7 @@ priv fn oembed_proxy(x: Cx, r: Req) -> Out needs { RestIo } fails { RestErr, bp.
 }
 
 /// The oEmbed address a page announces in its head.
-priv fn discover(x: Cx, url: str) -> str needs { RestIo } {
+priv fn discover(x: Cx, url: str) -> str needs { RestServices } {
     let .Some(got) = remote_get(x, url, 2_000_000) else { return "" }
     if got.status != 200 { return "" }
     let html = std.text.from_utf8_lossy(got.body.view_of()[0..std.num.min(got.body.len(), 153_600)])

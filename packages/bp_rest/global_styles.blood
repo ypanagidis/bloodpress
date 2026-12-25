@@ -5,7 +5,7 @@ namespace bp.rest
 
 /// The post with the active theme's changed styles, made on first use as WordPress does; 0 when
 /// there is none and this user may not make it.
-priv fn user_styles_id(x: Cx) -> i64 needs { RestIo } fails { bp.core.BpError } {
+priv fn user_styles_id(x: Cx) -> i64 needs { RestServices } fails { bp.core.BpError } {
     let theme = x.env.config.active_theme
     let found = saved_templates(x, "wp_global_styles", "")?
     if found.len() > 0 { return found[0].id }
@@ -19,7 +19,7 @@ priv fn user_styles_id(x: Cx) -> i64 needs { RestIo } fails { bp.core.BpError } 
     made.id
 }
 
-priv fn load_styles(x: Cx, r: Req, name: str) -> bp.core.Post needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn load_styles(x: Cx, r: Req, name: str) -> bp.core.Post needs { RestServices } fails { RestErr, bp.core.BpError } {
     let missing = if name == "parent" { err("rest_post_invalid_parent", "Invalid post parent ID.", 404) } else { err("rest_global_styles_not_found", "No global styles config exists with that ID.", 404) }
     let p = bp.db.get_post(x.env.db, p_int(r, name))? ?? fail missing
     if p.post_type != "wp_global_styles" { fail missing }
@@ -69,7 +69,7 @@ priv fn theme_files(x: Cx, j: bp.blocks.J, path: str, mut out: Vec<Link>) {
     }
 }
 
-priv fn styles_out(x: Cx, r: Req, p: bp.core.Post) -> Out needs { RestIo } fails { bp.core.BpError } {
+priv fn styles_out(x: Cx, r: Req, p: bp.core.Post) -> Out needs { RestServices } fails { bp.core.BpError } {
     let config = styles_config(p.post_content)
     let j = bp.blocks.J.obj()
     j.set("id", bp.blocks.J.int(p.id))
@@ -106,7 +106,7 @@ priv fn plain_styles(mut j: bp.blocks.J, depth: u64) {
     for one in mut j.items { plain_styles(mut one, depth + 1) }
 }
 
-priv fn save_styles(x: Cx, mut r: Req, old: bp.core.Post) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn save_styles(x: Cx, mut r: Req, old: bp.core.Post) -> Out needs { RestServices } fails { RestErr, bp.core.BpError } {
     let p = old.clone()
     if given(r, "styles") || given(r, "settings") {
         let now = styles_config(old.post_content)
@@ -130,7 +130,7 @@ priv fn save_styles(x: Cx, mut r: Req, old: bp.core.Post) -> Out needs { RestIo 
     styles_out(x, r, saved)?
 }
 
-priv fn styles_revisions(x: Cx, r: Req, p: bp.core.Post) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn styles_revisions(x: Cx, r: Req, p: bp.core.Post) -> Out needs { RestServices } fails { RestErr, bp.core.BpError } {
     if r.route.kind is .GlobalStylesRevision { return answer(x, r, style_revision(x, r, load_revision(x, r, p)?)?) }
     let list = bp.blocks.J.list()
     let all = bp.db.list_revisions(x.env.db, p.id)?
@@ -147,7 +147,7 @@ priv fn styles_revisions(x: Cx, r: Req, p: bp.core.Post) -> Out needs { RestIo }
     out
 }
 
-priv fn style_revision(x: Cx, r: Req, v: bp.core.Revision) -> bp.blocks.J needs { RestIo } fails { bp.core.BpError } {
+priv fn style_revision(x: Cx, r: Req, v: bp.core.Revision) -> bp.blocks.J needs { RestServices } fails { bp.core.BpError } {
     let config = styles_config(v.post_content)
     let j = bp.blocks.J.obj()
     let date = site_time(x, "${v.created_at}Z")?
@@ -170,7 +170,7 @@ priv fn style_revision(x: Cx, r: Req, v: bp.core.Revision) -> bp.blocks.J needs 
 }
 
 /// Styles and settings of the theme over those of WordPress.
-priv fn theme_styles(x: Cx, r: Req) -> Out needs { RestIo } fails { RestErr } {
+priv fn theme_styles(x: Cx, r: Req) -> Out needs { RestServices } fails { RestErr } {
     if bp.core.url_decode_path(p_text(r, "stylesheet")) != x.env.config.active_theme { fail err("rest_theme_not_found", "Theme not found.", 404) }
     let data = x.env.render_env.theme.data
     if r.route.kind is .GlobalStylesVariations { return answer(x, r, style_variations(x)) }

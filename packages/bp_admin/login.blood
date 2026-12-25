@@ -20,7 +20,7 @@ priv struct LoginView {
     scripts: Vec<str> = []
 }
 
-priv fn handle_login(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn handle_login(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let action = any_arg(c, "action")
     if has_field(c.req.get, "key") && action.is_empty() { action = "resetpass" }
     match action {
@@ -38,7 +38,7 @@ priv fn handle_login(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.res
 // ---------------------------------------------------------------------------
 
 /// `login_header()`, `form` and `login_footer()`.
-priv fn login_page(env: AdminEnv, c: AdminCtx, v: LoginView, form: str) -> str {
+priv fn login_page(env: AdminEnv, c: AdminCtx, v: LoginView, form: str) -> str needs { bp.core.Secrets } {
     let site = site_url(env)
     let blog = esc(blog_name(c, env))
     let h = bp.core.HtmlBuf.with_capacity(16384)
@@ -88,14 +88,14 @@ priv fn login_errors(errors: [str]) -> str {
     "<div class=\"notice notice-error\" id=\"login_error\"><ul class=\"login-error-list\">$list</ul></div>"
 }
 
-priv fn login_response(env: AdminEnv, c: AdminCtx, v: LoginView, form: str, cookies: str) -> http.Response {
+priv fn login_response(env: AdminEnv, c: AdminCtx, v: LoginView, form: str, cookies: str) -> http.Response needs { bp.core.Secrets } {
     let r = html_page(200, login_page(env, c, v, form))
     r.headers = "$ADMIN_HEADERS${set_cookie(c, "wordpress_test_cookie", "WP Cookie check", 0, site_path(env))}$cookies"
     r
 }
 
 /// The login form with the links under it.
-priv fn login_form(env: AdminEnv, c: AdminCtx, v: LoginView, login_name: str) -> http.Response {
+priv fn login_form(env: AdminEnv, c: AdminCtx, v: LoginView, login_name: str) -> http.Response needs { bp.core.Secrets } {
     let vals: Map<str, str> = Map.new()
     let described = ""
     if !v.errors.is_empty() { described = " aria-describedby=\"login_error\"" } else if !v.message.is_empty() { described = " aria-describedby=\"login-message\"" }
@@ -135,17 +135,17 @@ priv fn set_cookie(c: AdminCtx, name: str, value: str, expires: i64, path: str) 
 }
 
 /// The three cookies of a login: the admin and plugin directories, and the whole site.
-priv fn auth_cookies(env: AdminEnv, c: AdminCtx, user: bp.core.User, token: str, expiration: i64, expires: i64) -> str {
+priv fn auth_cookies(env: AdminEnv, c: AdminCtx, user: bp.core.User, token: str, expiration: i64, expires: i64) -> str needs { bp.core.Secrets } {
     let cfg = env.rest.config.clone()
     let (name, scheme) = if c.req.is_secure { (bp.core.secure_auth_cookie_name(cfg.site_url), "secure_auth") } else { (bp.core.auth_cookie_name(cfg.site_url), "auth") }
-    let admin = bp.core.build_auth_cookie(cfg, user, expiration, token, scheme)
+    let admin = bp.core.build_auth_cookie(user, expiration, token, scheme)
     let base = site_path(env)
     let out = set_cookie(c, name, admin, expires, "${base}wp-content/plugins")
     out.push(set_cookie(c, name, admin, expires, "${base}wp-admin"))
     if c.req.path.starts_with("/wp/") && !base.ends_with("/wp/") {
         out.push(set_cookie(c, name, admin, expires, "${base}wp/wp-admin"))
     }
-    out.push(set_cookie(c, bp.core.logged_in_cookie_name(cfg.site_url), bp.core.build_auth_cookie(cfg, user, expiration, token, "logged_in"), expires, base))
+    out.push(set_cookie(c, bp.core.logged_in_cookie_name(cfg.site_url), bp.core.build_auth_cookie(user, expiration, token, "logged_in"), expires, base))
     out
 }
 
@@ -170,7 +170,7 @@ priv fn cleared_cookies(env: AdminEnv, c: AdminCtx) -> str {
 // Log in, log out
 // ---------------------------------------------------------------------------
 
-priv fn login(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn login(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let v = LoginView {}
     if has_field(c.req.get, "interim-login") || has_field(c.req.post, "interim-login") { v.interim = "1" }
     if is_post(c) && has_field(c.req.post, "log") { return try_login(env, c, move v)? }
@@ -184,12 +184,12 @@ priv fn login(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestI
 }
 
 /// The user a login name or email address stands for.
-priv fn find_login(env: AdminEnv, name: str) -> Option<bp.core.User> needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn find_login(env: AdminEnv, name: str) -> Option<bp.core.User> needs { bp.rest.RestServices } fails { bp.core.BpError } {
     if bp.db.get_user_by_login(env.rest.db, name)? is .Some(u) { return .Some(u) }
     if name.contains("@") { bp.db.get_user_by_email(env.rest.db, name)? } else { .None }
 }
 
-priv fn try_login(env: AdminEnv, c: AdminCtx, move v: LoginView) -> http.Response needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn try_login(env: AdminEnv, c: AdminCtx, move v: LoginView) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let name = post_arg(c, "log").trim()
     let password = post_arg(c, "pwd").trim()
     if name.is_empty() { v.errors.push("$ERROR The username field is empty.") }
@@ -221,13 +221,13 @@ priv fn try_login(env: AdminEnv, c: AdminCtx, move v: LoginView) -> http.Respons
 }
 
 /// The page that tells the dialog around it that the login worked.
-priv fn interim_done(env: AdminEnv, c: AdminCtx, cookies: str) -> http.Response {
+priv fn interim_done(env: AdminEnv, c: AdminCtx, cookies: str) -> http.Response needs { bp.core.Secrets } {
     let v = LoginView { interim: "success", message: "<p class=\"message\">You have logged in successfully.</p>", focus: "" }
     login_response(env, c, v, "", cookies)
 }
 
 /// Opens a session for two days, or fourteen with "Remember Me", and answers with its cookies.
-priv fn start_session(env: AdminEnv, c: AdminCtx, user: bp.core.User, remember: bool) -> str needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn start_session(env: AdminEnv, c: AdminCtx, user: bp.core.User, remember: bool) -> str needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let token = random_password(43, false)?
     let expiration = c.now + (if remember { 14 } else { 2 }) * DAY_SEC
     let agent = header_of(c.req, "user-agent")
@@ -257,7 +257,7 @@ priv fn login_target(env: AdminEnv, c: AdminCtx, user: bp.core.User) -> str {
 }
 
 /// The path `/wp-login.php` only gets the site-wide cookie, so that is what names the session.
-priv fn logout(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn logout(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let done = safe_target(env, any_arg(c, "redirect_to"), "${site_url(env)}/wp-login.php?loggedout=true")
     let .Some(found) = find_user(env, c.req, c.now, true)? else { return redirect_with(done, cleared_cookies(env, c)) }
     let mine = c.clone()
@@ -297,7 +297,7 @@ priv fn random_password(len: u64, special: bool) -> str needs { std.sys.Random }
 }
 
 /// Hands a message to the background jobs, which send it.
-priv fn queue_mail(env: AdminEnv, to: str, subject: str, message: str) needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn queue_mail(env: AdminEnv, to: str, subject: str, message: str) needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("to", to)
@@ -308,7 +308,7 @@ priv fn queue_mail(env: AdminEnv, to: str, subject: str, message: str) needs { b
 }
 
 /// Stores the hash of a new key and mails the link to choose a password with it.
-priv fn send_reset_link(env: AdminEnv, c: AdminCtx, user: bp.core.User) needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn send_reset_link(env: AdminEnv, c: AdminCtx, user: bp.core.User) needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let key = random_password(20, false)?
     let stored = "${c.now}:${bp.core.sha256_hex(std.bytes.of_str(key))}"
     let _ = env.rest.db.exec("UPDATE bp_users SET user_activation_key = $2 WHERE id = $1", [bp.db.p_i64(user.id), bp.db.p_str(stored)], 0)?
@@ -318,7 +318,7 @@ priv fn send_reset_link(env: AdminEnv, c: AdminCtx, user: bp.core.User) needs { 
     queue_mail(env, user.user_email, "[$blog] Password Reset", text)?
 }
 
-priv fn lost_password(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn lost_password(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let v = LoginView { action: "lostpassword", title: "Lost Password" }
     let name = post_arg(c, "user_login").trim()
     if is_post(c) {
@@ -347,7 +347,7 @@ priv fn lost_password(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.re
 }
 
 /// The user whose stored key matches: `Ok(None)` for a wrong key, `Err` for one older than a day.
-priv fn user_for_key(env: AdminEnv, c: AdminCtx, login_name: str, key: str) -> Option<bp.core.User> needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn user_for_key(env: AdminEnv, c: AdminCtx, login_name: str, key: str) -> Option<bp.core.User> needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let .Some(user) = bp.db.get_user_by_login(env.rest.db, login_name)? else { return .None }
     let res = env.rest.db.query("SELECT user_activation_key FROM bp_users WHERE id = $1", [bp.db.p_i64(user.id)], 0)?
     if res.rows.len() == 0 { return .None }
@@ -361,7 +361,7 @@ priv fn user_for_key(env: AdminEnv, c: AdminCtx, login_name: str, key: str) -> O
 
 /// The key travels in the link once and is kept in a cookie after that, so that it does not stay
 /// in the address bar.
-priv fn reset_password(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn reset_password(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let base = "${site_url(env)}/wp-login.php"
     let path = "${site_path(env)}wp-login.php"
     let cookie = "wp-resetpass-${bp.core.cookie_hash(env.rest.config.site_url)}"
@@ -398,7 +398,7 @@ priv fn reset_password(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.r
 }
 
 /// Saves a new password, ends every session and makes the reset link worthless.
-priv fn change_password(env: AdminEnv, user: bp.core.User, password: str) needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn change_password(env: AdminEnv, user: bp.core.User, password: str) needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let u = user.clone()
     u.user_pass = hash_password(password)?
     let _ = bp.db.update_user(env.rest.db, u)?
@@ -413,7 +413,7 @@ priv fn reset_form(env: AdminEnv, login_name: str, key: str) -> str needs { std.
 }
 
 /// The password of a protected post, remembered for ten days as a hash.
-priv fn post_password(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn post_password(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let ref = if has_field(c.req.post, "redirect_to") { post_arg(c, "redirect_to") } else { header_of(c.req, "referer") }
     let target = safe_target(env, ref, "${home_url(env)}/")
     let given = post_arg(c, "post_password")

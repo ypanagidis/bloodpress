@@ -3,20 +3,6 @@ namespace bp.server
 // Settings: how the process runs comes from environment variables, what the site is comes from the
 // options in the database. A variable that is set wins over the option of the same meaning.
 
-/// The keys and salts of `wp-config.php`. Those left empty are filled from the database, where they
-/// are made once at random; see `fill_secrets`.
-pub struct Secrets {
-    pub auth_key: str = ""
-    pub secure_auth_key: str = ""
-    pub logged_in_key: str = ""
-    pub nonce_key: str = ""
-    pub auth_salt: str = ""
-    pub secure_auth_salt: str = ""
-    pub logged_in_salt: str = ""
-    pub nonce_salt: str = ""
-    pub jwt_secret: str = ""
-}
-
 pub struct ServerConfig {
     pub host: str = "127.0.0.1"
     pub port: u16 = 8080
@@ -45,7 +31,7 @@ pub struct ServerConfig {
     pub permalinks: str = ""
     /// `PLUGIN_SECRET_FOO=x` in the environment is `foo` here: keys that plugins need.
     pub plugin_secrets: Map<str, str> = Map.new()
-    pub secrets: Secrets = Secrets {}
+    pub secrets: bp.core.SecretKeys = bp.core.SecretKeys {}
 }
 
 /// A setting that cannot be used, with what is wrong about it.
@@ -161,8 +147,8 @@ priv fn es_from_env(env: std.sys.EnvMap) -> bp.search.EsConfig fails { ConfigErr
     }
 }
 
-priv fn secrets_from_env(env: std.sys.EnvMap) -> Secrets {
-    Secrets {
+priv fn secrets_from_env(env: std.sys.EnvMap) -> bp.core.SecretKeys {
+    bp.core.SecretKeys {
         auth_key: text(env, "AUTH_KEY", ""),
         secure_auth_key: text(env, "SECURE_AUTH_KEY", ""),
         logged_in_key: text(env, "LOGGED_IN_KEY", ""),
@@ -249,7 +235,7 @@ priv const PLACEHOLDER: str = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\
 /// A missing one is made at random the first time and kept, so that logins survive a restart and
 /// several servers of one site agree. No default from the source code is ever used: whoever knows
 /// the secrets can log in as anyone.
-pub fn fill_secrets(db: bp.db.Db, s: Secrets) -> Secrets needs { bp.db.Io } fails { bp.core.BpError } {
+pub fn fill_secrets(db: bp.db.Db, s: bp.core.SecretKeys) -> bp.core.SecretKeys needs { bp.db.Io } fails { bp.core.BpError } {
     let out = s.clone()
     fill_secret(db, "auth_key", mut out.auth_key)?
     fill_secret(db, "secure_auth_key", mut out.secure_auth_key)?
@@ -288,10 +274,10 @@ priv fn option_number(options: Map<str, str>, name: str, fallback: i64) -> i64 {
 priv fn first_of(a: str, b: str) -> str { if a.is_empty() { b.clone() } else { a.clone() } }
 
 /// The theme that will show, by the environment or else the options.
-pub fn theme_name(c: ServerConfig, options: Map<str, str>) -> str { site_config(c, Secrets {}, "", options).active_theme }
+pub fn theme_name(c: ServerConfig, options: Map<str, str>) -> str { site_config(c, "", options).active_theme }
 
 /// Combines the settings of the process with the site's options.
-pub fn site_config(c: ServerConfig, s: Secrets, wp_version: str, options: Map<str, str>) -> bp.core.SiteConfig {
+pub fn site_config(c: ServerConfig, wp_version: str, options: Map<str, str>) -> bp.core.SiteConfig {
     let usual = bp.core.SiteConfig {}
     let own_url = "http://${if c.host == "0.0.0.0" { "127.0.0.1" } else { c.host }}:${c.port}"
     let site_url = first_of(c.site_url, bare(option(options, "siteurl", own_url)))
@@ -320,16 +306,6 @@ pub fn site_config(c: ServerConfig, s: Secrets, wp_version: str, options: Map<st
         show_on_front: option(options, "show_on_front", "posts"),
         page_on_front: option_number(options, "page_on_front", 0),
         page_for_posts: option_number(options, "page_for_posts", 0),
-        auth_key: s.auth_key.clone(),
-        auth_salt: s.auth_salt.clone(),
-        secure_auth_key: s.secure_auth_key.clone(),
-        secure_auth_salt: s.secure_auth_salt.clone(),
-        logged_in_key: s.logged_in_key.clone(),
-        logged_in_salt: s.logged_in_salt.clone(),
-        nonce_key: s.nonce_key.clone(),
-        nonce_salt: s.nonce_salt.clone(),
-        jwt_secret: s.jwt_secret.clone(),
-        plugin_secrets: c.plugin_secrets.clone(),
     }
 }
 

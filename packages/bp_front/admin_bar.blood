@@ -35,7 +35,7 @@ priv fn bar_menu(id: str, class: str, url: str, text: str, label: str, menus: [(
     "<li role='group' id='wp-admin-bar-$id' class=\"$class\"><a class='ab-item' role=\"menuitem\" aria-expanded=\"false\" href='${esc_url(url)}'>$text</a><div class=\"ab-sub-wrapper\">$lists</div></li>"
 }
 
-pub fn admin_bar(env: FrontEnv, info: PageInfo, template: str) -> str {
+pub fn admin_bar(env: FrontEnv, info: PageInfo, template: str) -> str needs { bp.core.Secrets } {
     let .Some(u) = info.user else { return "" }
     let admin = "${site_of(env.config)}/wp-admin"
     let can = bar_caps(u)
@@ -83,7 +83,7 @@ priv fn edit_item(env: FrontEnv, info: PageInfo, u: bp.core.User, admin: str) ->
     ""
 }
 
-priv fn account_menu(env: FrontEnv, info: PageInfo, u: bp.core.User, admin: str) -> str {
+priv fn account_menu(env: FrontEnv, info: PageInfo, u: bp.core.User, admin: str) -> str needs { bp.core.Secrets } {
     let name = esc(u.display_name)
     let login = if u.display_name != u.user_login { "<span class='username'>${esc(u.user_login)}</span>" } else { "<span class='username' hidden>${esc(u.user_login)}</span>" }
     let small = avatar_img(u.user_email, 28, "", "", " loading='lazy'")

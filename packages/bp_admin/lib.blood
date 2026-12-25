@@ -12,7 +12,7 @@ pub fn is_admin_path(path: str) -> bool {
 
 /// Answers a request for the login page, an admin screen or an admin action. Failures become
 /// pages too, so this always has an answer.
-pub fn handle_admin(env: AdminEnv, method: str, path: str, query: str, headers: [(str, str)], body: [u8], is_secure: bool) -> http.Response needs { bp.rest.RestIo, AdminPlugins } {
+pub fn handle_admin(env: AdminEnv, method: str, path: str, query: str, headers: [(str, str)], body: [u8], is_secure: bool) -> http.Response needs { bp.rest.RestServices, AdminPlugins } {
     let r = make_request(method, path, query, headers, body, is_secure)
     let ajax = r.script == "admin-ajax.php"
     let answer = try route(env, move r)
@@ -25,7 +25,7 @@ pub fn handle_admin(env: AdminEnv, method: str, path: str, query: str, headers: 
 /// A failure inside an Ajax action: `0`, with a status that says whose fault it is.
 priv fn ajax_error(e: bp.core.BpError) -> http.Response { ajax_respond(e.status_code(), TEXT, if e is .Forbidden(_) { "-1" } else { "0" }) }
 
-priv fn route(env: AdminEnv, move r: AdminRequest) -> http.Response needs { bp.rest.RestIo, AdminPlugins } fails { bp.core.BpError } {
+priv fn route(env: AdminEnv, move r: AdminRequest) -> http.Response needs { bp.rest.RestServices, AdminPlugins } fails { bp.core.BpError } {
     if r.method != "GET" && r.method != "HEAD" && r.method != "POST" {
         let refused = die_page(405, "WordPress › Error", "<p>This method is not allowed here.</p>")
         refused.headers.push("Allow: GET, HEAD, POST\r\n")
@@ -54,7 +54,7 @@ priv fn route(env: AdminEnv, move r: AdminRequest) -> http.Response needs { bp.r
     other_screen(env, c)
 }
 
-priv fn content_screen(env: AdminEnv, c: AdminCtx) -> Option<http.Response> needs { bp.rest.RestIo, AdminPlugins } fails { bp.core.BpError } {
+priv fn content_screen(env: AdminEnv, c: AdminCtx) -> Option<http.Response> needs { bp.rest.RestServices, AdminPlugins } fails { bp.core.BpError } {
     match c.req.script {
         "index.php" => .Some(handle_index(env, c)?)
         "edit.php" => .Some(handle_edit(env, c)?)
@@ -72,7 +72,7 @@ priv fn content_screen(env: AdminEnv, c: AdminCtx) -> Option<http.Response> need
     }
 }
 
-priv fn site_screen(env: AdminEnv, c: AdminCtx) -> Option<http.Response> needs { bp.rest.RestIo, AdminPlugins } fails { bp.core.BpError } {
+priv fn site_screen(env: AdminEnv, c: AdminCtx) -> Option<http.Response> needs { bp.rest.RestServices, AdminPlugins } fails { bp.core.BpError } {
     match c.req.script {
         "site-editor.php" => .Some(handle_site_editor(env, c)?)
         "themes.php" => .Some(handle_themes(env, c)?)
@@ -90,7 +90,7 @@ priv fn site_screen(env: AdminEnv, c: AdminCtx) -> Option<http.Response> needs {
     }
 }
 
-priv fn settings_screen(env: AdminEnv, c: AdminCtx) -> Option<http.Response> needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn settings_screen(env: AdminEnv, c: AdminCtx) -> Option<http.Response> needs { bp.rest.RestServices } fails { bp.core.BpError } {
     match c.req.script {
         "options-general.php" => .Some(handle_general(env, c)?)
         "options-writing.php" => .Some(handle_writing(env, c)?)
@@ -105,7 +105,7 @@ priv fn settings_screen(env: AdminEnv, c: AdminCtx) -> Option<http.Response> nee
 }
 
 /// Screens of WordPress that have no counterpart here. Those the menus lead to say why.
-priv fn other_screen(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestIo } {
+priv fn other_screen(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } {
     let (title, parent, text) = match c.req.script {
         "customize.php" => return redirect(admin_url(env, "site-editor.php"))
         "update-core.php" => ("WordPress Updates", "index.php", "BloodPress is one program, so it is updated by installing a new version of the server.")

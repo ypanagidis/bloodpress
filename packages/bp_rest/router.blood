@@ -372,14 +372,14 @@ priv fn db_error(e: bp.core.BpError) -> RestErr {
 }
 
 /// The target when it exists; `found` is false otherwise.
-priv fn target_if_any(x: Cx, r: Req) -> Target needs { RestIo } {
+priv fn target_if_any(x: Cx, r: Req) -> Target needs { RestServices } {
     let t = Target {}
     try { load_target(x, r, mut t)? } catch { _ => { t.found = false } }
     t
 }
 
 /// Runs a checked request: permission, handler, then the methods the user may use here.
-priv fn respond(x: Cx, mut r: Req) -> Out needs { RestIo } {
+priv fn respond(x: Cx, mut r: Req) -> Out needs { RestServices } {
     let rt = r.route.clone()
     let before_run = r.p.clone()
     let target = Target {}
@@ -400,7 +400,7 @@ priv fn respond(x: Cx, mut r: Req) -> Out needs { RestIo } {
     out
 }
 
-priv fn allowed_methods(x: Cx, r: Req, t: Target, rt: Route) -> Vec<str> needs { RestIo } {
+priv fn allowed_methods(x: Cx, r: Req, t: Target, rt: Route) -> Vec<str> needs { RestServices } {
     let out: Vec<str> = []
     for e in spec_endpoints(rt.spec) {
         let ok = try {
@@ -413,7 +413,7 @@ priv fn allowed_methods(x: Cx, r: Req, t: Target, rt: Route) -> Vec<str> needs {
 }
 
 /// `WP_REST_Server::dispatch()` for a request made inside the server.
-priv fn dispatch(x: Cx, method: str, path: str, query: str, move body: bp.blocks.J, embed: bool) -> Out needs { RestIo } {
+priv fn dispatch(x: Cx, method: str, path: str, query: str, move body: bp.blocks.J, embed: bool) -> Out needs { RestServices } {
     let .Some(rt) = find_route(x.env, path) else { return error_out(no_route()) }
     if method == "OPTIONS" { return options_out(x, rt, path, query) }
     let real = if method == "HEAD" { "GET" } else { method.clone() }
@@ -423,7 +423,7 @@ priv fn dispatch(x: Cx, method: str, path: str, query: str, move body: bp.blocks
     run_req(x, mut r, e)
 }
 
-priv fn run_req(x: Cx, mut r: Req, e: Endpoint) -> Out needs { RestIo } {
+priv fn run_req(x: Cx, mut r: Req, e: Endpoint) -> Out needs { RestServices } {
     match try prepare(x, mut r, e) {
         .Ok(_) => respond(x, mut r)
         .Err(e2) => {
@@ -440,7 +440,7 @@ priv fn run_req(x: Cx, mut r: Req, e: Endpoint) -> Out needs { RestIo } {
 
 /// The resource at `path_and_query` as a link embeds it: in the `embed` context and with as many
 /// items as a page may have.
-priv fn inner_get(x: Cx, path_and_query: str) -> str needs { RestIo } {
+priv fn inner_get(x: Cx, path_and_query: str) -> str needs { RestServices } {
     let path = before(path_and_query, "?")
     let query = after(path_and_query, "?")
     let q = php_params(query)
@@ -453,7 +453,7 @@ priv fn inner_get(x: Cx, path_and_query: str) -> str needs { RestIo } {
     dispatch(x, "GET", path, query, bp.blocks.J.null(), false).body
 }
 
-priv fn options_out(x: Cx, rt: Route, path: str, query: str) -> Out needs { RestIo } {
+priv fn options_out(x: Cx, rt: Route, path: str, query: str) -> Out needs { RestServices } {
     let out = Out { body: describe_route(x.env, rt, x.root, true).encode() }
     let r = new_req(x.env, rt, "OPTIONS", path, query, bp.blocks.J.null())
     let target = target_if_any(x, r)
@@ -558,7 +558,7 @@ priv const NO_CACHE: [(str, str); 2] = [
     ("Cache-Control", "no-cache, must-revalidate, max-age=0, no-store, private"),
 ]
 
-priv fn handle_rest_impl(env: RestEnv, req: RestRequest) -> RestResponse needs { RestIo } {
+priv fn handle_rest_impl(env: RestEnv, req: RestRequest) -> RestResponse needs { RestServices } {
     let method = std.text.upper(req.method)
     let overridden = false
     if bp.core.query_get(req.query, "_method") is .Some(m) {
@@ -591,7 +591,7 @@ priv fn handle_rest_impl(env: RestEnv, req: RestRequest) -> RestResponse needs {
 }
 
 /// Dispatches a request that may carry files and ask for embedded resources.
-priv fn outer(x: Cx, req: RestRequest, method: str, move body: bp.blocks.J, move files: Vec<Upload>) -> Out needs { RestIo } {
+priv fn outer(x: Cx, req: RestRequest, method: str, move body: bp.blocks.J, move files: Vec<Upload>) -> Out needs { RestServices } {
     let .Some(rt) = find_route(x.env, req.path) else { return error_out(no_route()) }
     if method == "OPTIONS" { return options_out(x, rt, req.path, req.query) }
     let real = if method == "HEAD" { "GET" } else { method.clone() }
@@ -663,7 +663,7 @@ priv fn jsonp(r: RestResponse, callback: str) -> RestResponse {
 
 /// Answers a request made on the server, such as the editor's preloaded data. Its headers are the
 /// ones a preload stores: those of the route, without the fixed ones.
-priv fn preload_impl(env: RestEnv, auth: bp.core.AuthContext, method: str, path_and_query: str) -> RestResponse needs { RestIo } {
+priv fn preload_impl(env: RestEnv, auth: bp.core.AuthContext, method: str, path_and_query: str) -> RestResponse needs { RestServices } {
     let x = new_cx(env, auth)
     let path = before(path_and_query, "?")
     let out = dispatch(x, std.text.upper(method), if path.len() == 0 { "/" } else { path }, after(path_and_query, "?"), bp.blocks.J.null(), true)
@@ -672,7 +672,7 @@ priv fn preload_impl(env: RestEnv, auth: bp.core.AuthContext, method: str, path_
 
 // The index.
 
-priv fn index_out(x: Cx, r: Req) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn index_out(x: Cx, r: Req) -> Out needs { RestServices } fails { RestErr, bp.core.BpError } {
     let c = x.env.config
     let want = r.f.want
     let j = bp.blocks.J.obj()
@@ -707,7 +707,7 @@ priv fn index_out(x: Cx, r: Req) -> Out needs { RestIo } fails { RestErr, bp.cor
     answer(x, r, if r.f.links { with_links(j, links) } else { j })
 }
 
-priv fn namespace_out(x: Cx, r: Req) -> Out needs { RestIo } {
+priv fn namespace_out(x: Cx, r: Req) -> Out needs { RestServices } {
     let ns = p_text(r, "namespace")
     let j = bp.blocks.J.obj()
     j.set("namespace", bp.blocks.J.str(ns))
@@ -722,7 +722,7 @@ priv const BATCH_LIMIT: u64 = 25
 /// One request of a batch, matched and checked but not run.
 priv struct Step { r: Option<Req>, error: Option<RestErr>, matched: bool }
 
-priv fn batch_out(x: Cx, r: Req) -> Out needs { RestIo } {
+priv fn batch_out(x: Cx, r: Req) -> Out needs { RestServices } {
     let items = r.p.copy_at(["requests"])
     let steps: Vec<Step> = []
     let broken = false

@@ -20,7 +20,7 @@ priv struct MenuItem {
 priv const ITEM_META: str = "_menu_item_"
 
 /// `wp_setup_nav_menu_item()`
-priv fn load_item(x: Cx, p: bp.core.Post) -> MenuItem needs { RestIo } fails { bp.core.BpError } {
+priv fn load_item(x: Cx, p: bp.core.Post) -> MenuItem needs { RestServices } fails { bp.core.BpError } {
     let m = MenuItem { title: p.post_title.clone() }
     for e in bp.db.get_all_postmeta(x.env.db, p.id)? {
         if !e.meta_key.starts_with(ITEM_META) { continue }
@@ -43,7 +43,7 @@ priv fn load_item(x: Cx, p: bp.core.Post) -> MenuItem needs { RestIo } fails { b
 }
 
 /// Takes the address, label and default title from what the item points at.
-priv fn resolve_item(x: Cx, mut m: MenuItem) needs { RestIo } fails { bp.core.BpError } {
+priv fn resolve_item(x: Cx, mut m: MenuItem) needs { RestServices } fails { bp.core.BpError } {
     match m.kind {
         "post_type" => {
             m.type_label = if x.env.registry.get_post_type(m.object) is .Some(pt) { pt.singular_name } else { m.object.clone() }
@@ -83,7 +83,7 @@ priv fn resolve_item(x: Cx, mut m: MenuItem) needs { RestIo } fails { bp.core.Bp
     }
 }
 
-priv fn write_menu_item(mut s: Sink, x: Cx, set: PostSet, p: bp.core.Post) needs { RestIo } fails { bp.core.BpError } {
+priv fn write_menu_item(mut s: Sink, x: Cx, set: PostSet, p: bp.core.Post) needs { RestServices } fails { bp.core.BpError } {
     let f = set.f
     let m = load_item(x, p)?
     put_int(mut s, f, "id", p.id)
@@ -115,7 +115,7 @@ priv fn write_menu_item(mut s: Sink, x: Cx, set: PostSet, p: bp.core.Post) needs
     }
 }
 
-priv fn menu_item_links(x: Cx, p: bp.core.Post, move links: Vec<Link>) -> Vec<Link> needs { RestIo } fails { bp.core.BpError } {
+priv fn menu_item_links(x: Cx, p: bp.core.Post, move links: Vec<Link>) -> Vec<Link> needs { RestServices } fails { bp.core.BpError } {
     let m = load_item(x, p)?
     if m.object_id <= 0 || m.invalid { return links }
     let path = match m.kind {
@@ -128,7 +128,7 @@ priv fn menu_item_links(x: Cx, p: bp.core.Post, move links: Vec<Link>) -> Vec<Li
 }
 
 /// Creates or changes an item: `wp_update_nav_menu_item()`.
-priv fn save_menu_item(x: Cx, mut r: Req, old: Option<bp.core.Post>) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn save_menu_item(x: Cx, mut r: Req, old: Option<bp.core.Post>) -> Out needs { RestServices } fails { RestErr, bp.core.BpError } {
     let p = match old {
         .Some(o) => o.clone()
         .None => bp.core.Post { post_type: "nav_menu_item", post_author: uid(x), post_status: "publish", menu_order: 1, comment_status: "closed", ping_status: "closed" }
@@ -179,7 +179,7 @@ priv fn html_class(s: str) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-priv fn check_item(x: Cx, mut m: MenuItem) needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn check_item(x: Cx, mut m: MenuItem) needs { RestServices } fails { RestErr, bp.core.BpError } {
     match m.kind {
         "taxonomy" => if m.object.len() == 0 {
             let res = x.env.db.query("SELECT taxonomy FROM bp_term_taxonomy WHERE term_id = $1 LIMIT 1", [bp.db.p_i64(m.object_id)], 0)?

@@ -12,12 +12,12 @@ priv struct Login {
 
 /// With a cookie but a wrong nonce the context has no user, `auth_method` "cookie" and `nonce_valid`
 /// false; without any nonce it is anonymous when `require_nonce` is set.
-priv fn authenticate_impl(env: RestEnv, headers: [(str, str)], query: str, is_secure: bool, require_nonce: bool) -> bp.core.AuthContext needs { RestIo } {
+priv fn authenticate_impl(env: RestEnv, headers: [(str, str)], query: str, is_secure: bool, require_nonce: bool) -> bp.core.AuthContext needs { RestServices } {
     log_in(env, headers, query, "", is_secure, require_nonce).ctx
 }
 
 /// `form_nonce` is a `_wpnonce` from the request's body.
-priv fn log_in(env: RestEnv, headers: [(str, str)], query: str, form_nonce: str, is_secure: bool, require_nonce: bool) -> Login needs { RestIo } {
+priv fn log_in(env: RestEnv, headers: [(str, str)], query: str, form_nonce: str, is_secure: bool, require_nonce: bool) -> Login needs { RestServices } {
     let out = find_login(env, headers, query, form_nonce, is_secure, require_nonce)
     if out.ctx.user is .Some(u) {
         let user = u.clone()
@@ -27,7 +27,7 @@ priv fn log_in(env: RestEnv, headers: [(str, str)], query: str, form_nonce: str,
     out
 }
 
-priv fn find_login(env: RestEnv, headers: [(str, str)], query: str, form_nonce: str, is_secure: bool, require_nonce: bool) -> Login needs { RestIo } {
+priv fn find_login(env: RestEnv, headers: [(str, str)], query: str, form_nonce: str, is_secure: bool, require_nonce: bool) -> Login needs { RestServices } {
     let auth = (header_of(headers, "Authorization") ?? "").trim()
     if auth.len() > 7 && std.text.eq_ignore_ascii_case(cut(auth, 0, 7), "bearer ") { return by_jwt(env, cut(auth, 7, auth.len()).trim()) }
     if auth.len() > 6 && std.text.eq_ignore_ascii_case(cut(auth, 0, 6), "basic ") && app_passwords_available(env, is_secure) {
@@ -53,19 +53,19 @@ priv fn cookie_value(headers: [(str, str)], name: str) -> Option<str> {
 }
 
 /// The user a login cookie belongs to and the token of its session, which must still exist.
-priv fn cookie_user(env: RestEnv, headers: [(str, str)]) -> Option<(bp.core.User, str)> needs { RestIo } fails { bp.core.BpError } {
+priv fn cookie_user(env: RestEnv, headers: [(str, str)]) -> Option<(bp.core.User, str)> needs { RestServices } fails { bp.core.BpError } {
     let .Some(raw) = cookie_value(headers, bp.core.logged_in_cookie_name(env.config.site_url)) else { return .None }
     let .Some(parts) = bp.core.parse_auth_cookie(raw) else { return .None }
     let now = unix_now()
     if parts.1 < now { return .None }
     let .Some(user) = bp.db.get_user_by_login(env.db, parts.0)? else { return .None }
-    let .Some(token) = bp.core.verify_auth_cookie(env.config, raw, user, "logged_in", now) else { return .None }
+    let .Some(token) = bp.core.verify_auth_cookie(raw, user, "logged_in", now) else { return .None }
     let .Some(session) = bp.db.get_session(env.db, bp.core.sha256_hex(std.bytes.of_str(token)), now)? else { return .None }
     if session.user_id != user.id { return .None }
     .Some((user, token))
 }
 
-priv fn by_cookie(env: RestEnv, headers: [(str, str)], query: str, form_nonce: str, require_nonce: bool) -> Login needs { RestIo } {
+priv fn by_cookie(env: RestEnv, headers: [(str, str)], query: str, form_nonce: str, require_nonce: bool) -> Login needs { RestServices } {
     let nonce = bp.core.query_get(query, "_wpnonce") ?? (if form_nonce.len() > 0 { form_nonce.clone() } else { header_of(headers, "X-WP-Nonce") ?? "" })
     if nonce.len() == 0 && require_nonce { return Login {} }
     let found = try { cookie_user(env, headers)? } catch { bp.core.BpError.Db(_) => .None, _ => .None }
@@ -76,23 +76,23 @@ priv fn by_cookie(env: RestEnv, headers: [(str, str)], query: str, form_nonce: s
         id = u.0.id
         token = u.1.clone()
     }
-    let valid = nonce.len() > 0 && bp.core.wp_verify_nonce(env.config, nonce, "wp_rest", id, token, now) > 0
+    let valid = nonce.len() > 0 && bp.core.wp_verify_nonce(nonce, "wp_rest", id, token, now) > 0
     if require_nonce && !valid {
         return Login {
             ctx: bp.core.AuthContext { auth_method: "cookie" }
             error: .Some(err("rest_cookie_invalid_nonce", "Cookie check failed", 403))
         }
     }
-    let fresh = bp.core.wp_create_nonce(env.config, "wp_rest", id, token, now)
+    let fresh = bp.core.wp_create_nonce("wp_rest", id, token, now)
     if found is .Some(u) {
         return Login { ctx: bp.core.AuthContext { user: .Some(u.0.clone()), token, auth_method: "cookie", nonce_valid: valid }, nonce: fresh }
     }
     Login { ctx: bp.core.AuthContext { nonce_valid: valid }, nonce: if valid { fresh } else { "" } }
 }
 
-priv fn by_jwt(env: RestEnv, token: str) -> Login needs { RestIo } {
+priv fn by_jwt(env: RestEnv, token: str) -> Login needs { RestServices } {
     let invalid = Login { ctx: bp.core.AuthContext { auth_method: "jwt" }, error: .Some(err("jwt_auth_invalid_token", "Invalid or expired token.", 403)) }
-    let .Some(id) = bp.core.verify_jwt(env.config.jwt_secret, token, unix_now()) else { return invalid }
+    let .Some(id) = bp.core.verify_jwt(token, unix_now()) else { return invalid }
     let found = try { bp.db.get_user(env.db, id)? } catch { _ => .None }
     let .Some(user) = found else { return invalid }
     Login { ctx: bp.core.AuthContext { user: .Some(user), auth_method: "jwt" } }
@@ -106,7 +106,7 @@ priv fn is_local(url: str) -> bool {
     host == "localhost" || host == "127.0.0.1" || host.ends_with(".localhost") || host.ends_with(".local") || host.ends_with(".test")
 }
 
-priv fn by_app_password(env: RestEnv, encoded: str, ip: str) -> Login needs { RestIo } {
+priv fn by_app_password(env: RestEnv, encoded: str, ip: str) -> Login needs { RestServices } {
     let refused = Login { ctx: bp.core.AuthContext { auth_method: "app_password" }, error: .Some(err("incorrect_password", "The provided password is an invalid application password.", 401)) }
     let bytes = std.enc.base64_decode_vec(std.bytes.of_str(encoded), .Standard) catch { std.Malformed { .. } => return refused }
     let pair = std.text.from_utf8_lossy(bytes)
@@ -123,7 +123,7 @@ priv fn by_app_password(env: RestEnv, encoded: str, ip: str) -> Login needs { Re
 }
 
 /// The user and the uuid of the application password that matches.
-priv fn find_app_password(env: RestEnv, login: str, password: str) -> Option<(bp.core.User, str)> needs { RestIo } fails { bp.core.BpError } {
+priv fn find_app_password(env: RestEnv, login: str, password: str) -> Option<(bp.core.User, str)> needs { RestServices } fails { bp.core.BpError } {
     let by_login = bp.db.get_user_by_login(env.db, login)?
     let user = by_login ?? (bp.db.get_user_by_email(env.db, login)? ?? return .None)
     for a in bp.db.list_app_passwords(env.db, user.id)? {

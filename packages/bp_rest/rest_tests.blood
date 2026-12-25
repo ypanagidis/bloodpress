@@ -93,25 +93,25 @@ priv fn verdict(r: Result<(), Wrong>) -> str {
 
 priv struct Reply { status: i64, j: bp.blocks.J, headers: Vec<(str, str)>, body: str }
 
-priv fn bearer(env: RestEnv, who: i64) -> Vec<(str, str)> needs { std.sys.Clock } { if who > 0 { [("Authorization", "Bearer ${bp.core.sign_jwt(env.config.jwt_secret, who, SITE, unix_now(), 600)}")] } else { [] } }
+priv fn bearer(who: i64) -> Vec<(str, str)> needs { std.sys.Clock, bp.core.Secrets } { if who > 0 { [("Authorization", "Bearer ${bp.core.sign_jwt(who, SITE, unix_now(), 600)}")] } else { [] } }
 
-priv fn send(env: RestEnv, method: str, url: str, headers: Vec<(str, str)>, body: [u8]) -> Reply needs { std.sys.Host } {
+priv fn send(env: RestEnv, method: str, url: str, headers: Vec<(str, str)>, body: [u8]) -> Reply needs { std.sys.Host, bp.core.Secrets } {
     let kind = header_of(headers, "Content-Type") ?? (if body.len() > 0 { "application/json" } else { "" })
     let r = handle_rest(env, RestRequest { method: method.clone(), path: before(url, "?"), query: after(url, "?"), headers: headers.clone(), body: body.to_vec(), content_type: kind })
     Reply { status: r.status.to_i64(), j: bp.blocks.J.parse(r.body) ?? bp.blocks.J.null(), headers: r.headers.clone(), body: r.body.clone() }
 }
 
 /// Sends a request as a user, 0 for a visitor, and insists on the status.
-priv fn ask(env: RestEnv, who: i64, method: str, url: str, body: str, status: i64) -> Reply needs { std.sys.Host } fails { Wrong } {
-    let r = send(env, method, url, bearer(env, who), std.bytes.of_str(body))
+priv fn ask(env: RestEnv, who: i64, method: str, url: str, body: str, status: i64) -> Reply needs { std.sys.Host, bp.core.Secrets } fails { Wrong } {
+    let r = send(env, method, url, bearer(who), std.bytes.of_str(body))
     if r.status != status { fail Wrong { what: "$method $url as $who: status ${r.status}, not $status: ${cut(r.body, 0, 400)}" } }
     r
 }
 
-priv fn get(env: RestEnv, who: i64, url: str) -> bp.blocks.J needs { std.sys.Host } fails { Wrong } { ask(env, who, "GET", url, "", 200)?.j }
+priv fn get(env: RestEnv, who: i64, url: str) -> bp.blocks.J needs { std.sys.Host, bp.core.Secrets } fails { Wrong } { ask(env, who, "GET", url, "", 200)?.j }
 
 /// Asks for something that has to be refused with this error.
-priv fn refused(env: RestEnv, who: i64, method: str, url: str, body: str, status: i64, code: str) needs { std.sys.Host } fails { Wrong } {
+priv fn refused(env: RestEnv, who: i64, method: str, url: str, body: str, status: i64, code: str) needs { std.sys.Host, bp.core.Secrets } fails { Wrong } {
     same("$method $url as $who", ask(env, who, method, url, body, status)?.j.str_at(["code"]), code)?
 }
 
@@ -125,20 +125,20 @@ priv fn header_is(r: Reply, name: str, want: str) fails { Wrong } { same("header
 
 // Signing in.
 
-priv fn cookie_for(env: RestEnv) -> (str, str) needs { std.sys.Host } fails { bp.core.BpError } {
+priv fn cookie_for(env: RestEnv) -> (str, str) needs { std.sys.Host, bp.core.Secrets } fails { bp.core.BpError } {
     let user = bp.db.get_user(env.db, ADMIN)? ?? bp.core.User {}
     let now = unix_now()
     bp.db.create_session(env.db, bp.core.UserSession { token_hash: bp.core.sha256_hex(std.bytes.of_str("test-token")), user_id: ADMIN, ip: "127.0.0.1", user_agent: "test", login_at: now, expires_at: now + 3600 })?
-    let raw = bp.core.build_auth_cookie(env.config, user, now + 3600, "test-token", "logged_in")
-    ("${bp.core.logged_in_cookie_name(SITE)}=${bp.core.url_encode(raw)}", bp.core.wp_create_nonce(env.config, "wp_rest", ADMIN, "test-token", now))
+    let raw = bp.core.build_auth_cookie(user, now + 3600, "test-token", "logged_in")
+    ("${bp.core.logged_in_cookie_name(SITE)}=${bp.core.url_encode(raw)}", bp.core.wp_create_nonce("wp_rest", ADMIN, "test-token", now))
 }
 
-priv fn try_signing_in(env: RestEnv) needs { std.sys.Host } fails { Wrong } {
+priv fn try_signing_in(env: RestEnv) needs { std.sys.Host, bp.core.Secrets } fails { Wrong } {
     let c = cookie_for(env) catch { e => fail Wrong { what: "cookie: ${e.message()}" } }
     let me = "/wp/v2/users/me"
     let good = send(env, "GET", me, [("Cookie", c.0.clone()), ("X-WP-Nonce", c.1.clone())], [])
     same("cookie and nonce", "${good.status} ${good.j.str_at(["name"])}", "200 admin")?
-    yes("a fresh nonce comes back", bp.core.wp_verify_nonce(env.config, header_of(good.headers, "X-WP-Nonce") ?? "", "wp_rest", ADMIN, "test-token", unix_now()) > 0)?
+    yes("a fresh nonce comes back", bp.core.wp_verify_nonce(header_of(good.headers, "X-WP-Nonce") ?? "", "wp_rest", ADMIN, "test-token", unix_now()) > 0)?
     yes("answers to a user are not cached", (header_of(good.headers, "Cache-Control") ?? "").contains("no-store"))?
     same("the nonce as a parameter", "${send(env, "GET", "$me?_wpnonce=${c.1}", [("Cookie", c.0.clone())], []).status}", "200")?
     let bad = send(env, "GET", me, [("Cookie", c.0.clone()), ("X-WP-Nonce", "abcdef0123")], [])
@@ -167,17 +167,17 @@ priv fn try_signing_in(env: RestEnv) needs { std.sys.Host } fails { Wrong } {
 }
 
 test "signing in: cookie with nonce, token, application password" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?) } {
         let s = open_site()?
         let done = try try_signing_in(s.env)
         close_site(move s)
         std.test.assert_eq("signing in: ${verdict(done)}", verdict(done), "")
-    }
+    } }
 }
 
 // The life of a post in the block editor.
 
-priv fn try_editing(env: RestEnv) needs { std.sys.Host } fails { Wrong } {
+priv fn try_editing(env: RestEnv) needs { std.sys.Host, bp.core.Secrets } fails { Wrong } {
     let posts = "/wp/v2/posts"
     refused(env, 0, "POST", posts, r#"{"title":"x"}"#, 401, "rest_cannot_create")?
     refused(env, READER, "POST", posts, r#"{"title":"x"}"#, 403, "rest_cannot_create")?
@@ -238,17 +238,17 @@ priv fn try_editing(env: RestEnv) needs { std.sys.Host } fails { Wrong } {
 }
 
 test "a post from draft to deletion" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?) } {
         let s = open_site()?
         let done = try try_editing(s.env)
         close_site(move s)
         std.test.assert_eq("editing: ${verdict(done)}", verdict(done), "")
-    }
+    } }
 }
 
 // Terms, comments, users, settings and definitions.
 
-priv fn try_data(env: RestEnv) needs { std.sys.Host } fails { Wrong } {
+priv fn try_data(env: RestEnv) needs { std.sys.Host, bp.core.Secrets } fails { Wrong } {
     refused(env, 0, "POST", "/wp/v2/categories", r#"{"name":"x"}"#, 401, "rest_cannot_create")?
     let news = ask(env, ADMIN, "POST", "/wp/v2/categories", r#"{"name":"News"}"#, 201)?.j.copy_at(["id"]).scalar()
     let child = ask(env, ADMIN, "POST", "/wp/v2/categories", "{\"name\":\"Local\",\"parent\":$news}", 201)?.j.copy_at(["id"]).scalar()
@@ -303,17 +303,17 @@ priv fn try_data(env: RestEnv) needs { std.sys.Host } fails { Wrong } {
 }
 
 test "terms, comments, users, settings and definitions" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?) } {
         let s = open_site()?
         let done = try try_data(s.env)
         close_site(move s)
         std.test.assert_eq("data: ${verdict(done)}", verdict(done), "")
-    }
+    } }
 }
 
 // The site editor.
 
-priv fn try_design(env: RestEnv) needs { std.sys.Host } fails { Wrong } {
+priv fn try_design(env: RestEnv) needs { std.sys.Host, bp.core.Secrets } fails { Wrong } {
     refused(env, 0, "GET", "/wp/v2/block-types", "", 401, "rest_block_type_cannot_view")?
     let quote = get(env, ADMIN, "/wp/v2/block-types/core/quote")?
     yes("a block with the theme's style", names_of(quote.copy_at(["styles"]), "name").contains("soft"))?
@@ -373,12 +373,12 @@ priv fn try_design(env: RestEnv) needs { std.sys.Host } fails { Wrong } {
 }
 
 test "the site editor: blocks, templates, styles, widgets and fonts" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?) } {
         let s = open_site()?
         let done = try try_design(s.env)
         close_site(move s)
         std.test.assert_eq("design: ${verdict(done)}", verdict(done), "")
-    }
+    } }
 }
 
 // Files.
@@ -393,14 +393,14 @@ priv fn test_picture(w: u64, h: u64) -> image.Image {
     im
 }
 
-priv fn upload(env: RestEnv, who: i64, name: str, mime: str, bytes: [u8]) -> Reply needs { std.sys.Host } {
-    let h = bearer(env, who)
+priv fn upload(env: RestEnv, who: i64, name: str, mime: str, bytes: [u8]) -> Reply needs { std.sys.Host, bp.core.Secrets } {
+    let h = bearer(who)
     h.push(("Content-Type", mime.clone()))
     h.push(("Content-Disposition", "attachment; filename=\"$name\""))
     send(env, "POST", "/wp/v2/media", h, bytes)
 }
 
-priv fn try_files(env: RestEnv) needs { std.sys.Host } fails { Wrong } {
+priv fn try_files(env: RestEnv) needs { std.sys.Host, bp.core.Secrets } fails { Wrong } {
     let png = encoded(test_picture(900, 600), "image/png") ?? fail Wrong { what: "no picture" }
     let up = upload(env, ADMIN, "Sea view.png", "image/png", png)
     same("upload", "${up.status}", "201")?
@@ -419,7 +419,7 @@ priv fn try_files(env: RestEnv) needs { std.sys.Host } fails { Wrong } {
     form.push_str("--cut\r\nContent-Disposition: form-data; name=\"alt_text\"\r\n\r\nThe sea\r\n--cut\r\nContent-Disposition: form-data; name=\"file\"; filename=\"form.png\"\r\nContent-Type: image/png\r\n\r\n")
     for b in png { form.push_byte(b) }
     form.push_str("\r\n--cut--\r\n")
-    let h = bearer(env, ADMIN)
+    let h = bearer(ADMIN)
     h.push(("Content-Type", "multipart/form-data; boundary=cut"))
     let by_form = send(env, "POST", "/wp/v2/media", h, form.view_of())
     same("a form", "${by_form.status} ${by_form.j.str_at(["alt_text"])} ${by_form.j.str_at(["title", "raw"])}", "201 The sea form")?
@@ -446,17 +446,17 @@ priv fn try_files(env: RestEnv) needs { std.sys.Host } fails { Wrong } {
 }
 
 test "media: uploads, sizes, editing and refusals" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?) } {
         let s = open_site()?
         let done = try try_files(s.env)
         close_site(move s)
         std.test.assert_eq("files: ${verdict(done)}", verdict(done), "")
-    }
+    } }
 }
 
 // The protocol, preloading and hostile requests.
 
-priv fn try_protocol(env: RestEnv) needs { std.sys.Host } fails { Wrong } {
+priv fn try_protocol(env: RestEnv) needs { std.sys.Host, bp.core.Secrets } fails { Wrong } {
     let index = ask(env, 0, "GET", "/", "", 200)?
     yes("routes and namespaces", index.j.copy_at(["routes"]).has("/wp/v2/posts/(?P<id>[\\d]+)") && as_strs(index.j.copy_at(["namespaces"])).contains("wp/v2"))?
     header_is(index, "X-Content-Type-Options", "nosniff")?
@@ -472,9 +472,9 @@ priv fn try_protocol(env: RestEnv) needs { std.sys.Host } fails { Wrong } {
     let head = ask(env, 0, "HEAD", "/wp/v2/posts", "", 200)?
     same("HEAD", head.body, "")?
     header_is(head, "X-WP-Total", "1")?
-    let as_put = send(env, "POST", "/wp/v2/posts/1", [("Authorization", bearer(env, ADMIN)[0].1.clone()), ("X-HTTP-Method-Override", "PUT")], b"{\"title\":\"Over\"}")
+    let as_put = send(env, "POST", "/wp/v2/posts/1", [("Authorization", bearer(ADMIN)[0].1.clone()), ("X-HTTP-Method-Override", "PUT")], b"{\"title\":\"Over\"}")
     same("method override", as_put.j.str_at(["title", "raw"]), "Over")?
-    let form = send(env, "POST", "/wp/v2/posts/1?_method=PUT", [("Authorization", bearer(env, ADMIN)[0].1.clone()), ("Content-Type", "application/x-www-form-urlencoded")], b"title=By+form")
+    let form = send(env, "POST", "/wp/v2/posts/1?_method=PUT", [("Authorization", bearer(ADMIN)[0].1.clone()), ("Content-Type", "application/x-www-form-urlencoded")], b"title=By+form")
     same("a form", form.j.str_at(["title", "raw"]), "By form")?
     refused(env, ADMIN, "POST", "/wp/v2/posts", "{bad", 400, "rest_invalid_json")?
 
@@ -491,7 +491,7 @@ priv fn try_protocol(env: RestEnv) needs { std.sys.Host } fails { Wrong } {
     refused(env, 0, "GET", "/oembed/1.0/embed?url=http://elsewhere.example/", "", 404, "oembed_invalid_url")?
     // The server does not fetch from its own network for anybody.
     for url in ["http://127.0.0.1:8473/", "http://localhost/", "http://10.0.0.1/", "http://169.254.169.254/latest/meta-data", "file:///etc/passwd", "http://[::1]/"] {
-        same("url-details $url", "${send(env, "GET", "/wp-block-editor/v1/url-details?url=${bp.core.url_encode(url)}", bearer(env, ADMIN), []).status}", "404")?
+        same("url-details $url", "${send(env, "GET", "/wp-block-editor/v1/url-details?url=${bp.core.url_encode(url)}", bearer(ADMIN), []).status}", "404")?
     }
     same("health", get(env, ADMIN, "/wp-site-health/v1/tests/https-status")?.str_at(["test"]), "https_status")?
     refused(env, WRITER, "GET", "/wp-site-health/v1/directory-sizes", "", 403, "rest_forbidden")?
@@ -499,12 +499,12 @@ priv fn try_protocol(env: RestEnv) needs { std.sys.Host } fails { Wrong } {
 }
 
 test "the protocol, preloading and embeds" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?) } {
         let s = open_site()?
         let done = try try_protocol(s.env)
         close_site(move s)
         std.test.assert_eq("protocol: ${verdict(done)}", verdict(done), "")
-    }
+    } }
 }
 
 /// Every pattern as a path, with `value` for its variables.
@@ -530,7 +530,7 @@ priv fn goes_out(pattern: str) -> bool {
     false
 }
 
-priv fn try_hostile(env: RestEnv) needs { std.sys.Host } fails { Wrong } {
+priv fn try_hostile(env: RestEnv) needs { std.sys.Host, bp.core.Secrets } fails { Wrong } {
     let deep = "{\"title\":${"[".repeat(3000)}${"]".repeat(3000)}}"
     let bodies = ["", "null", "[]", "{\"id\":{},\"title\":[1],\"content\":{\"raw\":{}},\"meta\":7,\"status\":[],\"slug\":{},\"categories\":\"x\",\"date\":[],\"instance\":[],\"widgets\":{},\"modifiers\":3,\"src\":[],\"sub_sizes\":\"x\",\"requests\":{}}", deep]
     let queries = ["", "?context=edit&page=-1&per_page=99999999999999999999", "?_fields[]=..&_embed[]=x&search=%25%27%22%00&include=1e999&orderby[]=x", "?slug='; DROP TABLE bp_posts; --&parent=-9223372036854775808&offset=9223372036854775807&page=9223372036854775807"]
@@ -539,14 +539,14 @@ priv fn try_hostile(env: RestEnv) needs { std.sys.Host } fails { Wrong } {
         for value in ["1", "0", "99999999999999999999", "x%27%22--"] {
             let path = filled(r.0, value)
             for who in [ADMIN, 0] {
-                for q in queries { still_well(send(env, "GET", "$path$q", bearer(env, who), []), "GET $path$q as $who")? }
-                still_well(send(env, "OPTIONS", path, bearer(env, who), []), "OPTIONS $path")?
+                for q in queries { still_well(send(env, "GET", "$path$q", bearer(who), []), "GET $path$q as $who")? }
+                still_well(send(env, "OPTIONS", path, bearer(who), []), "OPTIONS $path")?
             }
             // Visitors may send anything; none of it may change the site or stop the server.
             for body in bodies { for m in ["POST", "PUT", "DELETE"] { still_well(send(env, m, path, [("Content-Type", "application/json")], std.bytes.of_str(body)), "$m $path ${cut(body, 0, 60)}")? } }
         }
         // An admin's strange bodies, without deleting what the next route needs.
-        for body in bodies { still_well(send(env, "POST", filled(r.0, "77777"), bearer(env, ADMIN), std.bytes.of_str(body)), "POST ${r.0} ${cut(body, 0, 60)}")? }
+        for body in bodies { still_well(send(env, "POST", filled(r.0, "77777"), bearer(ADMIN), std.bytes.of_str(body)), "POST ${r.0} ${cut(body, 0, 60)}")? }
     }
     same("the site is still there", get(env, 0, "/wp/v2/posts/1")?.str_at(["slug"]), "hello-world")?
 }
@@ -559,12 +559,12 @@ priv fn still_well(r: Reply, what: str) fails { Wrong } {
 }
 
 test "every route survives hostile requests" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?) } {
         let s = open_site()?
         let done = try try_hostile(s.env)
         close_site(move s)
         std.test.assert_eq("hostile: ${verdict(done)}", verdict(done), "")
-    }
+    } }
 }
 
 // Parts that need no site.

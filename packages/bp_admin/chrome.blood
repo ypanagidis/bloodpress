@@ -372,7 +372,7 @@ pub fn cut(s: str, n: u64) -> str {
 pub fn local_now(c: AdminCtx) -> str { bp.core.unix_to_iso(c.now + c.tz_offset) }
 
 /// The offset of the site's clock from UTC. PostgreSQL knows the time zones.
-priv fn zone_offset(env: AdminEnv, options: Map<str, str>) -> i64 needs { bp.rest.RestIo } {
+priv fn zone_offset(env: AdminEnv, options: Map<str, str>) -> i64 needs { bp.rest.RestServices } {
     let zone = options.lookup_str("timezone_string") ?? ""
     if zone.is_empty() || zone == "UTC" {
         let hours = std.num.parse_f64(options.lookup_str("gmt_offset") ?? "0") catch { std.Malformed { .. } => 0.0 }
@@ -467,27 +467,27 @@ priv fn avatar(email: str, size: i64) -> str {
 // Nonces
 // ---------------------------------------------------------------------------
 
-pub fn nonce(env: AdminEnv, c: AdminCtx, action: str) -> str {
-    bp.core.wp_create_nonce(env.rest.config, action, c.user.id, c.token, c.now)
+pub fn nonce(_env: AdminEnv, c: AdminCtx, action: str) -> str needs { bp.core.Secrets } {
+    bp.core.wp_create_nonce(action, c.user.id, c.token, c.now)
 }
 
-pub fn nonce_ok(env: AdminEnv, c: AdminCtx, given: str, action: str) -> bool {
-    bp.core.wp_verify_nonce(env.rest.config, given, action, c.user.id, c.token, c.now) > 0
+pub fn nonce_ok(_env: AdminEnv, c: AdminCtx, given: str, action: str) -> bool needs { bp.core.Secrets } {
+    bp.core.wp_verify_nonce(given, action, c.user.id, c.token, c.now) > 0
 }
 
 /// `check_admin_referer()`.
-pub fn need_nonce(env: AdminEnv, c: AdminCtx, action: str) fails { bp.core.BpError } {
+pub fn need_nonce(env: AdminEnv, c: AdminCtx, action: str) needs { bp.core.Secrets } fails { bp.core.BpError } {
     if !nonce_ok(env, c, any_arg(c, "_wpnonce"), action) { fail .Forbidden("The link you followed has expired.") }
 }
 
 /// A URL with its nonce, escaped for an attribute, as `wp_nonce_url()` returns it.
-pub fn nonce_url(env: AdminEnv, c: AdminCtx, url: str, action: str) -> str {
+pub fn nonce_url(env: AdminEnv, c: AdminCtx, url: str, action: str) -> str needs { bp.core.Secrets } {
     let sep = if url.contains("?") { "&" } else { "?" }
     esc("$url${sep}_wpnonce=${nonce(env, c, action)}")
 }
 
 /// The hidden fields of `wp_nonce_field()`.
-pub fn nonce_field(env: AdminEnv, c: AdminCtx, action: str, name: str) -> str {
+pub fn nonce_field(env: AdminEnv, c: AdminCtx, action: str, name: str) -> str needs { bp.core.Secrets } {
     "<input type=\"hidden\" id=\"$name\" name=\"$name\" value=\"${nonce(env, c, action)}\" />${referer_field(c)}"
 }
 
@@ -516,7 +516,7 @@ priv fn request_uri(c: AdminCtx) -> str {
 ///  - `[[date_opt:x]]`: now, in the format the option `x` holds
 ///  - `[[checked:x=v]]`, `[[sel:x=v]]`: `checked='checked'` or `selected` when `x` is `v`
 ///  - `[[options:x]]...[[end]]`: marks the `<option>` whose value is `x`
-priv fn fill(env: AdminEnv, c: AdminCtx, tpl: str, vals: Map<str, str>) -> str {
+priv fn fill(env: AdminEnv, c: AdminCtx, tpl: str, vals: Map<str, str>) -> str needs { bp.core.Secrets } {
     let out = std.bytes.Bytes.with_capacity(tpl.len() + 1024)
     let at: u64 = 0
     while true {
@@ -542,7 +542,7 @@ priv fn value_of(c: AdminCtx, vals: Map<str, str>, key: str) -> str {
     vals.lookup_str(key) ?? option(c, key)
 }
 
-priv fn template_value(env: AdminEnv, c: AdminCtx, tag: str, vals: Map<str, str>) -> str {
+priv fn template_value(env: AdminEnv, c: AdminCtx, tag: str, vals: Map<str, str>) -> str needs { bp.core.Secrets } {
     let colon = tag.find(":") ?? tag.len()
     let kind = tag[..colon].clone()
     let key = if colon < tag.len() { tag[colon + 1..].clone() } else { "" }
@@ -678,11 +678,11 @@ priv fn error_page(e: bp.core.BpError) -> http.Response {
 // ---------------------------------------------------------------------------
 
 /// The user of a genuine cookie whose session is still in `bp_user_sessions`.
-priv fn session_user(env: AdminEnv, raw: str, scheme: str, now: i64) -> Option<(bp.core.User, str)> needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn session_user(env: AdminEnv, raw: str, scheme: str, now: i64) -> Option<(bp.core.User, str)> needs { bp.rest.RestServices } fails { bp.core.BpError } {
     if raw.len() > 4096 { return .None }
     let .Some(parts) = bp.core.parse_auth_cookie(raw) else { return .None }
     let .Some(user) = bp.db.get_user_by_login(env.rest.db, parts.0)? else { return .None }
-    let .Some(token) = bp.core.verify_auth_cookie(env.rest.config, raw, user, scheme, now) else { return .None }
+    let .Some(token) = bp.core.verify_auth_cookie(raw, user, scheme, now) else { return .None }
     let .Some(s) = bp.db.get_session(env.rest.db, bp.core.sha256_hex(std.bytes.of_str(token)), now)? else { return .None }
     if s.user_id != user.id { return .None }
     .Some((user, token))
@@ -690,7 +690,7 @@ priv fn session_user(env: AdminEnv, raw: str, scheme: str, now: i64) -> Option<(
 
 /// Checks the admin cookie, then the site-wide one. Over HTTPS only the secure admin cookie will
 /// do for screens, since the site-wide one may also travel over plain HTTP.
-priv fn find_user(env: AdminEnv, r: AdminRequest, now: i64, any_cookie: bool) -> Option<(bp.core.User, str)> needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn find_user(env: AdminEnv, r: AdminRequest, now: i64, any_cookie: bool) -> Option<(bp.core.User, str)> needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let site = env.rest.config.site_url.clone()
     let (name, scheme) = if r.is_secure { (bp.core.secure_auth_cookie_name(site), "secure_auth") } else { (bp.core.auth_cookie_name(site), "auth") }
     if cookie_of(r, name) is .Some(raw) {
@@ -704,14 +704,14 @@ priv fn find_user(env: AdminEnv, r: AdminRequest, now: i64, any_cookie: bool) ->
 priv fn unix_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
 
 /// A context for someone who is not logged in.
-priv fn guest_ctx(env: AdminEnv, move r: AdminRequest) -> AdminCtx needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn guest_ctx(env: AdminEnv, move r: AdminRequest) -> AdminCtx needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let options = bp.db.load_autoload_options(env.rest.db)?
     let tz_offset = zone_offset(env, options)
     AdminCtx { req: r, now: unix_now(), tz_offset, options }
 }
 
 /// The context of a logged-in user, or none.
-priv fn user_ctx(env: AdminEnv, move r: AdminRequest, any_cookie: bool) -> Option<AdminCtx> needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn user_ctx(env: AdminEnv, move r: AdminRequest, any_cookie: bool) -> Option<AdminCtx> needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let now = unix_now()
     let .Some(found) = find_user(env, r, now, any_cookie)? else { return .None }
     let c = guest_ctx(env, move r)?
@@ -1045,7 +1045,7 @@ priv fn push_bar_new(mut h: bp.core.HtmlBuf, env: AdminEnv, c: AdminCtx) {
     h.raw("</ul></div></li>")
 }
 
-priv fn push_admin_bar(mut h: bp.core.HtmlBuf, env: AdminEnv, c: AdminCtx, view_link: Option<(str, str)>) {
+priv fn push_admin_bar(mut h: bp.core.HtmlBuf, env: AdminEnv, c: AdminCtx, view_link: Option<(str, str)>) needs { bp.core.Secrets } {
     h.raw("\t\t<div id=\"wpadminbar\" class=\"nojq nojs\">\n\t\t\t\t\t\t<div class=\"quicklinks\" id=\"wp-toolbar\" role=\"navigation\" aria-label=\"Toolbar\">\n\t\t\t\t<ul role='menu' id='wp-admin-bar-root-default' class=\"ab-top-menu\">")
     push_bar_start(mut h, env, c)
     push_bar_new(mut h, env, c)
@@ -1060,7 +1060,7 @@ priv fn push_admin_bar(mut h: bp.core.HtmlBuf, env: AdminEnv, c: AdminCtx, view_
 }
 
 /// The address that ends the session, not escaped.
-priv fn logout_url(env: AdminEnv, c: AdminCtx) -> str {
+priv fn logout_url(env: AdminEnv, c: AdminCtx) -> str needs { bp.core.Secrets } {
     "${site_url(env)}/wp-login.php?action=logout&_wpnonce=${nonce(env, c, "log-out")}"
 }
 
@@ -1069,7 +1069,7 @@ priv fn logout_url(env: AdminEnv, c: AdminCtx) -> str {
 // ---------------------------------------------------------------------------
 
 /// The data WordPress prints before a script (`wp_localize_script()`), empty for none.
-priv fn script_extra(env: AdminEnv, c: AdminCtx, handle: str) -> str {
+priv fn script_extra(env: AdminEnv, c: AdminCtx, handle: str) -> str needs { bp.core.Secrets } {
     let ajax = "${site_path(env)}wp-admin/admin-ajax.php"
     match handle {
         "utils" => "var userSettings = {\"url\":${js_str(site_path(env))},\"uid\":\"${c.user.id}\",\"time\":\"${c.now}\",\"secure\":\"${if c.req.is_secure { "1" } else { "" }}\"};"
@@ -1104,7 +1104,7 @@ priv fn max_upload_vals() -> Map<str, str> {
 }
 
 /// `post` is a JSON object with the post media is added to.
-priv fn media_views_extra(env: AdminEnv, c: AdminCtx, post: str, months: [bp.core.MonthCount]) -> str {
+priv fn media_views_extra(env: AdminEnv, c: AdminCtx, post: str, months: [bp.core.MonthCount]) -> str needs { bp.core.Secrets } {
     let ms: Vec<str> = []
     for m in months { ms.push("{\"year\":\"${m.year}\",\"month\":\"${m.month}\",\"text\":\"${month_name(m.month)} ${m.year}\"}") }
     let docs = "\"application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.ms-word.document.macroEnabled.12,application/vnd.ms-word.template.macroEnabled.12,application/vnd.oasis.opendocument.text,application/vnd.apple.pages,application/pdf,application/vnd.ms-xpsdocument,application/oxps,application/rtf,application/wordperfect,application/octet-stream\":\"Documents\",\"application/vnd.apple.numbers,application/vnd.oasis.opendocument.spreadsheet,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel.sheet.macroEnabled.12,application/vnd.ms-excel.sheet.binary.macroEnabled.12\":\"Spreadsheets\",\"application/x-gzip,application/rar,application/x-tar,application/zip,application/x-7z-compressed\":\"Archives\""
@@ -1132,7 +1132,7 @@ priv fn hours_formatted(offset: i64) -> str {
 }
 
 /// The code attached to scripts on every screen, after the text core attaches itself.
-priv fn default_inlines(env: AdminEnv, c: AdminCtx, menu: [MenuItem]) -> Vec<InlineScript> needs { bp.rest.RestIo } {
+priv fn default_inlines(env: AdminEnv, c: AdminCtx, menu: [MenuItem]) -> Vec<InlineScript> needs { bp.rest.RestServices } {
     let date = js_str(option(c, "date_format"))
     let time = js_str(option(c, "time_format"))
     let both = js_str("${option(c, "date_format")} ${option(c, "time_format")}")
@@ -1241,7 +1241,7 @@ priv fn PageAssets.unpack(text: str) -> Option<PageAssets> {
 
 /// Splits the tags of `scripts` at those that get data or code on this page: finished markup, a
 /// handle, finished markup, a handle, and so on. `own` names the scripts the page adds code to.
-priv fn tag_runs(env: AdminEnv, c: AdminCtx, scripts: [ScriptDef], own: [str]) -> Vec<str> {
+priv fn tag_runs(env: AdminEnv, c: AdminCtx, scripts: [ScriptDef], own: [str]) -> Vec<str> needs { bp.core.Secrets } {
     let out: Vec<str> = []
     let run = ""
     for s in scripts {
@@ -1289,7 +1289,7 @@ priv fn page_registry(env: AdminEnv, c: AdminCtx, page: AdminPage) -> Option<Ass
     .Some(reg)
 }
 
-priv fn make_assets(env: AdminEnv, reg: AssetRegistry, c: AdminCtx, page: AdminPage, handles: [str], sheets: [str], own: [str]) -> PageAssets {
+priv fn make_assets(env: AdminEnv, reg: AssetRegistry, c: AdminCtx, page: AdminPage, handles: [str], sheets: [str], own: [str]) -> PageAssets needs { bp.core.Secrets } {
     let scripts = reg.resolve_scripts(handles)
     let styles = reg.resolve_styles(sheets)
     set_admin_color(mut styles, c.user.admin_color)
@@ -1328,7 +1328,7 @@ priv fn assets_key(env: AdminEnv, c: AdminCtx, page: AdminPage, handles: [str], 
     digest(key_of([release_key(env, c), page.hook.clone(), c.user.admin_color.clone(), key_of(handles), key_of(sheets), key_of(own), key_of(page.modules), key_of(page.imported), key_of(styles), key_of(more)]))
 }
 
-priv fn page_assets(env: AdminEnv, c: AdminCtx, page: AdminPage, handles: [str], sheets: [str], own: [str]) -> PageAssets needs { bp.rest.RestIo } {
+priv fn page_assets(env: AdminEnv, c: AdminCtx, page: AdminPage, handles: [str], sheets: [str], own: [str]) -> PageAssets needs { bp.rest.RestServices } {
     let key = "${page.hook}.${assets_key(env, c, page, handles, sheets, own)}"
     let now = std.sys.Clock.now()
     if env.rest.cache.get("admin_assets", key, now) is .Some(text) { if PageAssets.unpack(text) is .Some(a) { return a } }
@@ -1342,13 +1342,13 @@ priv fn page_assets(env: AdminEnv, c: AdminCtx, page: AdminPage, handles: [str],
 // ---------------------------------------------------------------------------
 
 /// `<script>` tags with each script's data in front of it.
-priv fn scripts_html(env: AdminEnv, c: AdminCtx, scripts: [ScriptDef], extras: [(str, str)], inlines: [InlineScript]) -> str {
+priv fn scripts_html(env: AdminEnv, c: AdminCtx, scripts: [ScriptDef], extras: [(str, str)], inlines: [InlineScript]) -> str needs { bp.core.Secrets } {
     let h = bp.core.HtmlBuf.new()
     for s in scripts { push_script(mut h, env, c, s, extras, inlines, []) }
     h.into_str()
 }
 
-priv fn push_script(mut h: bp.core.HtmlBuf, env: AdminEnv, c: AdminCtx, s: ScriptDef, extras: [(str, str)], inlines: [InlineScript], ready: [ReadyScript]) {
+priv fn push_script(mut h: bp.core.HtmlBuf, env: AdminEnv, c: AdminCtx, s: ScriptDef, extras: [(str, str)], inlines: [InlineScript], ready: [ReadyScript]) needs { bp.core.Secrets } {
     let data = if has_field(extras, s.handle) { field(extras, s.handle) } else { script_extra(env, c, s.handle) }
     if !data.is_empty() {
         h.raw("<script id=\"${s.handle}-js-extra\">\n")
@@ -1382,7 +1382,7 @@ priv fn page_script(env: AdminEnv, page: AdminPage, handle: str) -> Option<Scrip
 }
 
 /// Prints what `tag_runs` made.
-priv fn push_runs(mut h: bp.core.HtmlBuf, env: AdminEnv, c: AdminCtx, page: AdminPage, runs: [str], inlines: [InlineScript]) {
+priv fn push_runs(mut h: bp.core.HtmlBuf, env: AdminEnv, c: AdminCtx, page: AdminPage, runs: [str], inlines: [InlineScript]) needs { bp.core.Secrets } {
     for i in 0..runs.len() {
         if i % 2 == 0 { h.raw(runs[i]) } else if page_script(env, page, runs[i]) is .Some(s) { push_script(mut h, env, c, s, page.extras, inlines, page.ready_js) }
     }
@@ -1421,7 +1421,7 @@ priv fn user_settings(c: AdminCtx) -> Vec<(str, str)> {
 }
 
 /// Everything from the doctype to `</head>`.
-priv fn push_head(mut h: bp.core.HtmlBuf, env: AdminEnv, c: AdminCtx, page: AdminPage, assets: PageAssets, inlines: [InlineScript]) {
+priv fn push_head(mut h: bp.core.HtmlBuf, env: AdminEnv, c: AdminCtx, page: AdminPage, assets: PageAssets, inlines: [InlineScript]) needs { bp.core.Secrets } {
     h.raw("<!DOCTYPE html>\n<html class=\"wp-toolbar\"\n\tlang=\"${esc(page.language)}\">\n<head>\n<meta http-equiv=\"Content-Type\" content=\"text/html; charset=UTF-8\" />\n\t<title>")
     h.raw(esc(page.title))
     h.raw(" &lsaquo; ${esc(blog_name(c, env))} &#8212; WordPress</title>\n")
@@ -1480,7 +1480,7 @@ priv fn prefetch_links(env: AdminEnv, first: str, handles: [str], have: [StyleDe
 }
 
 /// "Screen Options" and "Help" above the page.
-priv fn push_screen_meta(mut h: bp.core.HtmlBuf, env: AdminEnv, c: AdminCtx, page: AdminPage) {
+priv fn push_screen_meta(mut h: bp.core.HtmlBuf, env: AdminEnv, c: AdminCtx, page: AdminPage) needs { bp.core.Secrets } {
     let help = help_markup(if page.help_id.is_empty() { page.screen_id.clone() } else { page.help_id.clone() })
     let side = if help.contains("contextual-help-sidebar") { "" } else { " no-sidebar" }
     h.raw("\t\t<div id=\"screen-meta\" class=\"metabox-prefs\">\n\n\t\t\t<div id=\"contextual-help-wrap\" class=\"hidden$side\" tabindex=\"-1\" aria-label=\"Contextual Help Tab\">\n\t\t\t\t")
@@ -1506,7 +1506,7 @@ priv fn push_screen_meta(mut h: bp.core.HtmlBuf, env: AdminEnv, c: AdminCtx, pag
 }
 
 /// Loads the emoji fallback in browsers that need it, with the loader WordPress ships.
-priv fn emoji_html(env: AdminEnv, c: AdminCtx) -> str needs { bp.rest.RestIo } {
+priv fn emoji_html(env: AdminEnv, c: AdminCtx) -> str needs { bp.rest.RestServices } {
     let key = "emoji.${digest(release_key(env, c))}"
     let now = std.sys.Clock.now()
     if env.rest.cache.get("admin_assets", key, now) is .Some(html) { return html }
@@ -1525,7 +1525,7 @@ priv fn make_emoji_html(env: AdminEnv) -> str needs { std.sys.Fs } {
 }
 
 /// A whole admin page around `page.content`: what `admin-header.php` and `admin-footer.php` print.
-pub fn render_admin_page(env: AdminEnv, c: AdminCtx, page: AdminPage) -> http.Response needs { bp.rest.RestIo } {
+pub fn render_admin_page(env: AdminEnv, c: AdminCtx, page: AdminPage) -> http.Response needs { bp.rest.RestServices } {
     let menu = build_menu(env, c)
     let inlines = default_inlines(env, c, menu)
     for i in page.inlines { inlines.push(i.clone()) }

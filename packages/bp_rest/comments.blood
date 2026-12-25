@@ -17,7 +17,7 @@ priv struct CommentSet {
 
 priv fn comment_post(set: CommentSet, c: bp.core.Comment) -> Option<bp.core.Post> { set.posts.lookup(c.comment_post_id) }
 
-priv fn load_comment_set(x: Cx, r: Req, all: [bp.core.Comment]) -> CommentSet needs { RestIo } fails { bp.core.BpError } {
+priv fn load_comment_set(x: Cx, r: Req, all: [bp.core.Comment]) -> CommentSet needs { RestServices } fails { bp.core.BpError } {
     let set = CommentSet { posts: Map.new(), children: Map.new(), reactions: Map.new() }
     let post_ids: Vec<i64> = []
     let ids: Vec<i64> = []
@@ -37,7 +37,7 @@ priv fn load_comment_set(x: Cx, r: Req, all: [bp.core.Comment]) -> CommentSet ne
     set
 }
 
-priv fn load_reactions(x: Cx, mut set: CommentSet, posts: [i64], notes: [i64]) needs { RestIo } fails { bp.core.BpError } {
+priv fn load_reactions(x: Cx, mut set: CommentSet, posts: [i64], notes: [i64]) needs { RestServices } fails { bp.core.BpError } {
     let sql = "SELECT comment_parent, comment_content, count(*), COALESCE(max(comment_id) FILTER (WHERE user_id = $3 AND $3 > 0), 0) FROM bp_comments WHERE comment_post_id = ANY($1::bigint[]) AND comment_type = 'reaction' AND comment_approved = '1' AND comment_parent = ANY($2::bigint[]) GROUP BY comment_parent, comment_content ORDER BY comment_parent, min(comment_id)"
     let res = x.env.db.query(sql, [bp.db.p_ids(posts), bp.db.p_ids(notes), bp.db.p_i64(uid(x))], 0)?
     for row in res.rows {
@@ -56,7 +56,7 @@ priv fn load_reactions(x: Cx, mut set: CommentSet, posts: [i64], notes: [i64]) n
 // Permissions.
 
 /// `check_read_post_permission()`: whether the post a comment is on can be read.
-priv fn can_read_commented(x: Cx, r: Req, p: bp.core.Post) -> bool needs { RestIo } fails { bp.core.BpError } {
+priv fn can_read_commented(x: Cx, r: Req, p: bp.core.Post) -> bool needs { RestServices } fails { bp.core.BpError } {
     if p.post_password.len() > 0 && !can_edit(x, p) {
         let single = given(r, "id") || p_ints(r, "post").len() == 1
         let word = p_text(r, "password")
@@ -79,7 +79,7 @@ priv fn can_change_comment(x: Cx, c: bp.core.Comment, p: Option<bp.core.Post>) -
     can_edit_comment(x, p)
 }
 
-priv fn can_read_comment(x: Cx, r: Req, c: bp.core.Comment, p: Option<bp.core.Post>) -> bool needs { RestIo } fails { bp.core.BpError } {
+priv fn can_read_comment(x: Cx, r: Req, c: bp.core.Comment, p: Option<bp.core.Post>) -> bool needs { RestServices } fails { bp.core.BpError } {
     if !is_editorial(c.comment_type) && c.comment_approved == "1" {
         if p is .Some(v) { if can_read_commented(x, r, v)? { return true } }
     }
@@ -104,7 +104,7 @@ priv fn protected_params(r: Req) -> Vec<str> {
     out
 }
 
-priv fn permit_comments(x: Cx, r: Req, method: str) needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn permit_comments(x: Cx, r: Req, method: str) needs { RestServices } fails { RestErr, bp.core.BpError } {
     if method == "POST" {
         permit_new_comment(x, r)?
         return
@@ -134,7 +134,7 @@ priv fn permit_comments(x: Cx, r: Req, method: str) needs { RestIo } fails { Res
 priv fn no_post() -> RestErr { err("rest_comment_invalid_post_id", "Sorry, you are not allowed to create this comment without a post.", 403) }
 
 /// `check_target_post_permission()`
-priv fn permit_target(x: Cx, r: Req, id: i64, note: bool) needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn permit_target(x: Cx, r: Req, id: i64, note: bool) needs { RestServices } fails { RestErr, bp.core.BpError } {
     if id == 0 { fail no_post() }
     let found = bp.db.get_post(x.env.db, id)?
     let allowed = (!note && can(x, "moderate_comments")) || (if found is .Some(p) { can_edit(x, p) } else { false })
@@ -149,7 +149,7 @@ priv fn permit_target(x: Cx, r: Req, id: i64, note: bool) needs { RestIo } fails
     if !can_read_commented(x, r, p)? { fail refuse(x, "rest_cannot_read_post", "Sorry, you are not allowed to read the post for this comment.") }
 }
 
-priv fn permit_new_comment(x: Cx, r: Req) needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn permit_new_comment(x: Cx, r: Req) needs { RestServices } fails { RestErr, bp.core.BpError } {
     let kind = p_text(r, "type")
     let note = is_editorial(kind)
     let staff = can(x, "moderate_comments")
@@ -169,7 +169,7 @@ priv fn permit_new_comment(x: Cx, r: Req) needs { RestIo } fails { RestErr, bp.c
     if p.comment_status != "open" { fail err("rest_comment_closed", "Sorry, comments are closed for this item.", 403) }
 }
 
-priv fn load_comment(x: Cx, r: Req, mut t: Target) needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn load_comment(x: Cx, r: Req, mut t: Target) needs { RestServices } fails { RestErr, bp.core.BpError } {
     let missing = err("rest_comment_invalid_id", "Invalid comment ID.", 404)
     if p_int(r, "id") <= 0 { fail missing }
     let .Some(c) = bp.db.get_comment(x.env.db, p_int(r, "id"))? else { fail missing }
@@ -177,7 +177,7 @@ priv fn load_comment(x: Cx, r: Req, mut t: Target) needs { RestIo } fails { Rest
     t.comment = .Some(c)
 }
 
-priv fn permit_comment(x: Cx, r: Req, c: bp.core.Comment, p: Option<bp.core.Post>, method: str) needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn permit_comment(x: Cx, r: Req, c: bp.core.Comment, p: Option<bp.core.Post>, method: str) needs { RestServices } fails { RestErr, bp.core.BpError } {
     match method {
         "GET" => {
             let may_edit = if is_editorial(c.comment_type) { can_edit_comment(x, p) } else { can(x, "moderate_comments") }
@@ -202,7 +202,7 @@ priv fn permit_comment(x: Cx, r: Req, c: bp.core.Comment, p: Option<bp.core.Post
 }
 
 /// A thread is resolved when the note that began it is approved.
-priv fn is_resolved(x: Cx, note: bp.core.Comment) -> bool needs { RestIo } fails { bp.core.BpError } {
+priv fn is_resolved(x: Cx, note: bp.core.Comment) -> bool needs { RestServices } fails { bp.core.BpError } {
     let root = note.clone()
     let steps: u64 = 0
     while root.comment_parent > 0 && steps < 100 {
@@ -265,7 +265,7 @@ priv fn status_name(s: str) -> str {
     }
 }
 
-priv fn write_comment(mut s: Sink, x: Cx, r: Req, set: CommentSet, c: bp.core.Comment) needs { RestIo } fails { bp.core.BpError } {
+priv fn write_comment(mut s: Sink, x: Cx, r: Req, set: CommentSet, c: bp.core.Comment) needs { RestServices } fails { bp.core.BpError } {
     let f = r.f
     let post = comment_post(set, c)
     s.w.begin_object()
@@ -321,7 +321,7 @@ priv fn comment_links(x: Cx, r: Req, set: CommentSet, c: bp.core.Comment, post: 
     out
 }
 
-priv fn comment_out(x: Cx, r: Req, c: bp.core.Comment) -> Out needs { RestIo } fails { bp.core.BpError } {
+priv fn comment_out(x: Cx, r: Req, c: bp.core.Comment) -> Out needs { RestServices } fails { bp.core.BpError } {
     let s = new_sink()
     write_comment(mut s, x, r, load_comment_set(x, r, [c.clone()])?, c)?
     Out { body: s.w.finish() }
@@ -329,7 +329,7 @@ priv fn comment_out(x: Cx, r: Req, c: bp.core.Comment) -> Out needs { RestIo } f
 
 // Listing.
 
-priv fn comment_filters(x: Cx, r: Req) -> Sql needs { RestIo } fails { bp.core.BpError } {
+priv fn comment_filters(x: Cx, r: Req) -> Sql needs { RestServices } fails { bp.core.BpError } {
     let q = Sql { text: "true" }
     for one in [("post", "c.comment_post_id", true), ("parent", "c.comment_parent", true), ("parent_exclude", "c.comment_parent", false), ("author", "c.user_id", true), ("author_exclude", "c.user_id", false), ("include", "c.comment_id", true), ("exclude", "c.comment_id", false)] {
         let ids = p_ints(r, one.0)
@@ -372,7 +372,7 @@ priv fn comment_filters(x: Cx, r: Req) -> Sql needs { RestIo } fails { bp.core.B
     q
 }
 
-priv fn list_comments(x: Cx, r: Req) -> Out needs { RestIo } fails { bp.core.BpError } {
+priv fn list_comments(x: Cx, r: Req) -> Out needs { RestServices } fails { bp.core.BpError } {
     let q = comment_filters(x, r)?
     let total = bp.db.first_i64(x.env.db.query("SELECT count(*) FROM bp_comments c WHERE ${q.text}", q.params, 0)?)
     let dir = if p_text(r, "order") == "asc" { "ASC" } else { "DESC" }
@@ -437,7 +437,7 @@ priv fn sign_comment(mut c: bp.core.Comment, u: bp.core.User) {
 }
 
 /// `prepare_item_for_database()`
-priv fn apply_comment(x: Cx, r: Req, mut c: bp.core.Comment) needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn apply_comment(x: Cx, r: Req, mut c: bp.core.Comment) needs { RestServices } fails { RestErr, bp.core.BpError } {
     if raw_param(r, "content") is .Some(t) { c.comment_content = comment_html(x, t.trim()) }
     if given(r, "parent") { c.comment_parent = p_int(r, "parent") }
     if given(r, "author") && p_int(r, "author") != c.user_id {
@@ -470,14 +470,14 @@ priv fn apply_comment(x: Cx, r: Req, mut c: bp.core.Comment) needs { RestIo } fa
 }
 
 /// `check_note_parent()`
-priv fn check_note_parent(x: Cx, parent: i64, post: i64) needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn check_note_parent(x: Cx, parent: i64, post: i64) needs { RestServices } fails { RestErr, bp.core.BpError } {
     let bad_parent = err("rest_comment_invalid_parent", "A note reply must be attached to a note on the same post.", 400)
     let .Some(p) = bp.db.get_comment(x.env.db, parent)? else { fail bad_parent }
     if p.comment_type != "note" || (post != 0 && p.comment_post_id != post) { fail bad_parent }
 }
 
 /// The rules for reactions; returns the emoji.
-priv fn check_reaction(x: Cx, r: Req) -> str needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn check_reaction(x: Cx, r: Req) -> str needs { RestServices } fails { RestErr, bp.core.BpError } {
     if p_int(r, "parent") == 0 { fail err("rest_comment_invalid_parent", "A reaction must have a parent note.", 400) }
     let orphan = err("rest_comment_invalid_parent", "A reaction must be attached to a note.", 400)
     let .Some(note) = bp.db.get_comment(x.env.db, p_int(r, "parent"))? else { fail orphan }
@@ -494,10 +494,10 @@ priv fn check_reaction(x: Cx, r: Req) -> str needs { RestIo } fails { RestErr, b
     emoji
 }
 
-priv fn option_on(x: Cx, name: str, fallback: str) -> bool needs { RestIo } fails { bp.core.BpError } { (bp.db.get_option(x.env.db, name)? ?? fallback.clone()) == "1" }
+priv fn option_on(x: Cx, name: str, fallback: str) -> bool needs { RestServices } fails { bp.core.BpError } { (bp.db.get_option(x.env.db, name)? ?? fallback.clone()) == "1" }
 
 /// `wp_allow_comment()`: refuses repeats and floods and decides whether the comment has to wait.
-priv fn moderate(x: Cx, c: bp.core.Comment, post: bp.core.Post) -> str needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn moderate(x: Cx, c: bp.core.Comment, post: bp.core.Post) -> str needs { RestServices } fails { RestErr, bp.core.BpError } {
     let same = x.env.db.query("SELECT 1 FROM bp_comments WHERE comment_post_id = $1 AND comment_parent = $2 AND comment_approved <> 'trash' AND (comment_author = $3 OR (comment_author_email <> '' AND comment_author_email = $4)) AND comment_content = $5 LIMIT 1", [bp.db.p_i64(c.comment_post_id), bp.db.p_i64(c.comment_parent), bp.db.p_str(c.comment_author), bp.db.p_str(c.comment_author_email), bp.db.p_str(c.comment_content)], 0)?
     if same.rows.len() > 0 { fail err("comment_duplicate", "Duplicate comment detected; it looks as though you&#8217;ve already said that!", 409) }
     let staff = can(x, "moderate_comments")
@@ -514,9 +514,9 @@ priv fn moderate(x: Cx, c: bp.core.Comment, post: bp.core.Post) -> str needs { R
     if known.rows.len() > 0 { "1" } else { "0" }
 }
 
-priv fn comments_changed(x: Cx) needs { RestIo } { for g in ["comments", "posts", "pages"] { x.env.cache.flush_group(g) } }
+priv fn comments_changed(x: Cx) needs { RestServices } { for g in ["comments", "posts", "pages"] { x.env.cache.flush_group(g) } }
 
-priv fn create_comment(x: Cx, mut r: Req) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn create_comment(x: Cx, mut r: Req) -> Out needs { RestServices } fails { RestErr, bp.core.BpError } {
     if p_int(r, "id") != 0 { fail err("rest_comment_exists", "Cannot create existing comment.", 400) }
     let kind = p_text(r, "type")
     if kind.len() == 0 { kind = "comment" }
@@ -576,7 +576,7 @@ priv fn change_status(mut c: bp.core.Comment, name: str) {
     c.meta_json = j.encode()
 }
 
-priv fn update_comment(x: Cx, mut r: Req, old: bp.core.Comment) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn update_comment(x: Cx, mut r: Req, old: bp.core.Comment) -> Out needs { RestServices } fails { RestErr, bp.core.BpError } {
     let kind = if old.comment_type.len() == 0 { "comment" } else { old.comment_type.clone() }
     if given(r, "type") && p_text(r, "type") != kind { fail err("rest_comment_invalid_type", "Sorry, you are not allowed to change the comment type.", 404) }
     let c = old.clone()
@@ -604,7 +604,7 @@ priv fn update_comment(x: Cx, mut r: Req, old: bp.core.Comment) -> Out needs { R
     comment_out(x, r, saved)?
 }
 
-priv fn delete_comment(x: Cx, mut r: Req, c: bp.core.Comment) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn delete_comment(x: Cx, mut r: Req, c: bp.core.Comment) -> Out needs { RestServices } fails { RestErr, bp.core.BpError } {
     set_context(x, mut r, "edit")
     if p_flag(r, "force") {
         r.f.links = false
@@ -623,7 +623,7 @@ priv fn delete_comment(x: Cx, mut r: Req, c: bp.core.Comment) -> Out needs { Res
     comment_out(x, r, gone)?
 }
 
-priv fn trash_comment(x: Cx, c: bp.core.Comment) -> bp.core.Comment needs { RestIo } fails { bp.core.BpError } {
+priv fn trash_comment(x: Cx, c: bp.core.Comment) -> bp.core.Comment needs { RestServices } fails { bp.core.BpError } {
     let t = c.clone()
     change_status(mut t, "trash")
     bp.db.update_comment(x.env.db, t)?

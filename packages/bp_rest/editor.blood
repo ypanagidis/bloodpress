@@ -55,7 +55,7 @@ priv fn theme_block_styles(x: Cx) -> Vec<(str, bp.blocks.J)> needs { std.sys.Fs 
 }
 
 /// `build_template_part_block_variations()`: the areas, then every template part there is.
-priv fn part_variations(x: Cx, areas: bp.blocks.J) -> bp.blocks.J needs { RestIo } fails { bp.core.BpError } {
+priv fn part_variations(x: Cx, areas: bp.blocks.J) -> bp.blocks.J needs { RestServices } fails { bp.core.BpError } {
     let parts = list_templates(x, "wp_template_part")?
     let out = bp.blocks.J.list()
     for a in areas.items {
@@ -84,7 +84,7 @@ priv fn part_variations(x: Cx, areas: bp.blocks.J) -> bp.blocks.J needs { RestIo
     out
 }
 
-priv fn block_type_json(x: Cx, r: Req, d: bp.blocks.BlockTypeDef, styles: Vec<(str, bp.blocks.J)>) -> bp.blocks.J needs { RestIo } fails { bp.core.BpError } {
+priv fn block_type_json(x: Cx, r: Req, d: bp.blocks.BlockTypeDef, styles: Vec<(str, bp.blocks.J)>) -> bp.blocks.J needs { RestServices } fails { bp.core.BpError } {
     let raw = bp.blocks.J.parse(d.raw_block_json) ?? bp.blocks.J.obj()
     let f = r.f
     let editor_styles = d.editor_style_handles.clone()
@@ -142,7 +142,7 @@ priv fn block_type_json(x: Cx, r: Req, d: bp.blocks.BlockTypeDef, styles: Vec<(s
     with_links(j, links)
 }
 
-priv fn block_types_out(x: Cx, r: Req) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn block_types_out(x: Cx, r: Req) -> Out needs { RestServices } fails { RestErr, bp.core.BpError } {
     let styles = theme_block_styles(x)
     let reg = x.env.render_env.registry
     let ns = p_text(r, "namespace")
@@ -161,7 +161,7 @@ priv fn block_types_out(x: Cx, r: Req) -> Out needs { RestIo } fails { RestErr, 
 
 // Previews of dynamic blocks.
 
-priv fn permit_renderer(x: Cx, r: Req) needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn permit_renderer(x: Cx, r: Req) needs { RestServices } fails { RestErr, bp.core.BpError } {
     let id = p_int(r, "post_id")
     if id > 0 {
         let p = bp.db.get_post(x.env.db, id)?
@@ -172,7 +172,7 @@ priv fn permit_renderer(x: Cx, r: Req) needs { RestIo } fails { RestErr, bp.core
     if !can(x, "edit_posts") { fail refuse(x, "block_cannot_read", "Sorry, you are not allowed to read blocks as this user.") }
 }
 
-priv fn block_preview(x: Cx, r: Req) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn block_preview(x: Cx, r: Req) -> Out needs { RestServices } fails { RestErr, bp.core.BpError } {
     let name = p_text(r, "name")
     let .Some(d) = x.env.render_env.registry.find(name) else { fail err("block_invalid", "Invalid block.", 404) }
     if !d.is_dynamic { fail err("block_invalid", "Invalid block.", 404) }
@@ -209,7 +209,7 @@ priv fn block_preview(x: Cx, r: Req) -> Out needs { RestIo } fails { RestErr, bp
 // Patterns.
 
 /// The patterns on this server, then those wordpress.org offers to every site and to this theme.
-priv fn patterns_out(x: Cx, r: Req) -> Out needs { RestIo } {
+priv fn patterns_out(x: Cx, r: Req) -> Out needs { RestServices } {
     let list = patterns_json(x)
     let names: Vec<str> = [p.str_at(["name"]) for p in list.items]
     let asked: Vec<(str, str, str)> = [("&pattern-keywords=11", "core/", "pattern-directory/core"), ("&pattern-categories=26", "", "pattern-directory/featured")]
@@ -243,7 +243,7 @@ priv fn patterns_out(x: Cx, r: Req) -> Out needs { RestIo } {
     answer(x, r, list)
 }
 
-priv fn pattern_categories_out(x: Cx, r: Req) -> Out needs { RestIo } { answer(x, r, bp.blocks.J.parse(PATTERN_CATEGORIES) ?? bp.blocks.J.list()) }
+priv fn pattern_categories_out(x: Cx, r: Req) -> Out needs { RestServices } { answer(x, r, bp.blocks.J.parse(PATTERN_CATEGORIES) ?? bp.blocks.J.list()) }
 
 // Icons.
 
@@ -253,7 +253,7 @@ priv fn permit_icons(x: Cx, r: Req) fails { RestErr } {
 }
 
 /// WordPress's icons, from its manifest and the SVG files beside it.
-priv fn icons_json(x: Cx) -> bp.blocks.J needs { RestIo } {
+priv fn icons_json(x: Cx) -> bp.blocks.J needs { RestServices } {
     let now = std.sys.Clock.now()
     let key = x.env.config.wp_assets_dir
     if x.env.cache.get("rest_icons", key, now) is .Some(text) { if bp.blocks.J.parse(text) is .Some(j) { return j } }
@@ -277,7 +277,7 @@ priv fn icons_json(x: Cx) -> bp.blocks.J needs { RestIo } {
     out
 }
 
-priv fn icons_out(x: Cx, r: Req) -> Out needs { RestIo } fails { RestErr } {
+priv fn icons_out(x: Cx, r: Req) -> Out needs { RestServices } fails { RestErr } {
     if r.route.kind is .IconCollections | .IconCollection {
         let j = bp.blocks.J.obj()
         for e in [("slug", "core"), ("label", "WordPress"), ("description", "Default icon collection.")] { j.set(e.0, bp.blocks.J.str(e.1)) }
@@ -334,7 +334,7 @@ priv fn entity_entry(kind: Kind, key: str) -> Option<bp.blocks.J> {
     }
 }
 
-priv fn entity_out(x: Cx, r: Req) -> Out needs { RestIo } {
+priv fn entity_out(x: Cx, r: Req) -> Out needs { RestServices } {
     let kind = p_text(r, "kind")
     let name = p_text(r, "name")
     let what = r.route.kind
@@ -388,7 +388,7 @@ priv fn permit_fallback(x: Cx, r: Req) fails { RestErr } {
 }
 
 /// `WP_Navigation_Fallback::get_fallback()`: the latest menu, else one listing the site's pages.
-priv fn fallback_out(x: Cx, r: Req) -> Out needs { RestIo } fails { bp.core.BpError } {
+priv fn fallback_out(x: Cx, r: Req) -> Out needs { RestServices } fails { bp.core.BpError } {
     let found = bp.db.query_posts(x.env.db, bp.core.PostQuery { post_type: "wp_navigation", per_page: 1, no_found_rows: true })?.items
     let p = if found.len() > 0 { found[0].clone() } else {
         let made = bp.db.create_post(x.env.db, bp.core.Post { post_type: "wp_navigation", post_author: uid(x), post_status: "publish", post_title: "Navigation", post_name: "navigation", post_content: "<!-- wp:page-list /-->", comment_status: "closed", ping_status: "closed" })?
@@ -408,7 +408,7 @@ priv fn directory_error(code: str) -> RestErr { err(code, "An unexpected error o
 
 /// Patterns of the pattern directory in the form of the API, kept for an hour. A failure is
 /// remembered for a minute, so that the editor does not wait for it again and again.
-priv fn directory_patterns(x: Cx, query: str) -> Option<bp.blocks.J> needs { RestIo } {
+priv fn directory_patterns(x: Cx, query: str) -> Option<bp.blocks.J> needs { RestServices } {
     let now = std.sys.Clock.now()
     if x.env.cache.get("rest_pattern_directory", query, now) is .Some(text) {
         let kept = bp.blocks.J.parse(text) ?? bp.blocks.J.null()
@@ -437,7 +437,7 @@ priv fn directory_patterns(x: Cx, query: str) -> Option<bp.blocks.J> needs { Res
     .Some(list)
 }
 
-priv fn directory_out(x: Cx, r: Req) -> Out needs { RestIo } fails { RestErr } {
+priv fn directory_out(x: Cx, r: Req) -> Out needs { RestServices } fails { RestErr } {
     if r.route.kind is .BlockDirectory { return answer(x, r, directory_blocks(x, r)?) }
     let query = "page=${std.num.max(p_int(r, "page"), 1)}&per_page=${p_int(r, "per_page")}"
     for name in ["search", "order", "orderby", "offset"] { if p_text(r, name).len() > 0 { query.push("&$name=${bp.core.url_encode(p_text(r, name))}") } }
@@ -449,7 +449,7 @@ priv fn directory_out(x: Cx, r: Req) -> Out needs { RestIo } fails { RestErr } {
 }
 
 /// Plugins that add a block.
-priv fn directory_blocks(x: Cx, r: Req) -> bp.blocks.J needs { RestIo } fails { RestErr } {
+priv fn directory_blocks(x: Cx, r: Req) -> bp.blocks.J needs { RestServices } fails { RestErr } {
     let ask = "https://api.wordpress.org/plugins/info/1.2/?action=query_plugins&request[block]=${bp.core.url_encode(p_text(r, "term"))}&request[per_page]=${p_int(r, "per_page")}&request[page]=${p_int(r, "page")}&request[locale]=en_US&request[wp_version]=${bp.core.url_encode(x.env.config.wp_version)}"
     let failed = directory_error("plugins_api_failed")
     let .Some(got) = remote_get(x, ask, 10_000_000) else { fail failed }

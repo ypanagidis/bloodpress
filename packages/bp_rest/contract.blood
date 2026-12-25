@@ -3,7 +3,8 @@ namespace bp.rest
 // Shared contract between bp.rest, bp.admin, and bp.server.
 // Keep these signatures stable so parallel packages compile cleanly against bp.rest.
 
-pub bundle RestIo = {
+/// Pure OS host services (network, DNS, poll, clock, randomness, TLS roots, filesystem).
+pub bundle HostIo = {
     std.sys.Net,
     std.sys.Dns,
     std.sys.Poll,
@@ -11,6 +12,12 @@ pub bundle RestIo = {
     std.sys.Random,
     std.sys.TlsRoots,
     std.sys.Fs,
+}
+
+/// Services required by REST and admin handlers.
+pub bundle RestServices = {
+    HostIo,
+    bp.core.Secrets,
 }
 
 /// Shared runtime environment passed into REST handlers (loaded once at server boot).
@@ -58,16 +65,16 @@ pub fn RestResponse.into_http(move r: RestResponse) -> http.Response {
 }
 
 /// Authenticate a request from Cookie + X-WP-Nonce, Bearer JWT, or Basic Application Password.
-pub fn authenticate(env: RestEnv, headers: [(str, str)], query: str, is_secure: bool, require_nonce: bool) -> bp.core.AuthContext needs { RestIo } {
+pub fn authenticate(env: RestEnv, headers: [(str, str)], query: str, is_secure: bool, require_nonce: bool) -> bp.core.AuthContext needs { RestServices } {
     authenticate_impl(env, headers, query, is_secure, require_nonce)
 }
 
 /// Main REST API dispatcher (handles /wp-json/... routes).
-pub fn handle_rest(env: RestEnv, req: RestRequest) -> RestResponse needs { RestIo } {
+pub fn handle_rest(env: RestEnv, req: RestRequest) -> RestResponse needs { RestServices } {
     handle_rest_impl(env, req)
 }
 
 /// Internal preload helper used by bp.admin (Gutenberg & Site Editor) to execute GET/OPTIONS against the live REST router with an already-authenticated AuthContext.
-pub fn preload(env: RestEnv, auth: bp.core.AuthContext, method: str, path_and_query: str) -> RestResponse needs { RestIo } {
+pub fn preload(env: RestEnv, auth: bp.core.AuthContext, method: str, path_and_query: str) -> RestResponse needs { RestServices } {
     preload_impl(env, auth, method, path_and_query)
 }

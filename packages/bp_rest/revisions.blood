@@ -5,7 +5,7 @@ namespace bp.rest
 /// A revision with its date on the site's clock.
 priv struct Rev { v: bp.core.Revision, date: str }
 
-priv fn rev_of(x: Cx, v: bp.core.Revision) -> Rev needs { RestIo } fails { bp.core.BpError } { Rev { v: v.clone(), date: site_time(x, "${v.created_at}Z")? } }
+priv fn rev_of(x: Cx, v: bp.core.Revision) -> Rev needs { RestServices } fails { bp.core.BpError } { Rev { v: v.clone(), date: site_time(x, "${v.created_at}Z")? } }
 
 priv fn permit_revisions(x: Cx, r: Req, parent: bp.core.Post, method: str) fails { RestErr } {
     if method == "DELETE" {
@@ -17,7 +17,7 @@ priv fn permit_revisions(x: Cx, r: Req, parent: bp.core.Post, method: str) fails
     if !can_edit(x, parent) { fail refuse(x, "rest_cannot_read", "Sorry, you are not allowed to view revisions of this post.") }
 }
 
-priv fn write_revision(mut s: Sink, x: Cx, r: Req, pt: bp.core.PostTypeDef, rev: Rev, preview: str) needs { RestIo } fails { bp.core.BpError } {
+priv fn write_revision(mut s: Sink, x: Cx, r: Req, pt: bp.core.PostTypeDef, rev: Rev, preview: str) needs { RestServices } fails { bp.core.BpError } {
     let f = r.f
     let v = rev.v
     s.w.begin_object()
@@ -50,7 +50,7 @@ priv fn write_revision(mut s: Sink, x: Cx, r: Req, pt: bp.core.PostTypeDef, rev:
 }
 
 /// Revisions and autosaves of a post, as `WP_Query` finds both.
-priv fn list_revisions(x: Cx, r: Req, parent: bp.core.Post) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn list_revisions(x: Cx, r: Req, parent: bp.core.Post) -> Out needs { RestServices } fails { RestErr, bp.core.BpError } {
     let pt = post_type(r.route)
     if p_text(r, "orderby") == "relevance" && p_text(r, "search").len() == 0 { fail err("rest_no_search_term_defined", "You need to define a search term to order by relevance.", 400) }
     if p_text(r, "orderby") == "include" && p_ints(r, "include").len() == 0 { fail err("rest_orderby_include_missing_include", "You need to define an include parameter to order by include.", 400) }
@@ -90,13 +90,13 @@ priv fn list_revisions(x: Cx, r: Req, parent: bp.core.Post) -> Out needs { RestI
     out
 }
 
-priv fn load_revision(x: Cx, r: Req, parent: bp.core.Post) -> bp.core.Revision needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn load_revision(x: Cx, r: Req, parent: bp.core.Post) -> bp.core.Revision needs { RestServices } fails { RestErr, bp.core.BpError } {
     let .Some(v) = bp.db.get_revision(x.env.db, p_int(r, "id"))? else { fail err("rest_post_invalid_id", "Invalid revision ID.", 404) }
     if v.post_id != parent.id { fail err("rest_revision_parent_id_mismatch", "The revision does not belong to the specified parent with id of \"${parent.id}\"", 404) }
     v
 }
 
-priv fn revision_out(x: Cx, r: Req, v: bp.core.Revision, preview: str) -> Out needs { RestIo } fails { bp.core.BpError } {
+priv fn revision_out(x: Cx, r: Req, v: bp.core.Revision, preview: str) -> Out needs { RestServices } fails { bp.core.BpError } {
     let s = new_sink()
     write_revision(mut s, x, r, post_type(r.route), rev_of(x, v)?, preview)?
     Out { body: s.w.finish() }
@@ -105,18 +105,18 @@ priv fn revision_out(x: Cx, r: Req, v: bp.core.Revision, preview: str) -> Out ne
 // Autosaves.
 
 /// `get_preview_post_link()` for an autosave of `p`, or for `p` itself.
-priv fn preview_link(x: Cx, p: bp.core.Post, autosave: bool) -> str needs { RestIo } fails { bp.core.BpError } {
+priv fn preview_link(x: Cx, p: bp.core.Post, autosave: bool) -> str needs { RestServices } fails { bp.core.BpError } {
     let pt = x.env.registry.get_post_type(p.post_type)
     if pt is .Some(d) { if !d.viewable { return "" } }
     let url = post_link(x, p)?
     if autosave {
         url = bp.core.add_query_arg(url, "preview_id", "${p.id}")
-        url = bp.core.add_query_arg(url, "preview_nonce", bp.core.wp_create_nonce(x.env.config, "post_preview_${p.id}", uid(x), x.auth.token, x.now))
+        url = bp.core.add_query_arg(url, "preview_nonce", bp.core.wp_create_nonce("post_preview_${p.id}", uid(x), x.auth.token, x.now))
     }
     bp.core.add_query_arg(url, "preview", "true")
 }
 
-priv fn list_autosaves(x: Cx, r: Req, parent: bp.core.Post) -> Out needs { RestIo } fails { bp.core.BpError } {
+priv fn list_autosaves(x: Cx, r: Req, parent: bp.core.Post) -> Out needs { RestServices } fails { bp.core.BpError } {
     let link_to = preview_link(x, parent, true)?
     let s = new_sink()
     s.w.begin_array()
@@ -125,7 +125,7 @@ priv fn list_autosaves(x: Cx, r: Req, parent: bp.core.Post) -> Out needs { RestI
     Out { body: s.w.finish() }
 }
 
-priv fn get_autosave(x: Cx, r: Req, parent: bp.core.Post) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn get_autosave(x: Cx, r: Req, parent: bp.core.Post) -> Out needs { RestServices } fails { RestErr, bp.core.BpError } {
     let all = bp.db.list_autosaves(x.env.db, parent.id)?
     if all.len() == 0 { fail err("rest_post_no_autosave", "There is no autosave revision for this post.", 404) }
     let pick = all[0].clone()
@@ -134,7 +134,7 @@ priv fn get_autosave(x: Cx, r: Req, parent: bp.core.Post) -> Out needs { RestIo 
 }
 
 /// Saves into the user's own draft, or beside a post that is published, someone else's or locked.
-priv fn create_autosave(x: Cx, mut r: Req, parent: bp.core.Post) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn create_autosave(x: Cx, mut r: Req, parent: bp.core.Post) -> Out needs { RestServices } fails { RestErr, bp.core.BpError } {
     let pt = post_type(r.route)
     let draft = parent.post_status == "draft" || parent.post_status == "auto-draft"
     let locked = false

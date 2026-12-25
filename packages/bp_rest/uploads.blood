@@ -171,7 +171,7 @@ priv fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } { if path.len() ==
 priv fn stored_size(set: Map<str, str>, key: str, usual: i64) -> i64 { if set.lookup(key) is .Some(v) { to_int(v) } else { usual } }
 
 /// The sizes pictures are made in: those of the settings, WordPress's two large ones and the theme's.
-priv fn image_sizes(x: Cx) -> Vec<SizeDef> needs { RestIo } fails { bp.core.BpError } {
+priv fn image_sizes(x: Cx) -> Vec<SizeDef> needs { RestServices } fails { bp.core.BpError } {
     let set: Map<str, str> = Map.new()
     for row in x.env.db.query("SELECT option_name, option_value FROM bp_options WHERE option_name LIKE '%\\_size\\__' OR option_name = 'thumbnail_crop'", [], 0)?.rows { set.insert(bp.db.col_str(row, 0), bp.db.col_str(row, 1)) }
     let out: Vec<SizeDef> = [
@@ -223,7 +223,7 @@ priv fn make_sizes(dir: str, stem: str, ext: str, mime: str, im: image.Image, w:
 
 /// `wp_generate_attachment_metadata()` of a stored file: the metadata, and the file the attachment
 /// shows, which for a very large or turned picture is a new one.
-priv fn describe_file_on_disk(x: Cx, folder: str, name: str, mime: str, bytes: Vec<u8>, sizes: bool) -> (bp.blocks.J, str) needs { RestIo } fails { bp.core.BpError } {
+priv fn describe_file_on_disk(x: Cx, folder: str, name: str, mime: str, bytes: Vec<u8>, sizes: bool) -> (bp.blocks.J, str) needs { RestServices } fails { bp.core.BpError } {
     let j = bp.blocks.J.obj()
     let rel = below(folder, name)
     let size = if mime.starts_with("image/") { picture_size(bytes) } else { Option<(i64, i64)>.None }
@@ -275,7 +275,7 @@ priv fn describe_file_on_disk(x: Cx, folder: str, name: str, mime: str, bytes: V
 }
 
 /// `wp_delete_attachment_files()`
-priv fn remove_files(x: Cx, p: bp.core.Post) needs { RestIo } fails { bp.core.BpError } {
+priv fn remove_files(x: Cx, p: bp.core.Post) needs { RestServices } fails { bp.core.BpError } {
     let info = media_info(x, p.id)?
     if info.file.len() == 0 { return }
     let folder = folder_of(info.file)

@@ -114,6 +114,42 @@ test "wp_password_needs_rehash cases" {
 
 const NOW: i64 = 1798156800
 
+/// Fixed keys used only by golden WordPress crypto test vectors in this file.
+priv fn test_keys() -> SecretKeys {
+    SecretKeys {
+        auth_key: "bloodpress-auth-key-change-me",
+        auth_salt: "bloodpress-auth-salt-change-me",
+        secure_auth_key: "bloodpress-secure-auth-key-change-me",
+        secure_auth_salt: "bloodpress-secure-auth-salt-change-me",
+        logged_in_key: "bloodpress-logged-in-key-change-me",
+        logged_in_salt: "bloodpress-logged-in-salt-change-me",
+        nonce_key: "bloodpress-nonce-key-change-me",
+        nonce_salt: "bloodpress-nonce-salt-change-me",
+        jwt_secret: "jwt-secret",
+    }
+}
+
+test "secrets service enforces explicit keys and strength" {
+    let empty = SecretKeys {}
+    assert !empty.is_strong() && !test_keys().is_strong()
+    provide { std.sys.Host } {
+        let generated = SecretKeys.generate()?
+        assert generated.is_strong()
+        assert generated.auth_key != generated.auth_salt && generated.jwt_secret.len() == 64
+        let plugins: Map<str, str> = Map.new()
+        plugins.insert("wire", "secret-val")
+        provide { Secrets.FromKeys(generated, plugins) } {
+            assert Secrets.is_strong()
+            assert Secrets.plugin_secret("wire") == .Some("secret-val")
+            assert Secrets.plugin_secret("missing").is_none()
+            let tok = sign_jwt(7, "https://example.test", NOW, 3600)
+            assert verify_jwt(tok, NOW) == .Some(7)
+            assert verify_jwt_issuer(tok, "https://example.test", NOW) == .Some(7)
+            assert verify_jwt_issuer(tok, "https://other.test", NOW).is_none()
+        }
+    }
+}
+
 test "wp_nonce_tick rounds up" {
     assert wp_nonce_tick(NOW) == 41624
     assert wp_nonce_tick(NOW + 1) == 41625
@@ -122,31 +158,35 @@ test "wp_nonce_tick rounds up" {
 }
 
 test "nonces from WordPress" {
-    let cfg = SiteConfig {}
-    assert wp_create_nonce(cfg, "wp_rest", 7, "tok123", NOW) == "90d10c6c5f"
-    assert wp_create_nonce(cfg, "wp_rest", 7, "tok123", NOW - 43200) == "0142df8d40"
-    assert wp_create_nonce(cfg, "heartbeat-nonce", 0, "", NOW) == "78f6568684"
+    provide { Secrets.Fixed(test_keys()) } {
+        assert wp_create_nonce("wp_rest", 7, "tok123", NOW) == "90d10c6c5f"
+        assert wp_create_nonce("wp_rest", 7, "tok123", NOW - 43200) == "0142df8d40"
+        assert wp_create_nonce("heartbeat-nonce", 0, "", NOW) == "78f6568684"
+    }
 }
 
 test "wp_verify_nonce cases" {
-    let cfg = SiteConfig {}
-    assert wp_verify_nonce(cfg, "90d10c6c5f", "wp_rest", 7, "tok123", NOW) == 1
-    assert wp_verify_nonce(cfg, "0142df8d40", "wp_rest", 7, "tok123", NOW) == 2
-    assert wp_verify_nonce(cfg, "90d10c6c5f", "wp_rest", 7, "tok123", NOW + 43200) == 2
-    assert wp_verify_nonce(cfg, "90d10c6c5f", "wp_rest", 7, "tok123", NOW + 86400) == 0
-    assert wp_verify_nonce(cfg, "90d10c6c5f", "wp_rest", 8, "tok123", NOW) == 0
-    assert wp_verify_nonce(cfg, "90d10c6c5f", "wp_rest", 7, "other", NOW) == 0
-    assert wp_verify_nonce(cfg, "90d10c6c5f", "delete-post_1", 7, "tok123", NOW) == 0
-    assert wp_verify_nonce(cfg, "", "wp_rest", 7, "tok123", NOW) == 0
+    provide { Secrets.Fixed(test_keys()) } {
+        assert wp_verify_nonce("90d10c6c5f", "wp_rest", 7, "tok123", NOW) == 1
+        assert wp_verify_nonce("0142df8d40", "wp_rest", 7, "tok123", NOW) == 2
+        assert wp_verify_nonce("90d10c6c5f", "wp_rest", 7, "tok123", NOW + 43200) == 2
+        assert wp_verify_nonce("90d10c6c5f", "wp_rest", 7, "tok123", NOW + 86400) == 0
+        assert wp_verify_nonce("90d10c6c5f", "wp_rest", 8, "tok123", NOW) == 0
+        assert wp_verify_nonce("90d10c6c5f", "wp_rest", 7, "other", NOW) == 0
+        assert wp_verify_nonce("90d10c6c5f", "delete-post_1", 7, "tok123", NOW) == 0
+        assert wp_verify_nonce("", "wp_rest", 7, "tok123", NOW) == 0
+    }
 }
 
 test "wp_salt and wp_hash" {
-    let cfg = SiteConfig {}
-    assert wp_salt(cfg, "auth") == "bloodpress-auth-key-change-mebloodpress-auth-salt-change-me"
-    assert wp_salt(cfg, "nonce") == "bloodpress-nonce-key-change-mebloodpress-nonce-salt-change-me"
-    assert wp_salt(cfg, "secure_auth") != wp_salt(cfg, "logged_in")
-    assert wp_salt(cfg, "other") == "${cfg.auth_key}${hmac_md5_hex(cfg.auth_key, "other")}"
-    assert wp_hash(cfg, "41624|wp_rest|7|tok123", "nonce")[20..30] == "90d10c6c5f"
+    let keys = test_keys()
+    provide { Secrets.Fixed(keys) } {
+        assert wp_salt("auth") == "bloodpress-auth-key-change-mebloodpress-auth-salt-change-me"
+        assert wp_salt("nonce") == "bloodpress-nonce-key-change-mebloodpress-nonce-salt-change-me"
+        assert wp_salt("secure_auth") != wp_salt("logged_in")
+        assert wp_salt("other") == "${keys.auth_key}${hmac_md5_hex(keys.auth_key, "other")}"
+        assert wp_hash("41624|wp_rest|7|tok123", "nonce")[20..30] == "90d10c6c5f"
+    }
 }
 
 // ---- Auth cookies ----
@@ -177,12 +217,13 @@ test "auth cookies from WordPress" {
         ("$$2y$$04$$s.g0hgQO/sPdIYNUMmBoj.xwh6VfMllFG0/QXqHiAE1eveJkllQ4i", "logged_in", "6670c22063a2a6e7e3c9c4e91c07cb3b1d08e73e88e9944eade0a4062006a6ea")
         ("5ebe2294ecd0e0f08eab7690d2a6ee69", "logged_in", "afd08d843a2e857c17c36299e3d47aa3e0ec0dc17db5a82b2751e98e65420284")
     ]
-    let cfg = SiteConfig {}
-    for c in cases {
-        let user = cookie_user(c.0)
-        let cookie = build_auth_cookie(cfg, user, EXPIRES, "TOKENabc", c.1)
-        assert cookie == "maria.k|$EXPIRES|TOKENabc|${c.2}"
-        assert verify_auth_cookie(cfg, cookie, user, c.1, NOW) == .Some("TOKENabc")
+    provide { Secrets.Fixed(test_keys()) } {
+        for c in cases {
+            let user = cookie_user(c.0)
+            let cookie = build_auth_cookie(user, EXPIRES, "TOKENabc", c.1)
+            assert cookie == "maria.k|$EXPIRES|TOKENabc|${c.2}"
+            assert verify_auth_cookie(cookie, user, c.1, NOW) == .Some("TOKENabc")
+        }
     }
 }
 
@@ -197,21 +238,24 @@ test "parse_auth_cookie cases" {
 }
 
 test "verify_auth_cookie refuses what is not genuine" {
-    let cfg = SiteConfig {}
-    let user = cookie_user("$$P$$Bno8zfmH3jSvTyo4jPgdiuXdR8rsi41")
-    let cookie = build_auth_cookie(cfg, user, EXPIRES, "TOKENabc", "logged_in")
-    assert verify_auth_cookie(cfg, url_encode(cookie), user, "logged_in", NOW) == .Some("TOKENabc")
-    assert verify_auth_cookie(cfg, cookie, user, "logged_in", EXPIRES).is_some()
-    assert verify_auth_cookie(cfg, cookie, user, "logged_in", EXPIRES + 1).is_none()
-    assert verify_auth_cookie_grace(cfg, cookie, user, "logged_in", EXPIRES + 3600, 3600).is_some()
-    assert verify_auth_cookie_grace(cfg, cookie, user, "logged_in", EXPIRES + 3601, 3600).is_none()
-    assert verify_auth_cookie(cfg, cookie, user, "auth", NOW).is_none()
-    assert verify_auth_cookie(cfg, cookie.replace("TOKENabc", "TOKENabd"), user, "logged_in", NOW).is_none()
-    assert verify_auth_cookie(cfg, cookie.replace("$EXPIRES", "9223372036854775807"), user, "logged_in", NOW).is_none()
-    assert verify_auth_cookie(cfg, cookie, User { user_login: "maria", ..user.clone() }, "logged_in", NOW).is_none()
-    assert verify_auth_cookie(cfg, cookie, User { user_pass: "$$P$$BchangedjSvTyo4jPgdiuXdR8rsi41", ..user.clone() }, "logged_in", NOW).is_none()
-    assert verify_auth_cookie(SiteConfig { logged_in_salt: "x" }, cookie, user, "logged_in", NOW).is_none()
-    assert verify_auth_cookie(cfg, "", user, "logged_in", NOW).is_none()
+    provide { Secrets.Fixed(test_keys()) } {
+        let user = cookie_user("$$P$$Bno8zfmH3jSvTyo4jPgdiuXdR8rsi41")
+        let cookie = build_auth_cookie(user, EXPIRES, "TOKENabc", "logged_in")
+        assert verify_auth_cookie(url_encode(cookie), user, "logged_in", NOW) == .Some("TOKENabc")
+        assert verify_auth_cookie(cookie, user, "logged_in", EXPIRES).is_some()
+        assert verify_auth_cookie(cookie, user, "logged_in", EXPIRES + 1).is_none()
+        assert verify_auth_cookie_grace(cookie, user, "logged_in", EXPIRES + 3600, 3600).is_some()
+        assert verify_auth_cookie_grace(cookie, user, "logged_in", EXPIRES + 3601, 3600).is_none()
+        assert verify_auth_cookie(cookie, user, "auth", NOW).is_none()
+        assert verify_auth_cookie(cookie.replace("TOKENabc", "TOKENabd"), user, "logged_in", NOW).is_none()
+        assert verify_auth_cookie(cookie.replace("$EXPIRES", "9223372036854775807"), user, "logged_in", NOW).is_none()
+        assert verify_auth_cookie(cookie, User { user_login: "maria", ..user.clone() }, "logged_in", NOW).is_none()
+        assert verify_auth_cookie(cookie, User { user_pass: "$$P$$BchangedjSvTyo4jPgdiuXdR8rsi41", ..user.clone() }, "logged_in", NOW).is_none()
+        provide { Secrets.Fixed(SecretKeys { logged_in_salt: "x" }) } {
+            assert verify_auth_cookie(cookie, user, "logged_in", NOW).is_none()
+        }
+        assert verify_auth_cookie("", user, "logged_in", NOW).is_none()
+    }
 }
 
 // ---- JWT ----
@@ -226,28 +270,34 @@ priv fn signed_jwt(header: str, payload: str) -> str {
 }
 
 test "sign_jwt writes the token PHP writes" {
-    assert sign_jwt("jwt-secret", 42, "https://www.example.gr", NOW, 604800) == JWT
-    assert sign_jwt("", 42, "https://www.example.gr", NOW, 604800) == ""
+    provide { Secrets.Fixed(test_keys()) } {
+        assert sign_jwt(42, "https://www.example.gr", NOW, 604800) == JWT
+    }
+    assert sign_jwt_with("", 42, "https://www.example.gr", NOW, 604800) == ""
 }
 
 test "verify_jwt cases" {
-    assert verify_jwt("jwt-secret", JWT, NOW) == .Some(42)
-    assert verify_jwt("jwt-secret", JWT, NOW + 604799) == .Some(42)
-    assert verify_jwt("jwt-secret", JWT, NOW + 604800).is_none()
-    assert verify_jwt("jwt-secret", JWT, NOW - 1).is_none()
-    assert verify_jwt("other", JWT, NOW).is_none()
-    assert verify_jwt("", JWT, NOW).is_none()
-    assert verify_jwt_issuer("jwt-secret", JWT, "https://www.example.gr", NOW) == .Some(42)
-    assert verify_jwt_issuer("jwt-secret", JWT, "https://evil.example", NOW).is_none()
-    for bad in ["", ".", "..", "a.b.c", "${JWT}x", "$JWT.x", JWT[0..100]] { assert verify_jwt("jwt-secret", bad, NOW).is_none() }
+    provide { Secrets.Fixed(test_keys()) } {
+        assert verify_jwt(JWT, NOW) == .Some(42)
+        assert verify_jwt(JWT, NOW + 604799) == .Some(42)
+        assert verify_jwt(JWT, NOW + 604800).is_none()
+        assert verify_jwt(JWT, NOW - 1).is_none()
+        assert verify_jwt_issuer(JWT, "https://www.example.gr", NOW) == .Some(42)
+        assert verify_jwt_issuer(JWT, "https://evil.example", NOW).is_none()
+        for bad in ["", ".", "..", "a.b.c", "${JWT}x", "$JWT.x", JWT[0..100]] { assert verify_jwt(bad, NOW).is_none() }
+    }
+    assert verify_jwt_with("other", JWT, NOW).is_none()
+    assert verify_jwt_with("", JWT, NOW).is_none()
 }
 
 test "verify_jwt checks the claims" {
     let head = "{\"typ\":\"JWT\",\"alg\":\"HS256\"}"
-    assert verify_jwt("jwt-secret", signed_jwt(head, "{\"exp\":2000000000,\"data\":{\"user\":{\"id\":5}}}"), NOW) == .Some(5)
-    assert verify_jwt("jwt-secret", signed_jwt("{\"alg\":\"none\"}", "{\"exp\":2000000000,\"data\":{\"user\":{\"id\":5}}}"), NOW).is_none()
-    for payload in ["{}", "[]", "nope", "{\"data\":{\"user\":{\"id\":5}}}", "{\"exp\":2000000000,\"data\":{\"user\":{\"id\":0}}}", "{\"exp\":2000000000,\"data\":{\"user\":{\"id\":\"x\"}}}", "{\"exp\":2000000000,\"data\":[]}"] {
-        assert verify_jwt("jwt-secret", signed_jwt(head, payload), NOW).is_none()
+    provide { Secrets.Fixed(test_keys()) } {
+        assert verify_jwt(signed_jwt(head, "{\"exp\":2000000000,\"data\":{\"user\":{\"id\":5}}}"), NOW) == .Some(5)
+        assert verify_jwt(signed_jwt("{\"alg\":\"none\"}", "{\"exp\":2000000000,\"data\":{\"user\":{\"id\":5}}}"), NOW).is_none()
+        for payload in ["{}", "[]", "nope", "{\"data\":{\"user\":{\"id\":5}}}", "{\"exp\":2000000000,\"data\":{\"user\":{\"id\":0}}}", "{\"exp\":2000000000,\"data\":{\"user\":{\"id\":\"x\"}}}", "{\"exp\":2000000000,\"data\":[]}"] {
+            assert verify_jwt(signed_jwt(head, payload), NOW).is_none()
+        }
     }
 }
 
@@ -719,22 +769,23 @@ const SHRAPNEL: [str; 48] = [
 /// Every function that sees request input takes any text without trapping.
 test "random input never traps" (seed: u64) {
     let state = seed * 7919 + 1
-    let cfg = SiteConfig {}
     let user = User { id: 1, user_login: "a", roles: ["author"] }
-    for _ in 0..300 {
-        let s = ""
-        for _ in 0..state % 30 + 1 {
-            state = (state * 1103515245 + 12345) % 2147483648
-            s.push(SHRAPNEL[state / 65536 % 48])
+    provide { Secrets.Fixed(test_keys()) } {
+        for _ in 0..300 {
+            let s = ""
+            for _ in 0..state % 30 + 1 {
+                state = (state * 1103515245 + 12345) % 2147483648
+                s.push(SHRAPNEL[state / 65536 % 48])
+            }
+            let html = "${wpautop(s)}${wptexturize(s)}${strip_all_tags(s)}${wp_trim_excerpt(s, 3)}${decode_entities(s)}"
+            assert sanitize_title(s).is_ascii() && greek_to_latin_strict(html).len() < 1000000
+            let clean = kses_post(s)
+            assert kses_post(clean) == kses_post(kses_post(clean))
+            assert verify_auth_cookie(s, user, "auth", 0).is_none() && verify_jwt(s, 0).is_none() && iso_to_unix(s).is_none()
+            assert !verify_wp_password(s, s) && wp_verify_nonce(s, s, 1, s, 0) == 0
+            assert parse_query(s).len() <= 30 && !user_has_cap(User { extra_caps_json: s.clone() }, "read")
+            assert format_permalink(SiteConfig { permalink_structure: s.clone() }, Post { post_name: s.clone(), post_date: s.clone() }, s).starts_with("http://127.0.0.1:8080/")
         }
-        let html = "${wpautop(s)}${wptexturize(s)}${strip_all_tags(s)}${wp_trim_excerpt(s, 3)}${decode_entities(s)}"
-        assert sanitize_title(s).is_ascii() && greek_to_latin_strict(html).len() < 1000000
-        let clean = kses_post(s)
-        assert kses_post(clean) == kses_post(kses_post(clean))
-        assert verify_auth_cookie(cfg, s, user, "auth", 0).is_none() && verify_jwt("k", s, 0).is_none() && iso_to_unix(s).is_none()
-        assert !verify_wp_password(s, s) && wp_verify_nonce(cfg, s, s, 1, s, 0) == 0
-        assert parse_query(s).len() <= 30 && !user_has_cap(User { extra_caps_json: s.clone() }, "read")
-        assert format_permalink(SiteConfig { permalink_structure: s.clone() }, Post { post_name: s.clone(), post_date: s.clone() }, s).starts_with("http://127.0.0.1:8080/")
     }
 }
 

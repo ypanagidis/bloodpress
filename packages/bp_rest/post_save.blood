@@ -110,7 +110,7 @@ priv fn new_status(x: Cx, pt: bp.core.PostTypeDef, status: str) -> str fails { R
 }
 
 /// `prepare_item_for_database()`: the old post, or an empty one, with the request's changes.
-priv fn apply_request(x: Cx, r: Req, pt: bp.core.PostTypeDef, old: bp.core.Post) -> bp.core.Post needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn apply_request(x: Cx, r: Req, pt: bp.core.PostTypeDef, old: bp.core.Post) -> bp.core.Post needs { RestServices } fails { RestErr, bp.core.BpError } {
     let p = old.clone()
     let feature = pt.supports.clone()
     if feature.contains("title") { if raw_param(r, "title") is .Some(t) { p.post_title = clean_line(x, t) } }
@@ -153,7 +153,7 @@ priv fn check_known_status(x: Cx, r: Req, status: str) fails { RestErr } {
     if own.is_none() || internal { fail invalid_param("status", "rest_not_in_enum", "status is not one of publish, future, draft, pending, and private.") }
 }
 
-priv fn apply_author(x: Cx, r: Req, pt: bp.core.PostTypeDef, old: bp.core.Post, mut p: bp.core.Post) needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn apply_author(x: Cx, r: Req, pt: bp.core.PostTypeDef, old: bp.core.Post, mut p: bp.core.Post) needs { RestServices } fails { RestErr, bp.core.BpError } {
     let author = p_int(r, "author")
     if author == 0 || !pt.supports.contains("author") { return }
     if author != uid(x) && author != old.post_author {
@@ -163,7 +163,7 @@ priv fn apply_author(x: Cx, r: Req, pt: bp.core.PostTypeDef, old: bp.core.Post, 
 }
 
 /// The parent, 0 when it would make the post its own ancestor.
-priv fn checked_parent(x: Cx, old: bp.core.Post, parent: i64) -> i64 needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn checked_parent(x: Cx, old: bp.core.Post, parent: i64) -> i64 needs { RestServices } fails { RestErr, bp.core.BpError } {
     if parent == 0 { return 0 }
     if bp.db.get_post(x.env.db, parent)? is .None { fail err("rest_post_invalid_id", "Invalid post parent ID.", 400) }
     if old.id == 0 { return parent }
@@ -172,7 +172,7 @@ priv fn checked_parent(x: Cx, old: bp.core.Post, parent: i64) -> i64 needs { Res
     if loops.rows.len() > 0 { 0 } else { parent }
 }
 
-priv fn checked_template(x: Cx, pt: bp.core.PostTypeDef, old: bp.core.Post, template: str) -> str needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn checked_template(x: Cx, pt: bp.core.PostTypeDef, old: bp.core.Post, template: str) -> str needs { RestServices } fails { RestErr, bp.core.BpError } {
     if template.len() == 0 || template == old.page_template { return template.clone() }
     let names = page_templates(x, pt.slug)?
     if names.contains(template) { return template.clone() }
@@ -180,7 +180,7 @@ priv fn checked_template(x: Cx, pt: bp.core.PostTypeDef, old: bp.core.Post, temp
 }
 
 /// `set_post_thumbnail()`: an unknown id changes nothing, and a file that is no image removes it.
-priv fn checked_thumbnail(x: Cx, old: bp.core.Post, id: i64) -> i64 needs { RestIo } fails { bp.core.BpError } {
+priv fn checked_thumbnail(x: Cx, old: bp.core.Post, id: i64) -> i64 needs { RestServices } fails { bp.core.BpError } {
     if id <= 0 { return 0 }
     let .Some(m) = bp.db.get_post(x.env.db, id)? else { return old.featured_media }
     if m.post_type == "attachment" && m.post_mime_type.starts_with("image/") { id } else { 0 }
@@ -215,7 +215,7 @@ priv fn clean_footnotes(x: Cx, s: str) -> str {
 }
 
 /// `get_default_comment_status()`
-priv fn default_reply_status(x: Cx, pt: bp.core.PostTypeDef, feature: str, option: str) -> str needs { RestIo } fails { bp.core.BpError } {
+priv fn default_reply_status(x: Cx, pt: bp.core.PostTypeDef, feature: str, option: str) -> str needs { RestServices } fails { bp.core.BpError } {
     if pt.slug == "page" || !pt.supports.contains(feature) { return "closed" }
     bp.db.get_option(x.env.db, option)? ?? "open"
 }
@@ -232,7 +232,7 @@ priv fn set_flag(mut p: bp.core.Post, name: str, on: bool) {
 }
 
 /// The post's date after this request, and with it whether "published" means now or later.
-priv fn apply_dates(x: Cx, r: Req, old: bp.core.Post, mut p: bp.core.Post) needs { RestIo } fails { bp.core.BpError } {
+priv fn apply_dates(x: Cx, r: Req, old: bp.core.Post, mut p: bp.core.Post) needs { RestServices } fails { bp.core.BpError } {
     let now = bp.core.unix_to_iso(x.now)
     let chosen: Option<(str, str)> = if p_text(r, "date").len() > 0 { date_halves(p_text(r, "date"), false) } else if p_text(r, "date_gmt").len() > 0 { date_halves(p_text(r, "date_gmt"), true) } else { .None }
     let cleared = (r.p.has("date") && !given(r, "date")) || (r.p.has("date_gmt") && !given(r, "date_gmt"))
@@ -262,7 +262,7 @@ priv fn apply_dates(x: Cx, r: Req, old: bp.core.Post, mut p: bp.core.Post) needs
 }
 
 /// A time of the site's clock as UTC.
-priv fn to_utc(x: Cx, local: str) -> str needs { RestIo } fails { bp.core.BpError } {
+priv fn to_utc(x: Cx, local: str) -> str needs { RestServices } fails { bp.core.BpError } {
     let zone = x.env.config.timezone_string
     let at = bp.core.iso_to_unix(local) ?? x.now
     if zone.len() == 0 || zone == "UTC" { return bp.core.unix_to_iso(at - ((std.num.parse_f64(x.env.config.gmt_offset) ?? 0.0) * 3600.0).to_i64()) }
@@ -271,7 +271,7 @@ priv fn to_utc(x: Cx, local: str) -> str needs { RestIo } fails { bp.core.BpErro
 }
 
 /// The slug a post gets with this status; drafts keep an empty one until they are published.
-priv fn apply_slug(x: Cx, r: Req, pt: bp.core.PostTypeDef, mut p: bp.core.Post) needs { RestIo } fails { bp.core.BpError } {
+priv fn apply_slug(x: Cx, r: Req, pt: bp.core.PostTypeDef, mut p: bp.core.Post) needs { RestServices } fails { bp.core.BpError } {
     if p.post_status == "pending" && !can(x, caps_of(pt).publish) { p.post_name = "" }
     if p.post_name.len() == 0 && !is_floating(p.post_status) { p.post_name = bp.core.sanitize_title(p.post_title) }
     if p.post_name.len() == 0 { return }
@@ -286,10 +286,10 @@ priv fn is_blank(pt: bp.core.PostTypeDef, p: bp.core.Post) -> bool {
 // Saving.
 
 /// Drops cached answers and pages that show posts.
-priv fn posts_changed(x: Cx) needs { RestIo } { for g in ["posts", "terms", "pages"] { x.env.cache.flush_group(g) } }
+priv fn posts_changed(x: Cx) needs { RestServices } { for g in ["posts", "terms", "pages"] { x.env.cache.flush_group(g) } }
 
 /// `handle_terms()`: the terms of each taxonomy the request names.
-priv fn save_terms(x: Cx, r: Req, pt: bp.core.PostTypeDef, p: bp.core.Post) needs { RestIo } fails { bp.core.BpError } {
+priv fn save_terms(x: Cx, r: Req, pt: bp.core.PostTypeDef, p: bp.core.Post) needs { RestServices } fails { bp.core.BpError } {
     for t in rest_taxonomies(x.env, pt) {
         let base = rest_base(t.slug, t.rest_base)
         if given(r, base) { bp.db.set_post_terms(x.env.db, p, t.slug, p_ints(r, base))? }
@@ -297,7 +297,7 @@ priv fn save_terms(x: Cx, r: Req, pt: bp.core.PostTypeDef, p: bp.core.Post) need
 }
 
 /// Has the scheduler publish the post when its time comes, or forgets about it.
-priv fn schedule_publish(x: Cx, p: bp.core.Post, was: str) needs { RestIo } fails { bp.core.BpError } {
+priv fn schedule_publish(x: Cx, p: bp.core.Post, was: str) needs { RestServices } fails { bp.core.BpError } {
     if p.post_status != "future" && was != "future" { return }
     let _ = x.env.db.exec("DELETE FROM bp_cron_jobs WHERE hook = 'publish_future_post' AND args = jsonb_build_array($1::bigint)", [bp.db.p_i64(p.id)], 0)?
     if p.post_status == "future" {
@@ -306,7 +306,7 @@ priv fn schedule_publish(x: Cx, p: bp.core.Post, was: str) needs { RestIo } fail
 }
 
 /// Published without a usable title, a post is named after its id. Its guid holds the id too.
-priv fn settle_identity(x: Cx, mut p: bp.core.Post) needs { RestIo } fails { bp.core.BpError } {
+priv fn settle_identity(x: Cx, mut p: bp.core.Post) needs { RestServices } fails { bp.core.BpError } {
     if p.post_name.len() == 0 && !is_floating(p.post_status) { p.post_name = unique_slug(x, "${p.id}", p)? }
     if p.guid.len() == 0 {
         p.guid = match p.post_type {
@@ -318,11 +318,11 @@ priv fn settle_identity(x: Cx, mut p: bp.core.Post) needs { RestIo } fails { bp.
     let _ = x.env.db.exec("UPDATE bp_posts SET post_name = $2, guid = $3 WHERE id = $1", [bp.db.p_i64(p.id), bp.db.p_str(p.post_name), bp.db.p_str(p.guid)], 0)?
 }
 
-priv fn created(x: Cx, r: Req, p: bp.core.Post) -> Out needs { RestIo } fails { bp.core.BpError } {
+priv fn created(x: Cx, r: Req, p: bp.core.Post) -> Out needs { RestServices } fails { bp.core.BpError } {
     Out { status: 201, body: post_json(x, r, p)?, headers: [("Location", "${x.root}${type_base(post_type(r.route))}/${p.id}")] }
 }
 
-priv fn create_post(x: Cx, mut r: Req) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn create_post(x: Cx, mut r: Req) -> Out needs { RestServices } fails { RestErr, bp.core.BpError } {
     let pt = post_type(r.route)
     let blank = bp.core.Post { post_author: uid(x), post_type: pt.slug.clone(), post_status: "draft" }
     blank.comment_status = default_reply_status(x, pt, "comments", "default_comment_status")?
@@ -345,7 +345,7 @@ priv fn create_post(x: Cx, mut r: Req) -> Out needs { RestIo } fails { RestErr, 
 }
 
 /// `wp_save_post_revision()`: a post gets a revision when it differs from the latest one.
-priv fn needs_revision(x: Cx, pt: bp.core.PostTypeDef, p: bp.core.Post) -> bool needs { RestIo } fails { bp.core.BpError } {
+priv fn needs_revision(x: Cx, pt: bp.core.PostTypeDef, p: bp.core.Post) -> bool needs { RestServices } fails { bp.core.BpError } {
     if !pt.supports.contains("revisions") || p.post_status == "auto-draft" { return false }
     let res = x.env.db.query("SELECT post_title, post_content, post_excerpt, meta ->> 'footnotes' FROM bp_post_revisions WHERE post_id = $1 AND is_autosave = false ORDER BY created_at DESC, id DESC LIMIT 1", [bp.db.p_i64(p.id)], 0)?
     if res.rows.len() == 0 { return true }
@@ -355,7 +355,7 @@ priv fn needs_revision(x: Cx, pt: bp.core.PostTypeDef, p: bp.core.Post) -> bool 
 }
 
 /// Applies the request to a stored post and returns the result.
-priv fn save_post(x: Cx, r: Req, pt: bp.core.PostTypeDef, old: bp.core.Post, revise: bool) -> bp.core.Post needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn save_post(x: Cx, r: Req, pt: bp.core.PostTypeDef, old: bp.core.Post, revise: bool) -> bp.core.Post needs { RestServices } fails { RestErr, bp.core.BpError } {
     let p = apply_request(x, r, pt, old)?
     if is_blank(pt, p) && old.post_status != "auto-draft" { fail err("empty_content", "Content, title, and excerpt are empty.", 400) }
     apply_dates(x, r, old, mut p)?
@@ -375,7 +375,7 @@ priv fn save_post(x: Cx, r: Req, pt: bp.core.PostTypeDef, old: bp.core.Post, rev
     saved
 }
 
-priv fn update_post(x: Cx, mut r: Req, old: bp.core.Post) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn update_post(x: Cx, mut r: Req, old: bp.core.Post) -> Out needs { RestServices } fails { RestErr, bp.core.BpError } {
     let saved = save_post(x, r, post_type(r.route), old, true)?
     set_context(x, mut r, "edit")
     Out { body: post_json(x, r, saved)? }
@@ -391,7 +391,7 @@ priv fn deleted(previous: str) -> Out {
     Out { body: w.finish(), gone: true }
 }
 
-priv fn delete_post(x: Cx, mut r: Req, p: bp.core.Post) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn delete_post(x: Cx, mut r: Req, p: bp.core.Post) -> Out needs { RestServices } fails { RestErr, bp.core.BpError } {
     set_context(x, mut r, "edit")
     if p_flag(r, "force") {
         r.f.links = false

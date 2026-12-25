@@ -243,7 +243,7 @@ priv fn section_header(s: Section) -> str { "<header class=\"bp-section-head\"><
 
 // Pages.
 
-priv fn render_news_page(env: FrontEnv, info: PageInfo) -> Page needs { bp.db.Io, std.sys.Fs, BlockPlugins } fails { bp.core.BpError } {
+priv fn render_news_page(env: FrontEnv, info: PageInfo) -> Page needs { bp.db.Io, std.sys.Fs, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
     match info.kind {
         "single" | "page" => news_article(env, info)?
         "home" if info.listing.page <= 1 => news_home(env, info)?
@@ -252,12 +252,12 @@ priv fn render_news_page(env: FrontEnv, info: PageInfo) -> Page needs { bp.db.Io
     }
 }
 
-priv fn news_page(env: FrontEnv, info: PageInfo, n: News, main: str, head: str, posts: [bp.core.Post]) -> Page needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn news_page(env: FrontEnv, info: PageInfo, n: News, main: str, head: str, posts: [bp.core.Post]) -> Page needs { bp.db.Io, bp.core.Secrets } fails { bp.core.BpError } {
     let html = news_document(env, info, n, main, head)?
     Page { html, status: if info.kind == "404" { 404 } else { 200 }, tags: page_tags(info, posts, n.facts) }
 }
 
-priv fn news_home(env: FrontEnv, info: PageInfo) -> Page needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn news_home(env: FrontEnv, info: PageInfo) -> Page needs { bp.db.Io, bp.core.Secrets } fails { bp.core.BpError } {
     let sections = home_sections(env, info.options, 9)?
     let all: Vec<bp.core.Post> = []
     for s in sections { for p in s.posts { all.push(p.clone()) } }
@@ -268,7 +268,7 @@ priv fn news_home(env: FrontEnv, info: PageInfo) -> Page needs { bp.db.Io } fail
     news_page(env, info, n, main, "", all)?
 }
 
-priv fn news_missing(env: FrontEnv, info: PageInfo) -> Page needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn news_missing(env: FrontEnv, info: PageInfo) -> Page needs { bp.db.Io, bp.core.Secrets } fails { bp.core.BpError } {
     let posts = list_posts(env.db, bp.core.PostQuery { per_page: 4, no_found_rows: true })?.posts
     let n = load_news(env, info, posts)?
     let main = "<main class=\"site-main\"><section class=\"bp-band\"><div class=\"bp-missing\"><p>${say(n, "Λυπούμαστε. Δεν μπορούμε να βρούμε τη σελίδα που αναζητάτε.", "Sorry, we cannot find the page you are looking for.")}</p><h1>404</h1></div></section>"
@@ -278,7 +278,7 @@ priv fn news_missing(env: FrontEnv, info: PageInfo) -> Page needs { bp.db.Io } f
 }
 
 /// Archives of terms, authors, dates and post types, and search.
-priv fn news_archive(env: FrontEnv, info: PageInfo) -> Page needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn news_archive(env: FrontEnv, info: PageInfo) -> Page needs { bp.db.Io, bp.core.Secrets } fails { bp.core.BpError } {
     let posts = info.listing.posts
     let n = load_news(env, info, posts)?
     let main = "<main class=\"site-main\"><section class=\"bp-band\"><div class=\"bp-band__main\"><section class=\"bp-list\">${archive_head(env, info, n)}"
@@ -328,7 +328,7 @@ pub fn related_posts(env: FrontEnv, p: bp.core.Post, f: PostFacts, most: i64) ->
     out
 }
 
-priv fn news_article(env: FrontEnv, info: PageInfo) -> Page needs { bp.db.Io, BlockPlugins } fails { bp.core.BpError } {
+priv fn news_article(env: FrontEnv, info: PageInfo) -> Page needs { bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
     let .Some(p) = info.post else { return news_missing(env, info)? }
     let own = load_facts(env.db, env.registry, [p.clone()], false)?
     let article = p.post_type != "page"
@@ -367,7 +367,7 @@ priv fn news_article(env: FrontEnv, info: PageInfo) -> Page needs { bp.db.Io, Bl
 }
 
 /// The article's content, and the styles its blocks need.
-priv fn article_body(env: FrontEnv, info: PageInfo, mut b: Build, p: bp.core.Post) -> (str, str) needs { bp.db.Io, BlockPlugins } fails { bp.core.BpError } {
+priv fn article_body(env: FrontEnv, info: PageInfo, mut b: Build, p: bp.core.Post) -> (str, str) needs { bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
     if locked(p) { return ("<p>This content is password protected.</p>", "") }
     let loaded = page_context(env, info, mut b, [])?
     let content = if loaded.render.post is .Some(one) { one.post_content.clone() } else { "" }
@@ -417,7 +417,7 @@ priv fn tag_list(env: FrontEnv, n: News, p: bp.core.Post) -> str {
     if links.len() == 0 { "" } else { "<section class=\"bp-post__tags\"><h2 class=\"bp-title\">${say(n, "Ετικέτες", "Tags")}</h2><div>$links</div></section>" }
 }
 
-priv fn news_comments(env: FrontEnv, info: PageInfo, mut b: Build, p: bp.core.Post, n: News) -> str needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn news_comments(env: FrontEnv, info: PageInfo, mut b: Build, p: bp.core.Post, n: News) -> str needs { bp.db.Io, bp.core.Secrets } fails { bp.core.BpError } {
     let open = p.comment_status == "open"
     if locked(p) || (!open && p.comment_count == 0) { return "" }
     let out = "<section id=\"comments-section\" class=\"bp-post__comments\"><h2 class=\"bp-title\">${say(n, "Σχόλια", "Comments")} (${p.comment_count})</h2>"
@@ -502,7 +502,7 @@ priv fn news_footer(env: FrontEnv, info: PageInfo, n: News) -> str {
     "<footer class=\"site-footer\"><div class=\"bp-footer__row\"><a href=\"${esc_url("${home_of(env.config)}/")}\" rel=\"home\">${esc(env.config.blog_name)}</a><a href=\"${esc_url(feed_url("${home_of(env.config)}/", "", env.config))}\">RSS</a></div><p>© ${part(bp.core.unix_to_iso(info.now), 0, 4)} ${esc(env.config.blog_name)}. ${say(n, "Με επιφύλαξη κάθε νομίμου δικαιώματος.", "All rights reserved.")}</p></footer>"
 }
 
-priv fn news_document(env: FrontEnv, info: PageInfo, n: News, main: str, head: str) -> str needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn news_document(env: FrontEnv, info: PageInfo, n: News, main: str, head: str) -> str needs { bp.db.Io, bp.core.Secrets } fails { bp.core.BpError } {
     let top = news_header(env, info, n)?
     let out = std.bytes.Bytes.with_capacity(main.len() + 40_000)
     out.push_str("<!DOCTYPE html>\n<html lang=\"${esc(language(info.options))}\">\n<head>\n<meta charset=\"UTF-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n")

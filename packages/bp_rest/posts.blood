@@ -38,7 +38,7 @@ priv fn can_delete(x: Cx, p: bp.core.Post) -> bool {
 priv fn can_read_own(x: Cx, p: bp.core.Post) -> bool { if x.auth.user is .Some(u) { bp.core.user_can_read_post(u, p) } else { false } }
 
 /// `check_read_permission()`
-priv fn can_read(x: Cx, p: bp.core.Post) -> bool needs { RestIo } fails { bp.core.BpError } {
+priv fn can_read(x: Cx, p: bp.core.Post) -> bool needs { RestServices } fails { bp.core.BpError } {
     let at = p.clone()
     let steps: u64 = 0
     while steps < 20 {
@@ -98,7 +98,7 @@ priv fn permalink(x: Cx, p: bp.core.Post, path: str, terms: [bp.core.Term], auth
 }
 
 /// The names of a page's ancestors and its own, "about/team"; also of an attachment of a page.
-priv fn page_path(x: Cx, p: bp.core.Post) -> str needs { RestIo } fails { bp.core.BpError } {
+priv fn page_path(x: Cx, p: bp.core.Post) -> str needs { RestServices } fails { bp.core.BpError } {
     if p.post_parent <= 0 { return p.post_name.clone() }
     let sql = "WITH RECURSIVE up AS (SELECT id, post_parent, post_name, 1 AS n FROM bp_posts WHERE id = $1 UNION ALL SELECT p.id, p.post_parent, p.post_name, up.n + 1 FROM bp_posts p JOIN up ON p.id = up.post_parent WHERE up.n < 20) SELECT post_name FROM up ORDER BY n DESC"
     let res = x.env.db.query(sql, [bp.db.p_i64(p.post_parent)], 0)?
@@ -108,7 +108,7 @@ priv fn page_path(x: Cx, p: bp.core.Post) -> str needs { RestIo } fails { bp.cor
 }
 
 /// The link of one post on its own, reading what its permalink needs.
-priv fn post_link(x: Cx, p: bp.core.Post) -> str needs { RestIo } fails { bp.core.BpError } {
+priv fn post_link(x: Cx, p: bp.core.Post) -> str needs { RestServices } fails { bp.core.BpError } {
     let s = x.env.config.permalink_structure
     let nested = x.env.registry.get_post_type(p.post_type)
     let path = if nested is .Some(pt) { if pt.hierarchical || pt.slug == "attachment" { page_path(x, p)? } else { "" } } else { "" }
@@ -122,7 +122,7 @@ priv fn post_link(x: Cx, p: bp.core.Post) -> str needs { RestIo } fails { bp.cor
 priv const FEEDS: str = " feed rdf rss rss2 atom embed "
 
 /// `wp_unique_post_slug()` for a published post.
-priv fn unique_slug(x: Cx, slug: str, p: bp.core.Post) -> str needs { RestIo } fails { bp.core.BpError } {
+priv fn unique_slug(x: Cx, slug: str, p: bp.core.Post) -> str needs { RestServices } fails { bp.core.BpError } {
     if slug.len() == 0 || p.post_type == "nav_menu_item" { return slug.clone() }
     let pt = x.env.registry.get_post_type(p.post_type)
     let tree = if pt is .Some(d) { d.hierarchical } else { false }
@@ -167,7 +167,7 @@ priv fn hides_archive(x: Cx, slug: str, p: bp.core.Post) -> bool {
 priv fn post_ids(posts: [bp.core.Post]) -> Vec<i64> { [p.id for p in posts] }
 
 /// Reads what `write_post` needs for all these posts, leaving out what the answer does not show.
-priv fn load_set(x: Cx, r: Req, pt: bp.core.PostTypeDef, posts: [bp.core.Post]) -> PostSet needs { RestIo } fails { bp.core.BpError } {
+priv fn load_set(x: Cx, r: Req, pt: bp.core.PostTypeDef, posts: [bp.core.Post]) -> PostSet needs { RestServices } fails { bp.core.BpError } {
     let taxes = rest_taxonomies(x.env, pt)
     let ids = post_ids(posts)
     let f = r.f.clone()
@@ -190,7 +190,7 @@ priv fn load_set(x: Cx, r: Req, pt: bp.core.PostTypeDef, posts: [bp.core.Post]) 
     set
 }
 
-priv fn revision_counts(x: Cx, ids: [i64]) -> Map<i64, (i64, i64)> needs { RestIo } fails { bp.core.BpError } {
+priv fn revision_counts(x: Cx, ids: [i64]) -> Map<i64, (i64, i64)> needs { RestServices } fails { bp.core.BpError } {
     let out: Map<i64, (i64, i64)> = Map.new()
     let res = x.env.db.query("SELECT post_id, count(*), (array_agg(id ORDER BY created_at DESC, id DESC))[1] FROM bp_post_revisions WHERE post_id = ANY($1::bigint[]) GROUP BY post_id", [bp.db.p_ids(ids)], 0)?
     for r in res.rows { out.insert(bp.db.col_i64(r, 0), (bp.db.col_i64(r, 1), bp.db.col_i64(r, 2))) }
@@ -202,13 +202,13 @@ priv const REF_DEPTH: u64 = 4
 
 /// Reads the posts, terms, menus and media that the blocks in these posts show. Most posts have
 /// none of these blocks, and then nothing is read.
-priv fn load_blocks(x: Cx, mut ctx: bp.blocks.RenderContext, posts: [bp.core.Post]) needs { RestIo } fails { bp.core.BpError } {
+priv fn load_blocks(x: Cx, mut ctx: bp.blocks.RenderContext, posts: [bp.core.Post]) needs { RestServices } fails { bp.core.BpError } {
     let all = ""
     for p in posts { if p.post_content.contains("<!-- wp:") || p.post_content.contains("[") { all.push(p.post_content) } }
     load_markup(x, mut ctx, all, 0)?
 }
 
-priv fn load_markup(x: Cx, mut ctx: bp.blocks.RenderContext, all: str, depth: u64) needs { RestIo } fails { bp.core.BpError } {
+priv fn load_markup(x: Cx, mut ctx: bp.blocks.RenderContext, all: str, depth: u64) needs { RestServices } fails { bp.core.BpError } {
     if all.len() == 0 || depth >= REF_DEPTH { return }
     let db = x.env.db
     if ctx.latest_posts.len() == 0 && (all.contains("<!-- wp:latest-posts") || all.contains("<!-- wp:query") || all.contains("<!-- wp:post-template")) {
@@ -234,7 +234,7 @@ priv fn load_markup(x: Cx, mut ctx: bp.blocks.RenderContext, all: str, depth: u6
 }
 
 /// Synced patterns: a `core/block` shows the pattern whose id it holds.
-priv fn load_refs(x: Cx, mut ctx: bp.blocks.RenderContext, b: bp.blocks.Block, depth: u64) needs { RestIo } fails { bp.core.BpError } {
+priv fn load_refs(x: Cx, mut ctx: bp.blocks.RenderContext, b: bp.blocks.Block, depth: u64) needs { RestServices } fails { bp.core.BpError } {
     if b.name == "core/block" {
         let key = bp.blocks.serialize_block(b)
         if ctx.custom_rendered.contains(key) { return }
@@ -253,7 +253,7 @@ priv fn load_refs(x: Cx, mut ctx: bp.blocks.RenderContext, b: bp.blocks.Block, d
 }
 
 /// `render_block_core_page_list()` for published pages, one level inside another.
-priv fn page_list(x: Cx) -> str needs { RestIo } fails { bp.core.BpError } {
+priv fn page_list(x: Cx) -> str needs { RestServices } fails { bp.core.BpError } {
     let pages = bp.db.query_posts(x.env.db, bp.core.PostQuery { post_type: "page", orderby: "title", order: "asc", per_page: 500, no_found_rows: true })?.items
     if pages.len() == 0 { return "" }
     let b = bp.core.HtmlBuf.new()
@@ -408,7 +408,7 @@ priv fn put_text(mut s: Sink, f: Fields, name: str, raw: str, rendered: str) {
 }
 
 /// Everything of a post up to its links.
-priv fn write_post_fields(mut s: Sink, x: Cx, mut set: PostSet, p: bp.core.Post) needs { RestIo } fails { bp.core.BpError } {
+priv fn write_post_fields(mut s: Sink, x: Cx, mut set: PostSet, p: bp.core.Post) needs { RestServices } fails { bp.core.BpError } {
     let f = set.f.clone()
     let locked = is_locked(x, set, p)
     let pattern = p.post_type == "wp_block"
@@ -498,7 +498,7 @@ priv fn write_post_terms(mut s: Sink, set: PostSet, p: bp.core.Post) {
 }
 
 /// What the editor shows of the address the post would have: `get_sample_permalink()`.
-priv fn write_sample(mut s: Sink, x: Cx, set: PostSet, p: bp.core.Post) needs { RestIo } fails { bp.core.BpError } {
+priv fn write_sample(mut s: Sink, x: Cx, set: PostSet, p: bp.core.Post) needs { RestServices } fails { bp.core.BpError } {
     if !(set.pt.public && set.pt.viewable) { return }
     if has(set.f, "permalink_template") {
         let sample = bp.core.Post { post_status: "publish", post_name: "%postname%", ..p.clone() }
@@ -579,7 +579,7 @@ priv fn post_actions(x: Cx, set: PostSet, p: bp.core.Post) -> Vec<str> {
     out
 }
 
-priv fn write_post(mut s: Sink, x: Cx, r: Req, mut set: PostSet, p: bp.core.Post) needs { RestIo } fails { bp.core.BpError } {
+priv fn write_post(mut s: Sink, x: Cx, r: Req, mut set: PostSet, p: bp.core.Post) needs { RestServices } fails { bp.core.BpError } {
     s.w.begin_object()
     match p.post_type {
         "attachment" => write_media_fields(mut s, x, mut set, p)?
@@ -594,7 +594,7 @@ priv fn write_post(mut s: Sink, x: Cx, r: Req, mut set: PostSet, p: bp.core.Post
 }
 
 /// One post as its own answer.
-priv fn post_json(x: Cx, r: Req, p: bp.core.Post) -> str needs { RestIo } fails { bp.core.BpError } {
+priv fn post_json(x: Cx, r: Req, p: bp.core.Post) -> str needs { RestServices } fails { bp.core.BpError } {
     let set = load_set(x, r, post_type(r.route), [p.clone()])?
     let s = new_sink()
     write_post(mut s, x, r, mut set, p)?
@@ -604,7 +604,7 @@ priv fn post_json(x: Cx, r: Req, p: bp.core.Post) -> str needs { RestIo } fails 
 // Listings.
 
 /// A date of a query as the site's wall clock, which is what the database compares.
-priv fn site_time(x: Cx, s: str) -> str needs { RestIo } fails { bp.core.BpError } {
+priv fn site_time(x: Cx, s: str) -> str needs { RestServices } fails { bp.core.BpError } {
     let .Some(w) = parse_when(s) else { return s.clone() }
     let .Some(off) = w.offset else { return bp.core.unix_to_iso(w.local) }
     let utc = w.local - off
@@ -614,7 +614,7 @@ priv fn site_time(x: Cx, s: str) -> str needs { RestIo } fails { bp.core.BpError
     if res.rows.len() == 0 { s.clone() } else { bp.db.col_str(res.rows[0], 0) }
 }
 
-priv fn time_param(x: Cx, r: Req, name: str) -> Option<str> needs { RestIo } fails { bp.core.BpError } {
+priv fn time_param(x: Cx, r: Req, name: str) -> Option<str> needs { RestServices } fails { bp.core.BpError } {
     if !given(r, name) { return .None }
     .Some(site_time(x, p_text(r, name))?)
 }
@@ -630,7 +630,7 @@ priv fn term_filter(r: Req, tax: str, name: str, exclude: bool) -> Option<TermFi
 }
 
 /// Lists posts. What the fast listings of the database layer cannot express goes to `query_wide`.
-priv fn find_posts(x: Cx, r: Req, pt: bp.core.PostTypeDef) -> bp.core.PageResult<bp.core.Post> needs { RestIo } fails { bp.core.BpError } {
+priv fn find_posts(x: Cx, r: Req, pt: bp.core.PostTypeDef) -> bp.core.PageResult<bp.core.Post> needs { RestServices } fails { bp.core.BpError } {
     let filters: Vec<TermFilter> = []
     for t in rest_taxonomies(x.env, pt) {
         let base = rest_base(t.slug, t.rest_base)
@@ -693,7 +693,7 @@ priv fn bind(mut q: Sql, move p: pg.Param) -> str {
 }
 
 /// The same listing with every filter of the API in one query on `bp_posts`.
-priv fn query_wide(x: Cx, r: Req, q: bp.core.PostQuery, filters: Vec<TermFilter>) -> bp.core.PageResult<bp.core.Post> needs { RestIo } fails { bp.core.BpError } {
+priv fn query_wide(x: Cx, r: Req, q: bp.core.PostQuery, filters: Vec<TermFilter>) -> bp.core.PageResult<bp.core.Post> needs { RestServices } fails { bp.core.BpError } {
     let s = Sql {}
     s.text = "p.post_type = ${bind(mut s, bp.db.p_str(q.post_type))}"
     if q.statuses.contains("any") { s.text.push(" AND p.post_status NOT IN ('trash', 'auto-draft', 'inherit')") } else { s.text.push(" AND p.post_status = ANY(${bind(mut s, bp.db.p_strs(q.statuses))}::text[])") }
@@ -795,7 +795,7 @@ priv fn permit_posts(x: Cx, r: Req, method: str) fails { RestErr } {
     if pt.slug == "nav_menu_item" && !can(x, "edit_theme_options") && !can(x, "edit_posts") { fail refuse(x, "rest_cannot_view", "Sorry, you are not allowed to view menu items.") }
 }
 
-priv fn list_posts(x: Cx, r: Req) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn list_posts(x: Cx, r: Req) -> Out needs { RestServices } fails { RestErr, bp.core.BpError } {
     let pt = post_type(r.route)
     if p_text(r, "orderby") == "relevance" && p_text(r, "search").len() == 0 { fail err("rest_no_search_term_defined", "You need to define a search term to order by relevance.", 400) }
     if p_text(r, "orderby") == "include" && p_ints(r, "include").len() == 0 { fail err("rest_orderby_include_missing_include", "You need to define an include parameter to order by include.", 400) }
@@ -818,14 +818,14 @@ priv fn list_posts(x: Cx, r: Req) -> Out needs { RestIo } fails { RestErr, bp.co
 }
 
 /// Sticky posts first, as on the blog's front page.
-priv fn with_sticky(x: Cx, move posts: Vec<bp.core.Post>) -> Vec<bp.core.Post> needs { RestIo } fails { bp.core.BpError } {
+priv fn with_sticky(x: Cx, move posts: Vec<bp.core.Post>) -> Vec<bp.core.Post> needs { RestServices } fails { bp.core.BpError } {
     let out = bp.db.query_posts(x.env.db, bp.core.PostQuery { sticky: .Some(true), per_page: 100, no_found_rows: true })?.items
     for p in posts { if !p.is_sticky { out.push(p.clone()) } }
     out
 }
 
 /// Loads the post of a route's id, which must be of the route's type.
-priv fn load_post(x: Cx, r: Req, name: str) -> bp.core.Post needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn load_post(x: Cx, r: Req, name: str) -> bp.core.Post needs { RestServices } fails { RestErr, bp.core.BpError } {
     let id = p_int(r, name)
     let missing = if name == "parent" { err("rest_post_invalid_parent", "Invalid post parent ID.", 404) } else { err("rest_post_invalid_id", "Invalid post ID.", 404) }
     if id <= 0 { fail missing }
@@ -834,7 +834,7 @@ priv fn load_post(x: Cx, r: Req, name: str) -> bp.core.Post needs { RestIo } fai
     p
 }
 
-priv fn permit_post(x: Cx, r: Req, p: bp.core.Post, method: str) needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn permit_post(x: Cx, r: Req, p: bp.core.Post, method: str) needs { RestServices } fails { RestErr, bp.core.BpError } {
     match method {
         "GET" => {
             if is_edit(r) && !can_edit(x, p) { fail refuse(x, "rest_forbidden_context", "Sorry, you are not allowed to edit this post.") }
@@ -848,7 +848,7 @@ priv fn permit_post(x: Cx, r: Req, p: bp.core.Post, method: str) needs { RestIo 
     }
 }
 
-priv fn get_post_out(x: Cx, r: Req, p: bp.core.Post) -> Out needs { RestIo } fails { bp.core.BpError } {
+priv fn get_post_out(x: Cx, r: Req, p: bp.core.Post) -> Out needs { RestServices } fails { bp.core.BpError } {
     let out = Out { body: post_json(x, r, p)? }
     let pt = post_type(r.route)
     if pt.viewable { out.headers.push(("Link", "<${post_link(x, p)?}>; rel=\"alternate\"; type=text/html")) }

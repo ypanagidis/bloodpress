@@ -311,7 +311,7 @@ priv fn asked_links(all: Vec<Link>, want: Vec<str>) -> Vec<Link> {
 }
 
 /// Writes `_links`, and `_embedded` when the request asks for it, into the object being written.
-priv fn write_links(mut s: Sink, x: Cx, r: Req, all: Vec<Link>) needs { RestIo } {
+priv fn write_links(mut s: Sink, x: Cx, r: Req, all: Vec<Link>) needs { RestServices } {
     let links = if is_listing(r) { asked_links(all, r.f.want) } else { all.clone() }
     if !r.f.links || links.len() == 0 { return }
     s.w.key("_links")
@@ -343,7 +343,7 @@ priv fn write_links(mut s: Sink, x: Cx, r: Req, all: Vec<Link>) needs { RestIo }
 }
 
 /// The resource behind a link, as `_embedded` shows it.
-priv fn embedded(mut s: Sink, x: Cx, href: str) -> str needs { RestIo } {
+priv fn embedded(mut s: Sink, x: Cx, href: str) -> str needs { RestServices } {
     if s.seen.get_view(href) is .Some(b) { return b.to_owned() }
     let body = inner_get(x, cut(href, x.root.len(), href.len()))
     s.seen.insert(href.clone(), body.clone())
@@ -393,7 +393,7 @@ priv fn pick_context(move j: bp.blocks.J, f: Fields, table: str) -> bp.blocks.J 
 }
 
 /// Answers with a tree, reduced to `_fields` and with embedded resources added.
-priv fn answer(x: Cx, r: Req, move j: bp.blocks.J) -> Out needs { RestIo } {
+priv fn answer(x: Cx, r: Req, move j: bp.blocks.J) -> Out needs { RestServices } {
     let want = if j.kind == .List { r.f.want.clone() } else { [if w.starts_with("_links.") { "_links" } else { w.clone() } for w in r.f.want] }
     let body = if want.len() == 0 { j } else { pick_fields(j, want) }
     if !(r.embed is .No) {
@@ -407,7 +407,7 @@ priv fn answer(x: Cx, r: Req, move j: bp.blocks.J) -> Out needs { RestIo } {
     Out { body: body.encode() }
 }
 
-priv fn embed_tree(mut s: Sink, x: Cx, r: Req, mut j: bp.blocks.J) needs { RestIo } {
+priv fn embed_tree(mut s: Sink, x: Cx, r: Req, mut j: bp.blocks.J) needs { RestServices } {
     let links = j.copy_at(["_links"])
     if links.kind != .Obj { return }
     let out = bp.blocks.J.obj()

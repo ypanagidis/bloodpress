@@ -54,7 +54,7 @@ priv fn clean_font(j: bp.blocks.J) -> bp.blocks.J {
 priv const FACE_KEYS: str = " fontFamily fontStyle fontWeight src preview fontDisplay fontStretch ascentOverride descentOverride fontVariant fontFeatureSettings fontVariationSettings lineGapOverride sizeAdjust unicodeRange "
 
 /// The families of Google Fonts, which wordpress.org lists; kept for a day.
-priv fn google_families(x: Cx) -> bp.blocks.J needs { RestIo } fails { RestErr } {
+priv fn google_families(x: Cx) -> bp.blocks.J needs { RestServices } fails { RestErr } {
     let now = std.sys.Clock.now()
     let url = collection_url(x)
     if x.env.cache.get("rest_font_collection", url, now) is .Some(text) { if bp.blocks.J.parse(text) is .Some(j) { if j.kind == .List { return j } } }
@@ -72,7 +72,7 @@ priv fn google_families(x: Cx) -> bp.blocks.J needs { RestIo } fails { RestErr }
     list
 }
 
-priv fn collection_json(x: Cx, r: Req) -> bp.blocks.J needs { RestIo } fails { RestErr } {
+priv fn collection_json(x: Cx, r: Req) -> bp.blocks.J needs { RestServices } fails { RestErr } {
     let j = bp.blocks.J.parse(GOOGLE_FONTS) ?? bp.blocks.J.obj()
     let f = r.f
     // Only the slug is known without asking wordpress.org.
@@ -81,7 +81,7 @@ priv fn collection_json(x: Cx, r: Req) -> bp.blocks.J needs { RestIo } fails { R
     if f.links { with_links(j, [Link { allow: ["GET"], ..link("self", "$base/google-fonts") }, link("collection", base)]) } else { j }
 }
 
-priv fn collections_out(x: Cx, r: Req) -> Out needs { RestIo } fails { RestErr } {
+priv fn collections_out(x: Cx, r: Req) -> Out needs { RestServices } fails { RestErr } {
     if r.route.kind is .FontCollection {
         if p_text(r, "slug") != "google-fonts" { fail err("rest_font_collection_not_found", "Font collection not found.", 404) }
         return answer(x, r, collection_json(x, r)?)
@@ -159,13 +159,13 @@ priv fn family_settings(p: bp.core.Post) -> bp.blocks.J {
     j
 }
 
-priv fn face_ids(x: Cx, family: i64) -> Vec<i64> needs { RestIo } fails { bp.core.BpError } {
+priv fn face_ids(x: Cx, family: i64) -> Vec<i64> needs { RestServices } fails { bp.core.BpError } {
     [bp.db.col_i64(row, 0) for row in x.env.db.query("SELECT id FROM bp_posts WHERE post_parent = $1 AND post_type = 'wp_font_face' AND post_status = 'publish' ORDER BY id LIMIT 99", [bp.db.p_i64(family)], 0)?.rows]
 }
 
 priv const FAMILIES: str = "/wp/v2/font-families"
 
-priv fn family_json(x: Cx, r: Req, p: bp.core.Post) -> bp.blocks.J needs { RestIo } fails { bp.core.BpError } {
+priv fn family_json(x: Cx, r: Req, p: bp.core.Post) -> bp.blocks.J needs { RestServices } fails { bp.core.BpError } {
     let faces = face_ids(x, p.id)?
     let j = bp.blocks.J.obj()
     j.set("id", bp.blocks.J.int(p.id))
@@ -195,13 +195,13 @@ priv fn face_json(x: Cx, r: Req, p: bp.core.Post) -> bp.blocks.J {
     with_links(j, [Link { allow: ["GET", "DELETE"], ..link("self", "$family/font-faces/${p.id}") }, link("collection", "$family/font-faces"), link("parent", family)])
 }
 
-priv fn font_post(x: Cx, id: i64, kind: str) -> bp.core.Post needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn font_post(x: Cx, id: i64, kind: str) -> bp.core.Post needs { RestServices } fails { RestErr, bp.core.BpError } {
     if id > 0 { if bp.db.get_post(x.env.db, id)? is .Some(p) { if p.post_type == kind { return p } } }
     fail if kind == "wp_font_family" { err("rest_post_invalid_parent", "Invalid post parent ID.", 404) } else { err("rest_post_invalid_id", "Invalid post ID.", 404) }
 }
 
 /// The family or face of a route; a face has to belong to the family in its address.
-priv fn load_font(x: Cx, r: Req) -> bp.core.Post needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn load_font(x: Cx, r: Req) -> bp.core.Post needs { RestServices } fails { RestErr, bp.core.BpError } {
     if r.route.kind is .FontFaces { return font_post(x, p_int(r, "font_family_id"), "wp_font_family")? }
     if r.route.kind is .FontFamily {
         let p = bp.db.get_post(x.env.db, p_int(r, "id"))?
@@ -214,7 +214,7 @@ priv fn load_font(x: Cx, r: Req) -> bp.core.Post needs { RestIo } fails { RestEr
     face
 }
 
-priv fn list_fonts(x: Cx, r: Req, kind: str, parent: i64) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn list_fonts(x: Cx, r: Req, kind: str, parent: i64) -> Out needs { RestServices } fails { RestErr, bp.core.BpError } {
     let q = Sql {}
     q.text = "p.post_type = ${bind(mut q, bp.db.p_str(kind))} AND p.post_status = 'publish'"
     if parent > 0 { q.text.push(" AND p.post_parent = ${bind(mut q, bp.db.p_i64(parent))}::bigint") }
@@ -237,12 +237,12 @@ priv fn list_fonts(x: Cx, r: Req, kind: str, parent: i64) -> Out needs { RestIo 
 }
 
 /// Finds a published font by its name or slug.
-priv fn font_exists(x: Cx, kind: str, column: str, value: str) -> bool needs { RestIo } fails { bp.core.BpError } {
+priv fn font_exists(x: Cx, kind: str, column: str, value: str) -> bool needs { RestServices } fails { bp.core.BpError } {
     let sql = if column == "slug" { "SELECT 1 FROM bp_posts WHERE post_type = $1 AND post_name = $2 LIMIT 1" } else { "SELECT 1 FROM bp_posts WHERE post_type = $1 AND post_title = $2 LIMIT 1" }
     x.env.db.query(sql, [bp.db.p_str(kind), bp.db.p_str(value)], 0)?.rows.len() > 0
 }
 
-priv fn save_family(x: Cx, mut r: Req, old: Option<bp.core.Post>) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn save_family(x: Cx, mut r: Req, old: Option<bp.core.Post>) -> Out needs { RestServices } fails { RestErr, bp.core.BpError } {
     let s = font_settings(x, r, "font_family_settings", old.is_some())?
     let before_save = old.clone() ?? bp.core.Post { post_type: "wp_font_family", post_author: uid(x), post_status: "publish", comment_status: "closed", ping_status: "closed" }
     let p = before_save.clone()
@@ -294,7 +294,7 @@ priv fn check_sources(r: Req, sources: Vec<str>) fails { RestErr } {
     for f in r.files { if !sources.contains(f.field) { fail invalid_param("font_face_settings", "rest_invalid_param", "File ${f.field} must be used in font_face_settings[src].") } }
 }
 
-priv fn create_face(x: Cx, mut r: Req, family: bp.core.Post) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn create_face(x: Cx, mut r: Req, family: bp.core.Post) -> Out needs { RestServices } fails { RestErr, bp.core.BpError } {
     let s = font_settings(x, r, "font_face_settings", false)?
     let src = s.copy_at(["src"])
     let sources = [trimmed_start(one) for one in if src.is_arr() { as_strs(src) } else { [src.scalar()].to_vec() }]
@@ -337,14 +337,14 @@ priv fn create_face(x: Cx, mut r: Req, family: bp.core.Post) -> Out needs { Rest
 
 priv fn trimmed_start(s: str) -> str { cut(s, s.len() - s.trim_start().len(), s.len()) }
 
-priv fn delete_face_files(x: Cx, id: i64) needs { RestIo } fails { bp.core.BpError } {
+priv fn delete_face_files(x: Cx, id: i64) needs { RestServices } fails { bp.core.BpError } {
     for f in bp.db.get_postmeta(x.env.db, id, FACE_FILE)? {
         let path = upload_path(x, "fonts/$f")
         if path.len() > 0 { std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => {} } }
     }
 }
 
-priv fn delete_font(x: Cx, mut r: Req, p: bp.core.Post) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn delete_font(x: Cx, mut r: Req, p: bp.core.Post) -> Out needs { RestServices } fails { RestErr, bp.core.BpError } {
     if !p_flag(r, "force") { fail err("rest_trash_not_supported", "Font faces do not support trashing. Set \"force=true\" to delete.", 501) }
     set_context(x, mut r, "edit")
     r.f.links = false
@@ -359,7 +359,7 @@ priv fn delete_font(x: Cx, mut r: Req, p: bp.core.Post) -> Out needs { RestIo } 
     deleted(pick_fields(previous, r.f.want).encode())
 }
 
-priv fn fonts_out(x: Cx, mut r: Req, p: bp.core.Post) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn fonts_out(x: Cx, mut r: Req, p: bp.core.Post) -> Out needs { RestServices } fails { RestErr, bp.core.BpError } {
     match r.route.kind {
         .FontFamilies => if r.method == "POST" { save_family(x, mut r, .None)? } else { list_fonts(x, r, "wp_font_family", 0)? }
         .FontFaces => if r.method == "POST" { create_face(x, mut r, p)? } else { list_fonts(x, r, "wp_font_face", p.id)? }

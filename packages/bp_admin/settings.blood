@@ -55,7 +55,7 @@ priv fn clean_url(s: str) -> Option<str> {
 }
 
 /// `sanitize_option()`: the value to store, or `.None` to keep the old one.
-priv fn clean_option(env: AdminEnv, c: AdminCtx, name: str, value: str) -> Option<str> needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn clean_option(env: AdminEnv, c: AdminCtx, name: str, value: str) -> Option<str> needs { bp.rest.RestServices } fails { bp.core.BpError } {
     if is_switch(name) { return .Some(if value == "1" { "1" } else if name == "users_can_register" || name == "uploads_use_yearmonth_folders" { "0" } else { "" }) }
     match name {
         "blogname" | "blogdescription" => .Some(clean_text(value))
@@ -115,7 +115,7 @@ priv fn apply_zone(mut form: Vec<(str, str)>) {
     form.push(("timezone_string", ""))
 }
 
-priv fn handle_options(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn handle_options(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     need_cap(c, "manage_options")?
     if !is_post(c) || post_arg(c, "action") != "update" { fail .BadRequest("The options page you asked for does not exist.") }
     let page = clean_key(post_arg(c, "option_page"))
@@ -142,7 +142,7 @@ priv fn handle_options(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.r
 }
 
 /// Saves one option. False when the value was refused.
-priv fn save_option(env: AdminEnv, c: AdminCtx, name: str, value: str) -> bool needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn save_option(env: AdminEnv, c: AdminCtx, name: str, value: str) -> bool needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let .Some(clean) = clean_option(env, c, name, value)? else { return false }
     // A new administration address counts once its owner confirms it.
     if name == "new_admin_email" {
@@ -156,7 +156,7 @@ priv fn save_option(env: AdminEnv, c: AdminCtx, name: str, value: str) -> bool n
     true
 }
 
-priv fn request_admin_email(env: AdminEnv, c: AdminCtx, email: str) needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn request_admin_email(env: AdminEnv, c: AdminCtx, email: str) needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let hash = random_password(32, false)?
     let j = bp.blocks.J.obj()
     j.set("hash", bp.blocks.J.str(hash))
@@ -168,7 +168,7 @@ priv fn request_admin_email(env: AdminEnv, c: AdminCtx, email: str) needs { bp.r
 }
 
 /// The link in that message.
-priv fn confirm_admin_email(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn confirm_admin_email(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     need_cap(c, "manage_options")?
     let saved = bp.blocks.J.parse(bp.db.get_option(env.rest.db, "adminhash")? ?? "") ?? bp.blocks.J.obj()
     let want = saved.str_at(["hash"])
@@ -188,7 +188,7 @@ priv fn settings_notice(c: AdminCtx) -> str {
     }
 }
 
-priv fn settings_page(env: AdminEnv, c: AdminCtx, title: str, file: str, move html: str) -> http.Response needs { bp.rest.RestIo } {
+priv fn settings_page(env: AdminEnv, c: AdminCtx, title: str, file: str, move html: str) -> http.Response needs { bp.rest.RestServices } {
     let h1_end = html.find("</h1>") ?? html.len()
     let cut_at = std.num.min(h1_end + 5, html.len())
     let screen = file[..file.len() - 4].clone()
@@ -223,7 +223,7 @@ priv fn mark_format(mut v: Map<str, str>, kind: str, known: [str], now: str) {
     v.insert("$kind:custom", if in_list(known, now) { "" } else { " checked='checked'" })
 }
 
-priv fn handle_general(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn handle_general(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     need_cap(c, "manage_options")?
     let v: Map<str, str> = Map.new()
     let zone = option(c, "timezone_string")
@@ -253,7 +253,7 @@ priv fn handle_general(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.r
     settings_page(env, c, "General", "options-general.php", html)
 }
 
-priv fn handle_writing(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn handle_writing(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     need_cap(c, "manage_options")?
     let v: Map<str, str> = Map.new()
     let list = "\n${term_options(env, "category", 0, 0)?}"
@@ -262,7 +262,7 @@ priv fn handle_writing(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.r
     settings_page(env, c, "Writing", "options-writing.php", fill(env, c, WRITING, v))
 }
 
-priv fn handle_reading(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn handle_reading(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     need_cap(c, "manage_options")?
     let v: Map<str, str> = Map.new()
     let pages = "\n\t<option value=\"0\">&mdash; Select &mdash;</option>\n${page_options(env, "page", 0, ["publish"])?}"
@@ -271,7 +271,7 @@ priv fn handle_reading(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.r
     settings_page(env, c, "Reading", "options-reading.php", fill(env, c, READING, v))
 }
 
-priv fn handle_discussion(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn handle_discussion(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     need_cap(c, "manage_options")?
     let v: Map<str, str> = Map.new()
     v.insert("email_hash", bp.core.sha256_hex(std.bytes.of_str(std.text.ascii_lower_str(c.user.user_email.trim()))))
@@ -279,13 +279,13 @@ priv fn handle_discussion(env: AdminEnv, c: AdminCtx) -> http.Response needs { b
     settings_page(env, c, "Discussion", "options-discussion.php", fill(env, c, DISCUSSION, v))
 }
 
-priv fn handle_media_settings(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn handle_media_settings(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     need_cap(c, "manage_options")?
     settings_page(env, c, "Media", "options-media.php", fill(env, c, MEDIA, Map.new()))
 }
 
 /// The permalink screen saves its own form.
-priv fn handle_permalink(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn handle_permalink(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     need_cap(c, "manage_options")?
     if is_post(c) {
         need_nonce(env, c, "update-permalink")?
@@ -326,7 +326,7 @@ priv fn clean_permalink(s: str) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-priv fn handle_privacy(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn handle_privacy(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     need_cap(c, "manage_privacy_options")?
     let done = ""
     if is_post(c) {

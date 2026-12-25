@@ -11,13 +11,13 @@ priv fn is_drawn_here(name: str) -> bool {
 }
 
 /// Draws the blocks of a text that `bp.blocks` leaves to its caller.
-priv fn draw_blocks(x: Cx, mut ctx: bp.blocks.RenderContext, all: str) needs { RestIo } fails { bp.core.BpError } {
+priv fn draw_blocks(x: Cx, mut ctx: bp.blocks.RenderContext, all: str) needs { RestServices } fails { bp.core.BpError } {
     let any = false
     for n in DRAWN_HERE { if all.contains("<!-- wp:${after(n, "/")} ") { any = true } }
     if any { for b in bp.blocks.parse_blocks(all) { draw_block(x, mut ctx, b, 0)? } }
 }
 
-priv fn draw_block(x: Cx, mut ctx: bp.blocks.RenderContext, b: bp.blocks.Block, depth: u64) needs { RestIo } fails { bp.core.BpError } {
+priv fn draw_block(x: Cx, mut ctx: bp.blocks.RenderContext, b: bp.blocks.Block, depth: u64) needs { RestServices } fails { bp.core.BpError } {
     if depth > bp.blocks.MAX_BLOCK_DEPTH { return }
     if is_drawn_here(b.name) {
         let key = bp.blocks.serialize_block(b)
@@ -42,7 +42,7 @@ priv fn wrapper_class(name: str, a: bp.blocks.J, own: str) -> str {
     esc_html(out)
 }
 
-priv fn drawn(x: Cx, ctx: bp.blocks.RenderContext, name: str, a: bp.blocks.J) -> str needs { RestIo } fails { bp.core.BpError } {
+priv fn drawn(x: Cx, ctx: bp.blocks.RenderContext, name: str, a: bp.blocks.J) -> str needs { RestServices } fails { bp.core.BpError } {
     match name {
         "core/archives" => archives_html(x, a)?
         "core/calendar" => calendar_html(x, a)?
@@ -76,7 +76,7 @@ priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
 // Archives.
 
 /// `wp_get_archives()`: address, text and number of posts.
-priv fn archive_links(x: Cx, kind: str) -> Vec<(str, str, i64)> needs { RestIo } fails { bp.core.BpError } {
+priv fn archive_links(x: Cx, kind: str) -> Vec<(str, str, i64)> needs { RestServices } fails { bp.core.BpError } {
     let home = home_url(x)
     let part = match kind { "yearly" => "year", "daily" => "day", "weekly" => "week", _ => "month" }
     let out: Vec<(str, str, i64)> = []
@@ -99,7 +99,7 @@ priv fn archive_links(x: Cx, kind: str) -> Vec<(str, str, i64)> needs { RestIo }
     out
 }
 
-priv fn archives_html(x: Cx, a: bp.blocks.J) -> str needs { RestIo } fails { bp.core.BpError } {
+priv fn archives_html(x: Cx, a: bp.blocks.J) -> str needs { RestServices } fails { bp.core.BpError } {
     let counts = a.truthy("showPostCounts")
     let kind = a.str_at(["type"])
     let links = archive_links(x, kind)?
@@ -118,7 +118,7 @@ priv fn archives_html(x: Cx, a: bp.blocks.J) -> str needs { RestIo } fails { bp.
 
 // Calendar.
 
-priv fn calendar_html(x: Cx, a: bp.blocks.J) -> str needs { RestIo } fails { bp.core.BpError } {
+priv fn calendar_html(x: Cx, a: bp.blocks.J) -> str needs { RestServices } fails { bp.core.BpError } {
     let today = site_time(x, "${bp.core.unix_to_iso(x.now)}Z")?
     let year = a.i64_or("year", 0)
     let month = a.i64_or("month", 0)
@@ -177,7 +177,7 @@ priv fn avatar_img(email: str, size: i64, alt: str, class: str) -> str {
     "<img alt='${esc_html(alt)}' src='$base?s=$size&#038;d=mm&#038;r=g' srcset='$base?s=${size * 2}&#038;d=mm&#038;r=g 2x' class='avatar avatar-$size photo${if class.len() > 0 { " $class" } else { "" }}' height='$size' width='$size' loading='lazy' decoding='async'/>"
 }
 
-priv fn avatar_html(x: Cx, ctx: bp.blocks.RenderContext, a: bp.blocks.J) -> str needs { RestIo } fails { bp.core.BpError } {
+priv fn avatar_html(x: Cx, ctx: bp.blocks.RenderContext, a: bp.blocks.J) -> str needs { RestServices } fails { bp.core.BpError } {
     let id = a.i64_or("userId", 0)
     if id == 0 { if ctx.post is .Some(p) { id = p.post_author } }
     let .Some(u) = bp.db.get_user(x.env.db, id)? else { return "" }
@@ -186,7 +186,7 @@ priv fn avatar_html(x: Cx, ctx: bp.blocks.RenderContext, a: bp.blocks.J) -> str 
     "<div class=\"${wrapper_class("core/avatar", a, "")}\">${if a.truthy("isLink") { "<a href=\"${esc_html(home_url(x))}/author/${u.user_nicename}/\" target=\"${esc_html(if target.len() > 0 { target } else { "_self" })}\" class=\"wp-block-avatar__link\">$img</a>" } else { img }}</div>"
 }
 
-priv fn latest_comments_html(x: Cx, a: bp.blocks.J) -> str needs { RestIo } fails { bp.core.BpError } {
+priv fn latest_comments_html(x: Cx, a: bp.blocks.J) -> str needs { RestServices } fails { bp.core.BpError } {
     let shown = if a.has("displayExcerpt") { if a.truthy("displayExcerpt") { "excerpt" } else { "none" } } else if a.str_at(["displayContent"]).len() > 0 { a.str_at(["displayContent"]) } else { "excerpt" }
     let res = x.env.db.query("SELECT c.comment_id, c.comment_post_id, c.comment_author, c.comment_author_email, c.comment_author_url, to_char(c.comment_date AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS'), c.comment_content, c.user_id FROM bp_comments c JOIN bp_posts p ON p.id = c.comment_post_id WHERE c.comment_approved = '1' AND c.comment_type IN ('comment', '', 'pingback', 'trackback') AND p.post_status = 'publish' ORDER BY c.comment_date_gmt DESC, c.comment_id DESC LIMIT ${std.num.clamp(a.i64_or("commentsToShow", 5), 1, 100)}", [], 0)?
     let class = "${if a.truthy("displayAvatar") { "has-avatars " } else { "" }}${if a.truthy("displayDate") { "has-dates " } else { "" }}${if shown != "none" { "has-excerpts " } else { "" }}"
@@ -293,7 +293,7 @@ priv fn feed_date(s: str) -> str {
 priv fn feed_notice(text: str) -> str { "<div class=\"components-placeholder\"><div class=\"notice notice-error\">$text</div></div>" }
 
 /// The feed, kept for twelve hours; one that cannot be read is tried again after five minutes.
-priv fn read_feed(x: Cx, url: str) -> Option<str> needs { RestIo } {
+priv fn read_feed(x: Cx, url: str) -> Option<str> needs { RestServices } {
     let now = std.sys.Clock.now()
     if x.env.cache.get("rest_feed", url, now) is .Some(text) { return if text.len() > 0 { .Some(text) } else { .None } }
     let text = ""
@@ -302,7 +302,7 @@ priv fn read_feed(x: Cx, url: str) -> Option<str> needs { RestIo } {
     if text.len() > 0 { .Some(text) } else { .None }
 }
 
-priv fn rss_html(x: Cx, a: bp.blocks.J) -> str needs { RestIo } {
+priv fn rss_html(x: Cx, a: bp.blocks.J) -> str needs { RestServices } {
     let url = a.str_at(["feedURL"]).trim()
     let bare = url.trim_matches("/")
     if url.len() > 0 && (bare == home_url(x) || bare == x.env.config.site_url) { return feed_notice("Adding an RSS feed to this site’s homepage is not supported, as it could lead to a loop that slows down your site. Try using another block, like the <strong>Latest Posts</strong> block, to list posts from the site.") }

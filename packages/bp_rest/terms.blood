@@ -5,9 +5,9 @@ namespace bp.rest
 /// The capability to edit and delete terms, `edit_terms` and `delete_terms`.
 priv fn edit_terms_cap(t: bp.core.TaxonomyDef) -> str { if t.slug == "nav_menu" { "edit_theme_options" } else { "manage_categories" } }
 
-priv fn default_category(x: Cx) -> i64 needs { RestIo } fails { bp.core.BpError } { to_int(bp.db.get_option(x.env.db, "default_category")? ?? "0") }
+priv fn default_category(x: Cx) -> i64 needs { RestServices } fails { bp.core.BpError } { to_int(bp.db.get_option(x.env.db, "default_category")? ?? "0") }
 
-priv fn permit_terms(x: Cx, r: Req, method: str) needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn permit_terms(x: Cx, r: Req, method: str) needs { RestServices } fails { RestErr, bp.core.BpError } {
     let t = taxonomy(r.route)
     if method == "POST" {
         let cap = if t.hierarchical { edit_terms_cap(t) } else { term_caps(t).0 }
@@ -28,14 +28,14 @@ priv fn permit_menus(x: Cx, t: bp.core.TaxonomyDef) fails { RestErr } {
     if t.slug == "nav_menu" && !can(x, "edit_theme_options") && !can(x, "edit_posts") { fail refuse(x, "rest_cannot_view", "Sorry, you are not allowed to view menus.") }
 }
 
-priv fn load_term(x: Cx, r: Req) -> bp.core.Term needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn load_term(x: Cx, r: Req) -> bp.core.Term needs { RestServices } fails { RestErr, bp.core.BpError } {
     let id = p_int(r, "id")
     let missing = err("rest_term_invalid", "Term does not exist.", 404)
     if id <= 0 { fail missing }
     bp.db.get_term(x.env.db, id, taxonomy(r.route).slug)? ?? fail missing
 }
 
-priv fn permit_term(x: Cx, r: Req, term: bp.core.Term, method: str) needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn permit_term(x: Cx, r: Req, term: bp.core.Term, method: str) needs { RestServices } fails { RestErr, bp.core.BpError } {
     let t = taxonomy(r.route)
     let may = can(x, edit_terms_cap(t))
     match method {
@@ -54,7 +54,7 @@ priv fn permit_term(x: Cx, r: Req, term: bp.core.Term, method: str) needs { Rest
 // Reading.
 
 /// `get_term_link()`
-priv fn term_url(x: Cx, t: bp.core.Term) -> str needs { RestIo } fails { bp.core.BpError } {
+priv fn term_url(x: Cx, t: bp.core.Term) -> str needs { RestServices } fails { bp.core.BpError } {
     let home = home_url(x)
     let def = x.env.registry.get_taxonomy(t.taxonomy) ?? bp.core.TaxonomyDef { slug: t.taxonomy.clone(), name: "", singular_name: "" }
     if !def.public { return "$home/?taxonomy=${t.taxonomy}&term=${t.slug}" }
@@ -78,7 +78,7 @@ priv fn term_url(x: Cx, t: bp.core.Term) -> str needs { RestIo } fails { bp.core
 /// Settings of the site's menus: which theme location shows which menu, and which menus take new pages.
 priv struct Menus { locations: bp.blocks.J, auto_add: Vec<i64> }
 
-priv fn load_menus(x: Cx) -> Menus needs { RestIo } fails { bp.core.BpError } {
+priv fn load_menus(x: Cx) -> Menus needs { RestServices } fails { bp.core.BpError } {
     let mods = bp.blocks.J.parse(bp.db.get_option(x.env.db, "theme_mods_${x.env.config.active_theme}")? ?? "{}") ?? bp.blocks.J.obj()
     let opts = bp.blocks.J.parse(bp.db.get_option(x.env.db, "nav_menu_options")? ?? "{}") ?? bp.blocks.J.obj()
     let at = mods.copy_at(["nav_menu_locations"])
@@ -100,7 +100,7 @@ priv fn term_methods(x: Cx, t: bp.core.TaxonomyDef, kept: bool) -> Vec<str> {
     out
 }
 
-priv fn write_term(mut s: Sink, x: Cx, r: Req, t: bp.core.Term, fallback: i64, menus: Option<Menus>) needs { RestIo } fails { bp.core.BpError } {
+priv fn write_term(mut s: Sink, x: Cx, r: Req, t: bp.core.Term, fallback: i64, menus: Option<Menus>) needs { RestServices } fails { bp.core.BpError } {
     let def = taxonomy(r.route)
     let f = r.f
     s.w.begin_object()
@@ -129,15 +129,15 @@ priv fn write_term(mut s: Sink, x: Cx, r: Req, t: bp.core.Term, fallback: i64, m
     s.w.end_object()
 }
 
-priv fn menus_if(x: Cx, r: Req) -> Option<Menus> needs { RestIo } fails { bp.core.BpError } { if taxonomy(r.route).slug == "nav_menu" { .Some(load_menus(x)?) } else { .None } }
+priv fn menus_if(x: Cx, r: Req) -> Option<Menus> needs { RestServices } fails { bp.core.BpError } { if taxonomy(r.route).slug == "nav_menu" { .Some(load_menus(x)?) } else { .None } }
 
-priv fn term_out(x: Cx, r: Req, t: bp.core.Term) -> Out needs { RestIo } fails { bp.core.BpError } {
+priv fn term_out(x: Cx, r: Req, t: bp.core.Term) -> Out needs { RestServices } fails { bp.core.BpError } {
     let s = new_sink()
     write_term(mut s, x, r, t, default_category(x)?, menus_if(x, r)?)?
     Out { body: s.w.finish() }
 }
 
-priv fn list_terms(x: Cx, r: Req) -> Out needs { RestIo } fails { bp.core.BpError } {
+priv fn list_terms(x: Cx, r: Req) -> Out needs { RestServices } fails { bp.core.BpError } {
     let def = taxonomy(r.route)
     let q = Sql {}
     q.text = "tt.taxonomy = ${bind(mut q, bp.db.p_str(def.slug))}"
@@ -185,10 +185,10 @@ priv fn list_terms(x: Cx, r: Req) -> Out needs { RestIo } fails { bp.core.BpErro
 
 // Writing.
 
-priv fn terms_changed(x: Cx) needs { RestIo } { for g in ["terms", "pages"] { x.env.cache.flush_group(g) } }
+priv fn terms_changed(x: Cx) needs { RestServices } { for g in ["terms", "pages"] { x.env.cache.flush_group(g) } }
 
 /// The parent a request names, which must exist in a taxonomy that has parents.
-priv fn term_parent(x: Cx, r: Req, t: bp.core.TaxonomyDef, old: i64) -> i64 needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn term_parent(x: Cx, r: Req, t: bp.core.TaxonomyDef, old: i64) -> i64 needs { RestServices } fails { RestErr, bp.core.BpError } {
     if !given(r, "parent") { return old }
     if !t.hierarchical { fail err("rest_taxonomy_not_hierarchical", "Cannot set parent term, taxonomy is not hierarchical.", 400) }
     let id = p_int(r, "parent")
@@ -208,7 +208,7 @@ priv fn term_exists(t: bp.core.Term, tree: bool) -> RestErr {
 }
 
 /// `wp_unique_term_slug()`: a child takes its parent's slug along before a number is tried.
-priv fn unique_term_slug(x: Cx, slug: str, t: bp.core.TaxonomyDef, parent: i64) -> str needs { RestIo } fails { bp.core.BpError } {
+priv fn unique_term_slug(x: Cx, slug: str, t: bp.core.TaxonomyDef, parent: i64) -> str needs { RestServices } fails { bp.core.BpError } {
     if bp.db.get_term_by_slug(x.env.db, slug, t.slug)? is .None { return slug.clone() }
     let base = slug.clone()
     if t.hierarchical && parent > 0 {
@@ -224,7 +224,7 @@ priv fn unique_term_slug(x: Cx, slug: str, t: bp.core.TaxonomyDef, parent: i64) 
     "$base-$n"
 }
 
-priv fn create_term(x: Cx, mut r: Req) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn create_term(x: Cx, mut r: Req) -> Out needs { RestServices } fails { RestErr, bp.core.BpError } {
     let def = taxonomy(r.route)
     let parent = term_parent(x, r, def, 0)?
     let name = text_field(p_text(r, "name"))
@@ -257,7 +257,7 @@ priv fn menu_exists(name: str, old: bp.core.Term) -> RestErr {
     e
 }
 
-priv fn update_term(x: Cx, mut r: Req, old: bp.core.Term) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn update_term(x: Cx, mut r: Req, old: bp.core.Term) -> Out needs { RestServices } fails { RestErr, bp.core.BpError } {
     let def = taxonomy(r.route)
     let t = old.clone()
     t.parent = term_parent(x, r, def, old.parent)?
@@ -286,7 +286,7 @@ priv fn update_term(x: Cx, mut r: Req, old: bp.core.Term) -> Out needs { RestIo 
     term_out(x, r, saved)?
 }
 
-priv fn delete_term(x: Cx, mut r: Req, t: bp.core.Term) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn delete_term(x: Cx, mut r: Req, t: bp.core.Term) -> Out needs { RestServices } fails { RestErr, bp.core.BpError } {
     let menu = t.taxonomy == "nav_menu"
     if !p_flag(r, "force") { fail err("rest_trash_not_supported", if menu { "Menus do not support trashing. Set 'force=true' to delete." } else { "Terms do not support trashing. Set 'force=true' to delete." }, 501) }
     set_context(x, mut r, "view")
@@ -303,12 +303,12 @@ priv fn delete_term(x: Cx, mut r: Req, t: bp.core.Term) -> Out needs { RestIo } 
 
 /// Theme locations by name, with their description: those a site registers in `bp_menu_locations`.
 /// Block themes have none.
-priv fn menu_locations(x: Cx) -> bp.blocks.J needs { RestIo } fails { bp.core.BpError } {
+priv fn menu_locations(x: Cx) -> bp.blocks.J needs { RestServices } fails { bp.core.BpError } {
     let j = bp.blocks.J.parse(bp.db.get_option(x.env.db, "bp_menu_locations")? ?? "{}") ?? bp.blocks.J.obj()
     if j.kind == .Obj { j } else { bp.blocks.J.obj() }
 }
 
-priv fn save_menu_settings(x: Cx, r: Req, t: bp.core.TaxonomyDef, id: i64) needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn save_menu_settings(x: Cx, r: Req, t: bp.core.TaxonomyDef, id: i64) needs { RestServices } fails { RestErr, bp.core.BpError } {
     if t.slug != "nav_menu" { return }
     if given(r, "locations") {
         let known = menu_locations(x)?
@@ -351,7 +351,7 @@ priv fn location_json(x: Cx, known: bp.blocks.J, m: Menus, name: str) -> bp.bloc
     with_links(j, links)
 }
 
-priv fn locations_out(x: Cx, r: Req) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn locations_out(x: Cx, r: Req) -> Out needs { RestServices } fails { RestErr, bp.core.BpError } {
     let known = menu_locations(x)?
     let m = load_menus(x)?
     let one = p_text(r, "location")

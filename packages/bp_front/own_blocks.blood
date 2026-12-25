@@ -7,7 +7,7 @@ namespace bp.front
 /// Blocks whose HTML depends on the post around them.
 const POST_BLOCKS: [str; 6] = ["core/avatar", "core/post-author-biography", "core/post-comments-count", "core/post-comments-link", "core/post-time-to-read", "bp/comments-cta"]
 
-priv fn own_block(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Block, a: bp.blocks.J, pl: Place) -> bp.blocks.Block needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn own_block(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Block, a: bp.blocks.J, pl: Place) -> bp.blocks.Block needs { bp.db.Io, bp.core.Secrets } fails { bp.core.BpError } {
     let by_comment = pl.comment.is_some() && x.name == "core/avatar"
     if in_list(POST_BLOCKS, x.name) && !by_comment && !a.has("userId") {
         let class = if x.name == "core/avatar" { "" } else { text_class(a) }
@@ -391,12 +391,12 @@ priv fn home_link(env: FrontEnv, info: PageInfo, a: bp.blocks.J, pl: Place) -> s
 
 pub fn login_url(env: FrontEnv, back: str) -> str { "${site_of(env.config)}/wp-login.php${if back.len() > 0 { "?redirect_to=${bp.core.url_encode(back)}" } else { "" }}" }
 
-priv fn logout_url(env: FrontEnv, info: PageInfo, back: str) -> str {
+priv fn logout_url(env: FrontEnv, info: PageInfo, back: str) -> str needs { bp.core.Secrets } {
     let id = if info.user is .Some(u) { u.id } else { 0 }
-    "${site_of(env.config)}/wp-login.php?action=logout${if back.len() > 0 { "&redirect_to=${bp.core.url_encode(back)}" } else { "" }}&_wpnonce=${bp.core.wp_create_nonce(env.config, "log-out", id, info.token, info.now)}"
+    "${site_of(env.config)}/wp-login.php?action=logout${if back.len() > 0 { "&redirect_to=${bp.core.url_encode(back)}" } else { "" }}&_wpnonce=${bp.core.wp_create_nonce("log-out", id, info.token, info.now)}"
 }
 
-priv fn loginout(env: FrontEnv, info: PageInfo, a: bp.blocks.J) -> str {
+priv fn loginout(env: FrontEnv, info: PageInfo, a: bp.blocks.J) -> str needs { bp.core.Secrets } {
     let back = if a.truthy("redirectToCurrent") || !a.has("redirectToCurrent") { info.url.clone() } else { "" }
     let inside = info.user.is_some()
     let link = if inside { "<a rel=\"nofollow\" href=\"${esc_url(logout_url(env, info, back))}\">Log out</a>" } else { "<a rel=\"nofollow\" href=\"${esc_url(login_url(env, back))}\">Log in</a>" }

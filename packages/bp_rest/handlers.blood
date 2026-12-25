@@ -2,7 +2,7 @@ namespace bp.rest
 
 // One place that knows every kind of route: what it points at, who may use it, and what answers it.
 
-priv fn load_target(x: Cx, r: Req, mut t: Target) needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn load_target(x: Cx, r: Req, mut t: Target) needs { RestServices } fails { RestErr, bp.core.BpError } {
     match r.route.kind {
         .Post | .Autosaves | .MediaPostProcess | .MediaEdit | .MediaSideload | .MediaFinalize => { t.post = .Some(load_post(x, r, "id")?) }
         .Revisions | .Autosave => { t.post = .Some(load_post(x, r, "parent")?) }
@@ -53,13 +53,13 @@ priv fn target_comment(t: Target) -> bp.core.Comment {
     }
 }
 
-priv fn permit_me(x: Cx, r: Req, t: Target, method: str) needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn permit_me(x: Cx, r: Req, t: Target, method: str) needs { RestServices } fails { RestErr, bp.core.BpError } {
     if method == "GET" { return }
     if t.user is .None { fail err("rest_user_invalid_id", "Invalid user ID.", 404) }
     permit_user(x, r, target_user(t), method)?
 }
 
-priv fn permit(x: Cx, r: Req, t: Target, method: str) needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn permit(x: Cx, r: Req, t: Target, method: str) needs { RestServices } fails { RestErr, bp.core.BpError } {
     match r.route.kind {
         .Posts => {
             permit_posts(x, r, method)?
@@ -109,7 +109,7 @@ priv fn permit(x: Cx, r: Req, t: Target, method: str) needs { RestIo } fails { R
     }
 }
 
-priv fn handle(x: Cx, mut r: Req, t: Target) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn handle(x: Cx, mut r: Req, t: Target) -> Out needs { RestServices } fails { RestErr, bp.core.BpError } {
     match r.route.kind {
         .Index => index_out(x, r)?
         .NsIndex => namespace_out(x, r)

@@ -126,13 +126,13 @@ test "es-reindex reads its flags in any order and refuses the rest" {
 }
 
 test "es-reindex needs an Elasticsearch, and says so before it opens the database" {
-    provide { std.sys.Host, NoPlugins } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), NoPlugins } {
         let nowhere = ServerConfig { db: bp.db.DbConfig { port: 1 } }
         match try es_reindex(nowhere, ["es-reindex"]) {
             .Ok(_) => { assert false }
             .Err(e) => { assert e.message.contains("set ELASTICSEARCH_URL or EP_HOST first") }
         }
-    }
+    } }
 }
 
 test "bind_address reads IPv4 addresses only" {
@@ -144,20 +144,19 @@ test "bind_address reads IPv4 addresses only" {
 test "the site comes from options, and set variables win" {
     let options: Map<str, str> = Map.new()
     for o in [("siteurl", "https://o.gr/"), ("home", "https://o.gr"), ("blogname", "Νέα"), ("blogdescription", "d"), ("permalink_structure", ""), ("posts_per_page", "7"), ("show_on_front", "page"), ("page_on_front", "3"), ("page_for_posts", "x"), ("gmt_offset", "2"), ("stylesheet", "ipsum"), ("template", "other"), ("date_format", "")] { options.insert(o.0.clone(), o.1.clone()) }
-    let c = ServerConfig { wp_assets_dir: "/wp", secrets: Secrets { auth_key: "k", jwt_secret: "j" } }
-    let s = site_config(c, c.secrets, "7.2", options)
+    let c = ServerConfig { wp_assets_dir: "/wp", secrets: bp.core.SecretKeys { auth_key: "k", jwt_secret: "j" } }
+    let s = site_config(c, "7.2", options)
     assert s.site_url == "https://o.gr" && s.home_url == "https://o.gr" && s.blog_name == "Νέα" && s.blog_description == "d"
     assert s.permalink_structure == "" && s.posts_per_page == 7 && s.show_on_front == "page" && s.page_on_front == 3 && s.page_for_posts == 0
     assert s.gmt_offset == "2" && s.date_format == "F j, Y" && s.active_theme == "ipsum" && s.theme_dir == "/wp/wp-content/themes/ipsum"
-    assert s.auth_key == "k" && s.jwt_secret == "j"
     let own = ServerConfig { site_url: "https://e.gr", home_url: "https://h.gr", active_theme: "daily", permalinks: "/%postname%/", ..c.clone() }
-    let t = site_config(own, own.secrets, "7.2", options)
+    let t = site_config(own, "7.2", options)
     assert t.site_url == "https://e.gr" && t.home_url == "https://h.gr" && t.active_theme == "daily" && t.permalink_structure == "/%postname%/"
     // A theme name is a path, and an option can hold anything.
     options.insert("stylesheet", "../../../etc")
-    assert site_config(c, c.secrets, "7.2", options).active_theme == "ipsum"
+    assert site_config(c, "7.2", options).active_theme == "ipsum"
     let none: Map<str, str> = Map.new()
-    assert site_config(ServerConfig { port: 8123 }, Secrets {}, "7.2", none).home_url == "http://127.0.0.1:8123"
+    assert site_config(ServerConfig { port: 8123 }, "7.2", none).home_url == "http://127.0.0.1:8123"
 }
 
 test "the fingerprint follows the options" {
@@ -306,7 +305,7 @@ priv fn close_fixture(move f: Fixture) needs { SiteIo, std.sys.Stdio, SitePlugin
     let _ = try std.sys.Fs.remove_tree(config.uploads_dir)
 }
 
-priv fn get(live: Live, target: str) -> http.Response needs { SiteIo, std.sys.Stdio, Plugins } { live.handle(ask("GET", target, "", "")) }
+priv fn get(live: Live, target: str) -> http.Response needs { SiteIo, bp.core.Secrets, std.sys.Stdio, Plugins } { live.handle(ask("GET", target, "", "")) }
 
 priv fn run_sql(live: Live, sql: str) needs { SiteIo } {
     let s = live.state()
@@ -322,7 +321,7 @@ priv fn cookies(r: http.Response) -> str {
 }
 
 /// Logs in and returns the cookies as the browser would send them.
-priv fn log_in(live: Live) -> str needs { SiteIo, std.sys.Stdio, Plugins } {
+priv fn log_in(live: Live) -> str needs { SiteIo, bp.core.Secrets, std.sys.Stdio, Plugins } {
     let form = "log=admin&pwd=$PASSWORD&testcookie=1&wp-submit=1"
     let r = live.handle(ask("POST", "/wp-login.php", "Cookie: wordpress_test_cookie=WP%20Cookie%20check\r\nContent-Type: application/x-www-form-urlencoded\r\n", form))
     assert r.status == 302
@@ -337,7 +336,7 @@ priv fn between(s: str, from: str, to: str) -> str {
 }
 
 test "every kind of address reaches its handler" {
-    provide { std.sys.Host, NoPlugins } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), NoPlugins } {
         let f = open_fixture()?
         defer close_fixture(move f)
         let live: view Live = f.live
@@ -368,11 +367,11 @@ test "every kind of address reaches its handler" {
         assert home.status == 200 && body_of(home).contains("Hello world!") && body_of(home).contains("</html>")
         assert get(live, "/no/such/page/").status == 404 && live.handle(ask("POST", "/", "", "a=b")).status == 405
         assert body_of(get(live, "/sitemap.xml")).contains("<sitemapindex") && get(live, "/wp-sitemap.xml").status == 200
-    }
+    } }
 }
 
 test "a cached page needs no worker, and a write makes it stale" {
-    provide { std.sys.Host, NoPlugins } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), NoPlugins } {
         let f = open_fixture()?
         defer close_fixture(move f)
         let live: view Live = f.live
@@ -402,11 +401,11 @@ test "a cached page needs no worker, and a write makes it stale" {
         })
         drop_state(move s)
         assert live.quick(plain) is .None && body_of(live.handle(plain)).contains("Changed title")
-    }
+    } }
 }
 
 test "logging in, saving settings and seeing them at once" {
-    provide { std.sys.Host, NoPlugins } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), NoPlugins } {
         let f = open_fixture()?
         defer close_fixture(move f)
         let live: view Live = f.live
@@ -422,7 +421,7 @@ test "logging in, saving settings and seeing them at once" {
         assert saved.status == 302
         assert body_of(get(live, "/")).contains("Renamed Site")
         assert !live.refresh()?
-    }
+    } }
 }
 
 // ---------------------------------------------------------------------------
@@ -441,17 +440,17 @@ priv fn sql_text(live: Live, sql: str) -> str needs { SiteIo } {
 }
 
 test "secrets are made once and kept, and a missing schema is no site" {
-    provide { std.sys.Host, NoPlugins } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), NoPlugins } {
         let f = open_fixture()?
         defer close_fixture(move f)
         let db = bp.db.Db.open(f.config.db)?
         defer db.close()
-        let a = fill_secrets(db, Secrets { nonce_key: "given" })?
-        let b = fill_secrets(db, Secrets {})?
+        let a = fill_secrets(db, bp.core.SecretKeys { nonce_key: "given" })?
+        let b = fill_secrets(db, bp.core.SecretKeys {})?
         assert a.nonce_key == "given" && a.auth_key.len() == 64 && a.auth_key == b.auth_key && a.jwt_secret == b.jwt_secret
         assert a.auth_key != a.auth_salt && b.nonce_key != "given"
         let s = f.live.state()
-        assert Shared.with(s, { state => state.site().jwt_secret.clone() }) == b.jwt_secret
+        assert Shared.with(s, { state => state.config.secrets.jwt_secret.clone() }) == b.jwt_secret
         drop_state(move s)
         // PostgreSQL would fall back to the tables in `public`.
         let nowhere = f.config.clone()
@@ -463,7 +462,7 @@ test "secrets are made once and kept, and a missing schema is no site" {
             }
             .Err(e) => { assert e.message() == NO_SCHEMA }
         }
-    }
+    } }
 }
 
 // ---------------------------------------------------------------------------
@@ -516,7 +515,7 @@ priv fn all_clients(clients: [u64], port: u16, asks: [(str, str)], server: http.
 }
 
 test "many keep-alive clients are served at once by few workers" {
-    provide { std.sys.Host, std.tasks.PoolTasks, NoPlugins } {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), NoPlugins } {
         let f = open_fixture()?
         defer close_fixture(move f)
         let signals = std.sys.Signals.open([.Usr1])?
@@ -535,7 +534,7 @@ test "many keep-alive clients are served at once by few workers" {
             asking.join_ok()
         }
         assert good == 48 * asks.len()
-    }
+    } }
 }
 
 // ---------------------------------------------------------------------------
@@ -566,7 +565,7 @@ test "Bedrock: where themes and plugins are found" {
         assert find_content(ServerConfig { placeholders: true, ..c.clone() }, "daily").placeholder.starts_with("<svg ")
         // A theme that is not there, and a WordPress that is not in Bedrock's folder, stay as they are.
         assert !find_content(c, "ipsum").on && !find_content(ServerConfig { wp_assets_dir: WP }, "daily").on && !find_content(ServerConfig { wp_assets_dir: "$root/web" }, "daily").on
-        assert site_config(ServerConfig { wp_assets_dir: "$root/wp", active_theme: "ipsum" }, Secrets {}, "7.2", Map.new()).theme_dir == "$root/wp/wp-content/themes/ipsum"
+        assert site_config(ServerConfig { wp_assets_dir: "$root/wp", active_theme: "ipsum" }, "7.2", Map.new()).theme_dir == "$root/wp/wp-content/themes/ipsum"
         // Named folders count for any theme, and the folder of one theme leads to all of them.
         let named = find_content(ServerConfig { wp_assets_dir: WP, themes_dir: "$root/app/themes/daily", plugins_dir: "/srv/plugins" }, "ipsum")
         assert named.on && named.themes == "$root/app/themes" && named.plugins == "/srv/plugins" && named.mu_plugins == "/srv/mu-plugins"
@@ -585,7 +584,7 @@ test "Bedrock: its addresses are WordPress's own by another name" {
 }
 
 test "Bedrock: files of the site, and the admin side below /wp" {
-    provide { std.sys.Host, NoPlugins } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), NoPlugins } {
         let schema = "bpsrvt_${bp.core.random_hex(6)?}"
         let root = "/tmp/$schema"
         make_bedrock(root)?
@@ -614,15 +613,15 @@ test "Bedrock: files of the site, and the admin side below /wp" {
         run_sql(live, "UPDATE bp_options SET option_value = '' WHERE option_name = 'permalink_structure'")
         live.tick(false)
         assert get(live, "/uncategorized/hello-world/").status == 200
-    }
+    } }
 }
 
 test "the folders of Bedrock are not there for a plain WordPress" {
-    provide { std.sys.Host, NoPlugins } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), NoPlugins } {
         let f = open_fixture()?
         defer close_fixture(move f)
         for p in ["/app/themes/ipsum/style.css", "/wp/wp-login.php", "/wp-content/plugins/clock/clock.js", "/wp-content/uploads/nothing.jpg"] { assert "$p ${get(f.live, p).status}" == "$p 404" }
-    }
+    } }
 }
 
 /// The JSON of `/wp-json/bp/v1/route` for a page.
@@ -642,7 +641,7 @@ priv fn route_goal(r: http.Response) -> str fails { std.json.Bad } { std.json.Cu
 priv fn epoch_of(r: http.Response) -> u64 { std.num.parse_u64(r.header("X-BP-Cache-Epoch") ?? "") ?? 0 }
 
 test "route API: any page as JSON, kept without a worker" {
-    provide { std.sys.Host, NoPlugins } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), NoPlugins } {
         let f = open_fixture()?
         defer close_fixture(move f)
         let live: view Live = f.live
@@ -672,11 +671,11 @@ test "route API: any page as JSON, kept without a worker" {
         for r in [live.handle(ask("HEAD", route_target("/", ""), "", "")), live.quick(ask("HEAD", route_target("/", ""), "", "")) ?? http.Response.status(500)] { assert r.status == 200 && r.body.as_bytes().len() == 0 && r.body.len() == first.body.len() && epoch_of(r) == epoch_of(first) }
         // Other methods and routes beside it are what they were.
         assert live.handle(ask("POST", route_target("/", ""), "", "")).status == 404 && get(live, "/wp-json/bp/v1/routes").status == 404 && live.quick(ask("GET", "/wp-json/", "", "")) is .None
-    }
+    } }
 }
 
 test "route API: the epoch only goes up, also when the site is loaded again" {
-    provide { std.sys.Host, NoPlugins } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), NoPlugins } {
         let f = open_fixture()?
         defer close_fixture(move f)
         let live: view Live = f.live
@@ -700,7 +699,7 @@ test "route API: the epoch only goes up, also when the site is loaded again" {
         assert epoch_of(three) > epoch_of(two) && body_of(three).contains("\"site_name\":\"Renamed\"")
         // Without the plugins the table of redirects is not asked first, as for pages.
         assert route_kind(get(live, route_target("/no/such/", "")))? == "not_found 404" && route_kind(get(live, route_target("/newspapers-efimerides/", "")))? == "not_found 404"
-    }
+    } }
 }
 
 // ---------------------------------------------------------------------------
@@ -767,7 +766,7 @@ priv fn json_at(json: str, path: [str]) -> str fails { std.json.Bad } {
 }
 
 test "status: how the server is, for anyone and without secrets" {
-    provide { std.sys.Host, NoPlugins } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), NoPlugins } {
         let f = open_fixture()?
         defer close_fixture(move f)
         let live: view Live = f.live
@@ -786,11 +785,11 @@ test "status: how the server is, for anyone and without secrets" {
         let head = live.handle(ask("HEAD", STATUS_AT, "", ""))
         assert head.status == 200 && head.body.as_bytes().len() == 0
         assert live.handle(ask("POST", STATUS_AT, "", "")).status == 404
-    }
+    } }
 }
 
 test "status: an Elasticsearch and a Redis out of reach are told, their secrets are not" {
-    provide { std.sys.Host, NoPlugins } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), NoPlugins } {
         let f = open_fixture_with(bp.search.EsConfig { url: "http://127.0.0.1:1", index: "bp_test", username: "es-USER", password: "es-SECRET", api_key: "es-KEY" })?
         defer close_fixture(move f)
         let config = f.config.clone()
@@ -806,11 +805,11 @@ test "status: an Elasticsearch and a Redis out of reach are told, their secrets 
         // Saving goes on without them.
         let lines = json_lines(live)
         assert live.handle(ask("POST", "/wp-json/wp/v2/posts/1", lines, "{\"title\":\"Saved\"}")).status == 200 && body_of(get(live, "/?s=saved")).contains("Saved")
-    }
+    } }
 }
 
 /// The headers of a logged-in client of the REST API.
-priv fn json_lines(live: Live) -> str needs { SiteIo, std.sys.Stdio, Plugins } {
+priv fn json_lines(live: Live) -> str needs { SiteIo, bp.core.Secrets, std.sys.Stdio, Plugins } {
     let cookie = log_in(live)
     let nonce = body_of(live.handle(ask("GET", "/wp-admin/admin-ajax.php?action=rest-nonce", "Cookie: $cookie\r\n", "")))
     "Cookie: $cookie\r\nX-WP-Nonce: $nonce\r\nContent-Type: application/json\r\n"
@@ -836,7 +835,7 @@ priv fn link_with(html: str, part: str) -> str {
 }
 
 test "Elasticsearch follows every write of an article" {
-    provide { std.sys.Host, std.tasks.PoolTasks, NoPlugins } {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), NoPlugins } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 32 })?
         defer std.sys.Net.close_quiet(move listener)
         let es: Mutex<FakeEs> = Mutex.new(FakeEs {})
@@ -867,10 +866,10 @@ test "Elasticsearch follows every write of an article" {
             wrong.db.schema = "bpsrvt_no_such_schema"
             assert (try es_reindex(wrong, ["es-reindex", "--recreate"])).is_err() && fake_es_asked(es).len() == 0
         }
-    }
+    } }
 }
 
-priv fn sync_by_rest(live: Live, es: Mutex<FakeEs>) needs { SiteIo, std.sys.Stdio, Plugins } {
+priv fn sync_by_rest(live: Live, es: Mutex<FakeEs>) needs { SiteIo, bp.core.Secrets, std.sys.Stdio, Plugins } {
     let lines = json_lines(live)
     let _ = synced(es)
     let made = live.handle(ask("POST", "/wp-json/wp/v2/posts", lines, "{\"title\":\"Νέο\",\"status\":\"publish\"}"))
@@ -885,7 +884,7 @@ priv fn sync_by_rest(live: Live, es: Mutex<FakeEs>) needs { SiteIo, std.sys.Stdi
     assert live.handle(ask("PUT", "/wp-json/wp/v2/posts/1", "Content-Type: application/json\r\n", "{\"title\":\"x\"}")).status == 401 && get(live, "/wp-json/wp/v2/posts/1").status == 200 && synced(es).len() == 0
 }
 
-priv fn sync_by_batch(live: Live, es: Mutex<FakeEs>) needs { SiteIo, std.sys.Stdio, Plugins } {
+priv fn sync_by_batch(live: Live, es: Mutex<FakeEs>) needs { SiteIo, bp.core.Secrets, std.sys.Stdio, Plugins } {
     let lines = json_lines(live)
     let _ = synced(es)
     let r = live.handle(ask("POST", "/wp-json/batch/v1", lines, "{\"requests\":[{\"path\":\"/wp/v2/posts\",\"body\":{\"title\":\"B\",\"status\":\"publish\"}},{\"path\":\"/wp/v2/posts/1?x=1\",\"method\":\"PUT\",\"body\":{\"title\":\"C\"}},{\"path\":\"/wp/v2/nope\"}]}"))
@@ -893,7 +892,7 @@ priv fn sync_by_batch(live: Live, es: Mutex<FakeEs>) needs { SiteIo, std.sys.Std
     assert r.status == 207 && !made.is_empty() && synced(es) == ["PUT $made", "PUT 1"]
 }
 
-priv fn sync_by_screens(live: Live, es: Mutex<FakeEs>) needs { SiteIo, std.sys.Stdio, Plugins } {
+priv fn sync_by_screens(live: Live, es: Mutex<FakeEs>) needs { SiteIo, bp.core.Secrets, std.sys.Stdio, Plugins } {
     let lines = "Cookie: ${log_in(live)}\r\nContent-Type: application/x-www-form-urlencoded\r\n"
     let screen = body_of(live.handle(ask("GET", "/wp-admin/edit.php", lines, "")))
     let _ = synced(es)

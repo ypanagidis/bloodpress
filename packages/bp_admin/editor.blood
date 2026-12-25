@@ -18,7 +18,7 @@ priv fn editable_type(env: AdminEnv, slug: str) -> bp.core.PostTypeDef fails { b
 }
 
 /// Creates the auto-draft that the editor then fills, locks it and opens it.
-priv fn handle_post_new(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestIo, AdminPlugins } fails { bp.core.BpError } {
+priv fn handle_post_new(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices, AdminPlugins } fails { bp.core.BpError } {
     let slug = clean_key(get_arg(c, "post_type"))
     if slug.is_empty() { slug = "post" }
     if slug == "attachment" { return redirect(admin_url(env, "media-new.php")) }
@@ -47,7 +47,7 @@ priv fn handle_post_new(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.
 priv const CREATE_DRAFT: str = "WITH d AS (SELECT date_trunc('second', now()) AS n, set_config('synchronous_commit', 'off', true)), p AS (INSERT INTO bp_posts (post_author, post_type, post_status, post_title, comment_status, ping_status, post_date, post_date_gmt, post_modified, post_modified_gmt) SELECT $1::bigint, $2, $3, $4, $5, $6, d.n + $7::bigint * interval '1 second', d.n, d.n + $7::bigint * interval '1 second', d.n FROM d RETURNING id, post_type, post_status, post_author), l AS (INSERT INTO bp_post_locks (post_id, user_id, locked_at) SELECT p.id, p.post_author, $8::bigint FROM p RETURNING post_id), s AS (INSERT INTO bp_post_status_counts AS t (post_type, post_status, total) SELECT p.post_type, p.post_status, 1 FROM p JOIN l ON l.post_id = p.id ON CONFLICT (post_type, post_status) DO UPDATE SET total = GREATEST(0, t.total + EXCLUDED.total) RETURNING post_type, post_status), a AS (INSERT INTO bp_post_author_counts AS t (post_type, post_status, post_author, total) SELECT s.post_type, s.post_status, $1::bigint, 1 FROM s ON CONFLICT (post_type, post_status, post_author) DO UPDATE SET total = GREATEST(0, t.total + EXCLUDED.total) RETURNING post_author) SELECT p.id FROM p, a"
 
 /// Stores `draft` with a lock for its author. Only the fields named here are saved.
-priv fn create_draft(env: AdminEnv, c: AdminCtx, draft: bp.core.Post) -> bp.core.Post needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn create_draft(env: AdminEnv, c: AdminCtx, draft: bp.core.Post) -> bp.core.Post needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let res = env.rest.db.query(CREATE_DRAFT, [
         bp.db.p_i64(draft.post_author), bp.db.p_str(draft.post_type), bp.db.p_str(draft.post_status), bp.db.p_str(draft.post_title),
         bp.db.p_str(draft.comment_status), bp.db.p_str(draft.ping_status), bp.db.p_i64(c.tz_offset), bp.db.p_i64(c.now),
@@ -59,7 +59,7 @@ priv fn create_draft(env: AdminEnv, c: AdminCtx, draft: bp.core.Post) -> bp.core
     out
 }
 
-priv fn find_post(env: AdminEnv, id: i64) -> bp.core.Post needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn find_post(env: AdminEnv, id: i64) -> bp.core.Post needs { bp.rest.RestServices } fails { bp.core.BpError } {
     bp.db.get_post(env.rest.db, id)? ?? fail .NotFound("You attempted to edit an item that does not exist. Perhaps it was deleted?")
 }
 
@@ -72,7 +72,7 @@ pub fn list_file(post_type: str) -> str {
 }
 
 /// `post.php`: opening an editor, and the actions of the row links.
-priv fn handle_post(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestIo, AdminPlugins } fails { bp.core.BpError } {
+priv fn handle_post(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices, AdminPlugins } fails { bp.core.BpError } {
     let action = any_arg(c, "action")
     if action == "post-quickdraft-save" { return save_quick_draft(env, c)? }
     if action == "toggle-custom-fields" { return toggle_custom_fields(env, c)? }
@@ -112,7 +112,7 @@ priv fn after_removal(env: AdminEnv, c: AdminCtx, post: bp.core.Post) -> str {
 }
 
 /// Refuses while someone else is editing, as `wp_check_post_lock()` lets WordPress do.
-priv fn check_lock(env: AdminEnv, c: AdminCtx, id: i64) -> Option<bp.core.User> needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn check_lock(env: AdminEnv, c: AdminCtx, id: i64) -> Option<bp.core.User> needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let .Some(l) = bp.db.get_lock(env.rest.db, id)? else { return .None }
     if l.user_id == c.user.id || l.locked_at + bp.db.LOCK_WINDOW_SEC <= c.now { return .None }
     bp.db.get_user(env.rest.db, l.user_id)?
@@ -124,7 +124,7 @@ priv fn may_delete(c: AdminCtx, p: bp.core.Post) -> bool {
     bp.core.user_can_delete_post(c.user, p) && (!special || can(c, "manage_options"))
 }
 
-priv fn trash_one(env: AdminEnv, c: AdminCtx, post: bp.core.Post) needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn trash_one(env: AdminEnv, c: AdminCtx, post: bp.core.Post) needs { bp.rest.RestServices } fails { bp.core.BpError } {
     if !may_delete(c, post) { fail .Forbidden("Sorry, you are not allowed to move this item to the Trash.") }
     if check_lock(env, c, post.id)? is .Some(u) { fail .Conflict("You cannot move this item to the Trash. ${u.display_name} is currently editing.") }
     // WordPress keeps no trash for media by default.
@@ -132,13 +132,13 @@ priv fn trash_one(env: AdminEnv, c: AdminCtx, post: bp.core.Post) needs { bp.res
     let _ = bp.db.trash_post(env.rest.db, post.id, c.user.id)?
 }
 
-priv fn delete_one(env: AdminEnv, c: AdminCtx, post: bp.core.Post) needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn delete_one(env: AdminEnv, c: AdminCtx, post: bp.core.Post) needs { bp.rest.RestServices } fails { bp.core.BpError } {
     if !may_delete(c, post) { fail .Forbidden("Sorry, you are not allowed to delete this item.") }
     if post.post_type == "attachment" { delete_files(env, post)? }
     bp.db.delete_post(env.rest.db, post.id)?
 }
 
-priv fn toggle_custom_fields(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn toggle_custom_fields(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     if !nonce_ok(env, c, any_arg(c, "toggle-custom-fields-nonce"), "toggle-custom-fields") { fail .Forbidden("The link you followed has expired.") }
     let on = bp.db.get_usermeta(env.rest.db, c.user.id, "enable_custom_fields")?
     let now = if !on.is_empty() && on[0] == "1" { "" } else { "1" }
@@ -146,7 +146,7 @@ priv fn toggle_custom_fields(env: AdminEnv, c: AdminCtx) -> http.Response needs 
     redirect(back_to(env, c, admin_url(env, "edit.php")))
 }
 
-priv fn open_post(env: AdminEnv, c: AdminCtx, post: bp.core.Post) -> http.Response needs { bp.rest.RestIo, AdminPlugins } fails { bp.core.BpError } {
+priv fn open_post(env: AdminEnv, c: AdminCtx, post: bp.core.Post) -> http.Response needs { bp.rest.RestServices, AdminPlugins } fails { bp.core.BpError } {
     if !bp.core.user_can_edit_post(c.user, post) { fail .Forbidden("Sorry, you are not allowed to edit this item.") }
     if post.post_status == "trash" { fail .Conflict("You cannot edit this item because it is in the Trash. Please restore it and try again.") }
     if !get_arg(c, "get-post-lock").is_empty() {
@@ -173,9 +173,9 @@ priv fn media_scripts() -> Vec<str> {
 }
 
 /// The media library, for pages that open it.
-priv fn media_footer(env: AdminEnv, c: AdminCtx) -> str { fill(env, c, MEDIA_TEMPLATES, Map.new()) }
+priv fn media_footer(env: AdminEnv, c: AdminCtx) -> str needs { bp.core.Secrets } { fill(env, c, MEDIA_TEMPLATES, Map.new()) }
 
-priv fn editor_page(env: AdminEnv, ctx: AdminCtx, t: bp.core.PostTypeDef, post: bp.core.Post, is_new: bool) -> http.Response needs { bp.rest.RestIo, AdminPlugins } fails { bp.core.BpError } {
+priv fn editor_page(env: AdminEnv, ctx: AdminCtx, t: bp.core.PostTypeDef, post: bp.core.Post, is_new: bool) -> http.Response needs { bp.rest.RestServices, AdminPlugins } fails { bp.core.BpError } {
     let c = ctx.clone()
     let route = "/wp/v2/${t.rest_base}/${post.id}"
     let state = content_state(env, c)?
@@ -246,7 +246,7 @@ priv fn preset_styles(env: AdminEnv) -> str {
 
 /// `_WP_Editors::print_default_editor_scripts()`. A Classic block needs TinyMCE on the page; its "Edit"
 /// button does nothing without it.
-priv fn editor_defaults(env: AdminEnv, c: AdminCtx, language: str) -> str {
+priv fn editor_defaults(env: AdminEnv, c: AdminCtx, language: str) -> str needs { bp.core.Secrets } {
     let plain = fill(env, c, EDITOR_DEFAULTS, Map.new())
     if !c.user.rich_editing { return plain }
     let settings = TINYMCE_DEFAULTS.replace("[[site]]", site_url(env)).replace("[[version]]", bp.core.url_encode(env.assets.version.version)).replace("[[js:lang]]", js_str(language))
@@ -322,7 +322,7 @@ priv fn entity_modules(env: AdminEnv) -> Vec<str> {
 }
 
 /// The post media is added to, and heartbeats that stop when nobody is there.
-priv fn editor_extras(env: AdminEnv, c: AdminCtx, post: bp.core.Post) -> Vec<(str, str)> needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn editor_extras(env: AdminEnv, c: AdminCtx, post: bp.core.Post) -> Vec<(str, str)> needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let featured = if post.featured_media > 0 { post.featured_media } else { -1 }
     let about = "{\"id\":${post.id},\"nonce\":\"${nonce(env, c, "update-post_${post.id}")}\",\"featuredImageId\":$featured}"
     let months = bp.db.get_month_counts(env.rest.db, "attachment")?
@@ -372,7 +372,7 @@ priv struct EditorParts {
     blocks: str = ""
 }
 
-priv fn editor_parts(env: AdminEnv, c: AdminCtx) -> EditorParts needs { bp.rest.RestIo } {
+priv fn editor_parts(env: AdminEnv, c: AdminCtx) -> EditorParts needs { bp.rest.RestServices } {
     let key = key_of(["parts", release_key(env, c), types_key(env)])
     let now = std.sys.Clock.now()
     if env.rest.cache.get("editor_static", key, now) is .Some(text) {
@@ -414,14 +414,14 @@ priv struct ContentState {
     styles_id: i64 = 0
 }
 
-priv fn read_state(env: AdminEnv, c: AdminCtx) -> ContentState needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn read_state(env: AdminEnv, c: AdminCtx) -> ContentState needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let sql = "WITH p AS (SELECT id, post_name, post_type, post_status, xmin::text AS x FROM bp_posts WHERE post_type IN ('wp_template', 'wp_template_part', 'wp_global_styles')) SELECT COALESCE((SELECT id FROM p WHERE post_name = $1 AND post_type = 'wp_global_styles' ORDER BY (post_status = 'publish') DESC, id DESC LIMIT 1), 0), md5(COALESCE((SELECT string_agg(id || ':' || x, ',' ORDER BY id) FROM p), '') || ';' || COALESCE((SELECT string_agg(r.object_id || ':' || r.term_taxonomy_id || ':' || r.xmin::text, ',' ORDER BY r.object_id, r.term_taxonomy_id) FROM bp_term_relationships r JOIN p ON p.id = r.object_id), ''))"
     let res = env.rest.db.query(sql, [bp.db.p_str(global_styles_slug(env, c))], 0)?
     if res.rows.len() == 0 { fail .Db("the state of the templates returned no row") }
     ContentState { styles_id: bp.db.col_i64(res.rows[0], 0), version: bp.db.col_str(res.rows[0], 1) }
 }
 
-priv fn content_state(env: AdminEnv, c: AdminCtx) -> ContentState needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn content_state(env: AdminEnv, c: AdminCtx) -> ContentState needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let s = read_state(env, c)?
     if s.styles_id > 0 { return s }
     let _ = global_styles_id(env, c)?
@@ -438,7 +438,7 @@ priv struct Answers {
 
 /// `rest_preload_api_request()` over (method, path) pairs: successful answers by path, and those
 /// to OPTIONS in a map of their own.
-priv fn answer_paths(env: AdminEnv, c: AdminCtx, paths: [(str, str)]) -> Answers needs { bp.rest.RestIo } {
+priv fn answer_paths(env: AdminEnv, c: AdminCtx, paths: [(str, str)]) -> Answers needs { bp.rest.RestServices } {
     let auth = bp.core.AuthContext { user: .Some(c.user.clone()), token: c.token.clone(), auth_method: "cookie", nonce_valid: true }
     let gets: Vec<str> = []
     let options: Vec<str> = []
@@ -465,7 +465,7 @@ priv fn preload_key(env: AdminEnv, c: AdminCtx, state: ContentState, paths: [(st
 }
 
 /// Answers to `paths` from the cache, or from the API for a minute to come.
-priv fn shared_answers(env: AdminEnv, c: AdminCtx, state: ContentState, paths: [(str, str)]) -> Answers needs { bp.rest.RestIo } {
+priv fn shared_answers(env: AdminEnv, c: AdminCtx, state: ContentState, paths: [(str, str)]) -> Answers needs { bp.rest.RestServices } {
     let key = preload_key(env, c, state, paths)
     let now = std.sys.Clock.now()
     if env.rest.cache.get("editor_preload", key, now) is .Some(text) {
@@ -479,7 +479,7 @@ priv fn shared_answers(env: AdminEnv, c: AdminCtx, state: ContentState, paths: [
 
 /// The preloading middleware. The answers to the paths in `own` belong to this user or this post
 /// and are always asked for; those to the rest are shared.
-priv fn editor_answers(env: AdminEnv, c: AdminCtx, state: ContentState, paths: [(str, str)], own: [str]) -> ReadyScript needs { bp.rest.RestIo } {
+priv fn editor_answers(env: AdminEnv, c: AdminCtx, state: ContentState, paths: [(str, str)], own: [str]) -> ReadyScript needs { bp.rest.RestServices } {
     let mine: Vec<(str, str)> = []
     let shared: Vec<(str, str)> = []
     for p in paths { if in_list(own, p.1) { mine.push((p.0.clone(), p.1.clone())) } else { shared.push((p.0.clone(), p.1.clone())) } }
@@ -615,7 +615,7 @@ priv fn global_styles_slug(env: AdminEnv, c: AdminCtx) -> str { "wp-global-style
 
 /// The post that holds the user's global styles for the active theme; made when it is missing,
 /// as `WP_Theme_JSON_Resolver::get_user_global_styles_post_id()` does.
-priv fn global_styles_id(env: AdminEnv, c: AdminCtx) -> i64 needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn global_styles_id(env: AdminEnv, c: AdminCtx) -> i64 needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let slug = global_styles_slug(env, c)
     if bp.db.get_post_by_slug(env.rest.db, slug, "wp_global_styles")? is .Some(p) { return p.id }
     let made = bp.db.create_post(env.rest.db, bp.core.Post {
@@ -650,7 +650,7 @@ priv fn theme_uri(env: AdminEnv, c: AdminCtx) -> str { "${site_url(env)}/wp-cont
 priv const DEFAULT_EDITOR_CSS: str = "body{font-family:-apple-system,system-ui,\"Segoe UI\",Roboto,Oxygen-Sans,Ubuntu,Cantarell,\"Helvetica Neue\",sans-serif;font-size:18px;line-height:1.5;--wp--style--block-gap:2em}p{line-height:1.8}"
 
 /// `get_block_editor_settings()`: what every block editor gets, the theme's part included.
-priv fn common_settings(env: AdminEnv, c: AdminCtx, frame: [StyleDef]) -> bp.blocks.J needs { bp.rest.RestIo } {
+priv fn common_settings(env: AdminEnv, c: AdminCtx, frame: [StyleDef]) -> bp.blocks.J needs { bp.rest.RestServices } {
     let s = bp.blocks.J.obj()
     s.set("alignWide", bp.blocks.J.bool(false))
     s.set("allowedBlockTypes", bp.blocks.J.bool(true))
@@ -693,7 +693,7 @@ priv fn common_settings(env: AdminEnv, c: AdminCtx, frame: [StyleDef]) -> bp.blo
 /// The members of the settings that do not depend on the post or the session, for a script. They
 /// are made from the theme, the options and two capabilities. `t` is none for the site editor. `frame`
 /// are stylesheets of plugins for the frame the content is edited in.
-priv fn static_settings(env: AdminEnv, c: AdminCtx, t: Option<bp.core.PostTypeDef>, frame: [StyleDef]) -> str needs { bp.rest.RestIo } {
+priv fn static_settings(env: AdminEnv, c: AdminCtx, t: Option<bp.core.PostTypeDef>, frame: [StyleDef]) -> str needs { bp.rest.RestServices } {
     let kind = if t is .Some(d) { "type:${d.slug}:${std.text.join(d.supports, ",")}" } else { "site" }
     let key = key_of(["settings", kind, release_key(env, c), types_key(env), options_key(c), "${can(c, "edit_posts")}.${can(c, "edit_css")}.${c.classic_layout}", key_of([key_of([f.handle.clone(), f.src.clone(), f.ver.clone(), key_of(f.deps)]) for f in frame])])
     let now = std.sys.Clock.now()
@@ -941,7 +941,7 @@ priv fn own_lock(at: i64, user_id: i64) -> bp.blocks.J {
 }
 
 /// Takes the lock, or says who has it.
-priv fn lock_details(env: AdminEnv, c: AdminCtx, post: bp.core.Post) -> bp.blocks.J needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn lock_details(env: AdminEnv, c: AdminCtx, post: bp.core.Post) -> bp.blocks.J needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let lock = bp.db.acquire_lock(env.rest.db, post.id, c.user.id, c.now)?
     if lock.user_id == c.user.id { return own_lock(lock.locked_at, lock.user_id) }
     let out = bp.blocks.J.obj()
@@ -981,7 +981,7 @@ priv fn add_site_settings(mut s: bp.blocks.J, env: AdminEnv, c: AdminCtx) {
 
 /// The members of the settings that belong to this post and this user, for a script. They are
 /// never cached: they hold nonces, the lock and the user's own choices.
-priv fn post_settings(env: AdminEnv, c: AdminCtx, t: bp.core.PostTypeDef, post: bp.core.Post, lock: bp.blocks.J, is_new: bool, no_custom_fields: bool) -> str needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn post_settings(env: AdminEnv, c: AdminCtx, t: bp.core.PostTypeDef, post: bp.core.Post, lock: bp.blocks.J, is_new: bool, no_custom_fields: bool) -> str needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let s = bp.blocks.J.obj()
     s.set("richEditingEnabled", bp.blocks.J.bool(c.user.rich_editing))
     s.set("postLock", lock.clone())
@@ -1021,7 +1021,7 @@ priv fn meta_box_area(place: str, inside: str) -> str {
     "\t\t\t<form class=\"metabox-location-$place\" onsubmit=\"return false;\">\n\t\t\t<div id=\"poststuff\" class=\"sidebar-open\">\n\t\t\t\t<div id=\"postbox-container-2\" class=\"postbox-container\">\n\t\t\t\t\t<div id=\"$place-sortables\" class=\"meta-box-sortables\">$inside</div>\t\t\t\t</div>\n\t\t\t</div>\n\t\t</form>\n"
 }
 
-priv fn editor_dom(env: AdminEnv, c: AdminCtx, t: bp.core.PostTypeDef, post: bp.core.Post, heading: str, boxes: MetaBoxAreas) -> str {
+priv fn editor_dom(env: AdminEnv, c: AdminCtx, t: bp.core.PostTypeDef, post: bp.core.Post, heading: str, boxes: MetaBoxAreas) -> str needs { bp.core.Secrets } {
     let h = bp.core.HtmlBuf.new()
     let title = esc(heading)
     h.raw("\n<div class=\"block-editor\">\n\t<h1 class=\"screen-reader-text hide-if-no-js\">$title</h1>\n\t<div id=\"editor\" class=\"block-editor__container hide-if-no-js\"></div>\n\t<div id=\"metaboxes\" class=\"hidden\">\n\t\t\t<form class=\"metabox-base-form\">\n\t")
@@ -1088,7 +1088,7 @@ priv fn add_box(mut area: MetaBoxArea, html: str, name: str) {
 
 /// Saves the boxes a form carries. The editor sends all of them after it has saved the post itself
 /// over the REST API, with `meta-box-loader=1` in the address.
-priv fn save_meta_boxes(env: AdminEnv, c: AdminCtx, post: bp.core.Post) -> http.Response needs { bp.rest.RestIo, AdminPlugins } fails { bp.core.BpError } {
+priv fn save_meta_boxes(env: AdminEnv, c: AdminCtx, post: bp.core.Post) -> http.Response needs { bp.rest.RestServices, AdminPlugins } fails { bp.core.BpError } {
     need_nonce(env, c, "update-post_${post.id}")?
     if !bp.core.user_can_edit_post(c.user, post) { fail .Forbidden("Sorry, you are not allowed to edit this item.") }
     if post.post_status == "trash" { fail .Conflict("You cannot edit this item because it is in the Trash. Please restore it and try again.") }
@@ -1103,7 +1103,7 @@ priv fn save_meta_boxes(env: AdminEnv, c: AdminCtx, post: bp.core.Post) -> http.
 // ---------------------------------------------------------------------------
 
 /// The post a site editor address names: `?postId=5` or `?p=/page/5`.
-priv fn site_editor_post(env: AdminEnv, c: AdminCtx) -> Option<bp.core.Post> needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn site_editor_post(env: AdminEnv, c: AdminCtx) -> Option<bp.core.Post> needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let id = to_id(get_arg(c, "postId"))
     if id == 0 { id = to_id(std.text.strip_prefix(get_arg(c, "p"), "/page/") ?? "") }
     if id == 0 { return .None }
@@ -1111,7 +1111,7 @@ priv fn site_editor_post(env: AdminEnv, c: AdminCtx) -> Option<bp.core.Post> nee
     if bp.core.user_can_edit_post(c.user, p) { .Some(p) } else { .None }
 }
 
-priv fn handle_site_editor(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn handle_site_editor(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     if !can(c, "edit_theme_options") {
         return die_page(403, "WordPress › Error", "<h1>You need a higher level of permission.</h1><p>Sorry, you are not allowed to edit theme options on this site.</p>")
     }
@@ -1319,14 +1319,14 @@ priv fn time_diff(from: i64, to: i64) -> str {
 }
 
 /// Everything saved for a post, oldest first.
-priv fn all_revisions(env: AdminEnv, post_id: i64) -> Vec<bp.core.Revision> needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn all_revisions(env: AdminEnv, post_id: i64) -> Vec<bp.core.Revision> needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let out = bp.db.list_revisions(env.rest.db, post_id)?
     for a in bp.db.list_autosaves(env.rest.db, post_id)? { out.push(a.clone()) }
     out.sort_by { a, b => a.id.cmp(b.id) }
     out
 }
 
-priv fn revision_json(env: AdminEnv, c: AdminCtx, post: bp.core.Post, r: bp.core.Revision, author: bp.core.User, current: bool) -> bp.blocks.J {
+priv fn revision_json(env: AdminEnv, c: AdminCtx, post: bp.core.Post, r: bp.core.Revision, author: bp.core.User, current: bool) -> bp.blocks.J needs { bp.core.Secrets } {
     let when = bp.core.iso_to_unix(r.created_at) ?? 0
     let local = bp.core.unix_to_iso(when + c.tz_offset)
     let j = bp.blocks.J.obj()
@@ -1347,7 +1347,7 @@ priv fn revision_json(env: AdminEnv, c: AdminCtx, post: bp.core.Post, r: bp.core
 }
 
 /// `wp_prepare_revisions_for_js()`.
-priv fn revisions_settings(env: AdminEnv, c: AdminCtx, post: bp.core.Post, selected: bp.core.Revision, from: i64) -> str needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn revisions_settings(env: AdminEnv, c: AdminCtx, post: bp.core.Post, selected: bp.core.Revision, from: i64) -> str needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let all = all_revisions(env, post.id)?
     let newest: i64 = 0
     for r in all {
@@ -1384,7 +1384,7 @@ priv fn revisions_settings(env: AdminEnv, c: AdminCtx, post: bp.core.Post, selec
     "var _wpRevisionsSettings = ${script_json(j.encode())};"
 }
 
-priv fn handle_revision(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn handle_revision(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let id = to_id(any_arg(c, "revision"))
     if id == 0 { id = to_id(any_arg(c, "to")) }
     let .Some(rev) = bp.db.get_revision(env.rest.db, id)? else { return redirect(admin_url(env, "edit.php")) }

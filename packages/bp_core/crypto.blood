@@ -330,19 +330,13 @@ pub fn wp_password_needs_rehash(stored_hash: str) -> bool {
 
 /// `wp_salt()`: the key and salt of a scheme, joined. Unknown schemes derive their salt from
 /// the auth key, as WordPress does from `secret_key`.
-pub fn wp_salt(cfg: SiteConfig, scheme: str) -> str {
-    match scheme {
-        "auth" => "${cfg.auth_key}${cfg.auth_salt}"
-        "secure_auth" => "${cfg.secure_auth_key}${cfg.secure_auth_salt}"
-        "logged_in" => "${cfg.logged_in_key}${cfg.logged_in_salt}"
-        "nonce" => "${cfg.nonce_key}${cfg.nonce_salt}"
-        _ => "${cfg.auth_key}${hmac_md5_hex(cfg.auth_key, scheme)}"
-    }
+pub fn wp_salt(scheme: str) -> str needs { Secrets } {
+    Secrets.salt(scheme)
 }
 
 /// `wp_hash()`: HMAC-MD5 of `data` under the scheme's salt.
-pub fn wp_hash(cfg: SiteConfig, data: str, scheme: str) -> str {
-    hmac_md5_hex(wp_salt(cfg, scheme), data)
+pub fn wp_hash(data: str, scheme: str) -> str needs { Secrets } {
+    hmac_md5_hex(wp_salt(scheme), data)
 }
 
 /// `ceil(now / 43200)`.
@@ -351,23 +345,23 @@ pub fn wp_nonce_tick(now_unix: i64) -> i64 {
     if now_unix % NONCE_TICK_SECONDS > 0 { whole + 1 } else { whole }
 }
 
-priv fn nonce_for_tick(cfg: SiteConfig, tick: i64, action: str, user_id: i64, token: str) -> str {
+priv fn nonce_for_tick(tick: i64, action: str, user_id: i64, token: str) -> str needs { Secrets } {
     // substr($hash, -12, 10) of 32 hex digits.
-    let hash = wp_hash(cfg, "$tick|$action|$user_id|$token", "nonce")
+    let hash = wp_hash("$tick|$action|$user_id|$token", "nonce")
     hash[20..30].clone()
 }
 
-pub fn wp_create_nonce(cfg: SiteConfig, action: str, user_id: i64, token: str, now_unix: i64) -> str {
-    nonce_for_tick(cfg, wp_nonce_tick(now_unix), action, user_id, token)
+pub fn wp_create_nonce(action: str, user_id: i64, token: str, now_unix: i64) -> str needs { Secrets } {
+    nonce_for_tick(wp_nonce_tick(now_unix), action, user_id, token)
 }
 
 /// 1 for a nonce from the current 12-hour tick, 2 for the one before, 0 when invalid.
-pub fn wp_verify_nonce(cfg: SiteConfig, nonce: str, action: str, user_id: i64, token: str, now_unix: i64) -> i64 {
+pub fn wp_verify_nonce(nonce: str, action: str, user_id: i64, token: str, now_unix: i64) -> i64 needs { Secrets } {
     if nonce.len() != 10 { return 0 }
     let given = std.bytes.of_str(nonce)
     let tick = wp_nonce_tick(now_unix)
-    if std.crypto.ct_eq(std.bytes.of_str(nonce_for_tick(cfg, tick, action, user_id, token)), given) { return 1 }
-    if std.crypto.ct_eq(std.bytes.of_str(nonce_for_tick(cfg, tick - 1, action, user_id, token)), given) { return 2 }
+    if std.crypto.ct_eq(std.bytes.of_str(nonce_for_tick(tick, action, user_id, token)), given) { return 1 }
+    if std.crypto.ct_eq(std.bytes.of_str(nonce_for_tick(tick - 1, action, user_id, token)), given) { return 2 }
     0
 }
 
@@ -409,9 +403,9 @@ priv fn pass_frag(user_pass: str) -> str {
 
 /// The value of an auth cookie, `login|expiration|token|hmac`, before URL encoding.
 /// `scheme` is `auth`, `secure_auth` or `logged_in`.
-pub fn build_auth_cookie(cfg: SiteConfig, user: User, expiration: i64, token: str, scheme: str) -> str {
+pub fn build_auth_cookie(user: User, expiration: i64, token: str, scheme: str) -> str needs { Secrets } {
     let login: view str = user.user_login
-    let key = wp_hash(cfg, "$login|${pass_frag(user.user_pass)}|$expiration|$token", scheme)
+    let key = wp_hash("$login|${pass_frag(user.user_pass)}|$expiration|$token", scheme)
     let mac = std.crypto.hmac_sha256(std.bytes.of_str(key), std.bytes.of_str("$login|$expiration|$token"))
     "$login|$expiration|$token|${hex_lower(mac)}"
 }
@@ -428,18 +422,18 @@ pub fn parse_auth_cookie(raw: str) -> Option<(str, i64, str, str)> {
 
 /// The session token when the cookie is genuine, belongs to `user` and has not expired.
 /// The caller must still look the token up in the user's sessions, as WordPress does.
-pub fn verify_auth_cookie(cfg: SiteConfig, raw: str, user: User, scheme: str, now_unix: i64) -> Option<str> {
-    verify_auth_cookie_grace(cfg, raw, user, scheme, now_unix, 0)
+pub fn verify_auth_cookie(raw: str, user: User, scheme: str, now_unix: i64) -> Option<str> needs { Secrets } {
+    verify_auth_cookie_grace(raw, user, scheme, now_unix, 0)
 }
 
 /// `verify_auth_cookie` that also accepts a cookie expired for at most `grace_sec`. WordPress
 /// gives POST and Ajax requests an hour (3600) so a long edit is not lost.
-pub fn verify_auth_cookie_grace(cfg: SiteConfig, raw: str, user: User, scheme: str, now_unix: i64, grace_sec: i64) -> Option<str> {
+pub fn verify_auth_cookie_grace(raw: str, user: User, scheme: str, now_unix: i64, grace_sec: i64) -> Option<str> needs { Secrets } {
     let .Some(parts) = parse_auth_cookie(raw) else { return .None }
     let (login, expiration, token, _) = parts
     if user.id <= 0 || login.is_empty() || login != user.user_login { return .None }
     if expiration < now_unix - grace_sec { return .None }
-    let want = build_auth_cookie(cfg, user, expiration, token, scheme)
+    let want = build_auth_cookie(user, expiration, token, scheme)
     let given = if raw.contains("|") { raw.clone() } else { url_decode_path(raw) }
     if !std.crypto.ct_eq(std.bytes.of_str(want), std.bytes.of_str(given)) { return .None }
     .Some(token)
@@ -449,10 +443,25 @@ pub fn verify_auth_cookie_grace(cfg: SiteConfig, raw: str, user: User, scheme: s
 
 const JWT_HEADER: str = "{\"typ\":\"JWT\",\"alg\":\"HS256\"}"
 
+/// Signs an HS256 token using the active `Secrets` service.
+pub fn sign_jwt(user_id: i64, iss: str, now_unix: i64, ttl_sec: i64) -> str needs { Secrets } {
+    sign_jwt_with(Secrets.jwt_secret(), user_id, iss, now_unix, ttl_sec)
+}
+
+/// Verifies an HS256 token using the active `Secrets` service.
+pub fn verify_jwt(token: str, now_unix: i64) -> Option<i64> needs { Secrets } {
+    verify_jwt_with(Secrets.jwt_secret(), token, now_unix)
+}
+
+/// Verifies an HS256 token and its `iss` claim using the active `Secrets` service.
+pub fn verify_jwt_issuer(token: str, iss: str, now_unix: i64) -> Option<i64> needs { Secrets } {
+    verify_jwt_issuer_with(Secrets.jwt_secret(), token, iss, now_unix)
+}
+
 /// An HS256 token with the payload of `jwt-authentication-for-wp-rest-api`:
 /// `iss`, `iat`, `nbf`, `exp` and `data.user.id` (a string, as PHP emits it).
 /// An empty secret gives an empty string: the plugin refuses to sign without one.
-pub fn sign_jwt(secret: str, user_id: i64, iss: str, now_unix: i64, ttl_sec: i64) -> str {
+pub fn sign_jwt_with(secret: str, user_id: i64, iss: str, now_unix: i64, ttl_sec: i64) -> str {
     if secret.is_empty() { return "" }
     let w = std.json.Writer.new()
     w.begin_object()
@@ -480,13 +489,13 @@ pub fn sign_jwt(secret: str, user_id: i64, iss: str, now_unix: i64, ttl_sec: i64
     "$head.$body.${std.enc.base64_str(mac, .UrlNoPad)}"
 }
 
-/// The user id of a genuine HS256 token that is valid at `now_unix`.
-pub fn verify_jwt(secret: str, token: str, now_unix: i64) -> Option<i64> {
+/// The user id of a genuine HS256 token signed with `secret` that is valid at `now_unix`.
+pub fn verify_jwt_with(secret: str, token: str, now_unix: i64) -> Option<i64> {
     try { jwt_user_id(secret, token, .None, now_unix)? } catch { std.json.Bad { .. } | std.Malformed { .. } | std.Overflow { .. } => .None }
 }
 
-/// `verify_jwt` that also requires `iss`, which the plugin compares with the site URL.
-pub fn verify_jwt_issuer(secret: str, token: str, iss: str, now_unix: i64) -> Option<i64> {
+/// `verify_jwt_with` that also requires `iss`, which the plugin compares with the site URL.
+pub fn verify_jwt_issuer_with(secret: str, token: str, iss: str, now_unix: i64) -> Option<i64> {
     try { jwt_user_id(secret, token, .Some(iss.clone()), now_unix)? } catch { std.json.Bad { .. } | std.Malformed { .. } | std.Overflow { .. } => .None }
 }
 

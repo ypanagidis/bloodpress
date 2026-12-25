@@ -164,7 +164,7 @@ pub fn plugin_page(c: AdminCtx, title: str, content: str) -> AdminPage {
 }
 
 /// Answers `?page=...`; `.None` when no plugin knows the page.
-priv fn plugin_screen(env: AdminEnv, c: AdminCtx) -> Option<http.Response> needs { bp.rest.RestIo, AdminPlugins } fails { bp.core.BpError } {
+priv fn plugin_screen(env: AdminEnv, c: AdminCtx) -> Option<http.Response> needs { bp.rest.RestServices, AdminPlugins } fails { bp.core.BpError } {
     let page = get_arg(c, "page")
     if page.is_empty() { return .None }
     for i in c.menu_items { if i.slug == page { need_cap(c, i.capability)? } }

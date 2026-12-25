@@ -49,7 +49,7 @@ struct FeedPlan {
 }
 
 /// Makes a feed, or `.None` when what it is of does not exist.
-priv fn feed(env: FrontEnv, options: SiteOptions, kind: str, scope: str, slug: str) -> Option<FrontAnswer> needs { FrontIo, BlockPlugins } fails { bp.core.BpError } {
+priv fn feed(env: FrontEnv, options: SiteOptions, kind: str, scope: str, slug: str) -> Option<FrontAnswer> needs { FrontServices, BlockPlugins } fails { bp.core.BpError } {
     if scope == "comments" || scope == "post" { return comment_feed(env, options, kind, if scope == "post" { .Some(to_i64(slug)) } else { .None })? }
     let home = home_of(env.config)
     let .Some(found) = feed_plan(env, options, kind, scope, slug)? else { return .None }
@@ -106,7 +106,7 @@ priv fn feed_plan(env: FrontEnv, options: SiteOptions, kind: str, scope: str, sl
 }
 
 /// `the_content()` of each post, blocks and all.
-priv fn feed_contents(env: FrontEnv, info: PageInfo) -> Vec<str> needs { bp.db.Io, BlockPlugins } fails { bp.core.BpError } {
+priv fn feed_contents(env: FrontEnv, info: PageInfo) -> Vec<str> needs { bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
     let b = Build { loop_content: true }
     let loaded = page_context(env, info, mut b, [])?
     let posts = loaded.render.main_query ?? []

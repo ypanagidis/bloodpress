@@ -18,7 +18,7 @@ priv fn load_comments(env: FrontEnv, mut b: Build, post_id: i64) -> Vec<bp.core.
     found
 }
 
-priv fn expand_comments(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Block, a: bp.blocks.J, pl: Place) -> bp.blocks.Block needs { bp.db.Io, BlockPlugins } fails { bp.core.BpError } {
+priv fn expand_comments(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Block, a: bp.blocks.J, pl: Place) -> bp.blocks.Block needs { bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
     let .Some(p) = pl.post else { return finished(x, "") }
     if pl.in_loop || locked(p) { return finished(x, "") }
     let all = load_comments(env, mut b, p.id)?
@@ -30,7 +30,7 @@ priv fn expand_comments(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.block
     out
 }
 
-priv fn comment_items(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Block, pl: Place, all: [bp.core.Comment], parent: i64, depth: i64, deepest: i64, mut out: bp.blocks.Block) needs { bp.db.Io, BlockPlugins } fails { bp.core.BpError } {
+priv fn comment_items(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Block, pl: Place, all: [bp.core.Comment], parent: i64, depth: i64, deepest: i64, mut out: bp.blocks.Block) needs { bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
     let .Some(p) = pl.post else { return }
     let seen: Vec<i64> = []
     if parent == 0 { for c in all { seen.push(c.comment_id) } }
@@ -139,7 +139,7 @@ priv fn comments_title(env: FrontEnv, a: bp.blocks.J, pl: Place) -> str {
 }
 
 /// `comment_form()` as block themes get it.
-priv fn comment_form(env: FrontEnv, info: PageInfo, a: bp.blocks.J, pl: Place) -> str {
+priv fn comment_form(env: FrontEnv, info: PageInfo, a: bp.blocks.J, pl: Place) -> str needs { bp.core.Secrets } {
     let .Some(p) = pl.post else { return "" }
     if p.comment_status != "open" || locked(p) || pl.in_loop { return "" }
     let wrap = wrapper_attrs(env.theme, "core/post-comments-form", a, "comment-respond ${text_class(a)}".trim())
@@ -161,7 +161,7 @@ priv fn comment_form(env: FrontEnv, info: PageInfo, a: bp.blocks.J, pl: Place) -
     out.push("<p class=\"form-submit wp-block-button\"><input name=\"submit\" type=\"submit\" id=\"submit\" class=\"wp-block-button__link wp-element-button\" value=\"Post Comment\" /> <input type='hidden' name='comment_post_ID' value='${p.id}' id='comment_post_ID' />\n<input type='hidden' name='comment_parent' id='comment_parent' value='0' />\n</p>")
     if info.user is .Some(u) {
         if bp.core.user_has_cap(u, "unfiltered_html") {
-            let nonce = bp.core.wp_create_nonce(env.config, "unfiltered-html-comment_${p.id}", u.id, info.token, info.now)
+            let nonce = bp.core.wp_create_nonce("unfiltered-html-comment_${p.id}", u.id, info.token, info.now)
             out.push("<input type=\"hidden\" id=\"_wp_unfiltered_html_comment_disabled\" name=\"_wp_unfiltered_html_comment_disabled\" value=\"$nonce\" /><script>\n(function(){if(window===window.parent){document.getElementById('_wp_unfiltered_html_comment_disabled').name='_wp_unfiltered_html_comment';}})();\n//# sourceURL=wp_comment_form_unfiltered_html_nonce\n</script>\n")
         }
     }

@@ -76,7 +76,7 @@ priv fn defined(x: Cx, r: Req, move j: bp.blocks.J, all: str, items: str) -> bp.
     with_links(out, [link("collection", "${x.root}/wp/v2/$all"), link("wp:items", "${x.root}$items")])
 }
 
-priv fn types_out(x: Cx, r: Req) -> Out needs { RestIo } fails { RestErr } {
+priv fn types_out(x: Cx, r: Req) -> Out needs { RestServices } fails { RestErr } {
     let one = p_text(r, "type")
     if r.route.kind is .Type {
         let .Some(pt) = x.env.registry.get_post_type(one) else { fail err("rest_type_invalid", "Invalid post type.", 404) }
@@ -127,7 +127,7 @@ priv fn taxonomy_json(x: Cx, t: bp.core.TaxonomyDef) -> bp.blocks.J {
     j
 }
 
-priv fn taxonomies_out(x: Cx, r: Req) -> Out needs { RestIo } fails { RestErr } {
+priv fn taxonomies_out(x: Cx, r: Req) -> Out needs { RestServices } fails { RestErr } {
     if r.route.kind is .Taxonomy {
         let .Some(t) = x.env.registry.get_taxonomy(p_text(r, "taxonomy")) else { fail err("rest_taxonomy_invalid", "Invalid taxonomy.", 404) }
         return answer(x, r, defined(x, r, taxonomy_json(x, t), "taxonomies", term_base(t)))
@@ -179,7 +179,7 @@ priv fn permit_statuses(x: Cx, r: Req) fails { RestErr } {
     if !s.public && (is_internal(s.slug) || !can(x, "edit_posts")) { fail refuse(x, "rest_cannot_read_status", "Cannot view status.") }
 }
 
-priv fn statuses_out(x: Cx, r: Req) -> Out needs { RestIo } fails { RestErr } {
+priv fn statuses_out(x: Cx, r: Req) -> Out needs { RestServices } fails { RestErr } {
     if r.route.kind is .Status {
         let .Some(s) = x.env.registry.get_status(p_text(r, "status")) else { fail err("rest_status_invalid", "Invalid status.", 404) }
         return answer(x, r, status_json(x, r, s))
@@ -205,7 +205,7 @@ priv fn settings_schema() -> bp.blocks.J {
     (bp.blocks.J.parse(SCHEMAS[std.num.max(ROUTES[i].2, 0).to_u64()].0) ?? bp.blocks.J.obj()).copy_at(["properties"])
 }
 
-priv fn settings_out(x: Cx, r: Req) -> Out needs { RestIo } fails { bp.core.BpError } {
+priv fn settings_out(x: Cx, r: Req) -> Out needs { RestServices } fails { bp.core.BpError } {
     let schema = settings_schema()
     let names: Vec<str> = []
     for s in SETTINGS { names.push(s.1.clone()) }
@@ -244,7 +244,7 @@ priv fn clean_setting(name: str, v: bp.blocks.J) -> str {
     }
 }
 
-priv fn save_settings(x: Cx, r: Req) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn save_settings(x: Cx, r: Req) -> Out needs { RestServices } fails { RestErr, bp.core.BpError } {
     for s in SETTINGS {
         if !r.p.has(s.0) { continue }
         match r.p.get(s.0) {
@@ -265,7 +265,7 @@ priv fn save_settings(x: Cx, r: Req) -> Out needs { RestIo } fails { RestErr, bp
 
 // Search.
 
-priv fn search_out(x: Cx, r: Req) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn search_out(x: Cx, r: Req) -> Out needs { RestServices } fails { RestErr, bp.core.BpError } {
     let subtype = p_strs(r, "subtype")
     let any = subtype.contains("any") || subtype.len() == 0
     let page = std.num.max(p_int(r, "page"), 1)
@@ -295,7 +295,7 @@ priv fn found_item(x: Cx, r: Req, id: bp.blocks.J, title: str, url: str, kind: s
     if r.f.links { with_links(j, links) } else { j }
 }
 
-priv fn search_posts(x: Cx, r: Req, subtype: Vec<str>, any: bool, page: i64, per_page: i64, mut list: bp.blocks.J) -> i64 needs { RestIo } fails { bp.core.BpError } {
+priv fn search_posts(x: Cx, r: Req, subtype: Vec<str>, any: bool, page: i64, per_page: i64, mut list: bp.blocks.J) -> i64 needs { RestServices } fails { bp.core.BpError } {
     let types: Vec<str> = []
     for t in x.env.registry.post_types { if t.show_in_rest && t.public && t.slug != "attachment" && (any || subtype.contains(t.slug)) { types.push(t.slug.clone()) } }
     if types.len() == 0 { return 0 }
@@ -317,7 +317,7 @@ priv fn search_posts(x: Cx, r: Req, subtype: Vec<str>, any: bool, page: i64, per
     total
 }
 
-priv fn search_terms(x: Cx, r: Req, subtype: Vec<str>, any: bool, page: i64, per_page: i64, mut list: bp.blocks.J) -> i64 needs { RestIo } fails { bp.core.BpError } {
+priv fn search_terms(x: Cx, r: Req, subtype: Vec<str>, any: bool, page: i64, per_page: i64, mut list: bp.blocks.J) -> i64 needs { RestServices } fails { bp.core.BpError } {
     let taxes: Vec<str> = []
     for t in x.env.registry.taxonomies { if t.show_in_rest && t.public && (any || subtype.contains(t.slug)) { taxes.push(t.slug.clone()) } }
     let q = Sql {}
@@ -340,7 +340,7 @@ priv fn search_terms(x: Cx, r: Req, subtype: Vec<str>, any: bool, page: i64, per
 }
 
 /// Post formats that posts use.
-priv fn search_formats(x: Cx, r: Req, page: i64, per_page: i64, mut list: bp.blocks.J) -> i64 needs { RestIo } fails { bp.core.BpError } {
+priv fn search_formats(x: Cx, r: Req, page: i64, per_page: i64, mut list: bp.blocks.J) -> i64 needs { RestServices } fails { bp.core.BpError } {
     let text = std.text.lower(p_text(r, "search"))
     let hits: Vec<(str, str)> = []
     for f in [("aside", "Aside"), ("chat", "Chat"), ("gallery", "Gallery"), ("link", "Link"), ("image", "Image"), ("quote", "Quote"), ("status", "Status"), ("video", "Video"), ("audio", "Audio")] {
@@ -357,7 +357,7 @@ priv fn search_formats(x: Cx, r: Req, page: i64, per_page: i64, mut list: bp.blo
 
 // Plugins. Those of WordPress on disk are listed; what this server runs is built into it.
 
-priv fn permit_plugins(x: Cx, r: Req, method: str) needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn permit_plugins(x: Cx, r: Req, method: str) needs { RestServices } fails { RestErr, bp.core.BpError } {
     let one = r.route.kind is .Plugin
     if method == "GET" {
         if !can(x, "activate_plugins") { fail refuse(x, if one { "rest_cannot_view_plugin" } else { "rest_cannot_view_plugins" }, "Sorry, you are not allowed to manage plugins for this site.") }
@@ -399,7 +399,7 @@ priv fn plugin_names(x: Cx) -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
-priv fn active_plugins(x: Cx) -> Vec<str> needs { RestIo } fails { bp.core.BpError } { as_strs(bp.blocks.J.parse(bp.db.get_option(x.env.db, "active_plugins")? ?? "[]") ?? bp.blocks.J.list()) }
+priv fn active_plugins(x: Cx) -> Vec<str> needs { RestServices } fails { bp.core.BpError } { as_strs(bp.blocks.J.parse(bp.db.get_option(x.env.db, "active_plugins")? ?? "[]") ?? bp.blocks.J.list()) }
 
 priv fn plugin_json(x: Cx, r: Req, name: str, active: Vec<str>) -> bp.blocks.J needs { std.sys.Fs } {
     let text = plugin_header(x, name)
@@ -423,7 +423,7 @@ priv fn plugin_json(x: Cx, r: Req, name: str, active: Vec<str>) -> bp.blocks.J n
     if r.f.links { with_links(out, [Link { allow, ..link("self", "${x.root}/wp/v2/plugins/$name") }]) } else { out }
 }
 
-priv fn plugins_out(x: Cx, r: Req) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn plugins_out(x: Cx, r: Req) -> Out needs { RestServices } fails { RestErr, bp.core.BpError } {
     let active = active_plugins(x)?
     if r.route.kind is .Plugins {
         if r.method == "POST" { fail err("fs_unavailable", "The filesystem is currently unavailable for managing plugins.", 500) }
@@ -474,7 +474,7 @@ priv fn health(label: str, status: str, badge: str, description: str, actions: s
     j
 }
 
-priv fn health_out(x: Cx, r: Req) -> Out needs { RestIo } {
+priv fn health_out(x: Cx, r: Req) -> Out needs { RestServices } {
     let admin = "${x.env.config.site_url}/wp-admin"
     let j = match p_text(r, "test") {
         "https-status" => {
@@ -531,7 +531,7 @@ priv fn size_text(n: u64) -> str {
     "$out ${units[i]}"
 }
 
-priv fn directory_sizes(x: Cx, r: Req) -> Out needs { RestIo } fails { bp.core.BpError } {
+priv fn directory_sizes(x: Cx, r: Req) -> Out needs { RestServices } fails { bp.core.BpError } {
     let j = bp.blocks.J.obj()
     j.set("raw", bp.blocks.J.int(0))
     let wp = x.env.config.wp_assets_dir
@@ -590,7 +590,7 @@ priv fn ability_json(x: Cx, r: Req, j: bp.blocks.J) -> bp.blocks.J {
     out
 }
 
-priv fn abilities_out(x: Cx, r: Req) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn abilities_out(x: Cx, r: Req) -> Out needs { RestServices } fails { RestErr, bp.core.BpError } {
     let page = std.num.max(p_int(r, "page"), 1)
     let per_page = if p_int(r, "per_page") > 0 { p_int(r, "per_page") } else { 50 }
     let base = "/wp-abilities/v1"
@@ -624,7 +624,7 @@ priv fn abilities_out(x: Cx, r: Req) -> Out needs { RestIo } fails { RestErr, bp
 }
 
 /// Runs one of WordPress's own abilities that only read.
-priv fn run_ability(x: Cx, r: Req) -> Out needs { RestIo } fails { RestErr, bp.core.BpError } {
+priv fn run_ability(x: Cx, r: Req) -> Out needs { RestServices } fails { RestErr, bp.core.BpError } {
     let name = p_text(r, "name")
     let .Some(a) = from_table(ABILITIES, name) else { fail err("rest_ability_not_found", "Ability not found.", 404) }
     if a.at(["meta", "annotations", "readonly"]) is .Some(ro) {

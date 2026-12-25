@@ -327,7 +327,7 @@ priv fn check_content(ext: str, data: [u8]) -> bool {
 }
 
 /// Stores the first file of a form as an attachment of `parent`.
-priv fn store_upload(env: AdminEnv, c: AdminCtx, parent: i64) -> bp.core.Post needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn store_upload(env: AdminEnv, c: AdminCtx, parent: i64) -> bp.core.Post needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let index: Option<u64> = .None
     for i in 0..c.req.files.len() {
         if c.req.files[i].field == "async-upload" && index.is_none() { index = .Some(i) }
@@ -384,7 +384,7 @@ priv fn file_size(path: str) -> i64 needs { std.sys.Fs } {
 }
 
 /// `wp_unique_post_slug()` for media.
-priv fn free_slug(env: AdminEnv, slug: str) -> str needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn free_slug(env: AdminEnv, slug: str) -> str needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let base = if slug.is_empty() { "file" } else { slug.clone() }
     let out = base.clone()
     let n: i64 = 1
@@ -456,7 +456,7 @@ priv fn store_image(c: AdminCtx, dir: str, sub_dir: str, file: str, ext: str, da
 }
 
 /// Removes the files of an attachment that is being deleted.
-priv fn delete_files(env: AdminEnv, p: bp.core.Post) needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn delete_files(env: AdminEnv, p: bp.core.Post) needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let m = load_media(env, p)?
     if m.file.is_empty() || env.rest.config.uploads_dir.is_empty() { return }
     // The path comes from the database, where a plugin or an import may have put anything.
@@ -496,7 +496,7 @@ priv struct MediaItem {
     meta: bp.blocks.J
 }
 
-priv fn load_media(env: AdminEnv, p: bp.core.Post) -> MediaItem needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn load_media(env: AdminEnv, p: bp.core.Post) -> MediaItem needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let file = ""
     let alt = ""
     let meta = bp.blocks.J.obj()
@@ -553,7 +553,7 @@ priv fn thumbnail_html(env: AdminEnv, m: MediaItem) -> str {
 priv fn shape(w: i64, h: i64) -> str { if h > w { "portrait" } else { "landscape" } }
 
 /// `wp_prepare_attachment_for_js()`.
-priv fn attachment_json(env: AdminEnv, c: AdminCtx, p: bp.core.Post) -> bp.blocks.J needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn attachment_json(env: AdminEnv, c: AdminCtx, p: bp.core.Post) -> bp.blocks.J needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let m = load_media(env, p)?
     let j = bp.blocks.J.obj()
     let may_edit = bp.core.user_can_edit_post(c.user, p)
@@ -646,7 +646,7 @@ priv fn upload_error(message: str, filename: str) -> bp.blocks.J {
     d
 }
 
-priv fn handle_async_upload(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn handle_async_upload(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let plain = "text/plain; charset=UTF-8"
     let existing = to_id(any_arg(c, "attachment_id"))
     if existing > 0 && !any_arg(c, "fetch").is_empty() { return html_page(200, uploaded_item(env, c, find_post(env, existing)?)?) }
@@ -676,7 +676,7 @@ priv fn handle_async_upload(env: AdminEnv, c: AdminCtx) -> http.Response needs {
 }
 
 /// The line "Upload New Media" shows for a finished file.
-priv fn uploaded_item(env: AdminEnv, c: AdminCtx, p: bp.core.Post) -> str needs { bp.rest.RestIo } fails { bp.core.BpError } {
+priv fn uploaded_item(env: AdminEnv, c: AdminCtx, p: bp.core.Post) -> str needs { bp.rest.RestServices } fails { bp.core.BpError } {
     if p.post_type != "attachment" || !bp.core.user_can_edit_post(c.user, p) { fail .Forbidden("Sorry, you are not allowed to edit this item.") }
     let m = load_media(env, p)?
     let title = esc(shown_title(p))

@@ -22,7 +22,7 @@ pub fn FrontEnv.close(move env: FrontEnv) needs { std.sys.Net, std.sys.Poll } {
 }
 
 /// Answers one request. Plugins are asked first about everything that is not in the page cache.
-pub fn handle_front(env: FrontEnv, req: FrontReq) -> http.Response needs { FrontIo, FrontPlugins, BlockPlugins } {
+pub fn handle_front(env: FrontEnv, req: FrontReq) -> http.Response needs { FrontServices, FrontPlugins, BlockPlugins } {
     let FrontReq { method, path, query, headers, auth, .. } = req.clone()
     if method != "GET" && method != "HEAD" {
         if plugin_answer(env, req) is .Some(own) { return private_response(own, "${own.headers}X-Content-Type-Options: nosniff\r\n", PageRequest {}) }
@@ -66,7 +66,7 @@ priv fn private_response(a: FrontAnswer, more: str, ask: PageRequest) -> http.Re
     http.Response { status: a.status, content_type: a.content_type.clone(), headers, body: sent }
 }
 
-priv fn answer_or_error(env: FrontEnv, auth: bp.core.AuthContext, path: str, query: str) -> FrontAnswer needs { FrontIo, FrontPlugins, BlockPlugins } {
+priv fn answer_or_error(env: FrontEnv, auth: bp.core.AuthContext, path: str, query: str) -> FrontAnswer needs { FrontServices, FrontPlugins, BlockPlugins } {
     match move (try answer(env, auth, path, query)) {
         .Ok(a) => a.clone()
         .Err(e) => error_answer(e)
@@ -78,7 +78,7 @@ priv fn error_answer(e: bp.core.BpError) -> FrontAnswer {
     FrontAnswer { status: if e is .Db(_) | .Io(_) { 503 } else { 500 }, headers: "Retry-After: 5\r\nX-BloodPress-Error: ${e.wp_code()}\r\n", body: "<!DOCTYPE html>\n<html lang=\"en-US\">\n<head><meta charset=\"UTF-8\" /><title>Service unavailable</title></head>\n<body><h1>The site is having trouble</h1><p>Please try again in a moment.</p></body>\n</html>\n", keep: false }
 }
 
-priv fn answer(env: FrontEnv, auth: bp.core.AuthContext, path: str, query: str) -> FrontAnswer needs { FrontIo, FrontPlugins, BlockPlugins } fails { bp.core.BpError } {
+priv fn answer(env: FrontEnv, auth: bp.core.AuthContext, path: str, query: str) -> FrontAnswer needs { FrontServices, FrontPlugins, BlockPlugins } fails { bp.core.BpError } {
     let found = resolve(env, auth, path, query)?
     if found is .Redirect { location, status } { return redirect_answer(location, status) }
     let options = load_options(env.db)?

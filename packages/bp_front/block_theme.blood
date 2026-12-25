@@ -49,7 +49,7 @@ priv fn saved_templates(env: FrontEnv, mut b: Build) -> Map<str, str> needs { bp
 }
 
 /// Renders a page with the active block theme.
-priv fn render_block_page(env: FrontEnv, info: PageInfo) -> Page needs { bp.db.Io, BlockPlugins } fails { bp.core.BpError } {
+priv fn render_block_page(env: FrontEnv, info: PageInfo) -> Page needs { bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
     let b = Build {}
     let saved = saved_templates(env, mut b)?
     let markup = ""
@@ -83,7 +83,7 @@ struct Loaded {
 }
 
 /// Loads what the blocks of the tree show and hands it to `bp.blocks`.
-priv fn page_context(env: FrontEnv, info: PageInfo, mut b: Build, tree: [bp.blocks.Block]) -> Loaded needs { bp.db.Io, BlockPlugins } fails { bp.core.BpError } {
+priv fn page_context(env: FrontEnv, info: PageInfo, mut b: Build, tree: [bp.blocks.Block]) -> Loaded needs { bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
     let main: Vec<bp.core.Post> = []
     if info.post is .Some(p) { main.push(with_content(env, info, mut b, p)?) }
     let list = info.listing.posts.clone()
@@ -160,7 +160,7 @@ priv fn with_paths(posts: [bp.core.Post], f: PostFacts, env: FrontEnv) -> Vec<bp
 }
 
 /// The post with the blocks in its content prepared like those of the template.
-priv fn with_content(env: FrontEnv, info: PageInfo, mut b: Build, p: bp.core.Post) -> bp.core.Post needs { bp.db.Io, BlockPlugins } fails { bp.core.BpError } {
+priv fn with_content(env: FrontEnv, info: PageInfo, mut b: Build, p: bp.core.Post) -> bp.core.Post needs { bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
     let out = p.clone()
     if locked(p) || !bp.blocks.has_blocks(p.post_content) { return out }
     let blocks = expand_list(env, info, mut b, bp.blocks.parse_blocks(p.post_content), Place { post: .Some(p) })?
@@ -510,7 +510,7 @@ priv fn emoji_script(env: FrontEnv) -> str {
 }
 
 /// `template-canvas.php`.
-priv fn document(env: FrontEnv, info: PageInfo, b: Build, st: bp.blocks.RenderState, html: str, template: str) -> str {
+priv fn document(env: FrontEnv, info: PageInfo, b: Build, st: bp.blocks.RenderState, html: str, template: str) -> str needs { bp.core.Secrets } {
     let out = std.bytes.Bytes.with_capacity(html.len() + 120_000)
     out.push_str("<!DOCTYPE html>\n<html lang=\"${esc(language(info.options))}\">\n<head>\n\t<meta charset=\"UTF-8\" />\n\t<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n")
     out.push_str(head_start(info, env.config))

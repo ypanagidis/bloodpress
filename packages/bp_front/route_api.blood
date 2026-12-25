@@ -93,7 +93,7 @@ pub fn cached_route_api(env: FrontEnv, path_param: str, query_param: str, header
 
 /// Answers for the page at `path_param` with the query string `query_param`. A page that is not there and
 /// a redirect are answers as well: their HTTP status is 200, and the document has the page's own.
-pub fn handle_route_api(env: FrontEnv, path_param: str, query_param: str, headers: [(str, str)]) -> http.Response needs { FrontIo, FrontPlugins, BlockPlugins } {
+pub fn handle_route_api(env: FrontEnv, path_param: str, query_param: str, headers: [(str, str)]) -> http.Response needs { FrontServices, FrontPlugins, BlockPlugins } {
     if cached_route_api(env, path_param, query_param, headers) is .Some(hit) { return hit }
     let a = route_ask(path_param, query_param)
     let begun = env.page_cache.begin()
@@ -109,7 +109,7 @@ pub fn handle_route_api(env: FrontEnv, path_param: str, query_param: str, header
 }
 
 /// A plugin's document, or else BloodPress's own.
-priv fn route_made(env: FrontEnv, a: RouteAsk, epoch: u64, bypass: bool) -> RouteAnswer needs { FrontIo, FrontPlugins, BlockPlugins } fails { bp.core.BpError } {
+priv fn route_made(env: FrontEnv, a: RouteAsk, epoch: u64, bypass: bool) -> RouteAnswer needs { FrontServices, FrontPlugins, BlockPlugins } fails { bp.core.BpError } {
     let .Some(json) = FrontPlugins.handle_route_api(env, a.path, a.query, bypass)? else { return route_answer(env, a, epoch)? }
     let kind = try { std.json.Cursor.new(std.bytes.of_str(json)).opt_field("kind")? } catch { std.json.Bad { .. } => fail .Internal("a plugin's document is no JSON") }
     let what = if kind is .Some(k) { (try k.as_str()).ok() ?? "" } else { "" }
@@ -439,7 +439,7 @@ priv fn put_posts(mut w: std.json.Writer, env: FrontEnv, n: News, name: str, pos
 // Which page
 // ---------------------------------------------------------------------------
 
-priv fn route_answer(env: FrontEnv, a: RouteAsk, epoch: u64) -> RouteAnswer needs { FrontIo, FrontPlugins, BlockPlugins } fails { bp.core.BpError } {
+priv fn route_answer(env: FrontEnv, a: RouteAsk, epoch: u64) -> RouteAnswer needs { FrontServices, FrontPlugins, BlockPlugins } fails { bp.core.BpError } {
     let found = resolve(env, bp.core.AuthContext {}, a.path, a.query)?
     let info = PageInfo { now: now_unix() }
     match found {
@@ -667,7 +667,7 @@ priv fn route_search(env: FrontEnv, mut info: PageInfo, words: str, page: i64, e
 // One article
 // ---------------------------------------------------------------------------
 
-priv fn route_article(env: FrontEnv, mut info: PageInfo, p: bp.core.Post, epoch: u64) -> RouteAnswer needs { FrontIo, FrontPlugins, BlockPlugins } fails { bp.core.BpError } {
+priv fn route_article(env: FrontEnv, mut info: PageInfo, p: bp.core.Post, epoch: u64) -> RouteAnswer needs { FrontServices, FrontPlugins, BlockPlugins } fails { bp.core.BpError } {
     let facts = load_facts(env.db, env.registry, [p.clone()], false)?
     info.options = load_options(env.db)?
     info.url = post_url(p, facts, env.config, env.registry)
