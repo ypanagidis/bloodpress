@@ -241,7 +241,7 @@ test "every screen renders, with nothing left to fill in" {
             ("media-new.php", "id=\"plupload-upload-ui\""), ("edit-comments.php", "id='comment-${made.comment_id}'"), ("comment.php?action=editcomment&c=${made.comment_id}", "Edit Comment"), ("edit-tags.php?taxonomy=category", "id=\"addtag\""), ("edit-tags.php?taxonomy=post_tag", "No tags found."),
             ("term.php?taxonomy=category&tag_ID=1", "id=\"edittag\""), ("users.php", "id='user-1'"), ("user-new.php", "id=\"createuser\""), ("profile.php", "id=\"your-profile\""), ("user-edit.php?user_id=2", "Edit User writer"),
             ("themes.php", "Theme Details"), ("plugins.php", "No plugins are currently available."), ("tools.php", "<h1>Tools</h1>"), ("import.php", "importer-title"), ("export.php", "id=\"export-filters\""), ("site-health.php", "health-check-status-tab"), ("site-health.php?tab=debug", "PostgreSQL"),
-            ("options-general.php", "id=\"blogname\""), ("options-writing.php", "id='default_category'"), ("options-reading.php", "id=\"front-static-pages\""), ("options-discussion.php", "id=\"moderation_keys\""), ("options-media.php", "id=\"thumbnail_size_w\""), ("options-permalink.php", "id=\"permalink_structure\""), ("options-privacy.php", "id=\"create-page\""), ("update-core.php", "BloodPress is one program"),
+            ("options-general.php", "id=\"blogname\""), ("options-writing.php", "id=\"default_category\""), ("options-reading.php", "id=\"front-static-pages\""), ("options-discussion.php", "id=\"moderation_keys\""), ("options-media.php", "id=\"thumbnail_size_w\""), ("options-permalink.php", "id=\"permalink_structure\""), ("options-privacy.php", "id=\"create-page\""), ("update-core.php", "BloodPress is one program"),
         ] {
             let r = send(f, "GET", "/wp-admin/$url", cookie, "")
             let html = body_of(r)
@@ -705,7 +705,7 @@ test "options.php: saves what the page allows, and nothing else" {
         }
         assert problem == ""
         let again = body_of(send(f, "GET", "/wp-admin/options-general.php?settings-updated=true", cookie, ""))
-        assert again.contains("Settings saved.") && again.contains("value=\"Europe/Athens\" selected='selected'") && again.contains("<title>General Settings &lsaquo; New Name")
+        assert again.contains("Settings saved.") && again.contains("value=\"Europe/Athens\" selected=\"selected\"") && again.contains("<title>General Settings &lsaquo; New Name")
         // A box that is not ticked is not sent, and that switches it off.
         let c = ctx_of(f, cookie)?
         let _ = send(f, "POST", "/wp-admin/options.php", cookie, "option_page=discussion&action=update&_wpnonce=${nonce(f.env, c, "discussion-options")}&default_comment_status=open&comment_order=desc&comments_per_page=20")
