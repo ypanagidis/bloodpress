@@ -26,8 +26,8 @@ pub shareable service SitePlugins default SitePlugins.None {
 
     /// Answers a REST route, `/acme/v1/things`, before BloodPress's own. `method` is the one that is meant,
     /// also when a POST stands for it. Ask `bp.rest.authenticate()` who is asking. `.None` when the route is
-    /// not this plugin's. See `with_change()` for what an answer makes stale.
-    fn handle_rest(_env: AppState, _method: str, _path: str, _query: str, _headers: [(str, str)], _body: [u8]) -> Option<http.Response> { .None }
+    /// not this plugin's. Use `bp.rest.PluginResponse.with_change()` to declare what an answer changed.
+    fn handle_rest(_env: AppState, _method: str, _path: str, _query: str, _headers: [(str, str)], _body: [u8]) -> Option<bp.rest.PluginResponse> { .None }
 
     /// Called after a post was created, changed, trashed or deleted through the REST API or the admin
     /// screens, with the post as it was and as it is. The change is saved already, so a failure is only
@@ -46,52 +46,6 @@ pub bundle Plugins = { SitePlugins, bp.admin.AdminPlugins, bp.front.FrontPlugins
 
 /// Plain WordPress: the default of every hook.
 pub bundle NoPlugins = { SitePlugins.None, bp.admin.AdminPlugins.None, bp.front.FrontPlugins.None, bp.front.BlockPlugins.None }
-
-/// What an answer of a plugin changed on the site.
-pub enum Change {
-    /// Nothing that visitors see.
-    Nothing
-    /// The discussion below one post.
-    Comments { post: i64 }
-    /// These posts: they are indexed for the search again, and every page is made anew.
-    Posts { ids: Vec<i64> }
-    /// Anything.
-    Everything
-}
-
-/// Between a plugin and the server; it never reaches a client.
-priv const CHANGE_HEADER: str = "X-BP-Change"
-
-/// Says what an answer changed, for `SitePlugins.handle_rest()` and `AdminPlugins.handle_ajax()`. Without it
-/// a successful write counts as a change of everything, and reading as none.
-pub fn with_change(move r: http.Response, change: Change) -> http.Response {
-    let text = match change {
-        .Nothing => "nothing"
-        .Comments { post } => "comments $post"
-        .Posts { ids } => "posts ${std.text.join(["$i" for i in ids], ",")}"
-        .Everything => "everything"
-    }
-    let out = move r
-    out.with_header(CHANGE_HEADER, text)
-}
-
-/// Takes what `with_change()` wrote out of an answer.
-priv fn take_change(mut r: http.Response) -> Option<Change> {
-    let said = r.header(CHANGE_HEADER)?
-    r.headers = r.headers.replace("$CHANGE_HEADER: $said\r\n", "")
-    let words = said.split(" ")
-    let rest = words.get_cloned(1) ?? ""
-    match words[0] {
-        "nothing" => .Some(.Nothing)
-        "comments" => .Some(.Comments { post: std.num.parse_i64(rest) ?? 0 })
-        "posts" => {
-            let ids: Vec<i64> = []
-            for one in rest.split(",") { add_id(mut ids, std.num.parse_i64(one) ?? 0) }
-            .Some(.Posts { ids })
-        }
-        _ => .Some(.Everything)
-    }
-}
 
 /// Whether the visitor came over HTTPS, as the proxy in front of this server says. `bp.rest.authenticate()`
 /// asks for it.

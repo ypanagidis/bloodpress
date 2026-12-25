@@ -13,28 +13,33 @@ pub fn is_admin_path(path: str) -> bool {
 /// Answers a request for the login page, an admin screen or an admin action. Failures become
 /// pages too, so this always has an answer.
 pub fn handle_admin(env: AdminEnv, method: str, path: str, query: str, headers: [(str, str)], body: [u8], is_secure: bool) -> http.Response needs { bp.rest.RestServices, AdminPlugins } {
+    handle_admin_response(env, method, path, query, headers, body, is_secure).response
+}
+
+/// Like `handle_admin`, preserving any typed `bp.core.Change` declared by an admin Ajax plugin.
+pub fn handle_admin_response(env: AdminEnv, method: str, path: str, query: str, headers: [(str, str)], body: [u8], is_secure: bool) -> bp.rest.PluginResponse needs { bp.rest.RestServices, AdminPlugins } {
     let r = make_request(method, path, query, headers, body, is_secure)
     let ajax = r.script == "admin-ajax.php"
     let answer = try route(env, move r)
     match move answer {
         .Ok(x) => x
-        .Err(e) => if ajax { ajax_error(e) } else { error_page(e) }
+        .Err(e) => bp.rest.PluginResponse.of(if ajax { ajax_error(e) } else { error_page(e) })
     }
 }
 
 /// A failure inside an Ajax action: `0`, with a status that says whose fault it is.
 priv fn ajax_error(e: bp.core.BpError) -> http.Response { ajax_respond(e.status_code(), TEXT, if e is .Forbidden(_) { "-1" } else { "0" }) }
 
-priv fn route(env: AdminEnv, move r: AdminRequest) -> http.Response needs { bp.rest.RestServices, AdminPlugins } fails { bp.core.BpError } {
+priv fn route(env: AdminEnv, move r: AdminRequest) -> bp.rest.PluginResponse needs { bp.rest.RestServices, AdminPlugins } fails { bp.core.BpError } {
     if r.method != "GET" && r.method != "HEAD" && r.method != "POST" {
         let refused = die_page(405, "WordPress › Error", "<p>This method is not allowed here.</p>")
         refused.headers.push("Allow: GET, HEAD, POST\r\n")
-        return refused
+        return bp.rest.PluginResponse.of(move refused)
     }
-    if r.path == ADMIN_BASE { return redirect(admin_url(env, "")) }
+    if r.path == ADMIN_BASE { return bp.rest.PluginResponse.of(redirect(admin_url(env, ""))) }
     match r.script {
-        "" => return die_page(404, "WordPress › Error", "<p>There is no such page.</p>")
-        "wp-login.php" => return handle_login(env, guest_ctx(env, move r)?)?
+        "" => return bp.rest.PluginResponse.of(die_page(404, "WordPress › Error", "<p>There is no such page.</p>"))
+        "wp-login.php" => return bp.rest.PluginResponse.of(handle_login(env, guest_ctx(env, move r)?)?)
         "admin-ajax.php" => {
             let ctx = user_ctx(env, r.clone(), true)?
             return handle_ajax(env, r, ctx)?
@@ -42,16 +47,16 @@ priv fn route(env: AdminEnv, move r: AdminRequest) -> http.Response needs { bp.r
         _ => {}
     }
     let .Some(c) = user_ctx(env, r.clone(), r.script == "async-upload.php")? else {
-        return if r.script == "async-upload.php" { respond(403, "text/plain; charset=UTF-8", "-1") } else { login_redirect(env, r) }
+        return bp.rest.PluginResponse.of(if r.script == "async-upload.php" { respond(403, "text/plain; charset=UTF-8", "-1") } else { login_redirect(env, r) })
     }
-    if !can(c, "read") { return redirect("${home_url(env)}/") }
+    if !can(c, "read") { return bp.rest.PluginResponse.of(redirect("${home_url(env)}/")) }
     c.menu_items = AdminPlugins.admin_menu_items(env, c)
-    if plugin_screen(env, c)? is .Some(x) { return x }
-    if is_post(c) && has_field(c.req.post, "screenoptionnonce") { return save_screen_options(env, c)? }
-    if content_screen(env, c)? is .Some(x) { return x }
-    if site_screen(env, c)? is .Some(x) { return x }
-    if settings_screen(env, c)? is .Some(x) { return x }
-    other_screen(env, c)
+    if plugin_screen(env, c)? is .Some(x) { return bp.rest.PluginResponse.of(move x) }
+    if is_post(c) && has_field(c.req.post, "screenoptionnonce") { return bp.rest.PluginResponse.of(save_screen_options(env, c)?) }
+    if content_screen(env, c)? is .Some(x) { return bp.rest.PluginResponse.of(move x) }
+    if site_screen(env, c)? is .Some(x) { return bp.rest.PluginResponse.of(move x) }
+    if settings_screen(env, c)? is .Some(x) { return bp.rest.PluginResponse.of(move x) }
+    bp.rest.PluginResponse.of(other_screen(env, c))
 }
 
 priv fn content_screen(env: AdminEnv, c: AdminCtx) -> Option<http.Response> needs { bp.rest.RestServices, AdminPlugins } fails { bp.core.BpError } {

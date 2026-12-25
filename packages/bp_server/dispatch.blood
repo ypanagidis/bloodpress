@@ -194,8 +194,8 @@ priv fn meant_method(r: Incoming) -> str {
 priv fn answer_rest(state: AppState, r: Incoming, route: str, body: [u8]) -> Answer needs { SiteServices, std.sys.Stdio, SitePlugins } {
     let method = meant_method(r)
     if SitePlugins.handle_rest(state, method, route, r.query, r.headers, body) is .Some(own) {
-        let response = own
-        let change = take_change(mut response) ?? (if reads_only(method) { Change.Nothing } else { Change.Everything })
+        let bp.rest.PluginResponse { response, change: declared } = move own
+        let change = declared ?? (if reads_only(method) { bp.core.Change.Nothing } else { bp.core.Change.Everything })
         if response.status < 400 { apply_change(state, change) }
         return Answer { response }
     }
@@ -299,7 +299,7 @@ priv fn id_in(query: str, body: [u8], name: str) -> i64 {
 }
 
 /// Makes stale what a plugin says it changed.
-priv fn apply_change(_state: AppState, change: Change) needs { bp.search.Search, bp.front.PageStore } {
+priv fn apply_change(_state: AppState, change: bp.core.Change) needs { bp.search.Search, bp.front.PageStore } {
     match change {
         .Nothing => {}
         .Comments { post } => if post > 0 { bp.front.PageStore.invalidate_comments(post) } else { bp.front.PageStore.purge() }
@@ -530,8 +530,7 @@ priv fn answer_admin(state: AppState, r: Incoming, body: [u8]) -> Answer needs {
     if r.path == AJAX_PATH && names_post(action) { add_id(mut ids, std.num.parse_i64(field(fields, "id").trim()) ?? 0) }
     let before = posts_now(state, ids)
 
-    let response = bp.admin.handle_admin(state.admin, r.method, r.path, r.query, r.headers, body, r.secure)
-    let said = take_change(mut response)
+    let bp.rest.PluginResponse { response, change: said } = bp.admin.handle_admin_response(state.admin, r.method, r.path, r.query, r.headers, body, r.secure)
     if r.path == AJAX_PATH {
         if response.status >= 400 { return Answer { response } }
         if said is .Some(change) {

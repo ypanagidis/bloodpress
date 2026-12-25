@@ -96,12 +96,12 @@ priv layer AdminPlugins.Checklist: AdminPlugins needs { bp.rest.RestServices } {
         .Some(render_admin_page(env, c, plugin_page(c, "Check & list", "<form method=\"post\">${nonce_field(env, c, "checklist", "_wpnonce")}<p>${esc(option(c, "checklist"))}</p></form>")))
     }
 
-    fn handle_ajax(_env: AdminEnv, c: AdminCtx, action: str) -> Option<http.Response> fails { bp.core.BpError } {
+    fn handle_ajax(_env: AdminEnv, c: AdminCtx, action: str) -> Option<bp.rest.PluginResponse> fails { bp.core.BpError } {
         match action {
-            "checklist_ping" => .Some(send_json("{\"user\":${c.user.id}}"))
+            "checklist_ping" => .Some(bp.rest.PluginResponse.of(send_json("{\"user\":${c.user.id}}")))
             "checklist_fail" => fail .Forbidden("no")
             // A plugin may take an action of WordPress over.
-            "logged-in" => .Some(send_json("\"mine\""))
+            "logged-in" => .Some(bp.rest.PluginResponse.of(send_json("\"mine\"")))
             _ => .None
         }
     }

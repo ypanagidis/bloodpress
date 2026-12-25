@@ -22,8 +22,9 @@ pub shareable service AdminPlugins default AdminPlugins.None {
     fn handle_admin_page(_env: AdminEnv, _c: AdminCtx, _page: str) -> Option<http.Response> fails { bp.core.BpError } { .None }
 
     /// Answers an action of `admin-ajax.php`, before WordPress's own. A visitor has `c.user.id` 0.
-    /// `.None` when the action is not this plugin's.
-    fn handle_ajax(_env: AdminEnv, _c: AdminCtx, _action: str) -> Option<http.Response> fails { bp.core.BpError } { .None }
+    /// Return `.None` when the action is not this plugin's. Use `bp.rest.PluginResponse.with_change`
+    /// to declare what the action changed (otherwise a successful response uses the default rule).
+    fn handle_ajax(_env: AdminEnv, _c: AdminCtx, _action: str) -> Option<bp.rest.PluginResponse> fails { bp.core.BpError } { .None }
 
     /// Stylesheets, scripts, blocks and settings for the block editor of a post.
     fn editor_assets(_env: AdminEnv, _c: AdminCtx, _post: bp.core.Post) -> EditorPluginAssets fails { bp.core.BpError } { EditorPluginAssets {} }

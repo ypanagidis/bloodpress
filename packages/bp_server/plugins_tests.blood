@@ -16,15 +16,15 @@ priv layer SitePlugins.Club(move club: Shared<Club>): SitePlugins needs { SiteSe
         reg.register_role_cap("administrator", "manage_club")
     }
 
-    fn handle_rest(env: AppState, method: str, path: str, query: str, headers: [(str, str)], body: [u8]) -> Option<http.Response> {
-        if path == "/club/v1/table" { return .Some(http.Response.text(200, "$method ${bp.core.query_get(query, "s") ?? "-"} ${std.text.from_utf8_lossy(body)}")) }
+    fn handle_rest(env: AppState, method: str, path: str, query: str, headers: [(str, str)], body: [u8]) -> Option<bp.rest.PluginResponse> {
+        if path == "/club/v1/table" { return .Some(bp.rest.PluginResponse.of(http.Response.text(200, "$method ${bp.core.query_get(query, "s") ?? "-"} ${std.text.from_utf8_lossy(body)}"))) }
         if path == "/club/v1/secret" {
             let auth = bp.rest.authenticate(env.admin.rest, headers, query, is_secure(headers), true)
             let may = if auth.user is .Some(u) { bp.core.user_has_cap(u, "manage_club") } else { false }
-            return .Some(http.Response.text(if may { 200 } else { 403 }, bp.core.Secrets.plugin_secret("club") ?? ""))
+            return .Some(bp.rest.PluginResponse.of(http.Response.text(if may { 200 } else { 403 }, bp.core.Secrets.plugin_secret("club") ?? "")))
         }
-        if path == "/club/v1/score" { return .Some(with_change(http.Response.text(200, "ok"), .Comments { post: 1 })) }
-        if path == "/club/v1/ping" { return .Some(with_change(http.Response.text(200, "ok"), .Nothing)) }
+        if path == "/club/v1/score" { return .Some(bp.rest.PluginResponse.with_change(http.Response.text(200, "ok"), .Comments { post: 1 })) }
+        if path == "/club/v1/ping" { return .Some(bp.rest.PluginResponse.with_change(http.Response.text(200, "ok"), .Nothing)) }
         .None
     }
 
@@ -47,10 +47,10 @@ priv fn log_name(p: Option<bp.core.Post>) -> str {
 }
 
 priv layer bp.admin.AdminPlugins.Club: bp.admin.AdminPlugins {
-    fn handle_ajax(_env: bp.admin.AdminEnv, _c: bp.admin.AdminCtx, action: str) -> Option<http.Response> fails { bp.core.BpError } {
+    fn handle_ajax(_env: bp.admin.AdminEnv, _c: bp.admin.AdminCtx, action: str) -> Option<bp.rest.PluginResponse> fails { bp.core.BpError } {
         match action {
-            "club_read" => .Some(with_change(http.Response.text(200, "read"), .Nothing))
-            "club_write" => .Some(http.Response.text(200, "written"))
+            "club_read" => .Some(bp.rest.PluginResponse.with_change(http.Response.text(200, "read"), .Nothing))
+            "club_write" => .Some(bp.rest.PluginResponse.of(http.Response.text(200, "written")))
             _ => .None
         }
     }

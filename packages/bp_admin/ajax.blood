@@ -38,24 +38,24 @@ priv fn bad_nonce() -> http.Response { ajax_respond(403, TEXT, "-1") }
 priv fn not_allowed() -> http.Response { say("-1") }
 
 /// Answers `admin-ajax.php`. `ctx` is none for a visitor.
-priv fn handle_ajax(env: AdminEnv, r: AdminRequest, ctx: Option<AdminCtx>) -> http.Response needs { bp.rest.RestServices, AdminPlugins } fails { bp.core.BpError } {
+priv fn handle_ajax(env: AdminEnv, r: AdminRequest, ctx: Option<AdminCtx>) -> bp.rest.PluginResponse needs { bp.rest.RestServices, AdminPlugins } fails { bp.core.BpError } {
     let action = if has_field(r.post, "action") { field(r.post, "action") } else { field(r.get, "action") }
     let .Some(c) = ctx else {
         let guest = guest_ctx(env, r.clone())?
         if AdminPlugins.handle_ajax(env, guest, action)? is .Some(x) { return x }
-        return match action {
+        return bp.rest.PluginResponse.of(match action {
             "heartbeat" => send_json("{\"wp-auth-check\":false,\"server_time\":${unix_now()}}")
             "generate-password" => success(bp.blocks.J.str(random_password(24, true)?))
             _ => ajax_respond(400, TEXT, "0")
-        }
+        })
     }
     if AdminPlugins.handle_ajax(env, c, action)? is .Some(x) { return x }
-    if ajax_editor(env, c, action)? is .Some(x) { return x }
-    if ajax_media(env, c, action)? is .Some(x) { return x }
-    if ajax_terms(env, c, action)? is .Some(x) { return x }
-    if ajax_comments(env, c, action)? is .Some(x) { return x }
-    if ajax_user(env, c, action)? is .Some(x) { return x }
-    ajax_respond(400, TEXT, "0")
+    if ajax_editor(env, c, action)? is .Some(x) { return bp.rest.PluginResponse.of(move x) }
+    if ajax_media(env, c, action)? is .Some(x) { return bp.rest.PluginResponse.of(move x) }
+    if ajax_terms(env, c, action)? is .Some(x) { return bp.rest.PluginResponse.of(move x) }
+    if ajax_comments(env, c, action)? is .Some(x) { return bp.rest.PluginResponse.of(move x) }
+    if ajax_user(env, c, action)? is .Some(x) { return bp.rest.PluginResponse.of(move x) }
+    bp.rest.PluginResponse.of(ajax_respond(400, TEXT, "0"))
 }
 
 priv fn ajax_editor(env: AdminEnv, c: AdminCtx, action: str) -> Option<http.Response> needs { bp.rest.RestServices } fails { bp.core.BpError } {

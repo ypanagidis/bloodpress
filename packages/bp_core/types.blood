@@ -409,3 +409,20 @@ pub fn HtmlBuf.into_str(move b: HtmlBuf) -> str {
 pub fn HtmlBuf.into_vec(move b: HtmlBuf) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move b.buf)
 }
+
+// ===========================================================================
+// Plugin Cache Invalidation
+// ===========================================================================
+
+/// Declares what a plugin handler changed on the site so the server can
+/// invalidate page caches and resync search indexes via typed data.
+pub enum Change {
+    /// Nothing that visitors see.
+    Nothing
+    /// The discussion below one post.
+    Comments { post: i64 }
+    /// These posts: reindexed for search and invalidated in page caches.
+    Posts { ids: Vec<i64> }
+    /// Anything on the site.
+    Everything
+}

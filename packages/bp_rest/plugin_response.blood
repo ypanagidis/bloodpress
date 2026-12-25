@@ -1,0 +1,21 @@
+namespace bp.rest
+
+/// An HTTP response paired with an optional declaration of what changed on the site.
+///
+/// Returned by `SitePlugins.handle_rest()` and `AdminPlugins.handle_ajax()` so plugins
+/// declare cache invalidation and search-index sync scope as typed data rather than
+/// smuggling metadata through synthetic HTTP headers.
+pub struct PluginResponse {
+    pub response: http.Response
+    pub change: Option<bp.core.Change> = .None
+}
+
+/// Wraps an HTTP response without overriding the server's default invalidation rules.
+pub fn PluginResponse.of(move response: http.Response) -> PluginResponse {
+    PluginResponse { response }
+}
+
+/// Wraps an HTTP response with an explicit `bp.core.Change` invalidation scope.
+pub fn PluginResponse.with_change(move response: http.Response, change: bp.core.Change) -> PluginResponse {
+    PluginResponse { response, change: .Some(change.clone()) }
+}
