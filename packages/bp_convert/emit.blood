@@ -1,0 +1,436 @@
+namespace bp.convert
+
+// Idiomatic BloodPress plugin package generator targeting SitePlugins, AdminPlugins,
+// FrontPlugins, and BlockPlugins.
+
+pub struct ConvertOptions {
+    pub input_dir: str
+    pub output_dir: str = ""
+    pub namespace_name: str = ""
+    pub bloodpress_path: str = "../bloodpress"
+}
+
+pub struct ConvertResult {
+    pub spec: PluginSpec
+    pub output_dir: str
+    pub namespace_name: str
+    pub files_written: Vec<str> = []
+    pub package_blood: str = ""
+    pub plugin_blood: str = ""
+    pub report_md: str = ""
+}
+
+/// Scans a WordPress PHP plugin and writes a ready-to-compile BloodPress plugin package
+/// (`package.blood`, `plugin.blood`, and `README.md` migration report).
+pub fn convert_plugin(opts: ConvertOptions) -> ConvertResult needs { std.sys.Fs } fails { bp.core.BpError } {
+    let spec = scan_plugin(opts.input_dir)?
+    let ident = sanitize_ident(spec.slug)
+    let ns = if opts.namespace_name.is_empty() { "plugins.$ident" } else { opts.namespace_name.clone() }
+    let out_dir = if opts.output_dir.is_empty() { "packages/bp_plugin_$ident" } else { trim_slash(opts.output_dir) }
+    let bp_root = trim_slash(if opts.bloodpress_path.is_empty() { "../bloodpress" } else { opts.bloodpress_path })
+
+    let pkg = emit_package_blood(ns, bp_root)
+    let src = emit_plugin_blood(spec, ns)
+    let report = emit_report_md(spec, ns, out_dir)
+
+    ensure_dir(out_dir)?
+    write_text("$out_dir/package.blood", pkg)?
+    write_text("$out_dir/plugin.blood", src)?
+    write_text("$out_dir/README.md", report)?
+
+    ConvertResult {
+        spec
+        output_dir: out_dir.clone()
+        namespace_name: ns
+        files_written: ["$out_dir/package.blood", "$out_dir/plugin.blood", "$out_dir/README.md"]
+        package_blood: pkg
+        plugin_blood: src
+        report_md: report
+    }
+}
+
+priv fn ensure_dir(path: str) needs { std.sys.Fs } fails { bp.core.BpError } {
+    std.sys.Fs.make_dir_all(path) catch {
+        std.sys.IoError { kind, .. } => fail .Io("cannot create directory $path: ${kind.message()}")
+    }
+}
+
+priv fn write_text(path: str, text: str) needs { std.sys.Fs } fails { bp.core.BpError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text)) catch {
+        std.sys.IoError { kind, .. } => fail .Io("cannot write $path: ${kind.message()}")
+    }
+}
+
+priv fn q(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 4)
+    out.push_byte('"')
+    for b in std.bytes.of_str(s) {
+        match b {
+            '"' => out.push_str("\\\"")
+            '\\' => out.push_str("\\\\")
+            '$' => out.push_str("$$$$")
+            '\n' => out.push_str("\\n")
+            '\r' => out.push_str("\\r")
+            '\t' => out.push_str("\\t")
+            _ => out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn q_list(items: [str]) -> str {
+    let parts: Vec<str> = []
+    for item in items { parts.push(q(item)) }
+    "[${std.text.join(parts, ", ")}]"
+}
+
+priv fn has_hook(spec: PluginSpec, name: str) -> bool {
+    for h in spec.hooks {
+        if h.hook == name || h.hook.starts_with("${name}_") { return true }
+    }
+    false
+}
+
+priv fn has_front_hooks(spec: PluginSpec) -> bool {
+    has_hook(spec, "wp_head") || has_hook(spec, "the_content") || has_hook(spec, "template_redirect") || has_hook(spec, "wp_footer")
+}
+
+priv fn has_block_hooks(spec: PluginSpec) -> bool {
+    for b in spec.blocks { if b.is_dynamic { return true } }
+    !spec.shortcodes.is_empty()
+}
+
+pub fn emit_package_blood(ns: str, bp_root: str) -> str {
+    "Package {\n    name: ${q(ns)}\n    caps: [.Clock, .Fs, .Net, .Random]\n    deps: [\n        Dep { name: \"bp.core\", source: .Path { path: ${q("$bp_root/packages/bp_core")} }, caps: [.Clock, .Fs, .Random] }\n        Dep { name: \"bp.db\", source: .Path { path: ${q("$bp_root/packages/bp_db")} }, caps: [.Clock, .Fs, .Net, .Random] }\n        Dep { name: \"bp.blocks\", source: .Path { path: ${q("$bp_root/packages/bp_blocks")} }, caps: [.Clock, .Fs, .Random] }\n        Dep { name: \"bp.rest\", source: .Path { path: ${q("$bp_root/packages/bp_rest")} }, caps: [.Clock, .Fs, .Net, .Random] }\n        Dep { name: \"bp.admin\", source: .Path { path: ${q("$bp_root/packages/bp_admin")} }, caps: [.Clock, .Fs, .Net, .Random] }\n        Dep { name: \"bp.front\", source: .Path { path: ${q("$bp_root/packages/bp_front")} }, caps: [.Clock, .Fs, .Net, .Random] }\n        Dep { name: \"bp.server\", source: .Path { path: ${q("$bp_root/packages/bp_server")} }, caps: [.Clock, .Fs, .Net, .Random] }\n        Dep { name: \"http\", source: .Blood }\n    ]\n}\n"
+}
+
+pub fn emit_plugin_blood(spec: PluginSpec, ns: str) -> str {
+    let prefix = pascal_case(spec.slug)
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_str("namespace $ns\n\n")
+    out.push_str("// Converted from WordPress plugin: ${spec.name} (${spec.version})\n")
+    if !spec.description.is_empty() { out.push_str("// ${spec.description}\n") }
+    out.push_str("//\n// Wire these layers into your site's `main.blood` inside `provide { ... }`:\n")
+    out.push_str("//   $ns.${prefix}Site, $ns.${prefix}Admin")
+    if has_front_hooks(spec) { out.push_str(", $ns.${prefix}Front") }
+    if has_block_hooks(spec) { out.push_str(", $ns.${prefix}Blocks") }
+    out.push_str("\n\n")
+
+    // SQL schemas constant
+    if !spec.tables.is_empty() {
+        out.push_str("/// PostgreSQL table definitions converted from MySQL `dbDelta` DDL.\n")
+        out.push_str("pub fn plugin_schemas() -> Vec<str> {\n    [\n")
+        for t in spec.tables {
+            out.push_str("        // Source: ${t.source}\n")
+            out.push_str("        ${q(t.pg_sql)},\n")
+        }
+        out.push_str("    ]\n}\n\n")
+    } else {
+        out.push_str("pub fn plugin_schemas() -> Vec<str> { [] }\n\n")
+    }
+
+    // 1. SitePlugins layer
+    emit_site_layer(mut out, spec, prefix)
+
+    // 2. AdminPlugins layer
+    emit_admin_layer(mut out, spec, prefix)
+
+    // 3. FrontPlugins layer (when wp_head / the_content / template_redirect hooks exist)
+    if has_front_hooks(spec) { emit_front_layer(mut out, spec, prefix) }
+
+    // 4. BlockPlugins layer (when dynamic blocks or shortcodes exist)
+    if has_block_hooks(spec) { emit_block_layer(mut out, spec, prefix) }
+
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn emit_site_layer(mut out: std.bytes.Bytes, spec: PluginSpec, prefix: str) {
+    out.push_str("pub layer ${prefix}Site: bp.server.SitePlugins {\n")
+    out.push_str("    fn extra_schemas() -> Vec<str> { plugin_schemas() }\n")
+
+    if !spec.post_types.is_empty() || !spec.taxonomies.is_empty() {
+        out.push_str("\n    fn register_types(mut reg: bp.core.SiteRegistry) {\n")
+        for pt in spec.post_types {
+            out.push_str("        // Source: ${pt.source}\n")
+            out.push_str("        reg.register_post_type(bp.core.PostTypeDef {\n")
+            out.push_str("            slug: ${q(pt.slug)}\n")
+            out.push_str("            name: ${q(pt.name)}\n")
+            out.push_str("            singular_name: ${q(pt.singular_name)}\n")
+            if !pt.description.is_empty() { out.push_str("            description: ${q(pt.description)}\n") }
+            out.push_str("            public: ${pt.public}\n")
+            out.push_str("            show_ui: ${pt.show_ui}\n")
+            out.push_str("            show_in_rest: ${pt.show_in_rest}\n")
+            if !pt.rest_base.is_empty() { out.push_str("            rest_base: ${q(pt.rest_base)}\n") }
+            out.push_str("            hierarchical: ${pt.hierarchical}\n")
+            out.push_str("            has_archive: ${pt.has_archive}\n")
+            if !pt.menu_icon.is_empty() { out.push_str("            menu_icon: ${q(pt.menu_icon)}\n") }
+            out.push_str("            capability_type: ${q(pt.capability_type)}\n")
+            out.push_str("            supports: ${q_list(pt.supports)}\n")
+            if !pt.taxonomies.is_empty() { out.push_str("            taxonomies: ${q_list(pt.taxonomies)}\n") }
+            out.push_str("        })\n")
+        }
+        for tx in spec.taxonomies {
+            out.push_str("        // Source: ${tx.source}\n")
+            out.push_str("        reg.register_taxonomy(bp.core.TaxonomyDef {\n")
+            out.push_str("            slug: ${q(tx.slug)}\n")
+            out.push_str("            name: ${q(tx.name)}\n")
+            out.push_str("            singular_name: ${q(tx.singular_name)}\n")
+            if !tx.description.is_empty() { out.push_str("            description: ${q(tx.description)}\n") }
+            out.push_str("            public: ${tx.public}\n")
+            out.push_str("            show_ui: ${tx.show_ui}\n")
+            out.push_str("            show_in_rest: ${tx.show_in_rest}\n")
+            if !tx.rest_base.is_empty() { out.push_str("            rest_base: ${q(tx.rest_base)}\n") }
+            out.push_str("            hierarchical: ${tx.hierarchical}\n")
+            out.push_str("            object_types: ${q_list(tx.object_types)}\n")
+            out.push_str("        })\n")
+        }
+        out.push_str("    }\n")
+    }
+
+    if !spec.rest_routes.is_empty() {
+        out.push_str("\n    fn handle_rest(_env: bp.server.AppState, method: str, path: str, _query: str, _headers: [(str, str)], _body: [u8]) -> Option<bp.rest.PluginResponse> {\n")
+        for r in spec.rest_routes {
+            let full = "/${r.namespace_name}${r.route}"
+            let static_prefix = bp.core.before(full, "(?P<")
+            let matcher = if full.contains("(?P<") { "path.starts_with(${q(static_prefix)})" } else { "path == ${q(full)}" }
+            out.push_str("        // Source: ${r.source} (methods: ${r.methods}, callback: ${r.callback}, permission: ${r.permission_callback})\n")
+            out.push_str("        if $matcher {\n")
+            out.push_str("            let payload = bp.core.J.obj()\n")
+            out.push_str("            payload.set(\"status\", bp.core.J.str(\"todo\"))\n")
+            out.push_str("            payload.set(\"route\", bp.core.J.str(${q(full)}))\n")
+            out.push_str("            payload.set(\"method\", bp.core.J.str(method))\n")
+            out.push_str("            let resp = http.Response.text(200, payload.encode()).with_content_type(\"application/json; charset=UTF-8\")\n")
+            out.push_str("            return .Some(bp.rest.PluginResponse.with_change(move resp, bp.core.Change.Nothing))\n")
+            out.push_str("        }\n")
+        }
+        out.push_str("        .None\n")
+        out.push_str("    }\n")
+    }
+
+    if has_hook(spec, "save_post") {
+        out.push_str("\n    fn on_post_write(_before: Option<bp.core.Post>, _after: Option<bp.core.Post>) fails { bp.core.BpError } {\n")
+        for h in spec.hooks {
+            if h.hook == "save_post" || h.hook.starts_with("save_post_") {
+                out.push_str("        // TODO: port PHP hook `${h.hook}` -> `${h.callback}` (${h.source})\n")
+            }
+        }
+        out.push_str("    }\n")
+    }
+
+    out.push_str("}\n\n")
+}
+
+priv fn emit_admin_layer(mut out: std.bytes.Bytes, spec: PluginSpec, prefix: str) {
+    out.push_str("pub layer ${prefix}Admin: bp.admin.AdminPlugins {\n")
+    out.push_str("    fn plugins_list() -> Vec<bp.admin.PluginDescriptor> {\n")
+    out.push_str("        [\n")
+    out.push_str("            bp.admin.PluginDescriptor {\n")
+    out.push_str("                file: ${q(spec.file)}\n")
+    out.push_str("                name: ${q(spec.name)}\n")
+    out.push_str("                description: ${q(spec.description)}\n")
+    out.push_str("                version: ${q(spec.version)}\n")
+    out.push_str("                always_on: true\n")
+    out.push_str("            },\n")
+    out.push_str("        ]\n")
+    out.push_str("    }\n")
+
+    if !spec.admin_pages.is_empty() {
+        out.push_str("\n    fn admin_menu_items(_env: bp.admin.AdminEnv, _c: bp.admin.AdminCtx) -> Vec<bp.admin.AdminMenuItem> {\n")
+        out.push_str("        [\n")
+        for p in spec.admin_pages {
+            out.push_str("            // Source: ${p.source}\n")
+            out.push_str("            bp.admin.AdminMenuItem {\n")
+            out.push_str("                slug: ${q(p.slug)}\n")
+            out.push_str("                title: ${q(p.title)}\n")
+            out.push_str("                capability: ${q(p.capability)}\n")
+            if !p.parent.is_empty() { out.push_str("                parent: ${q(p.parent)}\n") }
+            if p.parent.is_empty() {
+                out.push_str("                icon: ${q(p.icon)}\n")
+                out.push_str("                position: ${p.position}\n")
+            }
+            out.push_str("            },\n")
+        }
+        out.push_str("        ]\n")
+        out.push_str("    }\n")
+
+        out.push_str("\n    fn handle_admin_page(env: bp.admin.AdminEnv, c: bp.admin.AdminCtx, page: str) -> Option<http.Response> fails { bp.core.BpError } {\n")
+        out.push_str("        match page {\n")
+        for p in spec.admin_pages {
+            out.push_str("            ${q(p.slug)} => {\n")
+            out.push_str("                // TODO: port PHP callback `${p.callback}` (${p.source})\n")
+            out.push_str("                let b = bp.core.HtmlBuf.new()\n")
+            out.push_str("                b.open(\"div\", [(\"class\", \"wrap\")])\n")
+            out.push_str("                b.el_text(\"h1\", [], ${q(p.title)})\n")
+            out.push_str("                b.el_text(\"p\", [], \"Converted BloodPress admin screen.\")\n")
+            out.push_str("                b.close(\"div\")\n")
+            out.push_str("                .Some(bp.admin.render_admin_page(env, c, bp.admin.plugin_page(c, ${q(p.title)}, b.into_str())))\n")
+            out.push_str("            }\n")
+        }
+        out.push_str("            _ => .None\n")
+        out.push_str("        }\n")
+        out.push_str("    }\n")
+    }
+
+    if !spec.ajax_actions.is_empty() {
+        out.push_str("\n    fn handle_ajax(_env: bp.admin.AdminEnv, c: bp.admin.AdminCtx, action: str) -> Option<bp.rest.PluginResponse> fails { bp.core.BpError } {\n")
+        out.push_str("        match action {\n")
+        for a in spec.ajax_actions {
+            out.push_str("            ${q(a.action)} => {\n")
+            out.push_str("                // Source: ${a.source} (callback: ${a.callback}, nopriv: ${a.nopriv})\n")
+            if !a.nopriv {
+                out.push_str("                if c.user.id == 0 { return .Some(bp.rest.PluginResponse.with_change(bp.admin.ajax_respond(403, \"text/html; charset=UTF-8\", \"-1\"), bp.core.Change.Nothing)) }\n")
+            }
+            out.push_str("                let data = bp.core.J.obj()\n")
+            out.push_str("                data.set(\"action\", bp.core.J.str(${q(a.action)}))\n")
+            out.push_str("                .Some(bp.rest.PluginResponse.of(bp.admin.success(data)))\n")
+            out.push_str("            }\n")
+        }
+        out.push_str("            _ => .None\n")
+        out.push_str("        }\n")
+        out.push_str("    }\n")
+    }
+
+    if !spec.assets.is_empty() || !spec.blocks.is_empty() {
+        out.push_str("\n    fn editor_assets(_env: bp.admin.AdminEnv, _c: bp.admin.AdminCtx, _post: bp.core.Post) -> bp.admin.EditorPluginAssets fails { bp.core.BpError } {\n")
+        out.push_str("        let out = bp.admin.EditorPluginAssets {}\n")
+        for a in spec.assets {
+            let src_path = if a.src.starts_with("/") || a.src.starts_with("http") { a.src.clone() } else { "/wp-content/plugins/${spec.slug}/${a.src}" }
+            if a.is_style {
+                out.push_str("        // Source: ${a.source}\n")
+                out.push_str("        out.styles.push(bp.admin.StyleDef { handle: ${q(a.handle)}, src: ${q(src_path)}, deps: ${q_list(a.deps)}, ver: ${q(spec.version)} })\n")
+            } else {
+                out.push_str("        // Source: ${a.source}\n")
+                out.push_str("        out.scripts.push(bp.admin.ScriptDef { handle: ${q(a.handle)}, src: ${q(src_path)}, deps: ${q_list(a.deps)}, ver: ${q(spec.version)}, in_footer: true })\n")
+            }
+        }
+        let block_defs: Vec<str> = []
+        for b in spec.blocks {
+            if !b.block_json.is_empty() {
+                block_defs.push("${q(b.name)}:${b.block_json}")
+            }
+        }
+        if !block_defs.is_empty() {
+            let defs_json = "{${std.text.join(block_defs, ",")}}"
+            out.push_str("        out.block_definitions_json = ${q(defs_json)}\n")
+        }
+        out.push_str("        out\n")
+        out.push_str("    }\n")
+    }
+
+    if !spec.meta_boxes.is_empty() {
+        out.push_str("\n    fn editor_metaboxes(_env: bp.admin.AdminEnv, _c: bp.admin.AdminCtx, post: bp.core.Post) -> Vec<bp.admin.EditorMetaBox> fails { bp.core.BpError } {\n")
+        out.push_str("        let boxes: Vec<bp.admin.EditorMetaBox> = []\n")
+        for m in spec.meta_boxes {
+            out.push_str("        // Source: ${m.source} (callback: ${m.callback})\n")
+            out.push_str("        if post.post_type == ${q(m.screen)} {\n")
+            out.push_str("            let b = bp.core.HtmlBuf.new()\n")
+            out.push_str("            b.el_text(\"p\", [], \"TODO: port meta box `${m.id}` fields from PHP.\")\n")
+            out.push_str("            boxes.push(bp.admin.EditorMetaBox {\n")
+            out.push_str("                id: ${q(m.id)}\n")
+            out.push_str("                title: ${q(m.title)}\n")
+            out.push_str("                context: ${q(m.context)}\n")
+            out.push_str("                priority: ${q(m.priority)}\n")
+            out.push_str("                html: b.into_str()\n")
+            out.push_str("            })\n")
+            out.push_str("        }\n")
+        }
+        out.push_str("        boxes\n")
+        out.push_str("    }\n")
+    }
+
+    out.push_str("}\n\n")
+}
+
+priv fn emit_front_layer(mut out: std.bytes.Bytes, spec: PluginSpec, prefix: str) {
+    out.push_str("pub layer ${prefix}Front: bp.front.FrontPlugins {\n")
+    if has_hook(spec, "template_redirect") {
+        out.push_str("    fn handle_front(_env: bp.front.FrontEnv, _req: bp.front.FrontReq) -> Option<bp.front.FrontAnswer> fails { bp.core.BpError } {\n")
+        for h in spec.hooks {
+            if h.hook == "template_redirect" {
+                out.push_str("        // TODO: port PHP `template_redirect` -> `${h.callback}` (${h.source})\n")
+            }
+        }
+        out.push_str("        .None\n")
+        out.push_str("    }\n\n")
+    }
+    if has_hook(spec, "wp_head") || has_hook(spec, "the_content") || has_hook(spec, "wp_footer") {
+        out.push_str("    fn page_slots(_env: bp.front.FrontEnv, _info: bp.front.PageInfo) -> bp.front.PageSlots fails { bp.core.BpError } {\n")
+        for h in spec.hooks {
+            if bp.core.in_list(["wp_head", "the_content", "wp_footer"], h.hook) {
+                out.push_str("        // TODO: port PHP `${h.hook}` -> `${h.callback}` (${h.source})\n")
+            }
+        }
+        out.push_str("        bp.front.PageSlots {}\n")
+        out.push_str("    }\n")
+    }
+    out.push_str("}\n\n")
+}
+
+priv fn emit_block_layer(mut out: std.bytes.Bytes, spec: PluginSpec, prefix: str) {
+    out.push_str("pub layer ${prefix}Blocks: bp.front.BlockPlugins {\n")
+    out.push_str("    fn render_block(_env: bp.front.FrontEnv, _info: bp.front.PageInfo, block: bp.blocks.Block) -> Option<str> fails { bp.core.BpError } {\n")
+    out.push_str("        match block.name {\n")
+    for b in spec.blocks {
+        if !b.is_dynamic { continue }
+        out.push_str("            ${q(b.name)} => {\n")
+        out.push_str("                // TODO: port dynamic block render callback `${b.callback}` (${b.source})\n")
+        out.push_str("                let h = bp.core.HtmlBuf.new()\n")
+        out.push_str("                h.el_text(\"div\", [(\"class\", ${q("wp-block-${sanitize_ident(b.name)}")})], ${q(b.title)})\n")
+        out.push_str("                .Some(h.into_str())\n")
+        out.push_str("            }\n")
+    }
+    for s in spec.shortcodes {
+        out.push_str("            // Shortcode `[${s.tag}]` -> callback `${s.callback}` (${s.source})\n")
+    }
+    out.push_str("            _ => .None\n")
+    out.push_str("        }\n")
+    out.push_str("    }\n")
+    out.push_str("}\n\n")
+}
+
+pub fn emit_report_md(spec: PluginSpec, ns: str, out_dir: str) -> str {
+    let prefix = pascal_case(spec.slug)
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_str("# ${spec.name} — BloodPress Plugin Migration Report\n\n")
+    out.push_str("- **Original plugin file:** `${spec.file}` (v${spec.version})\n")
+    out.push_str("- **Blood package namespace:** `$ns` (`$out_dir`)\n")
+    out.push_str("- **PHP files scanned:** ${spec.php_files.len()}\n\n")
+    out.push_str("## Summary of Discovered Features\n\n")
+    out.push_str("| Category | Count |\n| --- | --- |\n")
+    out.push_str("| Custom Post Types | ${spec.post_types.len()} |\n")
+    out.push_str("| Custom Taxonomies | ${spec.taxonomies.len()} |\n")
+    out.push_str("| REST API Routes | ${spec.rest_routes.len()} |\n")
+    out.push_str("| Admin Menu Pages | ${spec.admin_pages.len()} |\n")
+    out.push_str("| Editor Meta Boxes | ${spec.meta_boxes.len()} |\n")
+    out.push_str("| AJAX Actions | ${spec.ajax_actions.len()} |\n")
+    out.push_str("| Gutenberg Blocks | ${spec.blocks.len()} |\n")
+    out.push_str("| Enqueued Assets | ${spec.assets.len()} |\n")
+    out.push_str("| Shortcodes | ${spec.shortcodes.len()} |\n")
+    out.push_str("| Database Tables | ${spec.tables.len()} |\n")
+    out.push_str("| WordPress Hooks | ${spec.hooks.len()} |\n")
+    out.push_str("| Options Referenced | ${spec.options.len()} |\n\n")
+
+    if !spec.tables.is_empty() {
+        out.push_str("## Converted PostgreSQL Tables\n\n```sql\n")
+        for t in spec.tables { out.push_str("${t.pg_sql}\n\n") }
+        out.push_str("```\n\n")
+    }
+
+    if !spec.options.is_empty() {
+        out.push_str("## Options Referenced\n\n")
+        for o in spec.options { out.push_str("- `$o`\n") }
+        out.push_str("\n")
+    }
+
+    out.push_str("## Wiring into Your Site `main.blood`\n\n```blood\n")
+    out.push_str("provide { bp.server.NoPlugins } {\n")
+    out.push_str("    provide { $ns.${prefix}Site, $ns.${prefix}Admin")
+    if has_front_hooks(spec) { out.push_str(", $ns.${prefix}Front") }
+    if has_block_hooks(spec) { out.push_str(", $ns.${prefix}Blocks") }
+    out.push_str(" } {\n")
+    out.push_str("        bp.server.serve_ready(config)\n")
+    out.push_str("    }\n}\n```\n")
+
+    std.text.from_utf8_lossy(out.view_of())
+}

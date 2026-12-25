@@ -1,0 +1,153 @@
+namespace bp.convert
+
+// Tests for the WordPress PHP-to-BloodPress plugin converter.
+
+test "lexer tokenizes PHP strings, comments, heredocs, and WordPress i18n calls" {
+    let src = r#"<?php
+    // Line comment
+    /* Multi-line
+       comment */
+    register_post_type('acme_book', [
+        'labels' => [
+            'name' => __('Books', 'acme'),
+            'singular_name' => _x('Book', 'singular', 'acme'),
+        ],
+        'public' => true,
+        'show_in_rest' => true,
+        'supports' => ['title', 'editor', 'thumbnail'],
+    ]);
+    "#
+    let toks = lex_php(src)
+    assert !toks.is_empty()
+    assert is_word(toks, 0, "register_post_type")
+    let (args, _) = parse_call_args(toks, 2)
+    assert args.len() == 2
+    assert args[0].as_str() == "acme_book"
+    let labels = args[1].get("labels") ?? .Null
+    assert labels.str_at("name") == "Books"
+    assert labels.str_at("singular_name") == "Book"
+    assert args[1].bool_at("show_in_rest", false)
+    assert args[1].strs_at("supports").len() == 3
+}
+
+test "MySQL dbDelta DDL converts cleanly to PostgreSQL 18 DDL" {
+    let mysql = "CREATE TABLE {$$wpdb->prefix}acme_events (\n  id BIGINT(20) UNSIGNED NOT NULL AUTO_INCREMENT,\n  title VARCHAR(255) NOT NULL,\n  active TINYINT(1) DEFAULT 1,\n  payload LONGTEXT,\n  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,\n  PRIMARY KEY (id),\n  KEY idx_title (title),\n  UNIQUE KEY uq_active_title (active, title)\n) $$charset_collate;"
+    let pg = mysql_to_postgres_ddl(mysql)
+    assert pg.contains("CREATE TABLE IF NOT EXISTS bp_acme_events")
+    assert pg.contains("id BIGSERIAL NOT NULL")
+    assert pg.contains("active BOOLEAN DEFAULT 1")
+    assert pg.contains("payload TEXT")
+    assert pg.contains("created_at TIMESTAMPTZ DEFAULT NOW()")
+    assert pg.contains("CREATE INDEX IF NOT EXISTS")
+    assert pg.contains("CREATE UNIQUE INDEX IF NOT EXISTS")
+    assert !pg.contains("AUTO_INCREMENT")
+    assert !pg.contains("UNSIGNED")
+}
+
+test "end-to-end conversion of a multi-feature PHP plugin emits idiomatic Blood layers" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bp_convert_test_acme"
+        let in_dir = "$base/acme-events"
+        let out_dir = "$base/out_pkg"
+        let _ = try std.sys.Fs.remove_tree(base)
+        std.sys.Fs.make_dir_all("$in_dir/blocks/upcoming")?
+
+        let php = r#"<?php
+/**
+ * Plugin Name: Acme Events
+ * Description: Event calendar and ticketing for WordPress.
+ * Version: 2.4.0
+ * Author: Acme Corp
+ * Text Domain: acme-events
+ */
+
+function acme_events_activate() {
+    global $wpdb;
+    $sql = "CREATE TABLE {$wpdb->prefix}acme_rsvps (
+        id BIGINT(20) UNSIGNED NOT NULL AUTO_INCREMENT,
+        post_id BIGINT(20) NOT NULL,
+        email VARCHAR(191) NOT NULL,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (id),
+        KEY post_idx (post_id)
+    );";
+    dbDelta($sql);
+}
+
+register_post_type('acme_event', [
+    'labels' => ['name' => __('Events', 'acme-events'), 'singular_name' => __('Event', 'acme-events')],
+    'public' => true,
+    'show_in_rest' => true,
+    'has_archive' => true,
+    'menu_icon' => 'dashicons-calendar',
+    'supports' => ['title', 'editor', 'thumbnail'],
+]);
+
+register_taxonomy('event_venue', ['acme_event'], [
+    'labels' => ['name' => __('Venues', 'acme-events'), 'singular_name' => __('Venue', 'acme-events')],
+    'hierarchical' => true,
+    'show_in_rest' => true,
+]);
+
+register_rest_route('acme/v1', '/events/(?P<id>[\d]+)/rsvp', [
+    'methods' => WP_REST_Server::CREATABLE,
+    'callback' => 'acme_rsvp_create',
+    'permission_callback' => '__return_true',
+]);
+
+add_options_page('Acme Events Settings', 'Acme Events', 'manage_options', 'acme-events-settings', 'acme_render_settings');
+add_meta_box('acme_event_details', 'Event Details', 'acme_render_box', 'acme_event', 'side', 'high');
+add_action('wp_ajax_acme_rsvp_count', 'acme_ajax_count');
+add_action('wp_ajax_nopriv_acme_rsvp_count', 'acme_ajax_count');
+add_action('save_post', 'acme_on_save');
+add_action('wp_head', 'acme_json_ld');
+add_action('template_redirect', 'acme_legacy_redirects');
+add_shortcode('acme_calendar', 'acme_shortcode_calendar');
+register_block_type('acme/upcoming-events', ['render_callback' => 'acme_render_upcoming']);
+wp_enqueue_script('acme-editor', plugins_url('build/editor.js', __FILE__), ['wp-blocks', 'wp-element']);
+wp_enqueue_style('acme-editor-css', plugins_url('build/editor.css', __FILE__), []);
+get_option('acme_events_api_key');
+"#
+        let block_json = r#"{"apiVersion":3,"name":"acme/upcoming-events","title":"Upcoming Events","category":"widgets"}"#
+
+        std.sys.Fs.write("$in_dir/acme-events.php", std.bytes.of_str(php))?
+        std.sys.Fs.write("$in_dir/blocks/upcoming/block.json", std.bytes.of_str(block_json))?
+
+        let res = convert_plugin(ConvertOptions {
+            input_dir: in_dir.clone()
+            output_dir: out_dir.clone()
+            namespace_name: "acme.events"
+            bloodpress_path: "/opt/bloodpress"
+        })?
+
+        assert res.spec.name == "Acme Events"
+        assert res.spec.version == "2.4.0"
+        assert res.spec.post_types.len() == 1 && res.spec.post_types[0].slug == "acme_event"
+        assert res.spec.taxonomies.len() == 1 && res.spec.taxonomies[0].slug == "event_venue"
+        assert res.spec.rest_routes.len() == 1 && res.spec.rest_routes[0].methods == "POST"
+        assert res.spec.admin_pages.len() == 1 && res.spec.admin_pages[0].parent == "options-general.php"
+        assert res.spec.meta_boxes.len() == 1 && res.spec.meta_boxes[0].id == "acme_event_details"
+        assert res.spec.ajax_actions.len() == 2
+        assert res.spec.blocks.len() == 1 && res.spec.blocks[0].is_dynamic
+        assert res.spec.assets.len() == 2
+        assert res.spec.shortcodes.len() == 1
+        assert res.spec.tables.len() == 1 && res.spec.tables[0].name == "bp_acme_rsvps"
+        assert bp.core.in_list(res.spec.options, "acme_events_api_key")
+
+        assert res.package_blood.contains("name: \"acme.events\"")
+        assert res.package_blood.contains("/opt/bloodpress/packages/bp_server")
+        assert res.plugin_blood.contains("pub layer AcmeEventsSite: bp.server.SitePlugins")
+        assert res.plugin_blood.contains("pub layer AcmeEventsAdmin: bp.admin.AdminPlugins")
+        assert res.plugin_blood.contains("pub layer AcmeEventsFront: bp.front.FrontPlugins")
+        assert res.plugin_blood.contains("pub layer AcmeEventsBlocks: bp.front.BlockPlugins")
+        assert res.plugin_blood.contains("bp.core.HtmlBuf.new()")
+        assert res.plugin_blood.contains("bp.rest.PluginResponse")
+        assert res.plugin_blood.contains("CREATE TABLE IF NOT EXISTS bp_acme_rsvps")
+        assert res.report_md.contains("# Acme Events — BloodPress Plugin Migration Report")
+        assert (std.sys.Fs.exists("$out_dir/package.blood") ?? false)
+        assert (std.sys.Fs.exists("$out_dir/plugin.blood") ?? false)
+        assert (std.sys.Fs.exists("$out_dir/README.md") ?? false)
+
+        let _ = try std.sys.Fs.remove_tree(base)
+    }
+}

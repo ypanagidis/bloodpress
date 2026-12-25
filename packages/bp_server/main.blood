@@ -13,6 +13,8 @@ priv const USAGE: str = """
       bloodpress seed-news COUNT                                       add news articles for load tests
       bloodpress es-reindex [--batch=2000] [--limit=0] [--recreate]    copy the published articles to Elasticsearch;
                                                                        --limit=0 is all, --recreate empties the index first
+      bloodpress convert-plugin PLUGIN_DIR [--out=DIR] [--namespace=NS] [--bloodpress-path=PATH]
+                                                                       convert a WordPress PHP plugin into a native Blood package
 
     environment:
       HOST PORT WORKERS                                                127.0.0.1 8080 16
@@ -79,6 +81,18 @@ pub fn run_cli(args: Vec<str>, extra_schemas: Vec<str>) -> Option<u8> needs { Si
         return .Some(0)
     }
     if command == "serve" { return .None }
+    if command == "convert-plugin" {
+        let code: u8 = try {
+            run_convert_plugin(args)?
+            0
+        } catch {
+            Stop { message } => {
+                std.sys.Stdio.eprintln("bloodpress: $message")
+                1
+            }
+        }
+        return .Some(code)
+    }
     if command != "init-db" && command != "seed-news" && command != "es-reindex" {
         std.sys.Stdio.eprintln("bloodpress: unknown command \"$command\"\n\n$USAGE")
         return .Some(2)
@@ -541,4 +555,29 @@ priv fn care(live: Live, done: std.sync.WaitFlag) needs { SiteIo, bp.db.Database
         live.tick(round % 6 == 0)
         round += 1
     }
+}
+
+priv fn run_convert_plugin(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let input_dir = ""
+    let output_dir = ""
+    let namespace_name = ""
+    let bloodpress_path = "../bloodpress"
+    for i in 1..args.len() {
+        let a = args[i].clone()
+        if a.starts_with("--out=") { output_dir = a[6..].clone() }
+        else if a.starts_with("--namespace=") { namespace_name = a[12..].clone() }
+        else if a.starts_with("--bloodpress-path=") { bloodpress_path = a[18..].clone() }
+        else if !a.starts_with("-") && input_dir.is_empty() { input_dir = a }
+        else { fail Stop { message: "unknown argument \"$a\" (usage: bloodpress convert-plugin PLUGIN_DIR [--out=DIR] [--namespace=NS] [--bloodpress-path=PATH])" } }
+    }
+    if input_dir.is_empty() {
+        fail Stop { message: "usage: bloodpress convert-plugin PLUGIN_DIR [--out=DIR] [--namespace=NS] [--bloodpress-path=PATH]" }
+    }
+    let res = bp.convert.convert_plugin(bp.convert.ConvertOptions { input_dir, output_dir, namespace_name, bloodpress_path }) catch {
+        e => fail Stop { message: "convert-plugin failed: ${e.message()}" }
+    }
+    say("Converted ${res.spec.name} (${res.spec.file}) -> ${res.output_dir}\n")
+    say("  namespace : ${res.namespace_name}\n")
+    say("  scanned   : ${res.spec.php_files.len()} PHP file(s), ${res.spec.post_types.len()} CPT(s), ${res.spec.taxonomies.len()} taxonomy(ies), ${res.spec.rest_routes.len()} REST route(s), ${res.spec.admin_pages.len()} admin page(s), ${res.spec.meta_boxes.len()} meta box(es), ${res.spec.ajax_actions.len()} AJAX action(s), ${res.spec.blocks.len()} block(s), ${res.spec.tables.len()} SQL table(s)\n")
+    for f in res.files_written { say("  wrote     : $f\n") }
 }

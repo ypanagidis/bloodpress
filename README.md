@@ -16,21 +16,23 @@ It is built for news sites with very large archives: a section of a million arti
 - **Headless:** one request returns everything a page shows, for Astro or any other frontend. See [docs/ASTRO_API.md](docs/ASTRO_API.md).
 - **Search:** PostgreSQL full-text search that ignores case and accents and forgives typing errors, with special care for Greek. Elasticsearch 8 is optional.
 - **Plugins in Blood:** a site adds tables, post types, routes, admin screens, editor blocks and whole themes from its own repository. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#plugins).
+- **PHP Plugin Converter:** `bloodpress convert-plugin <plugin-dir>` scans an existing WordPress PHP plugin (CPTs, taxonomies, REST routes, admin screens, meta boxes, AJAX actions, Gutenberg `block.json`, enqueued assets, shortcodes, and `dbDelta` MySQL tables) and generates a native BloodPress plugin package + PostgreSQL DDL + migration report.
 
-PHP plugins and themes do not run. An earlier attempt to compile PHP to Blood is on the branch `archive/php-compiler`.
+PHP plugins and themes do not run directly; convert them with `bloodpress convert-plugin`. An earlier attempt to compile PHP to Blood is on the branch `archive/php-compiler`.
 
 ## Packages
 
 | Package | What is in it |
 | --- | --- |
-| `bp_core` | Types, passwords, cookies, nonces, JWT, roles, text formatting, post type registry |
-| `bp_db` | PostgreSQL pool and queries, the cache in memory and in Redis, installer |
+| `bp_core` | Types, JSON (`J`/`JKind`), typed `HtmlBuf`, `Secrets`, `Mail`, `Storage`, passwords, cookies, nonces, JWT, roles, text formatting, post type registry |
+| `bp_db` | `Database` & `ObjectCache` services, PostgreSQL pool and queries, Redis cache, `DbMail`, installer |
 | `bp_blocks` | Block parser, block registry, server-side rendering, `theme.json`, shortcodes |
-| `bp_rest` | The REST API |
-| `bp_search` | Search in PostgreSQL and Elasticsearch |
-| `bp_admin` | wp-admin, the editors, `admin-ajax.php`, uploads |
-| `bp_front` | Router, themes, route API, feeds, sitemaps, page cache |
-| `bp_server` | HTTP server and command line |
+| `bp_rest` | The REST API (`RestSpecs` loaded from `data/specs/`) and `PluginResponse` |
+| `bp_search` | `Search` service for PostgreSQL full-text/trigram and Elasticsearch 8 |
+| `bp_admin` | wp-admin, typed admin components, Gutenberg & Site Editor, `admin-ajax.php`, uploads |
+| `bp_front` | Router, `PageStore` cache, themes, headless route API, feeds, sitemaps |
+| `bp_convert` | WordPress PHP-to-BloodPress plugin analyzer, MySQL-to-PostgreSQL DDL translator, and code generator |
+| `bp_server` | HTTP server, composable boot API, and command line (`serve`, `init-db`, `seed-news`, `es-reindex`, `convert-plugin`) |
 
 ## Try it with Docker
 

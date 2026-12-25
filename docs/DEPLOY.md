@@ -135,13 +135,15 @@ pub fn main() -> u8 {
         let bp.server.BootResources { config, secrets, db, cache, pages } = move r
         let es = config.es.clone()
         let plugin_secrets = config.plugin_secrets.clone()
+        let uploads_dir = config.uploads_dir.clone()
         provide {
             bp.core.Secrets.FromKeys(secrets, plugin_secrets),
+            bp.core.Storage.LocalDisk(uploads_dir),
             bp.db.Database.Postgres(move db),
             bp.db.ObjectCache.Live(move cache),
             bp.front.PageStore.Memory(move pages),
         } {
-            provide { bp.search.Search.Elasticsearch(es) } {
+            provide { bp.db.DbMail, bp.search.Search.Elasticsearch(es) } {
                 provide { bp.server.SitePlugins.Mine, bp.admin.AdminPlugins.Mine, bp.front.FrontPlugins.Mine, bp.front.BlockPlugins.None } {
                     bp.server.serve_ready(config)
                 }

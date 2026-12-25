@@ -19,12 +19,18 @@ Every stateful resource is injected through Blood's service/layer system (no glo
 | Service | Layers | Responsibility |
 | --- | --- | --- |
 | `bp.core.Secrets` | `Secrets.FromKeys(keys, plugin_secrets)`, `Secrets.Fixed(keys)` | Auth cookies, nonces, JWT signing, and `PLUGIN_SECRET_*` keys. No default layer — callers must supply keys explicitly. |
+| `bp.core.Mail` | `bp.db.DbMail`, `Mail.Noop`, `Mail.Memory(move outbox)` | Outgoing WordPress mail (password resets, email change confirmations, test capture). |
+| `bp.core.Storage` | `Storage.LocalDisk(root)`, `Storage.Memory(move files)`, `Storage.Disabled` | Media uploads and attachment file storage with path-traversal protection (`storage_safe_rel`). |
 | `bp.db.Database` | `Database.Postgres(move db)`, `Database.Using(db)` | Single unified PostgreSQL 18 pool, transactions, query cache stats, and Redis-backed DB reads. |
 | `bp.db.ObjectCache` | `ObjectCache.Live(move cache)`, `ObjectCache.None` | Sharded in-process + optional Redis 7 object cache shared across REST, admin preloading, and front lists. |
 | `bp.search.Search` | `Search.Postgres`, `Search.Elasticsearch(cfg)` | Full-text + Greek-normalized trigram search, transparent PostgreSQL fallback on ES I/O errors, and post index sync. |
 | `bp.front.PageStore` | `PageStore.Memory(move cache)`, `PageStore.Using(cache)`, `PageStore.Disabled` | Tag-based full-page HTTP cache, pre-gzipped responses, and monotonic route-API cache epoch. |
 
-`bp.server.SiteServices` bundles host I/O (`SiteIo`) with all five core services.
+`bp.server.SiteServices` bundles host I/O (`SiteIo`) with all seven core services.
+
+## Externalized WordPress Specs & Templates
+
+WordPress 7.2 REST route tables, JSON schemas, core entity metadata, built-in block definitions, and client-side Underscore.js templates live outside `.blood` source under `data/specs/` and `data/templates/` and are loaded once at boot (`RestSpecs.load`, `BlockRegistry.builtin_from`, `AssetRegistry.load_with_data`). Set `DATA_DIR` to override auto-discovery (`data/`, `bloodpress/data/`, `/app/data/`).
 
 ## HTML & Admin Components
 
@@ -123,6 +129,10 @@ pub shareable service bp.front.BlockPlugins {
 - `handle_route_api()` answers [the route API](ASTRO_API.md) with a document of its own. Answer redirects with `redirect_document()`.
 - `render_seo_head()` replaces the title, robots, description and canonical link that WordPress writes, in pages and in the `seo` of the route API.
 - `page_slots()` puts HTML at the end of the head, after the header, before and after the content, before the footer, and in place of the comments. It works in block themes and in the news theme.
+
+## Converting PHP Plugins
+
+Run `bloodpress convert-plugin <plugin-dir> [--out=DIR] [--namespace=NS] [--bloodpress-path=PATH]` (`packages/bp_convert/`) to scan a WordPress PHP plugin directory and emit a native BloodPress plugin package (`package.blood`, `plugin.blood`, and a `README.md` migration report) targeting `SitePlugins`, `AdminPlugins`, `FrontPlugins`, and `BlockPlugins`, including automatic MySQL `dbDelta` to PostgreSQL 18 DDL conversion.
 
 # Working on BloodPress
 
