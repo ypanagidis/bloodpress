@@ -181,11 +181,11 @@ priv fn editor_page(env: AdminEnv, ctx: AdminCtx, t: bp.core.PostTypeDef, post: 
     let more = AdminPlugins.editor_assets(env, c, post)?
     let own = "${post_settings(env, c, t, post, lock, is_new, more.hides_custom_fields)?}${plugin_settings(more)}"
     c.classic_layout = more.classic_layout
-    let initial = bp.blocks.J.obj()
+    let initial = bp.core.J.obj()
     if is_new {
-        if t.supports.contains("title") { initial.set("title", bp.blocks.J.str(get_arg(c, "post_title"))) }
-        if t.supports.contains("editor") { initial.set("content", bp.blocks.J.str(get_arg(c, "content"))) }
-        if t.supports.contains("excerpt") { initial.set("excerpt", bp.blocks.J.str(get_arg(c, "excerpt"))) }
+        if t.supports.contains("title") { initial.set("title", bp.core.J.str(get_arg(c, "post_title"))) }
+        if t.supports.contains("editor") { initial.set("content", bp.core.J.str(get_arg(c, "content"))) }
+        if t.supports.contains("excerpt") { initial.set("excerpt", bp.core.J.str(get_arg(c, "excerpt"))) }
     }
     let edits = if initial.is_empty() { "[]" } else { script_json(initial.encode()) }
     let boot_start = "( function() {\n\twindow._wpLoadBlockEditor = new Promise( function( resolve ) {\n\t\twp.domReady( function() {\n\t\t\tresolve( wp.editPost.initializeEditor( 'editor', \"${t.slug}\", ${post.id}, "
@@ -286,7 +286,7 @@ fn block_styles(env: AdminEnv) -> Vec<BlockStyle> needs { std.sys.Fs } {
     }
     files.sort()
     for n in files {
-        let .Some(j) = bp.blocks.J.parse(text_file("$dir/$n")) else { continue }
+        let .Some(j) = bp.core.J.parse(text_file("$dir/$n")) else { continue }
         let name = j.str_at(["slug"])
         if name.is_empty() { continue }
         for b in j.copy_at(["blockTypes"]).items { out.push(BlockStyle { block: b.text.clone(), name: name.clone(), label: j.str_at(["title"]) }) }
@@ -333,7 +333,7 @@ priv fn editor_extras(env: AdminEnv, c: AdminCtx, post: bp.core.Post) -> Vec<(st
 // Settings
 // ---------------------------------------------------------------------------
 
-pub fn json_const(text: str) -> bp.blocks.J { bp.blocks.J.parse(text) ?? bp.blocks.J.null() }
+pub fn json_const(text: str) -> bp.core.J { bp.core.J.parse(text) ?? bp.core.J.null() }
 
 pub fn text_file(path: str) -> str needs { std.sys.Fs } {
     let read = try std.sys.Fs.read(path)
@@ -348,43 +348,43 @@ priv fn theme_uri(env: AdminEnv, c: AdminCtx) -> str { "${site_url(env)}/wp-cont
 priv const DEFAULT_EDITOR_CSS: str = "body{font-family:-apple-system,system-ui,\"Segoe UI\",Roboto,Oxygen-Sans,Ubuntu,Cantarell,\"Helvetica Neue\",sans-serif;font-size:18px;line-height:1.5;--wp--style--block-gap:2em}p{line-height:1.8}"
 
 /// `get_block_editor_settings()`: what every block editor gets, the theme's part included.
-priv fn common_settings(env: AdminEnv, c: AdminCtx, frame: [StyleDef]) -> bp.blocks.J needs { bp.rest.RestServices } {
-    let s = bp.blocks.J.obj()
-    s.set("alignWide", bp.blocks.J.bool(false))
-    s.set("allowedBlockTypes", bp.blocks.J.bool(true))
+priv fn common_settings(env: AdminEnv, c: AdminCtx, frame: [StyleDef]) -> bp.core.J needs { bp.rest.RestServices } {
+    let s = bp.core.J.obj()
+    s.set("alignWide", bp.core.J.bool(false))
+    s.set("allowedBlockTypes", bp.core.J.bool(true))
     s.set("allowedMimeTypes", json_const(MIME_TYPES))
-    s.set("autoAttachMediaEnabled", bp.blocks.J.bool(true))
-    let defaults = bp.blocks.J.list()
-    let sheet = bp.blocks.J.obj()
+    s.set("autoAttachMediaEnabled", bp.core.J.bool(true))
+    let defaults = bp.core.J.list()
+    let sheet = bp.core.J.obj()
     // A file until 7.1, a line of PHP since.
     let css = text_file("${env.rest.config.wp_assets_dir}/wp-includes/css/dist/block-editor/default-editor-styles.min.css").trim()
-    sheet.set("css", bp.blocks.J.str(if css.is_empty() { "$DEFAULT_EDITOR_CSS" } else { css }))
+    sheet.set("css", bp.core.J.str(if css.is_empty() { "$DEFAULT_EDITOR_CSS" } else { css }))
     defaults.items.push(sheet)
     s.set("defaultEditorStyles", defaults)
     s.set("blockCategories", json_const(bp.blocks.categories_json(env.rest.render_env.registry)))
-    s.set("isRTL", bp.blocks.J.bool(false))
+    s.set("isRTL", bp.core.J.bool(false))
     let size = option(c, "image_default_size")
-    s.set("imageDefaultSize", bp.blocks.J.str(if size.is_empty() { "large" } else { size }))
+    s.set("imageDefaultSize", bp.core.J.str(if size.is_empty() { "large" } else { size }))
     set_image_sizes(mut s, c)
-    s.set("maxUploadFileSize", bp.blocks.J.int(MAX_UPLOAD_BYTES.to_i64()))
-    s.set("__experimentalDashboardLink", bp.blocks.J.str(admin_url(env, "")))
-    s.set("__unstableGalleryWithImageBlocks", bp.blocks.J.bool(true))
-    for name in ["disableCustomColors", "disableCustomFontSizes", "disableCustomGradients", "disableLayoutStyles", "enableCustomLineHeight", "enableCustomSpacing"] { s.set(name, bp.blocks.J.bool(false)) }
+    s.set("maxUploadFileSize", bp.core.J.int(MAX_UPLOAD_BYTES.to_i64()))
+    s.set("__experimentalDashboardLink", bp.core.J.str(admin_url(env, "")))
+    s.set("__unstableGalleryWithImageBlocks", bp.core.J.bool(true))
+    for name in ["disableCustomColors", "disableCustomFontSizes", "disableCustomGradients", "disableLayoutStyles", "enableCustomLineHeight", "enableCustomSpacing"] { s.set(name, bp.core.J.bool(false)) }
     s.set("enableCustomUnits", json_const("[\"%\",\"px\",\"em\",\"rem\",\"vh\",\"vw\"]"))
-    s.set("supportsLayout", bp.blocks.J.bool(env.rest.render_env.theme.has_theme_json))
-    s.set("__experimentalAdditionalBlockPatterns", bp.blocks.J.list())
-    s.set("__experimentalAdditionalBlockPatternCategories", bp.blocks.J.list())
+    s.set("supportsLayout", bp.core.J.bool(env.rest.render_env.theme.has_theme_json))
+    s.set("__experimentalAdditionalBlockPatterns", bp.core.J.list())
+    s.set("__experimentalAdditionalBlockPatternCategories", bp.core.J.list())
     s.set("defaultTemplatePartAreas", json_const(PART_AREAS))
     s.set("__experimentalBlockBindingsSupportedAttributes", json_const(BINDINGS_ATTRIBUTES))
     let theme = json_const(env.rest.render_env.theme.editor_settings_features_json())
     for i in 0..theme.keys.len() { s.set(theme.keys[i], theme.items[i].clone()) }
     add_theme_stylesheets(mut s, env, c)
     s.set("__unstableResolvedAssets", resolved_assets(env, c, frame))
-    s.set("__unstableIsBlockBasedTheme", bp.blocks.J.bool(is_block_theme(env)))
-    s.set("localAutosaveInterval", bp.blocks.J.int(15))
+    s.set("__unstableIsBlockBasedTheme", bp.core.J.bool(is_block_theme(env)))
+    s.set("localAutosaveInterval", bp.core.J.int(15))
     s.set("__experimentalDiscussionSettings", discussion_settings(c))
-    s.set("canUpdateBlockBindings", bp.blocks.J.bool(can(c, "edit_posts")))
-    s.set("canEditCSS", bp.blocks.J.bool(can(c, "edit_css")))
+    s.set("canUpdateBlockBindings", bp.core.J.bool(can(c, "edit_posts")))
+    s.set("canEditCSS", bp.core.J.bool(can(c, "edit_css")))
     s
 }
 
@@ -404,7 +404,7 @@ priv fn static_settings(env: AdminEnv, c: AdminCtx, t: Option<bp.core.PostTypeDe
 }
 
 /// The members of an object, without its braces, safe in a script.
-fn members_of(j: bp.blocks.J) -> str {
+fn members_of(j: bp.core.J) -> str {
     let text = script_json(j.encode())
     if text.len() < 2 { "" } else { text[1..text.len() - 1].clone() }
 }
@@ -456,39 +456,39 @@ fn classic_block_styles(env: AdminEnv) -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
-priv fn set_image_sizes(mut s: bp.blocks.J, c: AdminCtx) {
-    let dims = bp.blocks.J.obj()
-    let sizes = bp.blocks.J.list()
+priv fn set_image_sizes(mut s: bp.core.J, c: AdminCtx) {
+    let dims = bp.core.J.obj()
+    let sizes = bp.core.J.list()
     for (slug, name) in [("thumbnail", "Thumbnail"), ("medium", "Medium"), ("large", "Large"), ("full", "Full Size")] {
-        let one = bp.blocks.J.obj()
-        one.set("slug", bp.blocks.J.str(slug))
-        one.set("name", bp.blocks.J.str(name))
+        let one = bp.core.J.obj()
+        one.set("slug", bp.core.J.str(slug))
+        one.set("name", bp.core.J.str(name))
         sizes.items.push(one)
         if slug == "full" { continue }
-        let d = bp.blocks.J.obj()
-        d.set("width", bp.blocks.J.int(option_int(c, "${slug}_size_w", 0)))
-        d.set("height", bp.blocks.J.int(option_int(c, "${slug}_size_h", 0)))
-        d.set("crop", bp.blocks.J.bool(slug == "thumbnail" && option(c, "thumbnail_crop") == "1"))
+        let d = bp.core.J.obj()
+        d.set("width", bp.core.J.int(option_int(c, "${slug}_size_w", 0)))
+        d.set("height", bp.core.J.int(option_int(c, "${slug}_size_h", 0)))
+        d.set("crop", bp.core.J.bool(slug == "thumbnail" && option(c, "thumbnail_crop") == "1"))
         dims.set(slug, d)
     }
     s.set("imageDimensions", dims)
-    s.set("imageEditing", bp.blocks.J.bool(true))
+    s.set("imageEditing", bp.core.J.bool(true))
     s.set("imageSizes", sizes)
 }
 
-priv fn discussion_settings(c: AdminCtx) -> bp.blocks.J {
-    let d = bp.blocks.J.obj()
+priv fn discussion_settings(c: AdminCtx) -> bp.core.J {
+    let d = bp.core.J.obj()
     for (key, name) in [("commentOrder", "comment_order"), ("commentsPerPage", "comments_per_page"), ("defaultCommentsPage", "default_comments_page"), ("pageComments", "page_comments"), ("threadComments", "thread_comments"), ("threadCommentsDepth", "thread_comments_depth"), ("defaultCommentStatus", "default_comment_status")] {
-        d.set(key, bp.blocks.J.str(option(c, name)))
+        d.set(key, bp.core.J.str(option(c, name)))
     }
-    d.set("avatarURL", bp.blocks.J.str("https://secure.gravatar.com/avatar/?s=96&d=mm&f=y&r=g"))
+    d.set("avatarURL", bp.core.J.str("https://secure.gravatar.com/avatar/?s=96&d=mm&f=y&r=g"))
     d
 }
 
 /// The theme's own stylesheets, which themes give the editor with `add_editor_style()`.
-priv fn add_theme_stylesheets(mut s: bp.blocks.J, env: AdminEnv, c: AdminCtx) needs { std.sys.Fs } {
+priv fn add_theme_stylesheets(mut s: bp.core.J, env: AdminEnv, c: AdminCtx) needs { std.sys.Fs } {
     let styles = s.copy_at(["styles"])
-    if !styles.is_arr() { styles = bp.blocks.J.list() }
+    if !styles.is_arr() { styles = bp.core.J.list() }
     let files: Vec<str> = ["style.css", "editor-style.css", "assets/css/editor-style.css"]
     if is_classic_layout(env, c) {
         // The styles of its pages are not made for the editor. It gets those the theme names.
@@ -499,18 +499,18 @@ priv fn add_theme_stylesheets(mut s: bp.blocks.J, env: AdminEnv, c: AdminCtx) ne
     for file in files {
         let css = text_file("${env.rest.config.theme_dir}/$file")
         if css.is_empty() { continue }
-        let one = bp.blocks.J.obj()
-        one.set("css", bp.blocks.J.str(css))
-        one.set("baseURL", bp.blocks.J.str("${theme_uri(env, c)}/$file"))
-        one.set("__unstableType", bp.blocks.J.str("theme"))
-        one.set("isGlobalStyles", bp.blocks.J.bool(false))
+        let one = bp.core.J.obj()
+        one.set("css", bp.core.J.str(css))
+        one.set("baseURL", bp.core.J.str("${theme_uri(env, c)}/$file"))
+        one.set("__unstableType", bp.core.J.str("theme"))
+        one.set("isGlobalStyles", bp.core.J.bool(false))
         styles.items.push(one)
     }
     s.set("styles", styles)
 }
 
 /// The stylesheets and scripts of the frame the content is edited in.
-priv fn resolved_assets(env: AdminEnv, c: AdminCtx, frame: [StyleDef]) -> bp.blocks.J needs { std.sys.Fs } {
+priv fn resolved_assets(env: AdminEnv, c: AdminCtx, frame: [StyleDef]) -> bp.core.J needs { std.sys.Fs } {
     let roots: Vec<str> = []
     if env.assets.style("wp-edit-blocks") is .Some(def) {
         for d in def.deps {
@@ -534,9 +534,9 @@ priv fn resolved_assets(env: AdminEnv, c: AdminCtx, frame: [StyleDef]) -> bp.blo
         let css = block_styles_css(block_styles(env))
         let html = render_styles_html(sheets, [InlineScript { handle: "wp-block-library", after: [css] }], site_url(env))
         html.push(font_faces(env, c))
-        let out = bp.blocks.J.obj()
-        out.set("styles", bp.blocks.J.str(html))
-        out.set("scripts", bp.blocks.J.str(render_scripts_html(env.assets, env.assets.resolve_scripts(["wp-polyfill"]), [], site_url(env))))
+        let out = bp.core.J.obj()
+        out.set("styles", bp.core.J.str(html))
+        out.set("scripts", bp.core.J.str(render_scripts_html(env.assets, env.assets.resolve_scripts(["wp-polyfill"]), [], site_url(env))))
         return out
     }
     json_const("{\"styles\":\"\",\"scripts\":\"\"}")
@@ -554,7 +554,7 @@ fn font_faces(env: AdminEnv, c: AdminCtx) -> str {
     if css.is_empty() { "" } else { "<style class=\"wp-fonts-local\">\n${css.replace("</", "<\\/")}</style>\n" }
 }
 
-priv fn font_face(face: bp.blocks.J, family: str, base: str) -> str {
+priv fn font_face(face: bp.core.J, family: str, base: str) -> str {
     let own = face.str_at(["fontFamily"]).replace("\"", "").replace("'", "")
     let name = if own.is_empty() { family.clone() } else { own }
     let out = "@font-face{font-family:${if name.contains(" ") { "\"$name\"" } else { name.clone() }};"
@@ -584,7 +584,7 @@ priv fn font_face(face: bp.blocks.J, family: str, base: str) -> str {
 fn page_templates(env: AdminEnv, post_type: str) -> Vec<(str, str)> needs { std.sys.Fs } {
     if is_classic_theme(env) { return classic_templates(env, post_type) }
     let out: Vec<(str, str)> = []
-    let .Some(j) = bp.blocks.J.parse(text_file("${env.rest.config.theme_dir}/theme.json")) else { return out }
+    let .Some(j) = bp.core.J.parse(text_file("${env.rest.config.theme_dir}/theme.json")) else { return out }
     for t in j.copy_at(["customTemplates"]).items {
         let types = t.copy_at(["postTypes"])
         let fits = types.items.is_empty() && post_type == "page"
@@ -631,74 +631,74 @@ priv fn classic_templates(env: AdminEnv, post_type: str) -> Vec<(str, str)> need
 }
 
 /// What the editor is told about a lock its user holds.
-priv fn own_lock(at: i64, user_id: i64) -> bp.blocks.J {
-    let out = bp.blocks.J.obj()
-    out.set("isLocked", bp.blocks.J.bool(false))
-    out.set("activePostLock", bp.blocks.J.str("$at:$user_id"))
+priv fn own_lock(at: i64, user_id: i64) -> bp.core.J {
+    let out = bp.core.J.obj()
+    out.set("isLocked", bp.core.J.bool(false))
+    out.set("activePostLock", bp.core.J.str("$at:$user_id"))
     out
 }
 
 /// Takes the lock, or says who has it.
-priv fn lock_details(env: AdminEnv, c: AdminCtx, post: bp.core.Post) -> bp.blocks.J needs { bp.rest.RestServices } fails { bp.core.BpError } {
+priv fn lock_details(env: AdminEnv, c: AdminCtx, post: bp.core.Post) -> bp.core.J needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let lock = bp.db.acquire_lock(post.id, c.user.id, c.now)?
     if lock.user_id == c.user.id { return own_lock(lock.locked_at, lock.user_id) }
-    let out = bp.blocks.J.obj()
-    out.set("isLocked", bp.blocks.J.bool(true))
-    let who = bp.blocks.J.obj()
+    let out = bp.core.J.obj()
+    out.set("isLocked", bp.core.J.bool(true))
+    let who = bp.core.J.obj()
     if bp.db.get_user(lock.user_id)? is .Some(u) {
-        who.set("name", bp.blocks.J.str(u.display_name))
-        if option(c, "show_avatars") == "1" { who.set("avatar", bp.blocks.J.str(avatar_url(u.user_email, 128))) }
+        who.set("name", bp.core.J.str(u.display_name))
+        if option(c, "show_avatars") == "1" { who.set("avatar", bp.core.J.str(avatar_url(u.user_email, 128))) }
     }
     out.set("user", who)
     out
 }
 
 /// Settings that depend on the post type alone.
-priv fn add_type_settings(mut s: bp.blocks.J, env: AdminEnv, t: bp.core.PostTypeDef) needs { std.sys.Fs } {
-    let templates = bp.blocks.J.obj()
+priv fn add_type_settings(mut s: bp.core.J, env: AdminEnv, t: bp.core.PostTypeDef) needs { std.sys.Fs } {
+    let templates = bp.core.J.obj()
     for (slug, title) in page_templates(env, t.slug) {
-        if templates.is_empty() { templates.set("", bp.blocks.J.str("Default template")) }
-        templates.set(slug, bp.blocks.J.str(title))
+        if templates.is_empty() { templates.set("", bp.core.J.str("Default template")) }
+        templates.set(slug, bp.core.J.str(title))
     }
-    s.set("availableTemplates", if templates.is_empty() { bp.blocks.J.list() } else { templates })
+    s.set("availableTemplates", if templates.is_empty() { bp.core.J.list() } else { templates })
     // Classic themes choose formats in PHP; block themes have templates instead.
     let formats = t.supports.contains("post-formats") && (!is_classic_theme(env) || classic_support(env).features.contains("post-formats"))
-    s.set("disablePostFormats", bp.blocks.J.bool(is_block_theme(env) || !formats))
-    s.set("titlePlaceholder", bp.blocks.J.str("Add title"))
-    s.set("bodyPlaceholder", bp.blocks.J.str("Type / to choose a block"))
-    s.set("autosaveInterval", bp.blocks.J.int(60))
-    s.set("supportsTemplateMode", bp.blocks.J.bool(is_block_theme(env)))
+    s.set("disablePostFormats", bp.core.J.bool(is_block_theme(env) || !formats))
+    s.set("titlePlaceholder", bp.core.J.str("Add title"))
+    s.set("bodyPlaceholder", bp.core.J.str("Type / to choose a block"))
+    s.set("autosaveInterval", bp.core.J.int(60))
+    s.set("supportsTemplateMode", bp.core.J.bool(is_block_theme(env)))
 }
 
-priv fn add_site_settings(mut s: bp.blocks.J, env: AdminEnv, c: AdminCtx) {
-    s.set("siteUrl", bp.blocks.J.str(site_url(env)))
-    s.set("postsPerPage", bp.blocks.J.str(option(c, "posts_per_page")))
+priv fn add_site_settings(mut s: bp.core.J, env: AdminEnv, c: AdminCtx) {
+    s.set("siteUrl", bp.core.J.str(site_url(env)))
+    s.set("postsPerPage", bp.core.J.str(option(c, "posts_per_page")))
     s.set("defaultTemplateTypes", json_const(TEMPLATE_TYPES))
-    s.set("supportsTemplatePartsMode", bp.blocks.J.bool(false))
+    s.set("supportsTemplatePartsMode", bp.core.J.bool(false))
 }
 
 /// The members of the settings that belong to this post and this user, for a script. They are
 /// never cached: they hold nonces, the lock and the user's own choices.
-priv fn post_settings(env: AdminEnv, c: AdminCtx, t: bp.core.PostTypeDef, post: bp.core.Post, lock: bp.blocks.J, is_new: bool, no_custom_fields: bool) -> str needs { bp.rest.RestServices } fails { bp.core.BpError } {
-    let s = bp.blocks.J.obj()
-    s.set("richEditingEnabled", bp.blocks.J.bool(c.user.rich_editing))
+priv fn post_settings(env: AdminEnv, c: AdminCtx, t: bp.core.PostTypeDef, post: bp.core.Post, lock: bp.core.J, is_new: bool, no_custom_fields: bool) -> str needs { bp.rest.RestServices } fails { bp.core.BpError } {
+    let s = bp.core.J.obj()
+    s.set("richEditingEnabled", bp.core.J.bool(c.user.rich_editing))
     s.set("postLock", lock.clone())
-    let utils = bp.blocks.J.obj()
-    utils.set("nonce", bp.blocks.J.str(nonce(env, c, "lock-post_${post.id}")))
-    utils.set("unlockNonce", bp.blocks.J.str(nonce(env, c, "update-post_${post.id}")))
-    utils.set("ajaxUrl", bp.blocks.J.str(admin_url(env, "admin-ajax.php")))
+    let utils = bp.core.J.obj()
+    utils.set("nonce", bp.core.J.str(nonce(env, c, "lock-post_${post.id}")))
+    utils.set("unlockNonce", bp.core.J.str(nonce(env, c, "update-post_${post.id}")))
+    utils.set("ajaxUrl", bp.core.J.str(admin_url(env, "admin-ajax.php")))
     s.set("postLockUtils", utils)
     if t.supports.contains("custom-fields") && !no_custom_fields {
         let on = bp.db.get_usermeta(c.user.id, "enable_custom_fields")?
-        s.set("enableCustomFields", bp.blocks.J.bool(!on.is_empty() && on[0] == "1"))
+        s.set("enableCustomFields", bp.core.J.bool(!on.is_empty() && on[0] == "1"))
     }
     if is_new { return members_of(s) }
     for a in bp.db.list_autosaves(post.id)? {
         if a.author_id != c.user.id { continue }
         let newer = (bp.core.iso_to_unix(a.created_at) ?? 0) > (bp.core.iso_to_unix(post.post_modified_gmt) ?? 0)
         if newer {
-            let link = bp.blocks.J.obj()
-            link.set("editLink", bp.blocks.J.str(admin_url(env, "revision.php?revision=${a.id}")))
+            let link = bp.core.J.obj()
+            link.set("editLink", bp.core.J.str(admin_url(env, "revision.php?revision=${a.id}")))
             s.set("autosave", link)
         } else {
             let _ = bp.db.delete_revision(a.id)?

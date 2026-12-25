@@ -467,16 +467,16 @@ priv fn page_styles(env: FrontEnv, info: PageInfo, b: Build, st: bp.blocks.Rende
 
 /// The import map and what to load early for the page's script modules.
 priv fn module_head(env: FrontEnv, st: bp.blocks.RenderState) -> str {
-    let map = bp.blocks.J.obj()
+    let map = bp.core.J.obj()
     let early = ""
     for d in module_imports(env.theme, st.script_modules) {
         let url = module_url(env.theme, d.0, env.config)
         if url.len() == 0 { continue }
-        map.set(d.0, bp.blocks.J.str(url))
+        map.set(d.0, bp.core.J.str(url))
         if d.1 { early.push("<link rel=\"modulepreload\" href=\"${esc_url(url)}\" id=\"${esc(d.0)}-js-modulepreload\" fetchpriority=\"low\">\n") }
     }
     if map.items.len() == 0 { return "" }
-    let all = bp.blocks.J.obj()
+    let all = bp.core.J.obj()
     all.set("imports", map)
     "<script id=\"wp-importmap\" type=\"importmap\">\n${script_safe(all.encode())}\n</script>\n$early"
 }
@@ -501,10 +501,10 @@ priv fn emoji_script(env: FrontEnv) -> str {
     if env.theme.emoji_js.len() == 0 { return "" }
     let inc = "${site_of(env.config)}/wp-includes"
     let images = "https://s.w.org/images/core/emoji/17.0.2"
-    let source = bp.blocks.J.obj()
-    source.set("concatemoji", bp.blocks.J.str("$inc/js/wp-emoji-release.min.js?ver=${env.config.wp_version}"))
-    let settings = bp.blocks.J.obj()
-    for (name, value) in [("baseUrl", "$images/72x72/"), ("ext", ".png"), ("svgUrl", "$images/svg/"), ("svgExt", ".svg")] { settings.set(name, bp.blocks.J.str(value)) }
+    let source = bp.core.J.obj()
+    source.set("concatemoji", bp.core.J.str("$inc/js/wp-emoji-release.min.js?ver=${env.config.wp_version}"))
+    let settings = bp.core.J.obj()
+    for (name, value) in [("baseUrl", "$images/72x72/"), ("ext", ".png"), ("svgUrl", "$images/svg/"), ("svgExt", ".svg")] { settings.set(name, bp.core.J.str(value)) }
     settings.set("source", source)
     "<script id=\"wp-emoji-settings\" type=\"application/json\">\n${script_safe(settings.encode())}\n</script>\n<script type=\"module\">\n${env.theme.emoji_js}\n//# sourceURL=$inc/js/wp-emoji-loader.min.js\n</script>\n"
 }

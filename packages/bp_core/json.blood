@@ -1,4 +1,4 @@
-namespace bp.blocks
+namespace bp.core
 
 /// Kind of a `J` node. `List` has no keys, `Obj` has one key per item.
 @derive(Copy, Eq)
@@ -144,6 +144,9 @@ pub fn J.str_at(j: J, path: [str]) -> str {
     ""
 }
 
+/// Scalar text at `key`, or `""` when missing or non-scalar.
+pub fn J.s(j: J, key: str) -> str { if j.get(key) is .Some(v) { v.scalar() } else { "" } }
+
 /// PHP string conversion of a scalar; "" for arrays, `null` and `false`.
 pub fn J.scalar(j: J) -> str {
     match j.kind {
@@ -160,7 +163,7 @@ pub fn J.i64_or(j: J, key: str, fallback: i64) -> i64 {
     if v.kind == .Num || v.kind == .Str { small_int(v.text, fallback) } else { fallback }
 }
 
-priv fn small_int(s: str, fallback: i64) -> i64 {
+pub fn small_int(s: str, fallback: i64) -> i64 {
     let n = std.num.parse_i64(s) ?? (std.num.parse_f64(s) ?? fallback.to_f64()).to_i64()
     std.num.clamp(n, -1_000_000_000_000, 1_000_000_000_000)
 }
@@ -258,14 +261,14 @@ priv fn push_php_str(mut out: std.bytes.Bytes, s: str) {
     out.push_str((b.to_str() ?? "").replace("/", "\\/"))
 }
 
-priv fn php_is_int(s: str) -> bool {
+pub fn php_is_int(s: str) -> bool {
     let n = std.num.parse_i64(s) catch { std.Malformed { .. } | std.Overflow { .. } => return false }
     "$n" == s
 }
 
 /// PHP's text for a float: 0.5, 24, 1.0E+25.
-priv fn php_float(x: f64) -> str {
+pub fn php_float(x: f64) -> str {
     let s = ""
     std.text.push_f64_shortest_compact(mut s, x)
-    if s.ends_with(".0") { sub(s, 0, s.len() - 2) } else { s }
+    if s.ends_with(".0") { s[..s.len() - 2].clone() } else { s }
 }

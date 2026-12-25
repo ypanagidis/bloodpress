@@ -4,7 +4,7 @@ namespace bp.blocks
 // after. A dynamic block without one here gives its saved HTML; other packages can supply theirs in
 // `RenderContext.custom_rendered`.
 
-priv fn render_dynamic(b: Block, d: BlockTypeDef, a: J, sc: Scope, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
+priv fn render_dynamic(b: Block, d: BlockTypeDef, a: bp.core.J, sc: Scope, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
     if d.name.starts_with("core/post-") || d.name == "core/read-more" || d.name == "core/comments" { return render_post_block(b, d, a, sc, ctx, env, mut st) }
     if d.name.starts_with("core/navigation") { return render_navigation_block(b, d, a, sc, ctx, env, mut st) }
     match d.name {
@@ -36,7 +36,7 @@ priv fn render_dynamic(b: Block, d: BlockTypeDef, a: J, sc: Scope, ctx: RenderCo
     }
 }
 
-priv fn render_post_block(b: Block, d: BlockTypeDef, a: J, sc: Scope, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
+priv fn render_post_block(b: Block, d: BlockTypeDef, a: bp.core.J, sc: Scope, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
     if d.name == "core/post-template" { return post_template_block(b, d, a, sc, ctx, env, mut st) }
     let .Some(p) = sc.post else { return "" }
     match d.name {
@@ -73,19 +73,19 @@ priv fn render_post_block(b: Block, d: BlockTypeDef, a: J, sc: Scope, ctx: Rende
 priv fn no_markup(s: str) -> str { if s.contains("<") { esc(s) } else { s.clone() } }
 
 /// The class for the old `textAlign` attribute.
-priv fn align_class(a: J) -> str { if a.truthy("textAlign") { "has-text-align-${a.s("textAlign")}" } else { "" } }
+priv fn align_class(a: bp.core.J) -> str { if a.truthy("textAlign") { "has-text-align-${a.s("textAlign")}" } else { "" } }
 
-priv fn link_class(a: J) -> str { if a.at(["style", "elements", "link", "color", "text"]) is .Some(_) { "has-link-color" } else { "" } }
+priv fn link_class(a: bp.core.J) -> str { if a.at(["style", "elements", "link", "color", "text"]) is .Some(_) { "has-link-color" } else { "" } }
 
-priv fn text_classes(a: J) -> str { "${align_class(a)} ${link_class(a)}" }
+priv fn text_classes(a: bp.core.J) -> str { "${align_class(a)} ${link_class(a)}" }
 
 /// The tag for a `level`: 0 is a paragraph.
-priv fn level_tag(a: J, fallback: i64) -> str {
+priv fn level_tag(a: bp.core.J, fallback: i64) -> str {
     let n = a.i64_or("level", fallback)
     if n >= 1 && n <= 6 { "h$n" } else { "p" }
 }
 
-priv fn image_block(move html: str, a: J) -> str {
+priv fn image_block(move html: str, a: bp.core.J) -> str {
     let .Some(img) = find_tag(html, 0, ["img"]) else { return "" }
     if (img.attr(html, "src") ?? "").len() == 0 { return "" }
     if a.get("data-id") is .Some(id) { html = set_attrs(html, img, [("data-id", id.scalar())]) }
@@ -98,7 +98,7 @@ priv fn image_block(move html: str, a: J) -> str {
     html
 }
 
-priv fn button_block(move html: str, a: J) -> str {
+priv fn button_block(move html: str, a: bp.core.J) -> str {
     let .Some(link) = find_tag(html, 0, ["a", "button"]) else { return html }
     if next_tag(html, link.end) is .Some(t) { if t.closer && t.name == link.name && t.start == link.end { return "" } }
     let width = a.str_at(["style", "dimensions", "width"])
@@ -110,7 +110,7 @@ priv fn button_block(move html: str, a: J) -> str {
     if width.ends_with("%") {
         classes.push("wp-block-button__width")
         if width == "25%" || width == "50%" || width == "75%" || width == "100%" { classes.push("wp-block-button__width-${sub(width, 0, width.len() - 1)}") }
-        css = "--wp--block-button--width: ${php_float(std.num.parse_f64(sub(width, 0, width.len() - 1)) ?? 0.0)};"
+        css = "--wp--block-button--width: ${bp.core.php_float(std.num.parse_f64(sub(width, 0, width.len() - 1)) ?? 0.0)};"
     }
     html = add_classes(html, box, classes)
     let .Some(again) = find_tag(html, 0, []) else { return html }
@@ -177,7 +177,7 @@ priv fn thumbnail(p: bp.core.Post, size: str, style: str, alt: str, ctx: RenderC
     ""
 }
 
-priv fn latest_posts_block(d: BlockTypeDef, a: J, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
+priv fn latest_posts_block(d: BlockTypeDef, a: bp.core.J, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
     let wanted: Vec<i64> = []
     for c in a.copy_at(["categories"]).items { wanted.push(c.i64_or("id", 0)) }
     let author = a.i64_or("selectedAuthor", 0)
@@ -209,7 +209,7 @@ priv fn latest_posts_block(d: BlockTypeDef, a: J, ctx: RenderContext, env: Rende
     "<ul ${wrapper(d, a, "$classes ${link_class(a)}", [], env)}>$items</ul>"
 }
 
-priv fn latest_post(p: bp.core.Post, a: J, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
+priv fn latest_post(p: bp.core.Post, a: bp.core.J, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
     let link = esc_url(post_permalink(p, ctx))
     let title = title_of(p)
     if title.len() == 0 { title = "(no title)" }
@@ -258,7 +258,7 @@ priv fn nested_content(p: bp.core.Post, paragraphs: bool, ctx: RenderContext, en
     html
 }
 
-priv fn post_title_block(d: BlockTypeDef, a: J, p: bp.core.Post, ctx: RenderContext, env: RenderEnv) -> str {
+priv fn post_title_block(d: BlockTypeDef, a: bp.core.J, p: bp.core.Post, ctx: RenderContext, env: RenderEnv) -> str {
     let title = title_of(p)
     if title.len() == 0 { return "" }
     if a.truthy("isLink") {
@@ -269,7 +269,7 @@ priv fn post_title_block(d: BlockTypeDef, a: J, p: bp.core.Post, ctx: RenderCont
     "<$tag ${wrapper(d, a, text_classes(a), [], env)}>$title</$tag>"
 }
 
-priv fn post_content_block(d: BlockTypeDef, a: J, p: bp.core.Post, sc: Scope, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
+priv fn post_content_block(d: BlockTypeDef, a: bp.core.J, p: bp.core.Post, sc: Scope, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
     let html = if p.post_password.len() > 0 { "<p>This content is password protected.</p>" } else { nested_content(p, true, ctx, env, mut st) }
     if html.len() == 0 { return "" }
     let tag = match std.text.ascii_lower_str(a.s("tagName")) {
@@ -281,7 +281,7 @@ priv fn post_content_block(d: BlockTypeDef, a: J, p: bp.core.Post, sc: Scope, ct
     "<$tag ${wrapper(d, a, "entry-content", [], env)}>${html.replace("]]>", "]]&gt;")}</$tag>"
 }
 
-priv fn post_excerpt_block(d: BlockTypeDef, a: J, p: bp.core.Post, sc: Scope, ctx: RenderContext, env: RenderEnv) -> str {
+priv fn post_excerpt_block(d: BlockTypeDef, a: bp.core.J, p: bp.core.Post, sc: Scope, ctx: RenderContext, env: RenderEnv) -> str {
     let more = if a.truthy("moreText") { "<a class=\"wp-block-post-excerpt__more-link\" href=\"${esc_url(post_permalink(p, ctx))}\">${kses(a.s("moreText"))}</a>" } else { "" }
     let text = excerpt_of(p, 101, ctx, env)
     if more.len() > 0 && text.ends_with(" [&hellip;]") { text = sub(text, 0, text.len() - 11) }
@@ -298,7 +298,7 @@ priv fn post_excerpt_block(d: BlockTypeDef, a: J, p: bp.core.Post, sc: Scope, ct
     "<div ${wrapper(d, a, text_classes(a), [], env)}>$out</div>"
 }
 
-priv fn post_date_block(d: BlockTypeDef, a: J, p: bp.core.Post, ctx: RenderContext, env: RenderEnv) -> str {
+priv fn post_date_block(d: BlockTypeDef, a: bp.core.J, p: bp.core.Post, ctx: RenderContext, env: RenderEnv) -> str {
     let given = a.str_at(["datetime"])
     let modified = a.s("displayType") == "modified" || a.str_at(["metadata", "bindings", "datetime", "args", "field"]) == "modified"
     let class = ""
@@ -327,7 +327,7 @@ priv fn post_date_block(d: BlockTypeDef, a: J, p: bp.core.Post, ctx: RenderConte
     "<div ${wrapper(d, a, "$class${text_classes(a)}", [], env)}>$time</div>"
 }
 
-priv fn post_author_block(d: BlockTypeDef, a: J, p: bp.core.Post, ctx: RenderContext, env: RenderEnv) -> str {
+priv fn post_author_block(d: BlockTypeDef, a: bp.core.J, p: bp.core.Post, ctx: RenderContext, env: RenderEnv) -> str {
     let author = author_of(p, ctx)
     let name = no_markup(author.name)
     if a.truthy("isLink") && a.truthy("linkTarget") { name = "<a href=\"${esc_url(author_link(author, p, ctx))}\" target=\"${esc(a.s("linkTarget"))}\">$name</a>" }
@@ -347,7 +347,7 @@ priv fn post_author_block(d: BlockTypeDef, a: J, p: bp.core.Post, ctx: RenderCon
     out
 }
 
-priv fn post_terms_block(d: BlockTypeDef, a: J, p: bp.core.Post, ctx: RenderContext, env: RenderEnv) -> str {
+priv fn post_terms_block(d: BlockTypeDef, a: bp.core.J, p: bp.core.Post, ctx: RenderContext, env: RenderEnv) -> str {
     let taxonomy = a.s("term")
     let links: Vec<str> = []
     for t in terms_of(p, taxonomy, ctx) { links.push("<a href=\"${esc_url(term_link(t, ctx))}\" rel=\"tag\">${no_markup(t.name)}</a>") }
@@ -362,8 +362,8 @@ priv fn post_terms_block(d: BlockTypeDef, a: J, p: bp.core.Post, ctx: RenderCont
     out
 }
 
-priv fn featured_image_block(d: BlockTypeDef, a: J, p: bp.core.Post, ctx: RenderContext, env: RenderEnv) -> str {
-    let border = J.obj()
+priv fn featured_image_block(d: BlockTypeDef, a: bp.core.J, p: bp.core.Post, ctx: RenderContext, env: RenderEnv) -> str {
+    let border = bp.core.J.obj()
     border.set("border", border_value(d, a, true))
     let b = style_engine(border, false)
     let style = css_text(b.decls)
@@ -391,7 +391,7 @@ priv fn featured_image_block(d: BlockTypeDef, a: J, p: bp.core.Post, ctx: Render
     "<figure ${wrapper(d, a, "", [], env)}>$image</figure>"
 }
 
-priv fn featured_image_overlay(a: J, border: StyleOut) -> str {
+priv fn featured_image_overlay(a: bp.core.J, border: StyleOut) -> str {
     if !a.truthy("dimRatio") { return "" }
     let classes = "wp-block-post-featured-image__overlay"
     for c in border.classes { classes.push(" $c") }
@@ -405,7 +405,7 @@ priv fn featured_image_overlay(a: J, border: StyleOut) -> str {
     "<span class=\"${esc(classes)}\" style=\"${esc(safe_css(css))}\" aria-hidden=\"true\"></span>"
 }
 
-priv fn site_title_block(d: BlockTypeDef, a: J, ctx: RenderContext, env: RenderEnv) -> str {
+priv fn site_title_block(d: BlockTypeDef, a: bp.core.J, ctx: RenderContext, env: RenderEnv) -> str {
     let title = esc(texturize(ctx.site.blog_name))
     if title.trim_view().len() == 0 { return "" }
     if a.truthy("isLink") {
@@ -417,7 +417,7 @@ priv fn site_title_block(d: BlockTypeDef, a: J, ctx: RenderContext, env: RenderE
     "<$tag ${wrapper(d, a, text_classes(a), [], env)}>$title</$tag>"
 }
 
-priv fn site_logo_block(d: BlockTypeDef, a: J, ctx: RenderContext, env: RenderEnv) -> str {
+priv fn site_logo_block(d: BlockTypeDef, a: bp.core.J, ctx: RenderContext, env: RenderEnv) -> str {
     for m in ctx.media {
         if m.id != ctx.site_logo || m.id == 0 { continue }
         let logo = m.clone()
@@ -464,7 +464,7 @@ priv fn query_posts(sc: Scope, ctx: RenderContext) -> Vec<bp.core.Post> {
     shown
 }
 
-priv fn query_block(move html: str, a: J, mut st: RenderState) -> str {
+priv fn query_block(move html: str, a: bp.core.J, mut st: RenderState) -> str {
     let id = a.s("queryId")
     if !a.truthy("enhancedPagination") || id.len() == 0 { return html }
     need_module(mut st, "@wordpress/block-library/query/view")
@@ -492,7 +492,7 @@ priv fn post_classes(p: bp.core.Post, ctx: RenderContext) -> str {
     out
 }
 
-priv fn post_template_block(b: Block, d: BlockTypeDef, a: J, sc: Scope, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
+priv fn post_template_block(b: Block, d: BlockTypeDef, a: bp.core.J, sc: Scope, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
     let posts = query_posts(sc, ctx)
     if posts.len() == 0 { return "" }
     let classes = ""
@@ -524,7 +524,7 @@ priv fn part_html(key: str, markup: str, sc: Scope, ctx: RenderContext, env: Ren
     html
 }
 
-priv fn template_part_block(d: BlockTypeDef, a: J, sc: Scope, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
+priv fn template_part_block(d: BlockTypeDef, a: bp.core.J, sc: Scope, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
     let slug = a.s("slug")
     if a.has("theme") && a.s("theme") != ctx.site.active_theme && a.s("theme").len() > 0 { return "" }
     let .Some(markup) = ctx.template_parts.lookup(slug) else { return "" }
@@ -542,7 +542,7 @@ priv fn is_plain_tag(s: str) -> bool {
     s != "script" && s != "style"
 }
 
-priv fn pattern_block(a: J, sc: Scope, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
+priv fn pattern_block(a: bp.core.J, sc: Scope, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
     let slug = a.s("slug")
     let .Some(markup) = ctx.patterns.lookup(slug) else { return "" }
     let key = "pattern $slug"
@@ -560,7 +560,7 @@ priv fn shortcode_block(html: str, sc: Scope, ctx: RenderContext, env: RenderEnv
 
 // Categories.
 
-priv fn categories_block(d: BlockTypeDef, a: J, sc: Scope, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
+priv fn categories_block(d: BlockTypeDef, a: bp.core.J, sc: Scope, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
     st.lists += 1
     let taxonomy = if a.truthy("taxonomy") { html_class(a.s("taxonomy")) } else { "category" }
     let nested = a.truthy("showHierarchy")
@@ -591,8 +591,8 @@ priv fn categories_block(d: BlockTypeDef, a: J, sc: Scope, ctx: RenderContext, e
     for t in terms { options.push("\t<option class=\"level-0\" value=\"${esc(t.slug)}\">${escape(t.name, false, "&#038;")}${if counts { "&nbsp;&nbsp;(${t.count})" } else { "" }}</option>\n") }
     let hidden = if a.truthy("showLabel") { "" } else { " screen-reader-text" }
     let label = if a.truthy("label") { kses(a.s("label")) } else { many }
-    let args = J.list()
-    args.items = [J.str(id), J.str(home(ctx.site))]
+    let args = bp.core.J.list()
+    args.items = [bp.core.J.str(id), bp.core.J.str(home(ctx.site))]
     let script = DROPDOWN_SCRIPT.replace("ARGS", script_safe(args.encode()))
     "<div $wrap><label class=\"wp-block-categories__label$hidden\" for=\"$id\">$label</label><select  name='$name' id='$id' class='postform'>\n\t<option value='-1'>Select $one</option>\n$options</select><script>\n$script\n//# sourceURL=build_dropdown_script_block_core_categories\n</script>\n\n</div>"
 }
@@ -659,7 +659,7 @@ struct SearchStyles {
     label: str = ""
 }
 
-priv fn search_border(a: J, prop: str, side: str, inside: bool, mut s: SearchStyles) {
+priv fn search_border(a: bp.core.J, prop: str, side: str, inside: bool, mut s: SearchStyles) {
     let path: Vec<str> = ["style", "border"]
     if side.len() > 0 { path.push(side.clone()) }
     path.push(prop.clone())
@@ -673,7 +673,7 @@ priv fn search_border(a: J, prop: str, side: str, inside: bool, mut s: SearchSty
     }
 }
 
-priv fn search_radius(a: J, inside: bool, mut s: SearchStyles) {
+priv fn search_radius(a: bp.core.J, inside: bool, mut s: SearchStyles) {
     let r = a.copy_at(["style", "border", "radius"])
     if r.is_empty() { return }
     let corners: Vec<(str, str)> = []
@@ -691,11 +691,11 @@ priv fn search_radius(a: J, inside: bool, mut s: SearchStyles) {
     }
 }
 
-priv fn search_styles(a: J, inside: bool, bare: bool, env: RenderEnv) -> SearchStyles {
+priv fn search_styles(a: bp.core.J, inside: bool, bare: bool, env: RenderEnv) -> SearchStyles {
     let s = SearchStyles {}
     if a.truthy("width") && a.truthy("widthUnit") { s.wrapper.push("width: ${a.i64_or("width", 0)}${esc(a.s("widthUnit"))}; ") }
-    let size = J.obj()
-    let own = J.obj()
+    let size = bp.core.J.obj()
+    let own = bp.core.J.obj()
     for k in ["minWidth", "minHeight"] { own.set(k, a.copy_at(["style", "dimensions", k.clone()])) }
     size.set("dimensions", own)
     s.wrapper.push(css_text(style_engine(size, false).decls))
@@ -749,7 +749,7 @@ priv fn edit_first(html: str, values: [(str, str)]) -> str {
     }
 }
 
-priv fn search_block(d: BlockTypeDef, a: J, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
+priv fn search_block(d: BlockTypeDef, a: bp.core.J, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
     st.unique += 1
     let id = "wp-block-search__input-${st.unique}"
     let position = a.s("buttonPosition")
@@ -759,11 +759,11 @@ priv fn search_block(d: BlockTypeDef, a: J, ctx: RenderContext, env: RenderEnv, 
     let css = search_styles(a, inside, !has_button, env)
     let icon = a.truthy("buttonUseIcon")
 
-    let colors = J.obj()
+    let colors = bp.core.J.obj()
     colors.set("text", preset_or(a, "textColor", "color", ["style", "color", "text"]))
     colors.set("background", preset_or(a, "backgroundColor", "color", ["style", "color", "background"]))
     colors.set("gradient", preset_or(a, "gradient", "gradient", ["style", "color", "gradient"]))
-    let wrapped = J.obj()
+    let wrapped = bp.core.J.obj()
     wrapped.set("color", colors)
     let color_classes = std.text.join(style_engine(wrapped, true).classes, " ")
     let type_classes = ""
@@ -828,7 +828,7 @@ priv fn words(s: str) -> str {
 
 // Breadcrumbs.
 
-priv fn breadcrumbs_block(d: BlockTypeDef, a: J, sc: Scope, ctx: RenderContext, env: RenderEnv) -> str {
+priv fn breadcrumbs_block(d: BlockTypeDef, a: bp.core.J, sc: Scope, ctx: RenderContext, env: RenderEnv) -> str {
     if ctx.is_front_page && !a.truthy("showOnHomePage") { return "" }
     let items: Vec<str> = []
     if a.truthy("showHomeItem") { items.push(crumb("Home", if ctx.is_front_page { "" } else { "${home(ctx.site)}/" })) }

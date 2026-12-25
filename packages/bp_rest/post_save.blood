@@ -44,7 +44,7 @@ priv fn clean_blocks(content: str) -> str {
 
 priv fn clean_block(mut b: bp.blocks.Block, depth: u64) {
     if b.attrs_json.contains("<") || b.attrs_json.contains("\\u003c") || b.attrs_json.contains("\\u003C") {
-        if bp.blocks.J.parse(b.attrs_json) is .Some(j) {
+        if bp.core.J.parse(b.attrs_json) is .Some(j) {
             let clean = j
             clean_strings(mut clean)
             b.attrs_json = clean.encode()
@@ -53,7 +53,7 @@ priv fn clean_block(mut b: bp.blocks.Block, depth: u64) {
     for inner in mut b.inner_blocks { if depth < bp.blocks.MAX_BLOCK_DEPTH { clean_block(mut inner, depth + 1) } }
 }
 
-priv fn clean_strings(mut j: bp.blocks.J) {
+priv fn clean_strings(mut j: bp.core.J) {
     if j.kind == .Str { j.text = bp.core.kses_post(j.text) }
     for one in mut j.items { clean_strings(mut one) }
 }
@@ -82,7 +82,7 @@ priv const DATE_SET: str = "_bp_date_set"
 
 priv fn invalid_param(name: str, code: str, message: str) -> RestErr {
     let e = err("rest_invalid_param", "Invalid parameter(s): $name", 400)
-    e.data.set_at(["params", name.clone()], bp.blocks.J.str(message))
+    e.data.set_at(["params", name.clone()], bp.core.J.str(message))
     e.data.set_at(["details", name.clone()], err_json(bad(code, message)))
     e
 }
@@ -190,7 +190,7 @@ priv fn checked_thumbnail(x: Cx, old: bp.core.Post, id: i64) -> i64 needs { Rest
 priv fn apply_meta(x: Cx, r: Req, pt: bp.core.PostTypeDef, mut p: bp.core.Post) fails { RestErr } {
     let .Some(meta) = r.p.get("meta") else { return }
     if !meta.is_arr() { fail invalid_param("meta", "rest_invalid_type", "meta is not of type object.") }
-    let j = bp.blocks.J.parse(p.meta_json) ?? bp.blocks.J.obj()
+    let j = bp.core.J.parse(p.meta_json) ?? bp.core.J.obj()
     for name in meta_names(pt) {
         if !meta.has(name) { continue }
         let v = meta.copy_at([name.clone()])
@@ -200,7 +200,7 @@ priv fn apply_meta(x: Cx, r: Req, pt: bp.core.PostTypeDef, mut p: bp.core.Post) 
         }
         if v.kind != .Str { fail err("rest_invalid_type", "meta.$name is not of type string.", 400) }
         if name == "wp_pattern_sync_status" && v.text != "partial" && v.text != "unsynced" { fail err("rest_not_in_enum", "meta.$name is not one of partial and unsynced.", 400) }
-        j.set(name, if name == "footnotes" { bp.blocks.J.str(clean_footnotes(x, v.text)) } else { v })
+        j.set(name, if name == "footnotes" { bp.core.J.str(clean_footnotes(x, v.text)) } else { v })
     }
     p.meta_json = j.encode()
 }
@@ -208,7 +208,7 @@ priv fn apply_meta(x: Cx, r: Req, pt: bp.core.PostTypeDef, mut p: bp.core.Post) 
 /// Footnotes are JSON holding HTML.
 priv fn clean_footnotes(x: Cx, s: str) -> str {
     if can(x, "unfiltered_html") || s.len() == 0 { return s.clone() }
-    let .Some(j) = bp.blocks.J.parse(s) else { return "" }
+    let .Some(j) = bp.core.J.parse(s) else { return "" }
     let clean = j
     clean_strings(mut clean)
     clean.encode()
@@ -226,8 +226,8 @@ priv fn meta_flag(p: bp.core.Post, name: str) -> bool { p.meta_json.contains("\"
 
 priv fn set_flag(mut p: bp.core.Post, name: str, on: bool) {
     if on == meta_flag(p, name) { return }
-    let j = bp.blocks.J.parse(p.meta_json) ?? bp.blocks.J.obj()
-    if on { j.set(name, bp.blocks.J.str("1")) } else { j.remove(name) }
+    let j = bp.core.J.parse(p.meta_json) ?? bp.core.J.obj()
+    if on { j.set(name, bp.core.J.str("1")) } else { j.remove(name) }
     p.meta_json = j.encode()
 }
 
@@ -350,7 +350,7 @@ priv fn needs_revision(x: Cx, pt: bp.core.PostTypeDef, p: bp.core.Post) -> bool 
     let res = bp.db.Database.query("SELECT post_title, post_content, post_excerpt, meta ->> 'footnotes' FROM bp_post_revisions WHERE post_id = $1 AND is_autosave = false ORDER BY created_at DESC, id DESC LIMIT 1", [bp.db.p_i64(p.id)], 0)?
     if res.rows.len() == 0 { return true }
     let last = res.rows[0].view_of()
-    let notes = (bp.blocks.J.parse(p.meta_json) ?? bp.blocks.J.obj()).str_at(["footnotes"])
+    let notes = (bp.core.J.parse(p.meta_json) ?? bp.core.J.obj()).str_at(["footnotes"])
     bp.db.col_str(last, 0) != p.post_title || bp.db.col_str(last, 1) != p.post_content || bp.db.col_str(last, 2) != p.post_excerpt || bp.db.col_str(last, 3) != notes
 }
 

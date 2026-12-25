@@ -196,7 +196,7 @@ priv fn image_sizes(x: Cx) -> Vec<SizeDef> needs { RestServices } fails { bp.cor
 priv const BIG: i64 = 2560
 
 /// Makes the sizes that `sizes` does not have yet; `im` may be smaller than the full `w` x `h`.
-priv fn make_sizes(dir: str, stem: str, ext: str, mime: str, im: image.Image, w: i64, h: i64, defs: Vec<SizeDef>, mut sizes: bp.blocks.J) needs { std.sys.Fs } {
+priv fn make_sizes(dir: str, stem: str, ext: str, mime: str, im: image.Image, w: i64, h: i64, defs: Vec<SizeDef>, mut sizes: bp.core.J) needs { std.sys.Fs } {
     let order: Vec<SizeDef> = []
     // The sizes the editor waits for come first.
     for name in ["medium", "large", "thumbnail", "medium_large"] { for d in defs { if d.name == name { order.push(d.clone()) } } }
@@ -211,33 +211,33 @@ priv fn make_sizes(dir: str, stem: str, ext: str, mime: str, im: image.Image, w:
         let file = "$stem-${fit.1}x${fit.2}.$ext"
         let len = bytes.len()
         std.sys.Fs.write("$dir/$file", bytes) catch { std.sys.IoError { .. } => continue }
-        let one = bp.blocks.J.obj()
-        one.set("file", bp.blocks.J.str(file))
-        one.set("width", bp.blocks.J.int(fit.1))
-        one.set("height", bp.blocks.J.int(fit.2))
-        one.set("mime-type", bp.blocks.J.str(mime))
-        one.set("filesize", bp.blocks.J.int(len.to_i64()))
+        let one = bp.core.J.obj()
+        one.set("file", bp.core.J.str(file))
+        one.set("width", bp.core.J.int(fit.1))
+        one.set("height", bp.core.J.int(fit.2))
+        one.set("mime-type", bp.core.J.str(mime))
+        one.set("filesize", bp.core.J.int(len.to_i64()))
         sizes.set(d.name, one)
     }
 }
 
 /// `wp_generate_attachment_metadata()` of a stored file: the metadata, and the file the attachment
 /// shows, which for a very large or turned picture is a new one.
-priv fn describe_file_on_disk(x: Cx, folder: str, name: str, mime: str, bytes: Vec<u8>, sizes: bool) -> (bp.blocks.J, str) needs { RestServices } fails { bp.core.BpError } {
-    let j = bp.blocks.J.obj()
+priv fn describe_file_on_disk(x: Cx, folder: str, name: str, mime: str, bytes: Vec<u8>, sizes: bool) -> (bp.core.J, str) needs { RestServices } fails { bp.core.BpError } {
+    let j = bp.core.J.obj()
     let rel = below(folder, name)
     let size = if mime.starts_with("image/") { picture_size(bytes) } else { Option<(i64, i64)>.None }
     let .Some(dims) = size else {
-        j.set("filesize", bp.blocks.J.int(bytes.len().to_i64()))
-        if mime.starts_with("audio/") || mime.starts_with("video/") { j.set("mime_type", bp.blocks.J.str(mime)) }
+        j.set("filesize", bp.core.J.int(bytes.len().to_i64()))
+        if mime.starts_with("audio/") || mime.starts_with("video/") { j.set("mime_type", bp.core.J.str(mime)) }
         return (j, rel)
     }
     let photo = photo_meta(bytes)
-    j.set("width", bp.blocks.J.int(dims.0))
-    j.set("height", bp.blocks.J.int(dims.1))
-    j.set("file", bp.blocks.J.str(rel))
-    j.set("filesize", bp.blocks.J.int(bytes.len().to_i64()))
-    j.set("sizes", bp.blocks.J.obj())
+    j.set("width", bp.core.J.int(dims.0))
+    j.set("height", bp.core.J.int(dims.1))
+    j.set("file", bp.core.J.str(rel))
+    j.set("filesize", bp.core.J.int(bytes.len().to_i64()))
+    j.set("sizes", bp.core.J.obj())
     let orientation = to_int(photo.str_at(["orientation"]))
     let done = (j.clone(), rel.clone())
     done.0.set("image_meta", photo.clone())
@@ -259,18 +259,18 @@ priv fn describe_file_on_disk(x: Cx, folder: str, name: str, mime: str, bytes: V
         let len = out.len()
         std.sys.Fs.write("$dir/$file", out) catch { std.sys.IoError { .. } => return done }
         shown = below(folder, file)
-        j.set("width", bp.blocks.J.int(c.0))
-        j.set("height", bp.blocks.J.int(c.1))
-        j.set("file", bp.blocks.J.str(shown))
-        j.set("filesize", bp.blocks.J.int(len.to_i64()))
-        if turned { photo.set("orientation", bp.blocks.J.str("1")) }
+        j.set("width", bp.core.J.int(c.0))
+        j.set("height", bp.core.J.int(c.1))
+        j.set("file", bp.core.J.str(shown))
+        j.set("filesize", bp.core.J.int(len.to_i64()))
+        if turned { photo.set("orientation", bp.core.J.str("1")) }
         original = name.clone()
     }
-    let made = bp.blocks.J.obj()
+    let made = bp.core.J.obj()
     make_sizes(dir, n.0, n.1, mime, im, w, h, image_sizes(x)?, mut made)
     j.set("sizes", made)
     j.set("image_meta", photo)
-    if original.len() > 0 { j.set("original_image", bp.blocks.J.str(original)) }
+    if original.len() > 0 { j.set("original_image", bp.core.J.str(original)) }
     (j, shown)
 }
 

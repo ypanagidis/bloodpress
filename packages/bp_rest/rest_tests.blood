@@ -83,14 +83,14 @@ priv fn verdict(r: Result<(), Wrong>) -> str {
 
 // Asking.
 
-priv struct Reply { status: i64, j: bp.blocks.J, headers: Vec<(str, str)>, body: str }
+priv struct Reply { status: i64, j: bp.core.J, headers: Vec<(str, str)>, body: str }
 
 priv fn bearer(who: i64) -> Vec<(str, str)> needs { std.sys.Clock, bp.core.Secrets } { if who > 0 { [("Authorization", "Bearer ${bp.core.sign_jwt(who, SITE, unix_now(), 600)}")] } else { [] } }
 
 priv fn send(env: RestEnv, method: str, url: str, headers: Vec<(str, str)>, body: [u8]) -> Reply needs { std.sys.Host, bp.core.Secrets, bp.db.Database, bp.db.ObjectCache } {
     let kind = header_of(headers, "Content-Type") ?? (if body.len() > 0 { "application/json" } else { "" })
     let r = handle_rest(env, RestRequest { method: method.clone(), path: before(url, "?"), query: after(url, "?"), headers: headers.clone(), body: body.to_vec(), content_type: kind })
-    Reply { status: r.status.to_i64(), j: bp.blocks.J.parse(r.body) ?? bp.blocks.J.null(), headers: r.headers.clone(), body: r.body.clone() }
+    Reply { status: r.status.to_i64(), j: bp.core.J.parse(r.body) ?? bp.core.J.null(), headers: r.headers.clone(), body: r.body.clone() }
 }
 
 /// Sends a request as a user, 0 for a visitor, and insists on the status.
@@ -100,7 +100,7 @@ priv fn ask(env: RestEnv, who: i64, method: str, url: str, body: str, status: i6
     r
 }
 
-priv fn get(env: RestEnv, who: i64, url: str) -> bp.blocks.J needs { std.sys.Host, bp.core.Secrets, bp.db.Database, bp.db.ObjectCache } fails { Wrong } { ask(env, who, "GET", url, "", 200)?.j }
+priv fn get(env: RestEnv, who: i64, url: str) -> bp.core.J needs { std.sys.Host, bp.core.Secrets, bp.db.Database, bp.db.ObjectCache } fails { Wrong } { ask(env, who, "GET", url, "", 200)?.j }
 
 /// Asks for something that has to be refused with this error.
 priv fn refused(env: RestEnv, who: i64, method: str, url: str, body: str, status: i64, code: str) needs { std.sys.Host, bp.core.Secrets, bp.db.Database, bp.db.ObjectCache } fails { Wrong } {
@@ -111,7 +111,7 @@ priv fn same(what: str, got: str, want: str) fails { Wrong } { if got != want { 
 
 priv fn yes(what: str, ok: bool) fails { Wrong } { if !ok { fail Wrong { what: what.clone() } } }
 
-priv fn names_of(list: bp.blocks.J, key: str) -> str { std.text.join([one.copy_at([key.clone()]).scalar() for one in list.items], " ") }
+priv fn names_of(list: bp.core.J, key: str) -> str { std.text.join([one.copy_at([key.clone()]).scalar() for one in list.items], " ") }
 
 priv fn header_is(r: Reply, name: str, want: str) fails { Wrong } { same("header $name", header_of(r.headers, name) ?? "", want)? }
 
@@ -356,7 +356,7 @@ priv fn try_design(env: RestEnv) needs { std.sys.Host, bp.core.Secrets, bp.db.Da
     let enc = widget.copy_at(["instance"])
     enc.remove("raw")
     same("encoded settings", ask(env, ADMIN, "PUT", "/wp/v2/widgets/text-2", "{\"instance\":${enc.encode()}}", 200)?.j.str_at(["instance", "raw", "title"]), "Hi")?
-    enc.set("hash", bp.blocks.J.str("0".repeat(32)))
+    enc.set("hash", bp.core.J.str("0".repeat(32)))
     refused(env, ADMIN, "PUT", "/wp/v2/widgets/text-2", "{\"instance\":${enc.encode()}}", 400, "rest_invalid_widget")?
 
     let family = ask(env, ADMIN, "POST", "/wp/v2/font-families", r#"{"font_family_settings":"{\"name\":\"Open Sans\",\"slug\":\"open-sans\",\"fontFamily\":\"Open Sans, serif\"}"}"#, 201)?.j
@@ -473,7 +473,7 @@ priv fn try_protocol(env: RestEnv) needs { std.sys.Host, bp.core.Secrets, bp.db.
     // What the editor gets into its page.
     let auth = bp.core.AuthContext { user: bp.db.get_user(ADMIN) catch { e => fail Wrong { what: e.message() } } }
     let p = preload(env, auth, "GET", "/wp/v2/posts/1?context=edit")
-    yes("preload", p.status == 200 && (bp.blocks.J.parse(p.body) ?? bp.blocks.J.obj()).str_at(["title", "raw"]) == "By form")?
+    yes("preload", p.status == 200 && (bp.core.J.parse(p.body) ?? bp.core.J.obj()).str_at(["title", "raw"]) == "By form")?
     same("preload as a visitor", "${preload(env, bp.core.AuthContext {}, "GET", "/wp/v2/posts/1?context=edit").status}", "401")?
     let o = preload(env, auth, "OPTIONS", "/wp/v2/settings")
     same("preload OPTIONS", header_of(o.headers, "Allow") ?? "", "GET, POST, PUT, PATCH")?
@@ -594,12 +594,12 @@ test "broken pictures are read safely" {
 }
 
 test "PHP's serialized values" {
-    let j = bp.blocks.J.parse(r#"{"title":"Καλημέρα","n":3,"on":true,"list":["a",null],"none":{}}"#) ?? bp.blocks.J.null()
+    let j = bp.core.J.parse(r#"{"title":"Καλημέρα","n":3,"on":true,"list":["a",null],"none":{}}"#) ?? bp.core.J.null()
     let text = ""
     php_text(mut text, j)
     assert text.starts_with("a:5:{s:5:\"title\";s:16:\"Καλημέρα\";s:1:\"n\";i:3;s:2:\"on\";b:1;")
     let at: u64 = 0
-    let back = php_value(std.bytes.of_str(text), mut at, 0) ?? bp.blocks.J.null()
+    let back = php_value(std.bytes.of_str(text), mut at, 0) ?? bp.core.J.null()
     assert back.str_at(["title"]) == "Καλημέρα" && back.copy_at(["n"]).scalar() == "3" && at == text.len()
     for bad_text in ["", "a", "a:9:{", "s:99:\"x\";", "s:18446744073709551615:\"x\";", "O:3:\"Foo\":0:{}", "a:99999999999:{}", "i:;", "a:1:{i:0;"] {
         let from: u64 = 0
@@ -608,10 +608,10 @@ test "PHP's serialized values" {
 }
 
 test "values are checked and cleaned by their schema" {
-    let schema = bp.blocks.J.parse(r#"{"type":"object","required":["a"],"properties":{"a":{"type":"integer","minimum":2},"b":{"type":["string","null"],"enum":["x",null]}},"additionalProperties":false}"#) ?? bp.blocks.J.null()
+    let schema = bp.core.J.parse(r#"{"type":"object","required":["a"],"properties":{"a":{"type":"integer","minimum":2},"b":{"type":["string","null"],"enum":["x",null]}},"additionalProperties":false}"#) ?? bp.core.J.null()
     let code = [(r#"{"a":3}"#, ""), (r#"{"a":"3","b":"x"}"#, ""), (r#"{}"#, "rest_property_required"), (r#"{"a":1}"#, "rest_out_of_bounds"), (r#"{"a":2,"b":"y"}"#, "rest_not_in_enum"), (r#"{"a":2,"c":1}"#, "rest_additional_properties_forbidden"), (r#"[1]"#, "rest_property_required"), (r#""x""#, "rest_invalid_type")]
     for c in code {
-        let got = match try validate(bp.blocks.J.parse(c.0) ?? bp.blocks.J.null(), schema, "p") {
+        let got = match try validate(bp.core.J.parse(c.0) ?? bp.core.J.null(), schema, "p") {
             .Ok(_) => ""
             .Err(e) => e.code
         }

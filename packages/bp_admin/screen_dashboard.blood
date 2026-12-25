@@ -14,7 +14,7 @@ fn user_flag(env: AdminEnv, c: AdminCtx, key: str) -> str needs { bp.rest.RestSe
 /// Names saved as a JSON list or as `a,b,c`.
 fn saved_names(text: str) -> Vec<str> {
     let out: Vec<str> = []
-    if bp.blocks.J.parse(text) is .Some(j) {
+    if bp.core.J.parse(text) is .Some(j) {
         for x in j.items { out.push(clean_key(x.text)) }
         return out
     }
@@ -246,7 +246,7 @@ fn handle_index(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.Res
     if choice == "0" || choice == "1" { bp.db.set_usermeta(c.user.id, "show_welcome_panel", choice)? }
     let closed = saved_names(user_flag(env, c, "closedpostboxes_dashboard"))
     let hidden = saved_names(user_flag(env, c, "metaboxhidden_dashboard"))
-    let order = bp.blocks.J.parse(user_flag(env, c, "meta-box-order_dashboard")) ?? bp.blocks.J.obj()
+    let order = bp.core.J.parse(user_flag(env, c, "meta-box-order_dashboard")) ?? bp.core.J.obj()
     let columns: Vec<Vec<str>> = [["dashboard_site_health", "dashboard_right_now", "dashboard_activity"], ["dashboard_quick_press", "dashboard_primary"], [], []]
     let names: [str; 4] = ["normal", "side", "column3", "column4"]
     if !order.is_empty() {

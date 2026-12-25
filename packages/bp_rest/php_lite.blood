@@ -14,9 +14,9 @@ priv struct PhpSite { theme_uri: str, home: str }
 priv struct Php {
     tokens: Vec<Token>
     at: u64 = 0
-    vars: Map<str, bp.blocks.J> = Map.new()
+    vars: Map<str, bp.core.J> = Map.new()
     out: str = ""
-    returned: bp.blocks.J = bp.blocks.J {}
+    returned: bp.core.J = bp.core.J {}
     site: PhpSite
     depth: u64 = 0
 }
@@ -120,8 +120,8 @@ priv fn run_php(mut p: Php) {
 
 priv const PHP_DEPTH: u64 = 50
 
-priv fn expression(mut p: Php) -> bp.blocks.J {
-    if p.depth > PHP_DEPTH { return bp.blocks.J.null() }
+priv fn expression(mut p: Php) -> bp.core.J {
+    if p.depth > PHP_DEPTH { return bp.core.J.null() }
     p.depth += 1
     let v = joined(mut p)
     if take_if(mut p, "?") {
@@ -134,30 +134,30 @@ priv fn expression(mut p: Php) -> bp.blocks.J {
     v
 }
 
-priv fn joined(mut p: Php) -> bp.blocks.J {
+priv fn joined(mut p: Php) -> bp.core.J {
     let v = operand(mut p)
     while take_if(mut p, ".") {
         let s = v.scalar()
         s.push(operand(mut p).scalar())
-        v = bp.blocks.J.str(s)
+        v = bp.core.J.str(s)
     }
     v
 }
 
-priv fn operand(mut p: Php) -> bp.blocks.J {
+priv fn operand(mut p: Php) -> bp.core.J {
     let t = peek(p)
-    if t.kind == .End { return bp.blocks.J.null() }
+    if t.kind == .End { return bp.core.J.null() }
     p.at += 1
     match t.kind {
-        .Text => bp.blocks.J.str(t.text)
-        .Number => bp.blocks.J.num(t.text)
-        .Var => p.vars.lookup(t.text) ?? bp.blocks.J.null()
+        .Text => bp.core.J.str(t.text)
+        .Number => bp.core.J.num(t.text)
+        .Var => p.vars.lookup(t.text) ?? bp.core.J.null()
         .Name => {
             let name = std.text.lower(t.text)
-            if name == "true" || name == "false" { return bp.blocks.J.bool(name == "true") }
-            if !take_if(mut p, "(") { return bp.blocks.J.null() }
+            if name == "true" || name == "false" { return bp.core.J.bool(name == "true") }
+            if !take_if(mut p, "(") { return bp.core.J.null() }
             if name == "array" { return array_items(mut p, ")") }
-            let args: Vec<bp.blocks.J> = []
+            let args: Vec<bp.core.J> = []
             while !take_if(mut p, ")") {
                 if peek(p).kind == .End { break }
                 let before_arg = p.at
@@ -174,13 +174,13 @@ priv fn operand(mut p: Php) -> bp.blocks.J {
                 let _ = take_if(mut p, ")")
                 return v
             }
-            bp.blocks.J.null()
+            bp.core.J.null()
         }
     }
 }
 
-priv fn array_items(mut p: Php, close: str) -> bp.blocks.J {
-    let out = bp.blocks.J.list()
+priv fn array_items(mut p: Php, close: str) -> bp.core.J {
+    let out = bp.core.J.list()
     while !take_if(mut p, close) {
         if peek(p).kind == .End { break }
         let from = p.at
@@ -223,43 +223,43 @@ priv fn starts_entity(d: [u8], at: u64) -> bool {
     i > from && i < d.len() && d[i] == ';'
 }
 
-priv fn call(mut p: Php, name: str, args: Vec<bp.blocks.J>) -> bp.blocks.J {
+priv fn call(mut p: Php, name: str, args: Vec<bp.core.J>) -> bp.core.J {
     let first = if args.len() > 0 { args[0].scalar() } else { "" }
     match name {
-        "__" | "_x" | "translate" => bp.blocks.J.str(first)
-        "esc_html" | "esc_html__" | "esc_html_x" | "esc_attr" | "esc_attr__" | "esc_attr_x" => bp.blocks.J.str(esc_html(first))
+        "__" | "_x" | "translate" => bp.core.J.str(first)
+        "esc_html" | "esc_html__" | "esc_html_x" | "esc_attr" | "esc_attr__" | "esc_attr_x" => bp.core.J.str(esc_html(first))
         "esc_html_e" | "esc_attr_e" => {
             p.out.push(esc_html(first))
-            bp.blocks.J.null()
+            bp.core.J.null()
         }
         "_e" | "_ex" => {
             p.out.push(first)
-            bp.blocks.J.null()
+            bp.core.J.null()
         }
-        "esc_url" => bp.blocks.J.str(clean_url(first).replace("&", "&#038;").replace("'", "&#039;"))
-        "wp_kses_post" => bp.blocks.J.str(bp.core.kses_post(first))
-        "wp_kses" => bp.blocks.J.str(bp.core.kses_post(first))
-        "sanitize_text_field" => bp.blocks.J.str(text_field(first))
-        "is_rtl" => bp.blocks.J.bool(false)
-        "get_template_directory_uri" | "get_stylesheet_directory_uri" => bp.blocks.J.str(p.site.theme_uri)
-        "get_parent_theme_file_uri" | "get_theme_file_uri" => bp.blocks.J.str(if first.len() == 0 { p.site.theme_uri } else { "${p.site.theme_uri}/${first.trim_matches("/")}" })
-        "home_url" => bp.blocks.J.str("${p.site.home}$first")
-        "serialize_block_attributes" => bp.blocks.J.str(if args.len() > 0 { block_attributes(args[0]) } else { "" })
-        "sprintf" => bp.blocks.J.str(sprintf(first, args))
+        "esc_url" => bp.core.J.str(clean_url(first).replace("&", "&#038;").replace("'", "&#039;"))
+        "wp_kses_post" => bp.core.J.str(bp.core.kses_post(first))
+        "wp_kses" => bp.core.J.str(bp.core.kses_post(first))
+        "sanitize_text_field" => bp.core.J.str(text_field(first))
+        "is_rtl" => bp.core.J.bool(false)
+        "get_template_directory_uri" | "get_stylesheet_directory_uri" => bp.core.J.str(p.site.theme_uri)
+        "get_parent_theme_file_uri" | "get_theme_file_uri" => bp.core.J.str(if first.len() == 0 { p.site.theme_uri } else { "${p.site.theme_uri}/${first.trim_matches("/")}" })
+        "home_url" => bp.core.J.str("${p.site.home}$first")
+        "serialize_block_attributes" => bp.core.J.str(if args.len() > 0 { block_attributes(args[0]) } else { "" })
+        "sprintf" => bp.core.J.str(sprintf(first, args))
         "printf" => {
             p.out.push(sprintf(first, args))
-            bp.blocks.J.null()
+            bp.core.J.null()
         }
-        _ => bp.blocks.J.null()
+        _ => bp.core.J.null()
     }
 }
 
-priv fn block_attributes(j: bp.blocks.J) -> str {
+priv fn block_attributes(j: bp.core.J) -> str {
     j.encode().replace("--", "\\u002d\\u002d").replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026").replace("\\\"", "\\u0022")
 }
 
 /// `%s`, `%d` and `%1$s`.
-priv fn sprintf(format: str, args: Vec<bp.blocks.J>) -> str {
+priv fn sprintf(format: str, args: Vec<bp.core.J>) -> str {
     let parts = format.split("%")
     let out = parts[0].clone()
     let next: u64 = 1
@@ -294,7 +294,7 @@ priv fn new_php(code: str, site: PhpSite) -> Php { Php { tokens: tokenize(code),
 priv fn php_output(text: str, site: PhpSite) -> str {
     let d = std.bytes.of_str(text)
     let out = ""
-    let vars: Map<str, bp.blocks.J> = Map.new()
+    let vars: Map<str, bp.core.J> = Map.new()
     let at: u64 = 0
     while at < d.len() {
         let open = find_bytes(d, at, b"<?php") ?? d.len()
@@ -314,14 +314,14 @@ priv fn php_output(text: str, site: PhpSite) -> str {
 }
 
 /// The arguments of every call of `name` in a file, wherever it stands.
-priv fn php_calls(text: str, name: str, site: PhpSite) -> Vec<Vec<bp.blocks.J>> {
+priv fn php_calls(text: str, name: str, site: PhpSite) -> Vec<Vec<bp.core.J>> {
     let p = new_php(after(text, "<?php"), site)
-    let out: Vec<Vec<bp.blocks.J>> = []
+    let out: Vec<Vec<bp.core.J>> = []
     while p.at < p.tokens.len() {
         let t = peek(p)
         p.at += 1
         if t.kind != .Name || t.text != name || !take_if(mut p, "(") { continue }
-        let args: Vec<bp.blocks.J> = []
+        let args: Vec<bp.core.J> = []
         while !take_if(mut p, ")") && peek(p).kind != .End {
             let from = p.at
             args.push(expression(mut p))
@@ -334,7 +334,7 @@ priv fn php_calls(text: str, name: str, site: PhpSite) -> Vec<Vec<bp.blocks.J>> 
 }
 
 /// The array a file returns: `<?php return array( .. );`
-priv fn php_returned(text: str, site: PhpSite) -> bp.blocks.J {
+priv fn php_returned(text: str, site: PhpSite) -> bp.core.J {
     let p = new_php(after(text, "<?php"), site)
     run_php(mut p)
     p.returned.clone()

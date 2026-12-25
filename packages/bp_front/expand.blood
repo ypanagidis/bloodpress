@@ -38,7 +38,7 @@ struct PageRow { id: i64, parent: i64, title: str, path: str }
 
 struct Slot {
     name: str
-    attrs: bp.blocks.J
+    attrs: bp.core.J
     wrap: str
 }
 
@@ -90,8 +90,8 @@ struct Place {
     comment_depth: i64 = 0
     query: LoopInfo = LoopInfo {}
     /// Attributes of the navigation and social links blocks around it.
-    nav: bp.blocks.J = bp.blocks.J {}
-    social: bp.blocks.J = bp.blocks.J {}
+    nav: bp.core.J = bp.core.J {}
+    social: bp.core.J = bp.core.J {}
 }
 
 priv const MAX_TREE_DEPTH: u64 = 110
@@ -115,7 +115,7 @@ priv fn expand_one(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Blo
 }
 
 priv fn expand_named(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Block, pl: Place) -> bp.blocks.Block needs { bp.db.Database, bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
-    let attrs = bp.blocks.J.parse(x.attrs_json) ?? bp.blocks.J.obj()
+    let attrs = bp.core.J.parse(x.attrs_json) ?? bp.core.J.obj()
     match x.name {
         "core/template-part" => {
             expand_part(env, info, mut b, attrs.s("slug"), pl)?
@@ -155,7 +155,7 @@ priv fn expand_named(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.B
 }
 
 /// What the page has to load for blocks that `bp.blocks` renders from its context.
-priv fn note_needs(mut b: Build, name: str, attrs: bp.blocks.J, pl: Place) {
+priv fn note_needs(mut b: Build, name: str, attrs: bp.core.J, pl: Place) {
     match name {
         "core/latest-posts" => {
             b.latest = std.num.max(b.latest, std.num.clamp(attrs.i64_or("postsToShow", 5), 1, 100))
@@ -211,7 +211,7 @@ priv fn finished(x: bp.blocks.Block, html: str) -> bp.blocks.Block {
 
 // Slots.
 
-priv fn slot_parts(mut b: Build, name: str, attrs: bp.blocks.J, wrap: str) -> (str, bp.blocks.Block, str) {
+priv fn slot_parts(mut b: Build, name: str, attrs: bp.core.J, wrap: str) -> (str, bp.blocks.Block, str) {
     b.slots.push(Slot { name: name.clone(), attrs: attrs.clone(), wrap: wrap.clone() })
     let link = bp.blocks.Block { name: "core/read-more", attrs_json: "{\"content\":\"x\"}" }
     ("<bp-slot data-n=\"${b.slots.len() - 1}\">", link, "</bp-slot>")
@@ -252,7 +252,7 @@ priv fn between(s: str, open: str, close: str) -> str {
 
 // Navigation.
 
-priv fn expand_navigation(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Block, attrs: bp.blocks.J, pl: Place) -> bp.blocks.Block needs { bp.db.Database, bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
+priv fn expand_navigation(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Block, attrs: bp.core.J, pl: Place) -> bp.blocks.Block needs { bp.db.Database, bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
     let overlay = ""
     if attrs.s("overlay").len() > 0 {
         let names = attrs.s("overlay").split("//")
@@ -278,18 +278,18 @@ priv fn expand_navigation(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blo
     let inner = pl.clone()
     inner.nav = attrs.clone()
     // The overlay's own navigation always shows its menus open.
-    if !attrs.has("showSubmenuIcon") { inner.nav.set("showSubmenuIcon", bp.blocks.J.bool(true)) }
+    if !attrs.has("showSubmenuIcon") { inner.nav.set("showSubmenuIcon", bp.core.J.bool(true)) }
     let done = group_of(expand_list(env, info, mut b, blocks, inner)?)
     let own = attrs.clone()
     own.remove("ref")
     own.remove("navigationMenuId")
-    if overlay.len() > 0 { own.set("overlay", bp.blocks.J.str(overlay)) }
+    if overlay.len() > 0 { own.set("overlay", bp.core.J.str(overlay)) }
     bp.blocks.Block { name: x.name.clone(), attrs_json: own.encode(), inner_blocks: done.inner_blocks, inner_content: done.inner_content }
 }
 
 // Query loops.
 
-priv fn expand_query(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Block, attrs: bp.blocks.J, pl: Place) -> bp.blocks.Block needs { bp.db.Database, bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
+priv fn expand_query(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Block, attrs: bp.core.J, pl: Place) -> bp.blocks.Block needs { bp.db.Database, bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
     let out = x.clone()
     let inner = pl.clone()
     let q = attrs.copy_at(["query"])
@@ -308,7 +308,7 @@ priv fn expand_query(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.B
         if b.queries <= MAX_BLOCK_QUERIES { found = list_posts(ask)? }
         let id = 9_000_000 + b.queries
         let own = attrs.clone()
-        own.set("queryId", bp.blocks.J.int(id))
+        own.set("queryId", bp.core.J.int(id))
         out.attrs_json = own.encode()
         inner.query = LoopInfo { page, pages: if cap > 0 { std.num.min(cap, found.pages) } else { found.pages }, total: found.total, per_page: ask.per_page, key }
         b.results.insert(id, found.posts)
@@ -318,7 +318,7 @@ priv fn expand_query(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.B
 }
 
 /// `build_query_vars_from_query_block()`.
-priv fn block_query(env: FrontEnv, q: bp.blocks.J, page: i64, pl: Place) -> bp.core.PostQuery {
+priv fn block_query(env: FrontEnv, q: bp.core.J, page: i64, pl: Place) -> bp.core.PostQuery {
     let per = std.num.clamp(q.i64_or("perPage", env.config.posts_per_page), 1, 100)
     let kind = q.s("postType")
     // Only what anyone may see, whatever type a post's author wrote in.
@@ -358,7 +358,7 @@ priv fn block_query(env: FrontEnv, q: bp.blocks.J, page: i64, pl: Place) -> bp.c
 
 // Pagination.
 
-priv fn expand_pagination(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Block, attrs: bp.blocks.J, pl: Place) -> bp.blocks.Block needs { bp.db.Database, bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
+priv fn expand_pagination(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Block, attrs: bp.core.J, pl: Place) -> bp.blocks.Block needs { bp.db.Database, bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
     let inner = pl.clone()
     inner.query.arrow = attrs.s("paginationArrow")
     inner.query.show_label = !attrs.has("showLabel") || attrs.truthy("showLabel")
@@ -388,15 +388,15 @@ priv fn expand_pagination(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blo
     out
 }
 
-priv fn link_class(attrs: bp.blocks.J) -> str { if attrs.at(["style", "elements", "link", "color", "text"]) is .Some(_) { "has-link-color" } else { "" } }
+priv fn link_class(attrs: bp.core.J) -> str { if attrs.at(["style", "elements", "link", "color", "text"]) is .Some(_) { "has-link-color" } else { "" } }
 
-priv fn text_class(attrs: bp.blocks.J) -> str {
+priv fn text_class(attrs: bp.core.J) -> str {
     let align = attrs.s("textAlign")
     "${if align.len() > 0 { "has-text-align-$align " } else { "" }}${link_class(attrs)}".trim()
 }
 
 /// A paragraph whose text a theme binds to the call to join a post's comments.
-priv fn bound_paragraph(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Block, attrs: bp.blocks.J, pl: Place) -> bp.blocks.Block needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
+priv fn bound_paragraph(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Block, attrs: bp.core.J, pl: Place) -> bp.blocks.Block needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     let html = ""
     for c in x.inner_content { if c is .Some(text) { html.push(text) } }
     let open = html.find("<p") catch { NotFound { .. } => return x.clone() }

@@ -16,11 +16,11 @@ pub fn ajax_respond(status: u16, content_type: str, move body: str) -> http.Resp
 
 pub fn send_json(move body: str) -> http.Response { ajax_respond(200, "application/json; charset=UTF-8", move body) }
 
-pub fn success(data: bp.blocks.J) -> http.Response { send_json(json_reply(true, data.clone())) }
+pub fn success(data: bp.core.J) -> http.Response { send_json(json_reply(true, data.clone())) }
 
 pub fn failure(message: str) -> http.Response {
-    let d = bp.blocks.J.obj()
-    d.set("message", bp.blocks.J.str(message))
+    let d = bp.core.J.obj()
+    d.set("message", bp.core.J.str(message))
     send_json(json_reply(false, d))
 }
 
@@ -45,7 +45,7 @@ priv fn handle_ajax(env: AdminEnv, r: AdminRequest, ctx: Option<AdminCtx>) -> bp
         if AdminPlugins.handle_ajax(env, guest, action)? is .Some(x) { return x }
         return bp.rest.PluginResponse.of(match action {
             "heartbeat" => send_json("{\"wp-auth-check\":false,\"server_time\":${unix_now()}}")
-            "generate-password" => success(bp.blocks.J.str(random_password(24, true)?))
+            "generate-password" => success(bp.core.J.str(random_password(24, true)?))
             _ => ajax_respond(400, TEXT, "0")
         })
     }
@@ -110,7 +110,7 @@ priv fn ajax_user(env: AdminEnv, c: AdminCtx, action: str) -> Option<http.Respon
         "closed-postboxes" => .Some(save_closed_boxes(env, c)?)
         "meta-box-order" => .Some(save_box_order(env, c)?)
         "logged-in" => .Some(say("1"))
-        "generate-password" => .Some(success(bp.blocks.J.str(random_password(24, true)?)))
+        "generate-password" => .Some(success(bp.core.J.str(random_password(24, true)?)))
         "destroy-sessions" => .Some(destroy_sessions(env, c)?)
         "send-password-reset" => .Some(send_reset(env, c)?)
         "meta-box-reordering" => .Some(save_reordering(env, c)?)
@@ -119,7 +119,7 @@ priv fn ajax_user(env: AdminEnv, c: AdminCtx, action: str) -> Option<http.Respon
         "date_format" | "time_format" => .Some(say(esc(php_date(clean_text(post_arg(c, "date")), local_now(c)))))
         "dismiss-wp-pointer" => .Some(dismiss_pointer(env, c)?)
         // The scripts ask for these; there is nothing to do here, or nobody to ask.
-        "health-check-site-status-result" => .Some(if ajax_nonce(env, c, "health-check-site-status-result", "") { success(bp.blocks.J.null()) } else { bad_nonce() })
+        "health-check-site-status-result" => .Some(if ajax_nonce(env, c, "health-check-site-status-result", "") { success(bp.core.J.null()) } else { bad_nonce() })
         "get-community-events" => .Some(send_json("{\"success\":false,\"data\":{\"error\":\"Events are not available on this site.\"}}"))
         _ => .None
     }
@@ -167,79 +167,79 @@ priv fn send_xml(action: str, parts: [XmlPart]) -> http.Response {
 priv fn heartbeat(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     if !has_field(c.req.post, "_nonce") { return send_json("{\"success\":false}") }
     let state = bp.core.wp_verify_nonce(post_arg(c, "_nonce"), "heartbeat-nonce", c.user.id, c.token, c.now)
-    let out = bp.blocks.J.obj()
+    let out = bp.core.J.obj()
     if state != 1 {
         // An old nonce is replaced before it stops working.
         refresh_nonces(env, c, mut out)?
-        out.set("rest_nonce", bp.blocks.J.str(nonce(env, c, "wp_rest")))
-        out.set("heartbeat_nonce", bp.blocks.J.str(nonce(env, c, "heartbeat-nonce")))
+        out.set("rest_nonce", bp.core.J.str(nonce(env, c, "wp_rest")))
+        out.set("heartbeat_nonce", bp.core.J.str(nonce(env, c, "heartbeat-nonce")))
         if state == 0 {
-            out.set("nonces_expired", bp.blocks.J.bool(true))
+            out.set("nonces_expired", bp.core.J.bool(true))
             return send_json(out.encode())
         }
     }
     refresh_lock(env, c, mut out)?
     locked_posts(env, c, mut out)?
     heartbeat_autosave(env, c, mut out)?
-    out.set("wp-auth-check", bp.blocks.J.bool(true))
-    out.set("server_time", bp.blocks.J.int(c.now))
+    out.set("wp-auth-check", bp.core.J.bool(true))
+    out.set("server_time", bp.core.J.int(c.now))
     send_json(out.encode())
 }
 
 /// Fresh nonces for the forms around the editor.
-priv fn refresh_nonces(env: AdminEnv, c: AdminCtx, mut out: bp.blocks.J) needs { bp.rest.RestServices } fails { bp.core.BpError } {
+priv fn refresh_nonces(env: AdminEnv, c: AdminCtx, mut out: bp.core.J) needs { bp.rest.RestServices } fails { bp.core.BpError } {
     for key in ["wp-refresh-post-nonces", "wp-refresh-metabox-loader-nonces"] {
         let id = to_id(post_arg(c, "data[$key][post_id]"))
         if id == 0 { continue }
         let .Some(p) = bp.db.get_post(id)? else { continue }
         if !bp.core.user_can_edit_post(c.user, p) { continue }
-        let names = bp.blocks.J.obj()
-        names.set("_wpnonce", bp.blocks.J.str(nonce(env, c, "update-post_$id")))
+        let names = bp.core.J.obj()
+        names.set("_wpnonce", bp.core.J.str(nonce(env, c, "update-post_$id")))
         if key == "wp-refresh-metabox-loader-nonces" {
-            names.set("metabox_loader_nonce", bp.blocks.J.str(nonce(env, c, "meta-box-loader")))
+            names.set("metabox_loader_nonce", bp.core.J.str(nonce(env, c, "meta-box-loader")))
         } else {
-            for (name, action) in [("getpermalinknonce", "getpermalink"), ("samplepermalinknonce", "samplepermalink"), ("closedpostboxesnonce", "closedpostboxes"), ("_ajax_linking_nonce", "internal-linking")] { names.set(name, bp.blocks.J.str(nonce(env, c, action))) }
+            for (name, action) in [("getpermalinknonce", "getpermalink"), ("samplepermalinknonce", "samplepermalink"), ("closedpostboxesnonce", "closedpostboxes"), ("_ajax_linking_nonce", "internal-linking")] { names.set(name, bp.core.J.str(nonce(env, c, action))) }
         }
-        let one = bp.blocks.J.obj()
+        let one = bp.core.J.obj()
         one.set("replace", names)
         out.set(key, one)
     }
 }
 
 /// Who holds a lock, as the editor and the list show them.
-priv fn holder_json(c: AdminCtx, u: bp.core.User, text: str, size: i64) -> bp.blocks.J {
-    let j = bp.blocks.J.obj()
-    j.set("name", bp.blocks.J.str(u.display_name))
-    j.set("text", bp.blocks.J.str("${u.display_name} $text"))
+priv fn holder_json(c: AdminCtx, u: bp.core.User, text: str, size: i64) -> bp.core.J {
+    let j = bp.core.J.obj()
+    j.set("name", bp.core.J.str(u.display_name))
+    j.set("text", bp.core.J.str("${u.display_name} $text"))
     if option(c, "show_avatars") == "1" {
-        j.set("avatar_src", bp.blocks.J.str(avatar_url(u.user_email, size)))
-        j.set("avatar_src_2x", bp.blocks.J.str(avatar_url(u.user_email, size * 2)))
+        j.set("avatar_src", bp.core.J.str(avatar_url(u.user_email, size)))
+        j.set("avatar_src_2x", bp.core.J.str(avatar_url(u.user_email, size * 2)))
     }
     j
 }
 
-priv fn refresh_lock(env: AdminEnv, c: AdminCtx, mut out: bp.blocks.J) needs { bp.rest.RestServices } fails { bp.core.BpError } {
+priv fn refresh_lock(env: AdminEnv, c: AdminCtx, mut out: bp.core.J) needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let id = to_id(post_arg(c, "data[wp-refresh-post-lock][post_id]"))
     if id == 0 { return }
     let .Some(p) = bp.db.get_post(id)? else { return }
     if !bp.core.user_can_edit_post(c.user, p) { return }
     let lock = bp.db.acquire_lock(id, c.user.id, c.now)?
-    let j = bp.blocks.J.obj()
+    let j = bp.core.J.obj()
     if lock.user_id == c.user.id {
-        j.set("new_lock", bp.blocks.J.str("${lock.locked_at}:${lock.user_id}"))
+        j.set("new_lock", bp.core.J.str("${lock.locked_at}:${lock.user_id}"))
     } else if bp.db.get_user(lock.user_id)? is .Some(u) {
         j.set("lock_error", holder_json(c, u, "has taken over and is currently editing.", 64))
     }
     out.set("wp-refresh-post-lock", j)
 }
 
-priv fn locked_posts(env: AdminEnv, c: AdminCtx, mut out: bp.blocks.J) needs { bp.rest.RestServices } fails { bp.core.BpError } {
+priv fn locked_posts(env: AdminEnv, c: AdminCtx, mut out: bp.core.J) needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let ids: Vec<i64> = []
     for x in fields(c.req.post, "data[wp-check-locked-posts]") {
         let id = to_id(std.text.strip_prefix(x, "post-") ?? "")
         if id > 0 && ids.len() < 1000 { ids.push(id) }
     }
-    let checked = bp.blocks.J.obj()
+    let checked = bp.core.J.obj()
     for l in bp.db.get_locks_batch(ids)? {
         if l.user_id == c.user.id || l.locked_at + bp.db.LOCK_WINDOW_SEC <= c.now { continue }
         let .Some(p) = bp.db.get_post(l.post_id)? else { continue }
@@ -251,10 +251,10 @@ priv fn locked_posts(env: AdminEnv, c: AdminCtx, mut out: bp.blocks.J) needs { b
 
 /// An autosave sent with the heartbeat. The author's own draft is saved in place; anything else
 /// gets an autosave revision next to it.
-priv fn heartbeat_autosave(env: AdminEnv, c: AdminCtx, mut out: bp.blocks.J) needs { bp.rest.RestServices } fails { bp.core.BpError } {
+priv fn heartbeat_autosave(env: AdminEnv, c: AdminCtx, mut out: bp.core.J) needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let id = to_id(post_arg(c, "data[wp_autosave][post_id]"))
     if id == 0 { return }
-    let j = bp.blocks.J.obj()
+    let j = bp.core.J.obj()
     let found = bp.db.get_post(id)?
     let ok = if found is .Some(p) { bp.core.user_can_edit_post(c.user, p) && nonce_ok(env, c, post_arg(c, "data[wp_autosave][_wpnonce]"), "update-post_$id") } else { false }
     if ok && found is .Some(p) {
@@ -267,11 +267,11 @@ priv fn heartbeat_autosave(env: AdminEnv, c: AdminCtx, mut out: bp.blocks.J) nee
         } else {
             let _ = bp.db.upsert_autosave(id, c.user.id, title, content, excerpt, "{}")?
         }
-        j.set("success", bp.blocks.J.bool(true))
-        j.set("message", bp.blocks.J.str("Draft saved at ${php_date("g:i:s a", local_now(c))}."))
+        j.set("success", bp.core.J.bool(true))
+        j.set("message", bp.core.J.str("Draft saved at ${php_date("g:i:s a", local_now(c))}."))
     } else {
-        j.set("success", bp.blocks.J.bool(false))
-        j.set("message", bp.blocks.J.str("Error while saving."))
+        j.set("success", bp.core.J.bool(false))
+        j.set("message", bp.core.J.str("Error while saving."))
     }
     out.set("wp_autosave", j)
 }
@@ -449,14 +449,14 @@ priv fn link_search(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest
         if t.public { q.post_types.push(t.slug.clone()) }
     }
     if !search.trim().is_empty() { q.search = .Some(search.trim()) }
-    let out = bp.blocks.J.list()
+    let out = bp.core.J.list()
     for p in bp.db.query_posts(q)?.items {
-        let j = bp.blocks.J.obj()
-        j.set("ID", bp.blocks.J.int(p.id))
-        j.set("title", bp.blocks.J.str(esc(bp.core.strip_tags(p.post_title)).trim()))
-        j.set("permalink", bp.blocks.J.str(permalink(env, c, p)))
+        let j = bp.core.J.obj()
+        j.set("ID", bp.core.J.int(p.id))
+        j.set("title", bp.core.J.str(esc(bp.core.strip_tags(p.post_title)).trim()))
+        j.set("permalink", bp.core.J.str(permalink(env, c, p)))
         let info = if p.post_type == "post" { php_date("Y/m/d", p.post_date) } else if env.rest.registry.get_post_type(p.post_type) is .Some(t) { t.singular_name.clone() } else { p.post_type.clone() }
-        j.set("info", bp.blocks.J.str(info))
+        j.set("info", bp.core.J.str(info))
         out.items.push(j)
     }
     if out.items.is_empty() { return say("0") }
@@ -468,7 +468,7 @@ priv fn revision_diffs(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.r
     if !bp.core.user_can_edit_post(c.user, p) { return send_json("{\"success\":false}") }
     if !ajax_nonce(env, c, "revisions-ajax-nonce", "nonce") { return bad_nonce() }
     let all = all_revisions(env, p.id)?
-    let out = bp.blocks.J.list()
+    let out = bp.core.J.list()
     for pair in any_list(c, "compare") {
         // Each comparison costs time, and the screen never asks for this many at once.
         if out.items.len() >= 100 { break }
@@ -482,8 +482,8 @@ priv fn revision_diffs(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.r
             if r.id == to { new = .Some(r.clone()) }
         }
         let .Some(target) = new else { continue }
-        let one = bp.blocks.J.obj()
-        one.set("id", bp.blocks.J.str(pair))
+        let one = bp.core.J.obj()
+        one.set("id", bp.core.J.str(pair))
         one.set("fields", revision_diff(old, target))
         out.items.push(one)
     }
@@ -509,7 +509,7 @@ priv fn post_thumbnail(env: AdminEnv, c: AdminCtx, action: str) -> http.Response
     if action == "set-post-thumbnail" {
         let _ = bp.db.update_post(p, bp.core.Post { featured_media: if image_id > 0 { image_id } else { 0 }, ..p.clone() }, false, c.user.id)?
     }
-    if as_json { success(bp.blocks.J.str(html)) } else { say(html) }
+    if as_json { success(bp.core.J.str(html)) } else { say(html) }
 }
 
 // ---------------------------------------------------------------------------
@@ -546,7 +546,7 @@ priv fn query_attachments(env: AdminEnv, c: AdminCtx) -> http.Response needs { b
     q.exclude = to_ids(fields(form, "query[post__not_in]"))
     if to_id(field(form, "query[p]")) > 0 { q.include = [to_id(field(form, "query[p]"))] }
     let found = bp.db.query_posts(q)?
-    let out = bp.blocks.J.list()
+    let out = bp.core.J.list()
     for p in found.items { out.items.push(attachment_json(env, c, p)?) }
     let r = success(out)
     r.headers.push("X-WP-Total: ${found.total}\r\nX-WP-TotalPages: ${found.total_pages}\r\n")
@@ -604,7 +604,7 @@ priv fn find_posts(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.
         odd = !odd
     }
     if rows.is_empty() { return send_json("{\"success\":false,\"data\":\"No items found.\"}") }
-    success(bp.blocks.J.str("<table class=\"widefat\"><thead><tr><th class=\"found-radio\"><br /></th><th>Title</th><th class=\"no-break\">Type</th><th class=\"no-break\">Date</th><th class=\"no-break\">Status</th></tr></thead><tbody>$rows</tbody></table>"))
+    success(bp.core.J.str("<table class=\"widefat\"><thead><tr><th class=\"found-radio\"><br /></th><th>Title</th><th class=\"no-break\">Type</th><th class=\"no-break\">Date</th><th class=\"no-break\">Status</th></tr></thead><tbody>$rows</tbody></table>"))
 }
 
 // ---------------------------------------------------------------------------
@@ -823,10 +823,10 @@ priv fn preference_page(c: AdminCtx) -> Option<str> {
 }
 
 priv fn name_list(text: str) -> str {
-    let j = bp.blocks.J.list()
+    let j = bp.core.J.list()
     for x in text.split(",") {
         let k = clean_key(x)
-        if !k.is_empty() && j.items.len() < 200 { j.items.push(bp.blocks.J.str(k)) }
+        if !k.is_empty() && j.items.len() < 200 { j.items.push(bp.core.J.str(k)) }
     }
     j.encode()
 }
@@ -849,11 +849,11 @@ priv fn save_closed_boxes(env: AdminEnv, c: AdminCtx) -> http.Response needs { b
 priv fn save_box_order(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     if !ajax_nonce(env, c, "meta-box-order", "") { return bad_nonce() }
     let .Some(page) = preference_page(c) else { return say("0") }
-    let j = bp.blocks.J.obj()
+    let j = bp.core.J.obj()
     for f in c.req.post {
         if !f.0.starts_with("order[") || !f.0.ends_with("]") || j.keys.len() >= 20 { continue }
         let ids = saved_names(f.1)
-        j.set(clean_key(f.0[6..].clone()), bp.blocks.J.str(std.text.join(ids, ",")))
+        j.set(clean_key(f.0[6..].clone()), bp.core.J.str(std.text.join(ids, ",")))
     }
     if !j.is_empty() { bp.db.set_usermeta(c.user.id, "meta-box-order_$page", j.encode())? }
     let columns = to_id(post_arg(c, "page_columns"))
@@ -865,13 +865,13 @@ priv fn destroy_sessions(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp
     let id = to_id(post_arg(c, "user_id"))
     let found = bp.db.get_user(id)?
     if found.is_none() || !bp.core.user_can_edit_user(c.user, id) || !nonce_ok(env, c, post_arg(c, "nonce"), "update-user_$id") { return failure("Could not log out user sessions. Please try again.") }
-    let d = bp.blocks.J.obj()
+    let d = bp.core.J.obj()
     if id == c.user.id {
         let _ = bp.db.delete_user_sessions_except(id, bp.core.sha256_hex(std.bytes.of_str(c.token)))?
-        d.set("message", bp.blocks.J.str("You are now logged out everywhere else."))
+        d.set("message", bp.core.J.str("You are now logged out everywhere else."))
     } else {
         let _ = bp.db.delete_all_user_sessions(id)?
-        d.set("message", bp.blocks.J.str("${if found is .Some(u) { u.display_name.clone() } else { "" }} has been logged out."))
+        d.set("message", bp.core.J.str("${if found is .Some(u) { u.display_name.clone() } else { "" }} has been logged out."))
     }
     success(d)
 }
@@ -882,16 +882,16 @@ priv fn send_reset(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.
     let .Some(u) = bp.db.get_user(id)? else { return send_json("{\"success\":false,\"data\":\"Cannot send password reset, invalid user.\"}") }
     if !can(c, "edit_users") { return send_json("{\"success\":false,\"data\":\"Cannot send password reset, permission denied.\"}") }
     send_reset_link(env, c, u)?
-    success(bp.blocks.J.str("A password reset link was emailed to ${u.display_name}."))
+    success(bp.core.J.str("A password reset link was emailed to ${u.display_name}."))
 }
 
 priv fn save_color(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     if !ajax_nonce(env, c, "save-color-scheme", "nonce") { return bad_nonce() }
     let color = clean_key(post_arg(c, "color_scheme"))
     if !in_list(["modern", "fresh", "light", "blue", "coffee", "ectoplasm", "midnight", "ocean", "sunrise"], color) { return send_json("{\"success\":false}") }
-    let d = bp.blocks.J.obj()
-    d.set("previousScheme", bp.blocks.J.str("admin-color-${c.user.admin_color}"))
-    d.set("currentScheme", bp.blocks.J.str("admin-color-$color"))
+    let d = bp.core.J.obj()
+    d.set("previousScheme", bp.core.J.str("admin-color-${c.user.admin_color}"))
+    d.set("currentScheme", bp.core.J.str("admin-color-$color"))
     let u = c.user.clone()
     u.admin_color = color
     let _ = bp.db.update_user(u)?

@@ -303,7 +303,7 @@ priv fn post_route(pt: bp.core.PostTypeDef, base: str, s: Vec<str>) -> Option<Ro
 
 // The life of a request.
 
-priv fn parse_embed(p: bp.blocks.J) -> Embed {
+priv fn parse_embed(p: bp.core.J) -> Embed {
     if !p.has("_embed") { return .No }
     let text = p.copy_at(["_embed"]).scalar()
     let rels = as_strs(p.copy_at(["_embed"]))
@@ -312,10 +312,10 @@ priv fn parse_embed(p: bp.blocks.J) -> Embed {
 }
 
 /// Builds the request of a route, its parameters merged but not yet checked.
-priv fn new_req(env: RestEnv, rt: Route, method: str, path: str, query: str, move body: bp.blocks.J) -> Req {
+priv fn new_req(env: RestEnv, rt: Route, method: str, path: str, query: str, move body: bp.core.J) -> Req {
     let q = php_params(query)
-    let p = bp.blocks.J.obj()
-    for v in rt.vars { p.set(v.0, bp.blocks.J.str(bp.core.url_decode_path(v.1))) }
+    let p = bp.core.J.obj()
+    for v in rt.vars { p.set(v.0, bp.core.J.str(bp.core.url_decode_path(v.1))) }
     for i in 0..q.keys.len() { p.set(q.keys[i], q.items[i].clone()) }
     if method != "GET" && body.kind == .Obj { for i in 0..body.keys.len() { p.set(body.keys[i], body.items[i].clone()) } }
     Req { method: method.clone(), path: path.clone(), query: query.clone(), route: rt.clone(), q, p }
@@ -335,7 +335,7 @@ priv fn prepare(x: Cx, mut r: Req, e: Endpoint) fails { RestErr } {
 
 /// Answers to a write are in the `edit` context whatever the request said.
 priv fn set_context(x: Cx, mut r: Req, ctx: str) {
-    r.p.set("context", bp.blocks.J.str(ctx))
+    r.p.set("context", bp.core.J.str(ctx))
     let want = if r.p.get("_fields") is .Some(v) { as_strs(v) } else { [] }
     r.f = fields_for(context_table(x.env, r.route), ctx, want)
 }
@@ -413,7 +413,7 @@ priv fn allowed_methods(x: Cx, r: Req, t: Target, rt: Route) -> Vec<str> needs {
 }
 
 /// `WP_REST_Server::dispatch()` for a request made inside the server.
-priv fn dispatch(x: Cx, method: str, path: str, query: str, move body: bp.blocks.J, embed: bool) -> Out needs { RestServices } {
+priv fn dispatch(x: Cx, method: str, path: str, query: str, move body: bp.core.J, embed: bool) -> Out needs { RestServices } {
     let .Some(rt) = find_route(x.env, path) else { return error_out(no_route()) }
     if method == "OPTIONS" { return options_out(x, rt, path, query) }
     let real = if method == "HEAD" { "GET" } else { method.clone() }
@@ -450,12 +450,12 @@ priv fn inner_get(x: Cx, path_and_query: str) -> str needs { RestServices } {
             if rt.kind is .Posts | .Terms | .Users | .Comments { query.push("&per_page=100") }
         }
     }
-    dispatch(x, "GET", path, query, bp.blocks.J.null(), false).body
+    dispatch(x, "GET", path, query, bp.core.J.null(), false).body
 }
 
 priv fn options_out(x: Cx, rt: Route, path: str, query: str) -> Out needs { RestServices } {
     let out = Out { body: describe_route(x.env, rt, x.root, true).encode() }
-    let r = new_req(x.env, rt, "OPTIONS", path, query, bp.blocks.J.null())
+    let r = new_req(x.env, rt, "OPTIONS", path, query, bp.core.J.null())
     let target = target_if_any(x, r)
     if target.found {
         let allowed = allowed_methods(x, r, target, rt)
@@ -467,22 +467,22 @@ priv fn options_out(x: Cx, rt: Route, path: str, query: str) -> Out needs { Rest
 // Requests from outside.
 
 /// The body's parameters, or the error of a malformed one. Files of a form go to `files`.
-priv fn read_body(req: RestRequest, mut files: Vec<Upload>) -> bp.blocks.J needs { std.sys.Random } fails { RestErr } {
+priv fn read_body(req: RestRequest, mut files: Vec<Upload>) -> bp.core.J needs { std.sys.Random } fails { RestErr } {
     let kind = std.text.lower(before(content_type(req), ";").trim())
-    if req.body.len() == 0 { return bp.blocks.J.null() }
+    if req.body.len() == 0 { return bp.core.J.null() }
     if kind == "application/json" || kind.ends_with("+json") {
         let text = std.text.from_utf8(req.body) catch { std.Malformed { .. } => fail bad_json(5) }
         return parse_json(text) ?? fail bad_json(4)
     }
     if kind == "application/x-www-form-urlencoded" { return php_params(std.text.from_utf8_lossy(req.body)) }
     if kind == "multipart/form-data" { return read_multipart(req.body, boundary_of(content_type(req)), mut files) }
-    bp.blocks.J.null()
+    bp.core.J.null()
 }
 
 priv fn bad_json(code: i64) -> RestErr {
     let e = err("rest_invalid_json", "Invalid JSON body passed.", 400)
-    e.data.set("json_error_code", bp.blocks.J.int(code))
-    e.data.set("json_error_message", bp.blocks.J.str(if code == 5 { "Malformed UTF-8 characters, possibly incorrectly encoded" } else { "Syntax error" }))
+    e.data.set("json_error_code", bp.core.J.int(code))
+    e.data.set("json_error_message", bp.core.J.str(if code == 5 { "Malformed UTF-8 characters, possibly incorrectly encoded" } else { "Syntax error" }))
     e
 }
 
@@ -509,8 +509,8 @@ priv fn find_bytes(d: [u8], from: u64, needle: [u8]) -> Option<u64> {
 /// A form has at most this many parts; PHP's own limit on fields is the same.
 priv const MAX_PARTS: u64 = 1000
 
-priv fn read_multipart(body: Vec<u8>, boundary: str, mut files: Vec<Upload>) -> bp.blocks.J {
-    let out = bp.blocks.J.obj()
+priv fn read_multipart(body: Vec<u8>, boundary: str, mut files: Vec<Upload>) -> bp.core.J {
+    let out = bp.core.J.obj()
     if boundary.len() == 0 { return out }
     let d = body.view_of()
     let mark = std.bytes.of_str("--$boundary")
@@ -532,7 +532,7 @@ priv fn read_multipart(body: Vec<u8>, boundary: str, mut files: Vec<Upload>) -> 
             for b in d[head_end + 4..end] { bytes.push(b) }
             files.push(Upload { field: name, name: quoted_param(disposition, "filename"), mime: before(part_header(head, "content-type"), ";").trim(), bytes })
         } else if name.len() > 0 {
-            put_param(mut out, name, bp.blocks.J.str(std.text.from_utf8_lossy(d[head_end + 4..end])))
+            put_param(mut out, name, bp.core.J.str(std.text.from_utf8_lossy(d[head_end + 4..end])))
         }
         at = next
     }
@@ -591,7 +591,7 @@ priv fn handle_rest_impl(env: RestEnv, req: RestRequest) -> RestResponse needs {
 }
 
 /// Dispatches a request that may carry files and ask for embedded resources.
-priv fn outer(x: Cx, req: RestRequest, method: str, move body: bp.blocks.J, move files: Vec<Upload>) -> Out needs { RestServices } {
+priv fn outer(x: Cx, req: RestRequest, method: str, move body: bp.core.J, move files: Vec<Upload>) -> Out needs { RestServices } {
     let .Some(rt) = find_route(x.env, req.path) else { return error_out(no_route()) }
     if method == "OPTIONS" { return options_out(x, rt, req.path, req.query) }
     let real = if method == "HEAD" { "GET" } else { method.clone() }
@@ -627,7 +627,7 @@ priv fn envelope(o: Out) -> str {
 }
 
 /// Adds the headers every answer has.
-priv fn finish(x: Cx, req: RestRequest, method: str, o: Out, login: Login, overridden: bool, q: bp.blocks.J) -> RestResponse {
+priv fn finish(x: Cx, req: RestRequest, method: str, o: Out, login: Login, overridden: bool, q: bp.core.J) -> RestResponse {
     let h: Vec<(str, str)> = [("X-Robots-Tag", "noindex"), ("X-Content-Type-Options", "nosniff")]
     let linked = false
     for one in o.headers { if one.0 == "Link" { linked = true } }
@@ -666,7 +666,7 @@ priv fn jsonp(r: RestResponse, callback: str) -> RestResponse {
 priv fn preload_impl(env: RestEnv, auth: bp.core.AuthContext, method: str, path_and_query: str) -> RestResponse needs { RestServices } {
     let x = new_cx(env, auth)
     let path = before(path_and_query, "?")
-    let out = dispatch(x, std.text.upper(method), if path.len() == 0 { "/" } else { path }, after(path_and_query, "?"), bp.blocks.J.null(), true)
+    let out = dispatch(x, std.text.upper(method), if path.len() == 0 { "/" } else { path }, after(path_and_query, "?"), bp.core.J.null(), true)
     RestResponse { status: out.status, headers: out.headers.clone(), body: out.body }
 }
 
@@ -675,30 +675,30 @@ priv fn preload_impl(env: RestEnv, auth: bp.core.AuthContext, method: str, path_
 priv fn index_out(x: Cx, r: Req) -> Out needs { RestServices } fails { RestErr, bp.core.BpError } {
     let c = x.env.config
     let want = r.f.want
-    let j = bp.blocks.J.obj()
-    j.set("name", bp.blocks.J.str(c.blog_name))
-    j.set("description", bp.blocks.J.str(c.blog_description))
-    j.set("url", bp.blocks.J.str(c.site_url))
-    j.set("home", bp.blocks.J.str(home_url(x)))
-    j.set("gmt_offset", bp.blocks.J.str(c.gmt_offset))
-    j.set("timezone_string", bp.blocks.J.str(c.timezone_string))
-    j.set("page_for_posts", bp.blocks.J.int(c.page_for_posts))
-    j.set("page_on_front", bp.blocks.J.int(c.page_on_front))
-    j.set("show_on_front", bp.blocks.J.str(c.show_on_front))
+    let j = bp.core.J.obj()
+    j.set("name", bp.core.J.str(c.blog_name))
+    j.set("description", bp.core.J.str(c.blog_description))
+    j.set("url", bp.core.J.str(c.site_url))
+    j.set("home", bp.core.J.str(home_url(x)))
+    j.set("gmt_offset", bp.core.J.str(c.gmt_offset))
+    j.set("timezone_string", bp.core.J.str(c.timezone_string))
+    j.set("page_for_posts", bp.core.J.int(c.page_for_posts))
+    j.set("page_on_front", bp.core.J.int(c.page_on_front))
+    j.set("show_on_front", bp.core.J.str(c.show_on_front))
     j.set("namespaces", str_list(namespaces(x.env)))
-    let how = bp.blocks.J.list()
+    let how = bp.core.J.list()
     if app_passwords_available(x.env, false) {
-        how = bp.blocks.J.obj()
-        how.set_at(["application-passwords", "endpoints", "authorization"], bp.blocks.J.str("${c.site_url}/wp-admin/authorize-application.php"))
+        how = bp.core.J.obj()
+        how.set_at(["application-passwords", "endpoints", "authorization"], bp.core.J.str("${c.site_url}/wp-admin/authorize-application.php"))
     }
     j.set("authentication", how)
     // The descriptions are most of the work here, and the editor asks for the index without them.
     if wanted(want, "routes") { j.set("routes", routes_json(x.env, x.root, "")) }
     let logo = to_int(bp.db.get_option("site_logo")? ?? "0")
     let icon = to_int(bp.db.get_option("site_icon")? ?? "0")
-    j.set("site_logo", bp.blocks.J.int(logo))
-    j.set("site_icon", bp.blocks.J.int(icon))
-    j.set("site_icon_url", bp.blocks.J.str(if icon > 0 { attachment_url(x, icon)? } else { "" }))
+    j.set("site_logo", bp.core.J.int(logo))
+    j.set("site_icon", bp.core.J.int(icon))
+    j.set("site_icon_url", bp.core.J.str(if icon > 0 { attachment_url(x, icon)? } else { "" }))
     let links: Vec<Link> = [link("help", "https://developer.wordpress.org/rest-api/")]
     if can(x, "switch_themes") || can(x, "edit_posts") { links.push(link("wp:active-theme", "${x.root}/wp/v2/themes/${c.active_theme}")) }
     for one in [(logo, "site_logo"), (icon, "site_icon")] {
@@ -709,8 +709,8 @@ priv fn index_out(x: Cx, r: Req) -> Out needs { RestServices } fails { RestErr, 
 
 priv fn namespace_out(x: Cx, r: Req) -> Out needs { RestServices } {
     let ns = p_text(r, "namespace")
-    let j = bp.blocks.J.obj()
-    j.set("namespace", bp.blocks.J.str(ns))
+    let j = bp.core.J.obj()
+    j.set("namespace", bp.core.J.str(ns))
     j.set("routes", routes_json(x.env, x.root, ns))
     answer(x, r, if r.f.links { with_links(j, [link("up", "${x.root}/")]) } else { j })
 }
@@ -745,7 +745,7 @@ priv fn batch_out(x: Cx, r: Req) -> Out needs { RestServices } {
         let out = match s.error {
             .Some(e) => error_out(e)
             .None => {
-                let one = s.r ?? Req { route: Route { kind: .Index, spec: "/" }, q: bp.blocks.J.obj(), p: bp.blocks.J.obj() }
+                let one = s.r ?? Req { route: Route { kind: .Index, spec: "/" }, q: bp.core.J.obj(), p: bp.core.J.obj() }
                 respond(x, mut one)
             }
         }
@@ -756,7 +756,7 @@ priv fn batch_out(x: Cx, r: Req) -> Out needs { RestServices } {
     Out { status: 207, body: w.finish() }
 }
 
-priv fn batch_step(x: Cx, one: bp.blocks.J) -> Step {
+priv fn batch_step(x: Cx, one: bp.core.J) -> Step {
     let target = one.str_at(["path"])
     if !target.starts_with("/") { return Step { r: .None, error: .Some(err("parse_path_failed", "Could not parse the path.", 400)), matched: false } }
     let method = std.text.upper(p_or(one, "method", "POST"))
@@ -771,7 +771,7 @@ priv fn batch_step(x: Cx, one: bp.blocks.J) -> Step {
     }
 }
 
-priv fn p_or(j: bp.blocks.J, name: str, fallback: str) -> str {
+priv fn p_or(j: bp.core.J, name: str, fallback: str) -> str {
     let s = j.copy_at([name.clone()]).scalar()
     if s.len() > 0 { s } else { fallback.clone() }
 }

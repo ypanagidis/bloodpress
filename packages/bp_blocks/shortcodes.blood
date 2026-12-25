@@ -280,7 +280,7 @@ priv fn caption_shortcode(c: Shortcode, post_id: i64, media: [Media], mut st: Sh
             content = sub(content, from, to)
         }
     }
-    let width = small_int(c.attr_or("width", ""), 0)
+    let width = bp.core.small_int(c.attr_or("width", ""), 0)
     if width < 1 || caption.len() == 0 { return content }
     let id = html_class(c.attr_or("id", ""))
     let caption_id = html_class(c.attr_or("caption_id", ""))
@@ -330,7 +330,7 @@ priv fn media_img(m: Media, size: str, class: str, extra: str) -> str {
 
 priv fn gallery_shortcode(c: Shortcode, post_id: i64, media: [Media], mut st: ShortcodeState) -> str {
     st.gallery += 1
-    let id = small_int(c.attr_or("id", "$post_id"), 0)
+    let id = bp.core.small_int(c.attr_or("id", "$post_id"), 0)
     let ids = c.attr_or("ids", c.attr_or("include", ""))
     let exclude = c.attr_or("exclude", "").replace(" ", "").split(",")
     let shown: Vec<u64> = []
@@ -342,7 +342,7 @@ priv fn gallery_shortcode(c: Shortcode, post_id: i64, media: [Media], mut st: Sh
         for i in 0..media.len() { if media[i].parent == id && id != 0 && !exclude.contains("${media[i].id}") { shown.push(i) } }
     }
     if shown.len() == 0 { return "" }
-    let columns = small_int(c.attr_or("columns", "3"), 3)
+    let columns = bp.core.small_int(c.attr_or("columns", "3"), 3)
     let size = html_class(c.attr_or("size", "thumbnail"))
     let selector = "gallery-${st.gallery}"
     let out = "<div id='$selector' class='gallery galleryid-$id gallery-columns-$columns gallery-size-$size'>"
@@ -367,8 +367,8 @@ priv fn gallery_shortcode(c: Shortcode, post_id: i64, media: [Media], mut st: Sh
 priv fn embed_shortcode(c: Shortcode) -> str {
     let url = (c.inner ?? c.attr_or("src", "")).trim().replace("&#038;", "&").replace("&amp;", "&")
     if url.len() == 0 { return "" }
-    let width = small_int(c.attr_or("width", ""), 0)
-    let height = small_int(c.attr_or("height", ""), 0)
+    let width = bp.core.small_int(c.attr_or("width", ""), 0)
+    let height = bp.core.small_int(c.attr_or("height", ""), 0)
     match oembed_sized(url, if width > 0 { width } else { 500 }, height) {
         .Some(html) => html
         .None => "<a href=\"${esc_url(url)}\">${esc(url)}</a>"
@@ -444,8 +444,8 @@ priv fn video_shortcode(c: Shortcode, post_id: i64, mut st: ShortcodeState) -> s
         sources.push(source_tag(media_type(url, true), url, st.video))
     }
     if first.len() == 0 { return "" }
-    let width = small_int(c.attr_or("width", "640"), 640)
-    let height = small_int(c.attr_or("height", "360"), 360)
+    let width = bp.core.small_int(c.attr_or("width", "640"), 640)
+    let height = bp.core.small_int(c.attr_or("height", "360"), 360)
     let poster = c.attr_or("poster", "")
     let head = "class=\"${esc(c.attr_or("class", "wp-video-shortcode"))}\" id=\"video-$post_id-${st.video}\" width=\"$width\" height=\"$height\""
     if poster.len() > 0 { head.push(" poster=\"${esc_url(poster)}\"") }

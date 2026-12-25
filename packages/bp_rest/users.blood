@@ -13,20 +13,20 @@ priv fn is_role(name: str) -> bool {
 priv fn prefs_key(x: Cx) -> str { "${x.env.config.table_prefix}persisted_preferences" }
 
 /// `rest_get_avatar_urls()`
-priv fn avatar_urls(email: str) -> bp.blocks.J {
+priv fn avatar_urls(email: str) -> bp.core.J {
     let clean = std.text.lower(email.trim())
     let hash = if clean.len() == 0 { "" } else { bp.core.sha256_hex(std.bytes.of_str(clean)) }
-    let out = bp.blocks.J.obj()
-    for size in ["24", "48", "96"] { out.set(size, bp.blocks.J.str("https://secure.gravatar.com/avatar/$hash?s=$size&d=mm&r=g")) }
+    let out = bp.core.J.obj()
+    for size in ["24", "48", "96"] { out.set(size, bp.core.J.str("https://secure.gravatar.com/avatar/$hash?s=$size&d=mm&r=g")) }
     out
 }
 
 /// `WP_User::$allcaps` and `WP_User::$caps`
-priv fn all_caps(reg: bp.core.SiteRegistry, u: bp.core.User, own_only: bool) -> bp.blocks.J {
-    let out = bp.blocks.J.obj()
-    if !own_only { for role in u.roles { for c in reg.caps_of_role(role) { out.set(c, bp.blocks.J.bool(true)) } } }
-    for role in u.roles { out.set(role, bp.blocks.J.bool(true)) }
-    if bp.blocks.J.parse(u.extra_caps_json) is .Some(more) { for i in 0..more.keys.len() { out.set(more.keys[i], more.items[i].clone()) } }
+priv fn all_caps(reg: bp.core.SiteRegistry, u: bp.core.User, own_only: bool) -> bp.core.J {
+    let out = bp.core.J.obj()
+    if !own_only { for role in u.roles { for c in reg.caps_of_role(role) { out.set(c, bp.core.J.bool(true)) } } }
+    for role in u.roles { out.set(role, bp.core.J.bool(true)) }
+    if bp.core.J.parse(u.extra_caps_json) is .Some(more) { for i in 0..more.keys.len() { out.set(more.keys[i], more.items[i].clone()) } }
     out
 }
 
@@ -63,10 +63,10 @@ priv fn write_user(mut s: Sink, x: Cx, r: Req, u: bp.core.User) needs { RestServ
     if has(f, "extra_capabilities") { put_j(mut s, f, "extra_capabilities", all_caps(x.env.registry, u, true)) }
     if has(f, "avatar_urls") { put_j(mut s, f, "avatar_urls", avatar_urls(u.user_email)) }
     if has(f, "meta") {
-        let meta = bp.blocks.J.obj()
+        let meta = bp.core.J.obj()
         if is_edit(r) {
             let stored = bp.db.get_usermeta(u.id, prefs_key(x))?
-            let prefs = if stored.len() > 0 { bp.blocks.J.parse(stored[0]) ?? bp.blocks.J.list() } else { bp.blocks.J.list() }
+            let prefs = if stored.len() > 0 { bp.core.J.parse(stored[0]) ?? bp.core.J.list() } else { bp.core.J.list() }
             meta.set("persisted_preferences", php_map(prefs))
         }
         put_j(mut s, f, "meta", php_map(meta))
@@ -182,7 +182,7 @@ priv fn permit_user(x: Cx, r: Req, u: bp.core.User, method: str) needs { RestSer
             if is_edit(r) && !may_edit_user(x, u.id) { fail refuse(x, "rest_forbidden_context", "Sorry, you are not allowed to edit this user.") }
             if may_edit_user(x, u.id) || can(x, "list_users") { return }
             let q = Sql { text: "u.id = $$1", params: [bp.db.p_i64(u.id)] }
-            published_authors(mut q, x.env, Req { route: r.route.clone(), q: bp.blocks.J.obj(), p: bp.blocks.J.obj() })
+            published_authors(mut q, x.env, Req { route: r.route.clone(), q: bp.core.J.obj(), p: bp.core.J.obj() })
             if bp.db.Database.query("SELECT 1 FROM bp_users u WHERE ${q.text}", q.params, 0)?.rows.len() == 0 { fail refuse(x, "rest_user_cannot_view", "Sorry, you are not allowed to list users.") }
         }
         "DELETE" => if !can(x, "delete_users") { fail refuse(x, "rest_user_cannot_delete", "Sorry, you are not allowed to delete this user.") }
@@ -362,15 +362,15 @@ priv fn permit_passwords(x: Cx, r: Req, u: bp.core.User, method: str) fails { Re
     fail refuse(x, what.0, what.1)
 }
 
-priv fn password_json(x: Cx, a: bp.core.ApplicationPassword, plain: str, links: bool) -> bp.blocks.J {
-    let j = bp.blocks.J.obj()
-    j.set("uuid", bp.blocks.J.str(a.uuid))
-    j.set("app_id", bp.blocks.J.str(a.app_id))
-    j.set("name", bp.blocks.J.str(a.name))
-    j.set("created", bp.blocks.J.str(bp.core.unix_to_iso(a.created_at)))
-    j.set("last_used", if a.last_used is .Some(t) { bp.blocks.J.str(bp.core.unix_to_iso(t)) } else { bp.blocks.J.null() })
-    j.set("last_ip", if a.last_ip is .Some(ip) { bp.blocks.J.str(ip) } else { bp.blocks.J.null() })
-    if plain.len() > 0 { j.set("password", bp.blocks.J.str(plain)) }
+priv fn password_json(x: Cx, a: bp.core.ApplicationPassword, plain: str, links: bool) -> bp.core.J {
+    let j = bp.core.J.obj()
+    j.set("uuid", bp.core.J.str(a.uuid))
+    j.set("app_id", bp.core.J.str(a.app_id))
+    j.set("name", bp.core.J.str(a.name))
+    j.set("created", bp.core.J.str(bp.core.unix_to_iso(a.created_at)))
+    j.set("last_used", if a.last_used is .Some(t) { bp.core.J.str(bp.core.unix_to_iso(t)) } else { bp.core.J.null() })
+    j.set("last_ip", if a.last_ip is .Some(ip) { bp.core.J.str(ip) } else { bp.core.J.null() })
+    if plain.len() > 0 { j.set("password", bp.core.J.str(plain)) }
     if !links { return j }
     with_links(j, [Link { allow: ["GET", "POST", "PUT", "PATCH", "DELETE"], ..link("self", "${x.root}/wp/v2/users/${a.user_id}/application-passwords/${a.uuid}") }])
 }
@@ -411,16 +411,16 @@ priv fn chunked(s: str) -> str {
 priv fn passwords_out(x: Cx, r: Req, u: bp.core.User) -> Out needs { RestServices } fails { RestErr, bp.core.BpError } {
     match r.method {
         "GET" => {
-            let list = bp.blocks.J.list()
+            let list = bp.core.J.list()
             for a in bp.db.list_app_passwords(u.id)? { list.items.push(password_json(x, a, "", r.f.links)) }
             answer(x, r, list)
         }
         "DELETE" => {
             let n: i64 = 0
             for a in bp.db.list_app_passwords(u.id)? { if bp.db.delete_app_password(u.id, a.uuid)? { n += 1 } }
-            let j = bp.blocks.J.obj()
-            j.set("deleted", bp.blocks.J.bool(true))
-            j.set("count", bp.blocks.J.int(n))
+            let j = bp.core.J.obj()
+            j.set("deleted", bp.core.J.bool(true))
+            j.set("count", bp.core.J.int(n))
             Out { body: j.encode() }
         }
         _ => {
@@ -478,19 +478,19 @@ priv fn token_out(x: Cx, r: Req) -> Out needs { RestServices } fails { RestErr, 
     let fits = bp.core.verify_wp_password(p_text(r, "password"), hash)
     let .Some(u) = user else { fail err("[jwt_auth] invalid_username", "Unknown username. Check again or try your email address.", 403) }
     if !fits { fail err("[jwt_auth] incorrect_password", "The password you entered for the username is incorrect.", 403) }
-    let j = bp.blocks.J.obj()
-    j.set("token", bp.blocks.J.str(bp.core.sign_jwt(u.id, x.env.config.site_url, x.now, TOKEN_LIFE)))
-    j.set("user_email", bp.blocks.J.str(u.user_email))
-    j.set("user_nicename", bp.blocks.J.str(u.user_nicename))
-    j.set("user_display_name", bp.blocks.J.str(u.display_name))
+    let j = bp.core.J.obj()
+    j.set("token", bp.core.J.str(bp.core.sign_jwt(u.id, x.env.config.site_url, x.now, TOKEN_LIFE)))
+    j.set("user_email", bp.core.J.str(u.user_email))
+    j.set("user_nicename", bp.core.J.str(u.user_nicename))
+    j.set("user_display_name", bp.core.J.str(u.display_name))
     Out { body: j.encode() }
 }
 
 /// A bad token never gets here: it fails authentication with a 403.
 priv fn validate_out(x: Cx) -> Out fails { RestErr } {
     if x.auth.auth_method != "jwt" { fail err("jwt_auth_no_auth_header", "Authorization header not found.", 403) }
-    let j = bp.blocks.J.obj()
-    j.set("code", bp.blocks.J.str("jwt_auth_valid_token"))
-    j.set_at(["data", "status"], bp.blocks.J.int(200))
+    let j = bp.core.J.obj()
+    j.set("code", bp.core.J.str("jwt_auth_valid_token"))
+    j.set_at(["data", "status"], bp.core.J.int(200))
     Out { body: j.encode() }
 }

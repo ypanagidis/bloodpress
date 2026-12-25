@@ -3,15 +3,15 @@ namespace bp.rest
 // What the site is made of and how it is set up: types, taxonomies, statuses, settings, search,
 // plugins, site health and abilities.
 
-priv fn from_table(table: [(str, str)], key: str) -> Option<bp.blocks.J> {
-    for t in table { if t.0 == key { return bp.blocks.J.parse(t.1) } }
+priv fn from_table(table: [(str, str)], key: str) -> Option<bp.core.J> {
+    for t in table { if t.0 == key { return bp.core.J.parse(t.1) } }
     .None
 }
 
-priv fn site_text(j: bp.blocks.J, x: Cx) -> bp.blocks.J {
+priv fn site_text(j: bp.core.J, x: Cx) -> bp.core.J {
     let text = j.encode()
     if !text.contains("{root}") && !text.contains("{home}") { return j.clone() }
-    bp.blocks.J.parse(text.replace("{root}", x.root).replace("{home}", home_url(x))) ?? j.clone()
+    bp.core.J.parse(text.replace("{root}", x.root).replace("{home}", home_url(x))) ?? j.clone()
 }
 
 /// What people who can edit something may read.
@@ -20,57 +20,57 @@ priv fn permit_editors(x: Cx, code: str, message: str) fails { RestErr } { if !c
 // Post types.
 
 /// The capability names of `WP_Post_Type::$cap`.
-priv fn caps_json(pt: bp.core.PostTypeDef) -> bp.blocks.J {
+priv fn caps_json(pt: bp.core.PostTypeDef) -> bp.core.J {
     let c = caps_of(pt)
     let one = if pt.capability_type == "page" { "page" } else { "post" }
-    let j = bp.blocks.J.obj()
-    for e in [("edit_post", "edit_$one"), ("read_post", "read_$one"), ("delete_post", "delete_$one"), ("edit_posts", c.edit.clone()), ("edit_others_posts", c.edit_others.clone()), ("delete_posts", c.delete.clone()), ("publish_posts", c.publish.clone()), ("read_private_posts", c.read_private.clone()), ("read", c.read.clone()), ("delete_private_posts", c.delete_private.clone()), ("delete_published_posts", c.delete_published.clone()), ("delete_others_posts", c.delete_others.clone()), ("edit_private_posts", c.edit_private.clone()), ("edit_published_posts", c.edit_published.clone()), ("create_posts", c.create.clone())] { j.set(e.0, bp.blocks.J.str(e.1)) }
+    let j = bp.core.J.obj()
+    for e in [("edit_post", "edit_$one"), ("read_post", "read_$one"), ("delete_post", "delete_$one"), ("edit_posts", c.edit.clone()), ("edit_others_posts", c.edit_others.clone()), ("delete_posts", c.delete.clone()), ("publish_posts", c.publish.clone()), ("read_private_posts", c.read_private.clone()), ("read", c.read.clone()), ("delete_private_posts", c.delete_private.clone()), ("delete_published_posts", c.delete_published.clone()), ("delete_others_posts", c.delete_others.clone()), ("edit_private_posts", c.edit_private.clone()), ("edit_published_posts", c.edit_published.clone()), ("create_posts", c.create.clone())] { j.set(e.0, bp.core.J.str(e.1)) }
     j
 }
 
 /// Labels of a site's own type: those of posts, as `_get_custom_object_labels()` fills them in.
-priv fn type_labels(pt: bp.core.PostTypeDef) -> bp.blocks.J {
-    let base = (from_table(CORE_TYPES, if pt.hierarchical { "page" } else { "post" }) ?? bp.blocks.J.obj()).copy_at(["labels"])
-    for k in ["name", "menu_name", "all_items", "archives"] { base.set(k, bp.blocks.J.str(pt.name)) }
-    for k in ["singular_name", "name_admin_bar"] { base.set(k, bp.blocks.J.str(pt.singular_name)) }
+priv fn type_labels(pt: bp.core.PostTypeDef) -> bp.core.J {
+    let base = (from_table(CORE_TYPES, if pt.hierarchical { "page" } else { "post" }) ?? bp.core.J.obj()).copy_at(["labels"])
+    for k in ["name", "menu_name", "all_items", "archives"] { base.set(k, bp.core.J.str(pt.name)) }
+    for k in ["singular_name", "name_admin_bar"] { base.set(k, bp.core.J.str(pt.singular_name)) }
     base
 }
 
-priv fn type_json(x: Cx, pt: bp.core.PostTypeDef) -> bp.blocks.J {
+priv fn type_json(x: Cx, pt: bp.core.PostTypeDef) -> bp.core.J {
     let taxes = [t.slug.clone() for t in rest_taxonomies(x.env, pt)]
     if from_table(CORE_TYPES, pt.slug) is .Some(core) {
         let j = core
         j.set("taxonomies", str_list(taxes))
         return j
     }
-    let j = bp.blocks.J.obj()
+    let j = bp.core.J.obj()
     j.set("capabilities", caps_json(pt))
-    j.set("description", bp.blocks.J.str(pt.description))
-    j.set("hierarchical", bp.blocks.J.bool(pt.hierarchical))
-    j.set("has_archive", if pt.has_archive && pt.archive_slug.len() > 0 { bp.blocks.J.str(pt.archive_slug) } else { bp.blocks.J.bool(pt.has_archive) })
-    let seen = bp.blocks.J.obj()
-    seen.set("show_in_nav_menus", bp.blocks.J.bool(pt.public))
-    seen.set("show_ui", bp.blocks.J.bool(pt.show_ui))
+    j.set("description", bp.core.J.str(pt.description))
+    j.set("hierarchical", bp.core.J.bool(pt.hierarchical))
+    j.set("has_archive", if pt.has_archive && pt.archive_slug.len() > 0 { bp.core.J.str(pt.archive_slug) } else { bp.core.J.bool(pt.has_archive) })
+    let seen = bp.core.J.obj()
+    seen.set("show_in_nav_menus", bp.core.J.bool(pt.public))
+    seen.set("show_ui", bp.core.J.bool(pt.show_ui))
     j.set("visibility", seen)
-    j.set("viewable", bp.blocks.J.bool(pt.viewable))
+    j.set("viewable", bp.core.J.bool(pt.viewable))
     j.set("labels", type_labels(pt))
-    j.set("name", bp.blocks.J.str(pt.name))
-    j.set("slug", bp.blocks.J.str(pt.slug))
-    j.set("icon", if pt.menu_icon.len() > 0 { bp.blocks.J.str(pt.menu_icon) } else { bp.blocks.J.null() })
-    let supports = bp.blocks.J.obj()
-    for s in pt.supports { supports.set(s, bp.blocks.J.bool(true)) }
-    if pt.supports.contains("editor") { supports.set("autosave", bp.blocks.J.bool(true)) }
+    j.set("name", bp.core.J.str(pt.name))
+    j.set("slug", bp.core.J.str(pt.slug))
+    j.set("icon", if pt.menu_icon.len() > 0 { bp.core.J.str(pt.menu_icon) } else { bp.core.J.null() })
+    let supports = bp.core.J.obj()
+    for s in pt.supports { supports.set(s, bp.core.J.bool(true)) }
+    if pt.supports.contains("editor") { supports.set("autosave", bp.core.J.bool(true)) }
     j.set("supports", php_map(supports))
     j.set("taxonomies", str_list(taxes))
-    j.set("rest_base", bp.blocks.J.str(rest_base(pt.slug, pt.rest_base)))
-    j.set("rest_namespace", bp.blocks.J.str(pt.rest_namespace))
-    j.set("template", bp.blocks.J.list())
-    j.set("template_lock", bp.blocks.J.bool(false))
+    j.set("rest_base", bp.core.J.str(rest_base(pt.slug, pt.rest_base)))
+    j.set("rest_namespace", bp.core.J.str(pt.rest_namespace))
+    j.set("template", bp.core.J.list())
+    j.set("template_lock", bp.core.J.bool(false))
     j
 }
 
 /// A definition as the context shows it, with the links definitions have.
-priv fn defined(x: Cx, r: Req, move j: bp.blocks.J, all: str, items: str) -> bp.blocks.J {
+priv fn defined(x: Cx, r: Req, move j: bp.core.J, all: str, items: str) -> bp.core.J {
     let out = pick_context(j, r.f, context_table(x.env, r.route))
     if !r.f.links { return out }
     with_links(out, [link("collection", "${x.root}/wp/v2/$all"), link("wp:items", "${x.root}$items")])
@@ -84,7 +84,7 @@ priv fn types_out(x: Cx, r: Req) -> Out needs { RestServices } fails { RestErr }
         if is_edit(r) && !can(x, caps_of(pt).edit) { fail refuse(x, "rest_forbidden_context", "Sorry, you are not allowed to edit posts in this post type.") }
         return answer(x, r, defined(x, r, type_json(x, pt), "types", type_base(pt)))
     }
-    let out = bp.blocks.J.obj()
+    let out = bp.core.J.obj()
     for pt in x.env.registry.post_types {
         if !pt.show_in_rest || (is_edit(r) && !can(x, caps_of(pt).edit)) { continue }
         out.set(pt.slug, defined(x, r, type_json(x, pt), "types", type_base(pt)))
@@ -98,31 +98,31 @@ priv fn permit_types(x: Cx, r: Req) fails { RestErr } {
 
 // Taxonomies.
 
-priv fn taxonomy_json(x: Cx, t: bp.core.TaxonomyDef) -> bp.blocks.J {
+priv fn taxonomy_json(x: Cx, t: bp.core.TaxonomyDef) -> bp.core.J {
     if from_table(CORE_TAXONOMIES, t.slug) is .Some(core) {
         let j = core
         j.set("types", str_list(t.object_types))
         return j
     }
-    let j = bp.blocks.J.obj()
-    j.set("name", bp.blocks.J.str(t.name))
-    j.set("slug", bp.blocks.J.str(t.slug))
-    let caps = bp.blocks.J.obj()
-    for e in [("manage_terms", "manage_categories"), ("edit_terms", "manage_categories"), ("delete_terms", "manage_categories"), ("assign_terms", "edit_posts")] { caps.set(e.0, bp.blocks.J.str(e.1)) }
+    let j = bp.core.J.obj()
+    j.set("name", bp.core.J.str(t.name))
+    j.set("slug", bp.core.J.str(t.slug))
+    let caps = bp.core.J.obj()
+    for e in [("manage_terms", "manage_categories"), ("edit_terms", "manage_categories"), ("delete_terms", "manage_categories"), ("assign_terms", "edit_posts")] { caps.set(e.0, bp.core.J.str(e.1)) }
     j.set("capabilities", caps)
-    j.set("description", bp.blocks.J.str(t.description))
-    let labels = (from_table(CORE_TAXONOMIES, if t.hierarchical { "category" } else { "post_tag" }) ?? bp.blocks.J.obj()).copy_at(["labels"])
-    for k in ["name", "menu_name", "all_items", "archives"] { labels.set(k, bp.blocks.J.str(t.name)) }
-    for k in ["singular_name", "name_admin_bar"] { labels.set(k, bp.blocks.J.str(t.singular_name)) }
-    labels.set("template_name", bp.blocks.J.str("${t.singular_name} Archives"))
+    j.set("description", bp.core.J.str(t.description))
+    let labels = (from_table(CORE_TAXONOMIES, if t.hierarchical { "category" } else { "post_tag" }) ?? bp.core.J.obj()).copy_at(["labels"])
+    for k in ["name", "menu_name", "all_items", "archives"] { labels.set(k, bp.core.J.str(t.name)) }
+    for k in ["singular_name", "name_admin_bar"] { labels.set(k, bp.core.J.str(t.singular_name)) }
+    labels.set("template_name", bp.core.J.str("${t.singular_name} Archives"))
     j.set("labels", labels)
     j.set("types", str_list(t.object_types))
-    j.set("show_cloud", bp.blocks.J.bool(t.show_ui))
-    j.set("hierarchical", bp.blocks.J.bool(t.hierarchical))
-    j.set("rest_base", bp.blocks.J.str(rest_base(t.slug, t.rest_base)))
-    j.set("rest_namespace", bp.blocks.J.str(t.rest_namespace))
-    let seen = bp.blocks.J.obj()
-    for e in [("public", t.public), ("publicly_queryable", t.public), ("show_admin_column", false), ("show_in_nav_menus", t.public), ("show_in_quick_edit", t.show_ui), ("show_ui", t.show_ui)] { seen.set(e.0, bp.blocks.J.bool(e.1)) }
+    j.set("show_cloud", bp.core.J.bool(t.show_ui))
+    j.set("hierarchical", bp.core.J.bool(t.hierarchical))
+    j.set("rest_base", bp.core.J.str(rest_base(t.slug, t.rest_base)))
+    j.set("rest_namespace", bp.core.J.str(t.rest_namespace))
+    let seen = bp.core.J.obj()
+    for e in [("public", t.public), ("publicly_queryable", t.public), ("show_admin_column", false), ("show_in_nav_menus", t.public), ("show_in_quick_edit", t.show_ui), ("show_ui", t.show_ui)] { seen.set(e.0, bp.core.J.bool(e.1)) }
     j.set("visibility", seen)
     j
 }
@@ -133,7 +133,7 @@ priv fn taxonomies_out(x: Cx, r: Req) -> Out needs { RestServices } fails { Rest
         return answer(x, r, defined(x, r, taxonomy_json(x, t), "taxonomies", term_base(t)))
     }
     let kind = p_text(r, "type")
-    let out = bp.blocks.J.obj()
+    let out = bp.core.J.obj()
     for t in x.env.registry.taxonomies {
         if !t.show_in_rest || (kind.len() > 0 && !t.object_types.contains(kind)) || (is_edit(r) && !can(x, term_caps(t).0)) { continue }
         out.set(t.slug, defined(x, r, taxonomy_json(x, t), "taxonomies", term_base(t)))
@@ -153,16 +153,16 @@ priv fn permit_taxonomies(x: Cx, r: Req) fails { RestErr } {
 
 // Statuses.
 
-priv fn status_json(x: Cx, r: Req, s: bp.core.PostStatusDef) -> bp.blocks.J {
-    let j = bp.blocks.J.obj()
-    j.set("name", bp.blocks.J.str(s.name))
-    j.set("private", bp.blocks.J.bool(s.private))
-    j.set("protected", bp.blocks.J.bool(s.protected))
-    j.set("public", bp.blocks.J.bool(s.public))
-    j.set("queryable", bp.blocks.J.bool(s.queryable))
-    j.set("show_in_list", bp.blocks.J.bool(s.show_in_list && s.slug != "trash"))
-    j.set("slug", bp.blocks.J.str(s.slug))
-    j.set("date_floating", bp.blocks.J.bool(s.slug == "draft" || s.slug == "pending"))
+priv fn status_json(x: Cx, r: Req, s: bp.core.PostStatusDef) -> bp.core.J {
+    let j = bp.core.J.obj()
+    j.set("name", bp.core.J.str(s.name))
+    j.set("private", bp.core.J.bool(s.private))
+    j.set("protected", bp.core.J.bool(s.protected))
+    j.set("public", bp.core.J.bool(s.public))
+    j.set("queryable", bp.core.J.bool(s.queryable))
+    j.set("show_in_list", bp.core.J.bool(s.show_in_list && s.slug != "trash"))
+    j.set("slug", bp.core.J.str(s.slug))
+    j.set("date_floating", bp.core.J.bool(s.slug == "draft" || s.slug == "pending"))
     let out = pick_context(j, r.f, context_table(x.env, r.route))
     if !r.f.links { return out }
     with_links(out, [link("archives", if s.slug == "publish" { "${x.root}/wp/v2/posts" } else { "${x.root}/wp/v2/posts?status=${s.slug}" })])
@@ -184,7 +184,7 @@ priv fn statuses_out(x: Cx, r: Req) -> Out needs { RestServices } fails { RestEr
         let .Some(s) = x.env.registry.get_status(p_text(r, "status")) else { fail err("rest_status_invalid", "Invalid status.", 404) }
         return answer(x, r, status_json(x, r, s))
     }
-    let out = bp.blocks.J.obj()
+    let out = bp.core.J.obj()
     for s in x.env.registry.statuses { if !is_internal(s.slug) && (s.public || can(x, "edit_posts")) { out.set(s.slug, status_json(x, r, s)) } }
     answer(x, r, php_map(out))
 }
@@ -200,9 +200,9 @@ priv const SETTINGS: [(str, str); 21] = [
     ("default_ping_status", "default_ping_status"), ("default_comment_status", "default_comment_status"), ("site_logo", "site_logo"), ("site_icon", "site_icon"),
 ]
 
-priv fn settings_schema() -> bp.blocks.J {
-    let .Some(i) = spec_index("/wp/v2/settings") else { return bp.blocks.J.obj() }
-    (bp.blocks.J.parse(SCHEMAS[std.num.max(ROUTES[i].2, 0).to_u64()].0) ?? bp.blocks.J.obj()).copy_at(["properties"])
+priv fn settings_schema() -> bp.core.J {
+    let .Some(i) = spec_index("/wp/v2/settings") else { return bp.core.J.obj() }
+    (bp.core.J.parse(SCHEMAS[std.num.max(ROUTES[i].2, 0).to_u64()].0) ?? bp.core.J.obj()).copy_at(["properties"])
 }
 
 priv fn settings_out(x: Cx, r: Req) -> Out needs { RestServices } fails { bp.core.BpError } {
@@ -212,21 +212,21 @@ priv fn settings_out(x: Cx, r: Req) -> Out needs { RestServices } fails { bp.cor
     let res = bp.db.Database.query("SELECT option_name, option_value FROM bp_options WHERE option_name = ANY($1::text[])", [bp.db.p_strs(names)], 0)?
     let stored: Map<str, str> = Map.new()
     for row in res.rows { stored.insert(bp.db.col_str(row, 0), bp.db.col_str(row, 1)) }
-    let j = bp.blocks.J.obj()
+    let j = bp.core.J.obj()
     for s in SETTINGS {
         let one = schema.copy_at([s.0.clone()])
         let v = match stored.lookup(s.1) {
-            .Some(text) if text.len() > 0 || s.0 != "language" => bp.blocks.J.str(text)
+            .Some(text) if text.len() > 0 || s.0 != "language" => bp.core.J.str(text)
             _ => one.copy_at(["default"])
         }
         // A stored value that does not fit the schema is shown as null.
-        j.set(s.0, if v.is_null() || (try validate(v, one, s.0)).is_err() { bp.blocks.J.null() } else { sanitize(v, one) })
+        j.set(s.0, if v.is_null() || (try validate(v, one, s.0)).is_err() { bp.core.J.null() } else { sanitize(v, one) })
     }
     answer(x, r, j)
 }
 
 /// `sanitize_option()` for the settings that have rules beyond their type.
-priv fn clean_setting(name: str, v: bp.blocks.J) -> str {
+priv fn clean_setting(name: str, v: bp.core.J) -> str {
     let text = v.scalar()
     match name {
         // WordPress stores these escaped and prints them as they are.
@@ -270,7 +270,7 @@ priv fn search_out(x: Cx, r: Req) -> Out needs { RestServices } fails { RestErr,
     let any = subtype.contains("any") || subtype.len() == 0
     let page = std.num.max(p_int(r, "page"), 1)
     let per_page = std.num.clamp(p_int(r, "per_page"), 1, 100)
-    let list = bp.blocks.J.list()
+    let list = bp.core.J.list()
     let total: i64 = 0
     match p_text(r, "type") {
         "term" => { total = search_terms(x, r, subtype, any, page, per_page, mut list)? }
@@ -284,18 +284,18 @@ priv fn search_out(x: Cx, r: Req) -> Out needs { RestServices } fails { RestErr,
     out
 }
 
-priv fn found_item(x: Cx, r: Req, id: bp.blocks.J, title: str, url: str, kind: str, sub: str, move links: Vec<Link>) -> bp.blocks.J {
-    let j = bp.blocks.J.obj()
+priv fn found_item(x: Cx, r: Req, id: bp.core.J, title: str, url: str, kind: str, sub: str, move links: Vec<Link>) -> bp.core.J {
+    let j = bp.core.J.obj()
     j.set("id", id.clone())
-    j.set("title", bp.blocks.J.str(title))
-    j.set("url", bp.blocks.J.str(url))
-    j.set("type", bp.blocks.J.str(kind))
-    if sub.len() > 0 { j.set("subtype", bp.blocks.J.str(sub)) }
+    j.set("title", bp.core.J.str(title))
+    j.set("url", bp.core.J.str(url))
+    j.set("type", bp.core.J.str(kind))
+    if sub.len() > 0 { j.set("subtype", bp.core.J.str(sub)) }
     links.push(link("collection", "${x.root}/wp/v2/search"))
     if r.f.links { with_links(j, links) } else { j }
 }
 
-priv fn search_posts(x: Cx, r: Req, subtype: Vec<str>, any: bool, page: i64, per_page: i64, mut list: bp.blocks.J) -> i64 needs { RestServices } fails { bp.core.BpError } {
+priv fn search_posts(x: Cx, r: Req, subtype: Vec<str>, any: bool, page: i64, per_page: i64, mut list: bp.core.J) -> i64 needs { RestServices } fails { bp.core.BpError } {
     let types: Vec<str> = []
     for t in x.env.registry.post_types { if t.show_in_rest && t.public && t.slug != "attachment" && (any || subtype.contains(t.slug)) { types.push(t.slug.clone()) } }
     if types.len() == 0 { return 0 }
@@ -312,12 +312,12 @@ priv fn search_posts(x: Cx, r: Req, subtype: Vec<str>, any: bool, page: i64, per
     let ids = bp.db.Database.query("SELECT p.id FROM bp_posts p WHERE ${q.text} ORDER BY ${best}p.post_date DESC, p.id DESC LIMIT $per_page OFFSET ${std.i64.saturating_mul(page - 1, per_page)}", q.params, 0)?
     for p in bp.db.get_posts_by_ids([bp.db.col_i64(row, 0) for row in ids.rows])? {
         let self_link = Link { allow: post_methods(x, p), ..embeddable("self", "${x.root}${post_route_of(x, p.post_type, p.id)}") }
-        list.items.push(found_item(x, r, bp.blocks.J.int(p.id), shown_title(p), post_link(x, p)?, "post", p.post_type, [self_link, link("about", "${x.root}/wp/v2/types/${p.post_type}")]))
+        list.items.push(found_item(x, r, bp.core.J.int(p.id), shown_title(p), post_link(x, p)?, "post", p.post_type, [self_link, link("about", "${x.root}/wp/v2/types/${p.post_type}")]))
     }
     total
 }
 
-priv fn search_terms(x: Cx, r: Req, subtype: Vec<str>, any: bool, page: i64, per_page: i64, mut list: bp.blocks.J) -> i64 needs { RestServices } fails { bp.core.BpError } {
+priv fn search_terms(x: Cx, r: Req, subtype: Vec<str>, any: bool, page: i64, per_page: i64, mut list: bp.core.J) -> i64 needs { RestServices } fails { bp.core.BpError } {
     let taxes: Vec<str> = []
     for t in x.env.registry.taxonomies { if t.show_in_rest && t.public && (any || subtype.contains(t.slug)) { taxes.push(t.slug.clone()) } }
     let q = Sql {}
@@ -334,13 +334,13 @@ priv fn search_terms(x: Cx, r: Req, subtype: Vec<str>, any: bool, page: i64, per
         let .Some(t) = bp.db.get_term(bp.db.col_i64(row, 0), kind)? else { continue }
         let .Some(def) = x.env.registry.get_taxonomy(kind) else { continue }
         let self_link = Link { allow: term_methods(x, def, kind == "category" && t.term_id == default_category(x)?), ..embeddable("self", "${x.root}${term_base(def)}/${t.term_id}") }
-        list.items.push(found_item(x, r, bp.blocks.J.int(t.term_id), t.name, term_url(x, t)?, kind, "", [self_link, link("about", "${x.root}/wp/v2/taxonomies/$kind")]))
+        list.items.push(found_item(x, r, bp.core.J.int(t.term_id), t.name, term_url(x, t)?, kind, "", [self_link, link("about", "${x.root}/wp/v2/taxonomies/$kind")]))
     }
     total
 }
 
 /// Post formats that posts use.
-priv fn search_formats(x: Cx, r: Req, page: i64, per_page: i64, mut list: bp.blocks.J) -> i64 needs { RestServices } fails { bp.core.BpError } {
+priv fn search_formats(x: Cx, r: Req, page: i64, per_page: i64, mut list: bp.core.J) -> i64 needs { RestServices } fails { bp.core.BpError } {
     let text = std.text.lower(p_text(r, "search"))
     let hits: Vec<(str, str)> = []
     for f in [("aside", "Aside"), ("chat", "Chat"), ("gallery", "Gallery"), ("link", "Link"), ("image", "Image"), ("quote", "Quote"), ("status", "Status"), ("video", "Video"), ("audio", "Audio")] {
@@ -350,7 +350,7 @@ priv fn search_formats(x: Cx, r: Req, page: i64, per_page: i64, mut list: bp.blo
     let from = std.i64.saturating_mul(page - 1, per_page)
     for i in 0..hits.len() {
         if i.to_i64() < from || i.to_i64() - from >= per_page { continue }
-        list.items.push(found_item(x, r, bp.blocks.J.str(hits[i].0), hits[i].1, "${home_url(x)}/type/${hits[i].0}/", "post-format", "", []))
+        list.items.push(found_item(x, r, bp.core.J.str(hits[i].0), hits[i].1, "${home_url(x)}/type/${hits[i].0}/", "post-format", "", []))
     }
     hits.len().to_i64()
 }
@@ -399,24 +399,24 @@ priv fn plugin_names(x: Cx) -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
-priv fn active_plugins(x: Cx) -> Vec<str> needs { RestServices } fails { bp.core.BpError } { as_strs(bp.blocks.J.parse(bp.db.get_option("active_plugins")? ?? "[]") ?? bp.blocks.J.list()) }
+priv fn active_plugins(x: Cx) -> Vec<str> needs { RestServices } fails { bp.core.BpError } { as_strs(bp.core.J.parse(bp.db.get_option("active_plugins")? ?? "[]") ?? bp.core.J.list()) }
 
-priv fn plugin_json(x: Cx, r: Req, name: str, active: Vec<str>) -> bp.blocks.J needs { std.sys.Fs } {
+priv fn plugin_json(x: Cx, r: Req, name: str, active: Vec<str>) -> bp.core.J needs { std.sys.Fs } {
     let text = plugin_header(x, name)
-    let j = bp.blocks.J.obj()
+    let j = bp.core.J.obj()
     let d = file_header(text, "Description")
-    j.set("plugin", bp.blocks.J.str(name))
-    j.set("status", bp.blocks.J.str(if active.contains("$name.php") { "active" } else { "inactive" }))
-    j.set("name", bp.blocks.J.str(file_header(text, "Plugin Name")))
-    j.set("plugin_uri", bp.blocks.J.str(file_header(text, "Plugin URI")))
-    j.set("author", bp.blocks.J.str(file_header(text, "Author")))
-    j.set("author_uri", bp.blocks.J.str(file_header(text, "Author URI")))
+    j.set("plugin", bp.core.J.str(name))
+    j.set("status", bp.core.J.str(if active.contains("$name.php") { "active" } else { "inactive" }))
+    j.set("name", bp.core.J.str(file_header(text, "Plugin Name")))
+    j.set("plugin_uri", bp.core.J.str(file_header(text, "Plugin URI")))
+    j.set("author", bp.core.J.str(file_header(text, "Author")))
+    j.set("author_uri", bp.core.J.str(file_header(text, "Author URI")))
     j.set("description", both(d.replace("<cite>", "").replace("</cite>", ""), "${bp.core.wptexturize(d.replace("<cite>", "").replace("</cite>", ""))} <cite>By <a href=\"${esc_html(file_header(text, "Author URI"))}\">${esc_html(file_header(text, "Author"))}</a>.</cite>"))
-    j.set("version", bp.blocks.J.str(file_header(text, "Version")))
-    j.set("network_only", bp.blocks.J.bool(file_header(text, "Network") == "true"))
-    j.set("requires_wp", bp.blocks.J.str(file_header(text, "Requires at least")))
-    j.set("requires_php", bp.blocks.J.str(file_header(text, "Requires PHP")))
-    j.set("textdomain", bp.blocks.J.str(file_header(text, "Text Domain")))
+    j.set("version", bp.core.J.str(file_header(text, "Version")))
+    j.set("network_only", bp.core.J.bool(file_header(text, "Network") == "true"))
+    j.set("requires_wp", bp.core.J.str(file_header(text, "Requires at least")))
+    j.set("requires_php", bp.core.J.str(file_header(text, "Requires PHP")))
+    j.set("textdomain", bp.core.J.str(file_header(text, "Text Domain")))
     let out = pick_context(j, r.f, context_table(x.env, r.route))
     let allow: Vec<str> = ["GET", "POST", "PUT", "PATCH"]
     if can(x, "delete_plugins") { allow.push("DELETE") }
@@ -429,7 +429,7 @@ priv fn plugins_out(x: Cx, r: Req) -> Out needs { RestServices } fails { RestErr
         if r.method == "POST" { fail err("fs_unavailable", "The filesystem is currently unavailable for managing plugins.", 500) }
         let search = std.text.lower(p_text(r, "search"))
         let status = p_strs(r, "status")
-        let list = bp.blocks.J.list()
+        let list = bp.core.J.list()
         for n in plugin_names(x) {
             let j = plugin_json(x, r, n, active)
             if status.len() > 0 && !status.contains(j.str_at(["status"])) { continue }
@@ -462,15 +462,15 @@ priv fn permit_health(x: Cx) fails { RestErr } { if !can(x, "view_site_health_ch
 
 priv const NEW_TAB: str = "<span class=\"screen-reader-text\"> (opens in a new tab)</span><span aria-hidden=\"true\" class=\"dashicons dashicons-external\"></span></a></p>"
 
-priv fn health(label: str, status: str, badge: str, description: str, actions: str, test_name: str) -> bp.blocks.J {
-    let j = bp.blocks.J.obj()
-    j.set("label", bp.blocks.J.str(label))
-    j.set("status", bp.blocks.J.str(status))
-    j.set_at(["badge", "label"], bp.blocks.J.str(badge))
-    j.set_at(["badge", "color"], bp.blocks.J.str("blue"))
-    j.set("description", bp.blocks.J.str(description))
-    j.set("actions", bp.blocks.J.str(actions))
-    j.set("test", bp.blocks.J.str(test_name))
+priv fn health(label: str, status: str, badge: str, description: str, actions: str, test_name: str) -> bp.core.J {
+    let j = bp.core.J.obj()
+    j.set("label", bp.core.J.str(label))
+    j.set("status", bp.core.J.str(status))
+    j.set_at(["badge", "label"], bp.core.J.str(badge))
+    j.set_at(["badge", "color"], bp.core.J.str("blue"))
+    j.set("description", bp.core.J.str(description))
+    j.set("actions", bp.core.J.str(actions))
+    j.set("test", bp.core.J.str(test_name))
     j
 }
 
@@ -532,8 +532,8 @@ priv fn size_text(n: u64) -> str {
 }
 
 priv fn directory_sizes(x: Cx, r: Req) -> Out needs { RestServices } fails { bp.core.BpError } {
-    let j = bp.blocks.J.obj()
-    j.set("raw", bp.blocks.J.int(0))
+    let j = bp.core.J.obj()
+    j.set("raw", bp.core.J.int(0))
     let wp = x.env.config.wp_assets_dir
     let total: u64 = 0
     let uploads = x.env.config.uploads_dir
@@ -548,37 +548,37 @@ priv fn directory_sizes(x: Cx, r: Req) -> Out needs { RestServices } fails { bp.
     if sizes[0] is .Some(n) { sizes[0] = .Some(if n > inside { n - inside } else { 0 }) }
     if sizes[3] is .Some(n) { sizes[3] = .Some(n - std.num.min(n, sizes[4] ?? 0)) }
     for i in 0..paths.len() {
-        let one = bp.blocks.J.obj()
+        let one = bp.core.J.obj()
         if sizes[i] is .Some(n) {
             total += n
             sized(mut one, n)
         } else {
-            one.set("size", bp.blocks.J.str("The directory does not exist."))
-            one.set("debug", bp.blocks.J.str("directory not found"))
+            one.set("size", bp.core.J.str("The directory does not exist."))
+            one.set("debug", bp.core.J.str("directory not found"))
         }
         j.set(paths[i].0, one)
     }
     let db = bp.db.first_i64(bp.db.Database.query("SELECT coalesce(sum(pg_total_relation_size(oid)), 0)::bigint FROM pg_class WHERE relnamespace = current_schema()::regnamespace AND relkind IN ('r', 'm')", [], 0)?)
-    let one = bp.blocks.J.obj()
+    let one = bp.core.J.obj()
     sized(mut one, db.to_u64())
     j.set("database_size", one)
-    let all = bp.blocks.J.obj()
+    let all = bp.core.J.obj()
     sized(mut all, total + db.to_u64())
     j.set("total_size", all)
     answer(x, r, j)
 }
 
-priv fn sized(mut j: bp.blocks.J, n: u64) {
-    j.set("size", bp.blocks.J.str(size_text(n)))
-    j.set("debug", bp.blocks.J.str("${size_text(n)} ($n bytes)"))
-    if n > 0 { j.set("raw", bp.blocks.J.int(n.to_i64())) }
+priv fn sized(mut j: bp.core.J, n: u64) {
+    j.set("size", bp.core.J.str(size_text(n)))
+    j.set("debug", bp.core.J.str("${size_text(n)} ($n bytes)"))
+    if n > 0 { j.set("raw", bp.core.J.int(n.to_i64())) }
 }
 
 // Abilities.
 
 priv fn permit_abilities(x: Cx, r: Req) fails { RestErr } { if !can(x, "read") { fail forbidden(x) } }
 
-priv fn ability_json(x: Cx, r: Req, j: bp.blocks.J) -> bp.blocks.J {
+priv fn ability_json(x: Cx, r: Req, j: bp.core.J) -> bp.core.J {
     let name = j.str_at(["name"])
     let base = "${x.root}/wp-abilities/v1/abilities"
     if !r.f.links { return site_text(j, x) }
@@ -594,18 +594,18 @@ priv fn abilities_out(x: Cx, r: Req) -> Out needs { RestServices } fails { RestE
     let page = std.num.max(p_int(r, "page"), 1)
     let per_page = if p_int(r, "per_page") > 0 { p_int(r, "per_page") } else { 50 }
     let base = "/wp-abilities/v1"
-    let list = bp.blocks.J.list()
+    let list = bp.core.J.list()
     match r.route.kind {
         .Abilities => {
             let category = p_text(r, "category")
-            for a in ABILITIES { if bp.blocks.J.parse(a.1) is .Some(j) { if category.len() == 0 || j.str_at(["category"]) == category { list.items.push(ability_json(x, r, j)) } } }
+            for a in ABILITIES { if bp.core.J.parse(a.1) is .Some(j) { if category.len() == 0 || j.str_at(["category"]) == category { list.items.push(ability_json(x, r, j)) } } }
         }
         .Ability => {
             let .Some(j) = from_table(ABILITIES, p_text(r, "name")) else { fail err("rest_ability_not_found", "Ability not found.", 404) }
             return answer(x, r, ability_json(x, r, j))
         }
         _ => {
-            for c in (bp.blocks.J.parse(ABILITY_CATEGORIES) ?? bp.blocks.J.list()).items {
+            for c in (bp.core.J.parse(ABILITY_CATEGORIES) ?? bp.core.J.list()).items {
                 let slug = c.str_at(["slug"])
                 let at = "${x.root}$base/categories"
                 let one = if r.f.links { with_links(c.clone(), [Link { allow: ["GET"], ..link("self", "$at/$slug") }, link("collection", at), link("abilities", "${x.root}$base/abilities?category=$slug")]) } else { c.clone() }
@@ -615,7 +615,7 @@ priv fn abilities_out(x: Cx, r: Req) -> Out needs { RestServices } fails { RestE
         }
     }
     let total = list.items.len().to_i64()
-    let shown = bp.blocks.J.list()
+    let shown = bp.core.J.list()
     let first = std.i64.saturating_mul(page - 1, per_page)
     for i in 0..list.items.len() { if i.to_i64() >= first && i.to_i64() - first < per_page { shown.items.push(list.items[i].clone()) } }
     let out = answer(x, r, shown)
@@ -633,27 +633,27 @@ priv fn run_ability(x: Cx, r: Req) -> Out needs { RestServices } fails { RestErr
     }
     for cap in as_strs(a.copy_at(["required_capabilities"])) { if !can(x, cap) { fail refuse(x, "rest_ability_cannot_execute", "Sorry, you are not allowed to execute this ability.") } }
     let c = x.env.config
-    let all = bp.blocks.J.obj()
+    let all = bp.core.J.obj()
     match name {
         "core/get-site-info" => {
-            for e in [("name", c.blog_name.clone()), ("description", c.blog_description.clone()), ("url", home_url(x)), ("wpurl", c.site_url.clone()), ("admin_email", bp.db.get_option("admin_email")? ?? ""), ("charset", "UTF-8"), ("language", "en-US"), ("version", c.wp_version.clone())] { all.set(e.0, bp.blocks.J.str(e.1)) }
+            for e in [("name", c.blog_name.clone()), ("description", c.blog_description.clone()), ("url", home_url(x)), ("wpurl", c.site_url.clone()), ("admin_email", bp.db.get_option("admin_email")? ?? ""), ("charset", "UTF-8"), ("language", "en-US"), ("version", c.wp_version.clone())] { all.set(e.0, bp.core.J.str(e.1)) }
         }
         "core/get-user-info" => {
             let u = x.auth.user.clone() ?? bp.core.User {}
-            all.set("id", bp.blocks.J.int(u.id))
+            all.set("id", bp.core.J.int(u.id))
             all.set("roles", str_list(u.roles))
-            for e in [("display_name", u.display_name.clone()), ("user_nicename", u.user_nicename.clone()), ("user_login", u.user_login.clone()), ("locale", if u.locale.len() > 0 { u.locale.clone() } else { "en_US" }), ("first_name", u.first_name.clone()), ("last_name", u.last_name.clone()), ("nickname", u.nickname.clone()), ("description", u.description.clone()), ("user_url", u.user_url.clone())] { all.set(e.0, bp.blocks.J.str(e.1)) }
+            for e in [("display_name", u.display_name.clone()), ("user_nicename", u.user_nicename.clone()), ("user_login", u.user_login.clone()), ("locale", if u.locale.len() > 0 { u.locale.clone() } else { "en_US" }), ("first_name", u.first_name.clone()), ("last_name", u.last_name.clone()), ("nickname", u.nickname.clone()), ("description", u.description.clone()), ("user_url", u.user_url.clone())] { all.set(e.0, bp.core.J.str(e.1)) }
         }
         "core/get-environment-info" => {
             let version = bp.db.Database.query("SHOW server_version", [], 0)?
-            for e in [("environment", if is_local(c.home_url) { "local" } else { "production" }), ("php_version", ""), ("db_server_info", "PostgreSQL ${if version.rows.len() > 0 { bp.db.col_str(version.rows[0], 0) } else { "" }}"), ("wp_version", c.wp_version.clone())] { all.set(e.0, bp.blocks.J.str(e.1)) }
+            for e in [("environment", if is_local(c.home_url) { "local" } else { "production" }), ("php_version", ""), ("db_server_info", "PostgreSQL ${if version.rows.len() > 0 { bp.db.col_str(version.rows[0], 0) } else { "" }}"), ("wp_version", c.wp_version.clone())] { all.set(e.0, bp.core.J.str(e.1)) }
         }
         _ => fail err("rest_ability_not_available", "This ability is not available on this server.", 501)
     }
     let input = r.p.copy_at(["input"])
     let only = as_strs(input.copy_at(["fields"]))
     if only.len() == 0 { return Out { body: all.encode() } }
-    let some = bp.blocks.J.obj()
+    let some = bp.core.J.obj()
     for i in 0..all.keys.len() { if only.contains(all.keys[i]) { some.set(all.keys[i], all.items[i].clone()) } }
     Out { body: some.encode() }
 }

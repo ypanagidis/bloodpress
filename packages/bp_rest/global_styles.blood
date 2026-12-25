@@ -42,19 +42,19 @@ priv fn permit_theme_styles(x: Cx) fails { RestErr } {
 priv fn permit_style_revisions(x: Cx, p: bp.core.Post) fails { RestErr } { if !can_edit(x, p) { fail refuse(x, "rest_cannot_read", "Sorry, you are not allowed to view revisions of this post.") } }
 
 /// The stored configuration, `null` when the text is not one.
-priv fn styles_config(content: str) -> bp.blocks.J {
-    let j = bp.blocks.J.parse(content) ?? bp.blocks.J.null()
-    if j.truthy("isGlobalStylesUserThemeJSON") { j } else { bp.blocks.J.null() }
+priv fn styles_config(content: str) -> bp.core.J {
+    let j = bp.core.J.parse(content) ?? bp.core.J.null()
+    if j.truthy("isGlobalStylesUserThemeJSON") { j } else { bp.core.J.null() }
 }
 
 /// An empty map stays `{}` here: the editor tells objects from lists.
-priv fn object_at(j: bp.blocks.J, key: str) -> bp.blocks.J {
+priv fn object_at(j: bp.core.J, key: str) -> bp.core.J {
     let v = j.copy_at([key.clone()])
-    if v.is_arr() && v.items.len() > 0 { v } else { bp.blocks.J.obj() }
+    if v.is_arr() && v.items.len() > 0 { v } else { bp.core.J.obj() }
 }
 
 /// Files of the theme that styles refer to as "file:./..", with the addresses they stand for.
-priv fn theme_files(x: Cx, j: bp.blocks.J, path: str, mut out: Vec<Link>) {
+priv fn theme_files(x: Cx, j: bp.core.J, path: str, mut out: Vec<Link>) {
     for i in 0..j.items.len() {
         let at = if j.kind == .Obj { "$path.${j.keys[i]}" } else { "$path.$i" }
         let v = j.items[i]
@@ -65,14 +65,14 @@ priv fn theme_files(x: Cx, j: bp.blocks.J, path: str, mut out: Vec<Link>) {
         if v.kind != .Str || !v.text.starts_with("file:./") || path.contains("typography") { continue }
         let file = cut(v.text, 7, v.text.len())
         let target = if at.starts_with(".") { cut(at, 1, at.len()) } else { at }
-        out.push(Link { attrs: [("name", bp.blocks.J.str(v.text).encode()), ("target", bp.blocks.J.str(target).encode()), ("type", bp.blocks.J.str(mime_of(file)).encode())], ..link("wp:theme-file", "${theme_uri(x, x.env.config.active_theme)}/$file") })
+        out.push(Link { attrs: [("name", bp.core.J.str(v.text).encode()), ("target", bp.core.J.str(target).encode()), ("type", bp.core.J.str(mime_of(file)).encode())], ..link("wp:theme-file", "${theme_uri(x, x.env.config.active_theme)}/$file") })
     }
 }
 
 priv fn styles_out(x: Cx, r: Req, p: bp.core.Post) -> Out needs { RestServices } fails { bp.core.BpError } {
     let config = styles_config(p.post_content)
-    let j = bp.blocks.J.obj()
-    j.set("id", bp.blocks.J.int(p.id))
+    let j = bp.core.J.obj()
+    j.set("id", bp.core.J.int(p.id))
     j.set("title", both(p.post_title, shown_title(p)))
     j.set("settings", object_at(config, "settings"))
     j.set("styles", object_at(config, "styles"))
@@ -91,7 +91,7 @@ priv fn styles_out(x: Cx, r: Req, p: bp.core.Post) -> Out needs { RestServices }
 }
 
 /// `validate_custom_css()`: nothing that would end the `<style>` element the CSS is put into.
-priv fn check_css(css: bp.blocks.J) fails { RestErr } {
+priv fn check_css(css: bp.core.J) fails { RestErr } {
     if css.kind != .Str { fail err("rest_custom_css_invalid_type", "CSS must be a string.", 400) }
     let low = std.text.lower(css.text)
     if low.contains("</style") { fail err("rest_custom_css_illegal_markup", "The CSS must not contain \"&lt;/style\".", 400) }
@@ -99,7 +99,7 @@ priv fn check_css(css: bp.blocks.J) fails { RestErr } {
 }
 
 /// Without the right to edit CSS, no `css` survives and no value may hold markup.
-priv fn plain_styles(mut j: bp.blocks.J, depth: u64) {
+priv fn plain_styles(mut j: bp.core.J, depth: u64) {
     if depth > JSON_DEPTH { return }
     if j.kind == .Obj { j.remove("css") }
     if j.kind == .Str && (j.text.contains("<") || std.text.lower(j.text).contains("javascript:")) { j.text = "" }
@@ -110,7 +110,7 @@ priv fn save_styles(x: Cx, mut r: Req, old: bp.core.Post) -> Out needs { RestSer
     let p = old.clone()
     if given(r, "styles") || given(r, "settings") {
         let now = styles_config(old.post_content)
-        let next = bp.blocks.J.obj()
+        let next = bp.core.J.obj()
         for name in ["styles", "settings"] {
             let v = if given(r, name) { r.p.copy_at([name.clone()]) } else { now.copy_at([name.clone()]) }
             if v.is_null() { continue }
@@ -118,8 +118,8 @@ priv fn save_styles(x: Cx, mut r: Req, old: bp.core.Post) -> Out needs { RestSer
             if !can(x, "edit_css") { plain_styles(mut v, 0) }
             next.set(name, v)
         }
-        next.set("isGlobalStylesUserThemeJSON", bp.blocks.J.bool(true))
-        next.set("version", bp.blocks.J.int(3))
+        next.set("isGlobalStylesUserThemeJSON", bp.core.J.bool(true))
+        next.set("version", bp.core.J.int(3))
         p.post_content = next.encode().replace("<", "\\u003C").replace(">", "\\u003E").replace("&", "\\u0026")
     }
     if raw_param(r, "title") is .Some(t) { if t.len() > 0 { p.post_title = clean_line(x, t) } }
@@ -132,7 +132,7 @@ priv fn save_styles(x: Cx, mut r: Req, old: bp.core.Post) -> Out needs { RestSer
 
 priv fn styles_revisions(x: Cx, r: Req, p: bp.core.Post) -> Out needs { RestServices } fails { RestErr, bp.core.BpError } {
     if r.route.kind is .GlobalStylesRevision { return answer(x, r, style_revision(x, r, load_revision(x, r, p)?)?) }
-    let list = bp.blocks.J.list()
+    let list = bp.core.J.list()
     let all = bp.db.list_revisions(p.id)?
     let total = all.len().to_i64()
     let page = std.num.max(p_int(r, "page"), 1)
@@ -147,21 +147,21 @@ priv fn styles_revisions(x: Cx, r: Req, p: bp.core.Post) -> Out needs { RestServ
     out
 }
 
-priv fn style_revision(x: Cx, r: Req, v: bp.core.Revision) -> bp.blocks.J needs { RestServices } fails { bp.core.BpError } {
+priv fn style_revision(x: Cx, r: Req, v: bp.core.Revision) -> bp.core.J needs { RestServices } fails { bp.core.BpError } {
     let config = styles_config(v.post_content)
-    let j = bp.blocks.J.obj()
+    let j = bp.core.J.obj()
     let date = site_time(x, "${v.created_at}Z")?
     if object_at(config, "settings").items.len() + object_at(config, "styles").items.len() > 0 {
         j.set("settings", object_at(config, "settings"))
         j.set("styles", object_at(config, "styles"))
     }
-    j.set("author", bp.blocks.J.int(v.author_id))
-    j.set("date", bp.blocks.J.str(date))
-    j.set("date_gmt", bp.blocks.J.str(v.created_at))
-    j.set("id", bp.blocks.J.int(v.id))
-    j.set("modified", bp.blocks.J.str(date))
-    j.set("modified_gmt", bp.blocks.J.str(v.created_at))
-    j.set("parent", bp.blocks.J.int(v.post_id))
+    j.set("author", bp.core.J.int(v.author_id))
+    j.set("date", bp.core.J.str(date))
+    j.set("date_gmt", bp.core.J.str(v.created_at))
+    j.set("id", bp.core.J.int(v.id))
+    j.set("modified", bp.core.J.str(date))
+    j.set("modified_gmt", bp.core.J.str(v.created_at))
+    j.set("parent", bp.core.J.int(v.post_id))
     let out = pick_context(j, r.f, context_table(x.env, r.route))
     if !r.f.links { return out }
     let links: Vec<Link> = [link("parent", "${x.root}/wp/v2/global-styles/${v.post_id}")]
@@ -174,10 +174,10 @@ priv fn theme_styles(x: Cx, r: Req) -> Out needs { RestServices } fails { RestEr
     if bp.core.url_decode_path(p_text(r, "stylesheet")) != x.env.config.active_theme { fail err("rest_theme_not_found", "Theme not found.", 404) }
     let data = x.env.render_env.theme.data
     if r.route.kind is .GlobalStylesVariations { return answer(x, r, style_variations(x)) }
-    let j = bp.blocks.J.obj()
+    let j = bp.core.J.obj()
     j.set("settings", data.copy_at(["settings"]))
     let styles = data.copy_at(["styles"])
-    j.set("styles", if styles.is_null() { bp.blocks.J.list() } else { styles })
+    j.set("styles", if styles.is_null() { bp.core.J.list() } else { styles })
     let links: Vec<Link> = [Link { allow: ["GET"], ..link("self", "${x.root}/wp/v2/global-styles/themes/${x.env.config.active_theme}") }]
     theme_files(x, data.copy_at(["styles"]), "styles", mut links)
     answer(x, r, if r.f.links { with_links(j, links) } else { j })
@@ -189,22 +189,22 @@ priv const PRESET_LISTS: [(str, str); 11] = [
     ("typography", "fontSizes"), ("typography", "fontFamilies"), ("typography", "textShadowPresets"), ("spacing", "spacingSizes"), ("shadow", "presets"), ("border", "radiusSizes"),
 ]
 
-priv fn style_variations(x: Cx) -> bp.blocks.J needs { std.sys.Fs } {
-    let out = bp.blocks.J.list()
+priv fn style_variations(x: Cx) -> bp.core.J needs { std.sys.Fs } {
+    let out = bp.core.J.list()
     for file in style_files("${theme_path(x, x.env.config.active_theme)}/styles", 0) {
-        let j = bp.blocks.J.parse(read_file(file)) ?? bp.blocks.J.null()
+        let j = bp.core.J.parse(read_file(file)) ?? bp.core.J.null()
         // Files for block types are styles of those blocks, not of the whole site.
         if j.kind != .Obj || j.has("blockTypes") { continue }
         j.remove("$$schema")
         for one in PRESET_LISTS {
             let list = j.copy_at(["settings", one.0.clone(), one.1.clone()])
             if list.kind != .List { continue }
-            let by = bp.blocks.J.obj()
+            let by = bp.core.J.obj()
             by.set("theme", list)
             j.set_at(["settings", one.0.clone(), one.1.clone()], by)
         }
         if j.index_of("styles") is .Some(i) { duotone_vars(mut j.items[i], 0) }
-        if !j.has("title") { j.set("title", bp.blocks.J.str(cut(file, (file.rfind("/") ?? 0) + 1, file.len() - 5))) }
+        if !j.has("title") { j.set("title", bp.core.J.str(cut(file, (file.rfind("/") ?? 0) + 1, file.len() - 5))) }
         let links: Vec<Link> = []
         theme_files(x, j.copy_at(["styles"]), "styles", mut links)
         out.items.push(if links.len() > 0 { with_links(j, links) } else { j })
@@ -213,7 +213,7 @@ priv fn style_variations(x: Cx) -> bp.blocks.J needs { std.sys.Fs } {
 }
 
 /// Duotone presets are named by their CSS variable: `var:preset|duotone|x`.
-priv fn duotone_vars(mut j: bp.blocks.J, depth: u64) {
+priv fn duotone_vars(mut j: bp.core.J, depth: u64) {
     if depth > 10 || j.kind != .Obj { return }
     for i in 0..j.keys.len() {
         if j.keys[i] == "duotone" && j.items[i].kind == .Str && j.items[i].text.starts_with("var:") {

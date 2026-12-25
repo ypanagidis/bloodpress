@@ -32,10 +32,10 @@ pub struct BlockTypeDef {
     /// `variations`, when they are not in block.json.
     pub variations_json: str = ""
     /// Decoded once so that rendering does not parse JSON. Filled in on registration.
-    pub attributes: J = J {}
-    pub supports: J = J {}
-    pub selectors: J = J {}
-    pub provides_context: J = J {}
+    pub attributes: bp.core.J = bp.core.J {}
+    pub supports: bp.core.J = bp.core.J {}
+    pub selectors: bp.core.J = bp.core.J {}
+    pub provides_context: bp.core.J = bp.core.J {}
 }
 
 pub struct BlockRegistry {
@@ -136,13 +136,13 @@ pub fn BlockRegistry.register(mut reg: BlockRegistry, move def: BlockTypeDef) { 
 /// Registers a plugin's block, such as `acme-notes/article-summary`. `raw_block_json` is optional:
 /// without it the other fields stand for block.json. Core's attributes are added either way.
 pub fn BlockRegistry.register_custom_block(mut reg: BlockRegistry, move def: BlockTypeDef) {
-    let raw = J.parse(def.raw_block_json) ?? J.obj()
-    raw.set("name", J.str(def.name))
-    if def.title.len() > 0 { raw.set("title", J.str(def.title)) }
-    if def.description.len() > 0 { raw.set("description", J.str(def.description)) }
-    if def.category.len() > 0 { raw.set("category", J.str(def.category)) }
-    if def.icon.len() > 0 { raw.set("icon", J.str(def.icon)) }
-    if def.api_version > 1 || !raw.has("apiVersion") { raw.set("apiVersion", J.int(def.api_version)) }
+    let raw = bp.core.J.parse(def.raw_block_json) ?? bp.core.J.obj()
+    raw.set("name", bp.core.J.str(def.name))
+    if def.title.len() > 0 { raw.set("title", bp.core.J.str(def.title)) }
+    if def.description.len() > 0 { raw.set("description", bp.core.J.str(def.description)) }
+    if def.category.len() > 0 { raw.set("category", bp.core.J.str(def.category)) }
+    if def.icon.len() > 0 { raw.set("icon", bp.core.J.str(def.icon)) }
+    if def.api_version > 1 || !raw.has("apiVersion") { raw.set("apiVersion", bp.core.J.int(def.api_version)) }
     set_parsed(mut raw, "attributes", def.attributes_json)
     set_parsed(mut raw, "supports", def.supports_json)
     set_parsed(mut raw, "providesContext", def.provides_context_json)
@@ -155,13 +155,13 @@ pub fn BlockRegistry.register_custom_block(mut reg: BlockRegistry, move def: Blo
     register(mut reg, move out)
 }
 
-priv fn set_parsed(mut raw: J, key: str, json: str) {
-    if J.parse(json) is .Some(v) { if v.items.len() > 0 { raw.set(key, v.clone()) } }
+priv fn set_parsed(mut raw: bp.core.J, key: str, json: str) {
+    if bp.core.J.parse(json) is .Some(v) { if v.items.len() > 0 { raw.set(key, v.clone()) } }
 }
 
-priv fn str_list(items: [str]) -> J {
-    let out = J.list()
-    for s in items { out.items.push(J.str(s)) }
+priv fn str_list(items: [str]) -> bp.core.J {
+    let out = bp.core.J.list()
+    for s in items { out.items.push(bp.core.J.str(s)) }
     out
 }
 
@@ -169,7 +169,7 @@ priv fn str_list(items: [str]) -> J {
 /// the whole list; malformed JSON is ignored.
 pub fn BlockRegistry.set_variations(mut reg: BlockRegistry, name: str, json: str) {
     let .Some(i) = reg.index.lookup(name) else { return }
-    if J.parse(json) is .Some(_) { reg.blocks[i].variations_json = json.clone() }
+    if bp.core.J.parse(json) is .Some(_) { reg.blocks[i].variations_json = json.clone() }
 }
 
 pub fn BlockRegistry.find(reg: BlockRegistry, name: str) -> Option<view BlockTypeDef> {
@@ -182,19 +182,19 @@ pub fn BlockRegistry.len(reg: BlockRegistry) -> u64 { reg.blocks.len() }
 
 /// Builds a definition from the text of a block.json, `.None` when it has no name.
 pub fn def_from_block_json(raw: str, is_dynamic: bool) -> Option<BlockTypeDef> {
-    let .Some(j) = J.parse(raw) else { return .None }
+    let .Some(j) = bp.core.J.parse(raw) else { return .None }
     if j.str_at(["name"]).len() == 0 { return .None }
     .Some(def_from_json(j, is_dynamic))
 }
 
-priv fn def_from_json(move j: J, is_dynamic: bool) -> BlockTypeDef {
+priv fn def_from_json(move j: bp.core.J, is_dynamic: bool) -> BlockTypeDef {
     let supports = j.copy_at(["supports"])
     // The older name of the duotone support, which core moves while it registers a block.
     if supports.at(["color", "__experimentalDuotone"]) is .Some(_) {
-        if supports.at(["filter", "duotone"]) is .None { supports.set_at(["filter", "duotone"], J.bool(true)) }
+        if supports.at(["filter", "duotone"]) is .None { supports.set_at(["filter", "duotone"], bp.core.J.bool(true)) }
     }
     let attributes = j.copy_at(["attributes"])
-    if !attributes.is_arr() { attributes = J.obj() }
+    if !attributes.is_arr() { attributes = bp.core.J.obj() }
     add_core_attributes(mut attributes, supports)
     let name = j.str_at(["name"])
     BlockTypeDef {
@@ -224,7 +224,7 @@ priv fn def_from_json(move j: J, is_dynamic: bool) -> BlockTypeDef {
 }
 
 /// A string, or a list of them, as a list.
-priv fn strings(j: J, key: str) -> Vec<str> {
+priv fn strings(j: bp.core.J, key: str) -> Vec<str> {
     let out: Vec<str> = []
     if j.get(key) is .Some(v) {
         if v.kind == .Str && v.text.len() > 0 { out.push(v.text.clone()) }
@@ -234,7 +234,7 @@ priv fn strings(j: J, key: str) -> Vec<str> {
 }
 
 /// The handles of an asset field. A "file:" entry gets the handle WordPress generates for it.
-priv fn handles(j: J, name: str, field: str) -> Vec<str> {
+priv fn handles(j: bp.core.J, name: str, field: str) -> Vec<str> {
     let given = strings(j, field)
     let core = name.starts_with("core/")
     if given.len() == 0 && core {
@@ -259,25 +259,25 @@ priv fn handles(j: J, name: str, field: str) -> Vec<str> {
 }
 
 /// PHP's `block_has_support()`: only `true` or an array counts.
-priv fn has_support(supports: J, path: [str]) -> bool {
+priv fn has_support(supports: bp.core.J, path: [str]) -> bool {
     let .Some(v) = supports.at(path) else { return false }
     v.is_true() || v.is_arr()
 }
 
 /// The same for a support that is on unless the block turns it off.
-priv fn has_support_by_default(supports: J, key: str) -> bool {
+priv fn has_support_by_default(supports: bp.core.J, key: str) -> bool {
     !supports.has(key) || has_support(supports, [key.clone()])
 }
 
-priv fn add_attr(mut a: J, name: str, kind: str) {
+priv fn add_attr(mut a: bp.core.J, name: str, kind: str) {
     if a.has(name) { return }
-    let t = J.obj()
-    t.set("type", J.str(kind))
+    let t = bp.core.J.obj()
+    t.set("type", bp.core.J.str(kind))
     a.set(name, t)
 }
 
 /// The attributes `WP_Block_Type` and each block support register, in the order they do.
-priv fn add_core_attributes(mut a: J, s: J) {
+priv fn add_core_attributes(mut a: bp.core.J, s: bp.core.J) {
     add_attr(mut a, "lock", "object")
     add_attr(mut a, "metadata", "object")
     if has_support(s, ["align"]) && !a.has("align") {
@@ -328,7 +328,7 @@ struct ColorSupport {
 }
 
 /// Text and background colors are on for any `color` support that does not turn them off.
-priv fn color_support(s: J) -> ColorSupport {
+priv fn color_support(s: bp.core.J) -> ColorSupport {
     let .Some(c) = s.get("color") else { return ColorSupport {} }
     if !c.is_arr() {
         let on = c.is_true()
@@ -340,7 +340,7 @@ priv fn color_support(s: J) -> ColorSupport {
     ColorSupport { text: text, background: background, gradients: gradients, any: text || background || gradients || c.truthy("link") || c.truthy("button") || c.truthy("heading") }
 }
 
-priv fn has_border_support(s: J, feature: str) -> bool {
+priv fn has_border_support(s: bp.core.J, feature: str) -> bool {
     if s.get("__experimentalBorder") is .Some(b) { if b.is_true() { return true } }
     has_support(s, ["__experimentalBorder", feature.clone()])
 }
@@ -355,7 +355,7 @@ const EDITOR_FIELDS: [(str, bool); 18] = [
 ]
 
 priv fn write_definition(d: BlockTypeDef, mut w: std.json.Writer) {
-    let raw = J.parse(d.raw_block_json) ?? J.obj()
+    let raw = bp.core.J.parse(d.raw_block_json) ?? bp.core.J.obj()
     w.begin_object()
     for f in EDITOR_FIELDS {
         match f.0 {
@@ -368,7 +368,7 @@ priv fn write_definition(d: BlockTypeDef, mut w: std.json.Writer) {
             }
             "variations" if d.variations_json.len() > 0 => {
                 w.key("variations")
-                (J.parse(d.variations_json) ?? J.list()).write(mut w)
+                (bp.core.J.parse(d.variations_json) ?? bp.core.J.list()).write(mut w)
             }
             _ => {
                 if raw.get(f.0) is .Some(v) {

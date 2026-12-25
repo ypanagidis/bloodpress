@@ -297,10 +297,10 @@ priv fn iptc_text(all: Vec<(u8, str)>, wanted_ids: [u8]) -> str {
 
 priv const PHOTO_KEYS: [str; 13] = ["aperture", "credit", "camera", "caption", "created_timestamp", "copyright", "focal_length", "iso", "shutter_speed", "title", "orientation", "keywords", "alt"]
 
-priv fn photo_meta(d: [u8]) -> bp.blocks.J {
-    let j = bp.blocks.J.obj()
-    for k in PHOTO_KEYS { j.set(k, bp.blocks.J.str(if k == "aperture" || k == "created_timestamp" || k == "focal_length" || k == "iso" || k == "shutter_speed" || k == "orientation" { "0" } else { "" })) }
-    j.set("keywords", bp.blocks.J.list())
+priv fn photo_meta(d: [u8]) -> bp.core.J {
+    let j = bp.core.J.obj()
+    for k in PHOTO_KEYS { j.set(k, bp.core.J.str(if k == "aperture" || k == "created_timestamp" || k == "focal_length" || k == "iso" || k == "shutter_speed" || k == "orientation" { "0" } else { "" })) }
+    j.set("keywords", bp.core.J.list())
     if !starts_at(d, 0, b"\xff\xd8") { return j }
     let iptc = iptc_records(d)
     let title = iptc_text(iptc, [105, 5])
@@ -324,14 +324,14 @@ priv fn photo_meta(d: [u8]) -> bp.blocks.J {
         if credit.len() == 0 { credit = tiff_text(t, little, dir, 0x013b) }
         if copyright.len() == 0 { copyright = tiff_text(t, little, dir, 0x8298) }
         if when == 0 { when = camera_time(tiff_text(t, little, shot, 0x9004)) }
-        j.set("camera", bp.blocks.J.str(bp.core.kses_post(tiff_text(t, little, dir, 0x0110))))
-        j.set("aperture", bp.blocks.J.str(tiff_fraction(t, little, shot, 0x829d, .Some(2))))
-        j.set("focal_length", bp.blocks.J.str(tiff_fraction(t, little, shot, 0x920a, .None)))
-        j.set("shutter_speed", bp.blocks.J.str(tiff_fraction(t, little, shot, 0x829a, .None)))
-        j.set("iso", bp.blocks.J.str("${tiff_number(t, little, shot, 0x8827)}"))
-        j.set("orientation", bp.blocks.J.str("${tiff_number(t, little, dir, 0x0112)}"))
+        j.set("camera", bp.core.J.str(bp.core.kses_post(tiff_text(t, little, dir, 0x0110))))
+        j.set("aperture", bp.core.J.str(tiff_fraction(t, little, shot, 0x829d, .Some(2))))
+        j.set("focal_length", bp.core.J.str(tiff_fraction(t, little, shot, 0x920a, .None)))
+        j.set("shutter_speed", bp.core.J.str(tiff_fraction(t, little, shot, 0x829a, .None)))
+        j.set("iso", bp.core.J.str("${tiff_number(t, little, shot, 0x8827)}"))
+        j.set("orientation", bp.core.J.str("${tiff_number(t, little, dir, 0x0112)}"))
     }
-    for e in [("title", title), ("caption", caption), ("credit", credit), ("copyright", copyright)] { j.set(e.0, bp.blocks.J.str(bp.core.kses_post(e.1))) }
-    j.set("created_timestamp", bp.blocks.J.str("$when"))
+    for e in [("title", title), ("caption", caption), ("credit", credit), ("copyright", copyright)] { j.set(e.0, bp.core.J.str(bp.core.kses_post(e.1))) }
+    j.set("created_timestamp", bp.core.J.str("$when"))
     j
 }

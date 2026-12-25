@@ -1059,7 +1059,7 @@ priv layer FrontPlugins.Demo: FrontPlugins needs { FrontServices, BlockPlugins }
 priv layer BlockPlugins.Demo: BlockPlugins {
     fn render_block(_env: FrontEnv, info: PageInfo, block: bp.blocks.Block) -> Option<str> fails { bp.core.BpError } {
         if block.name != "acme/clock" { return .None }
-        .Some("<b>${info.kind} ${(bp.blocks.J.parse(block.attrs_json) ?? bp.blocks.J.obj()).s("zone")}</b>")
+        .Some("<b>${info.kind} ${(bp.core.J.parse(block.attrs_json) ?? bp.core.J.obj()).s("zone")}</b>")
     }
 }
 

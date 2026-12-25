@@ -24,9 +24,9 @@ fn handle_upload(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.Re
 priv fn media_grid(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let v: Map<str, str> = Map.new()
     v.insert("s", get_arg(c, "s"))
-    let vars = bp.blocks.J.obj()
+    let vars = bp.core.J.obj()
     for g in c.req.get {
-        if g.0 != "mode" { vars.set(g.0, bp.blocks.J.str(g.1)) }
+        if g.0 != "mode" { vars.set(g.0, bp.core.J.str(g.1)) }
     }
     let query = if vars.is_empty() { "{}" } else { script_json(vars.encode()) }
     render_admin_page(env, c, AdminPage {

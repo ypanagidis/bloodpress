@@ -107,9 +107,9 @@ priv struct Req {
     files: Vec<Upload> = []
     route: Route
     /// The query string's parameters, as links repeat them.
-    q: bp.blocks.J
+    q: bp.core.J
     /// Every parameter: JSON body over form over query over path over defaults.
-    p: bp.blocks.J
+    p: bp.core.J
     f: Fields = Fields {}
     embed: Embed = .No
 }
@@ -228,7 +228,7 @@ priv fn put_str(mut s: Sink, f: Fields, name: str, v: str) { if has(f, name) { s
 priv fn put_int(mut s: Sink, f: Fields, name: str, v: i64) { if has(f, name) { s.w.field_i64(name, v) } }
 priv fn put_bool(mut s: Sink, f: Fields, name: str, v: bool) { if has(f, name) { s.w.field_bool(name, v) } }
 
-priv fn put_j(mut s: Sink, f: Fields, name: str, v: bp.blocks.J) {
+priv fn put_j(mut s: Sink, f: Fields, name: str, v: bp.core.J) {
     if has(f, name) {
         s.w.key(name)
         v.write(mut s.w)
@@ -352,22 +352,22 @@ priv fn embedded(mut s: Sink, x: Cx, href: str) -> str needs { RestServices } {
 
 // Answers built as a tree, for everything that is small.
 
-priv fn with_links(move j: bp.blocks.J, links: Vec<Link>) -> bp.blocks.J {
+priv fn with_links(move j: bp.core.J, links: Vec<Link>) -> bp.core.J {
     let w = std.json.Writer.new()
     write_link_map(mut w, links)
-    if bp.blocks.J.parse(w.finish()) is .Some(l) { j.set("_links", l) }
+    if bp.core.J.parse(w.finish()) is .Some(l) { j.set("_links", l) }
     j
 }
 
 /// `rest_filter_response_fields()`.
-priv fn pick_fields(j: bp.blocks.J, want: Vec<str>) -> bp.blocks.J {
+priv fn pick_fields(j: bp.core.J, want: Vec<str>) -> bp.core.J {
     if want.len() == 0 { return j.clone() }
     if j.kind == .List {
-        let out = bp.blocks.J.list()
+        let out = bp.core.J.list()
         for x in j.items { out.items.push(if x.is_arr() { pick_fields(x, want) } else { x.clone() }) }
         return out
     }
-    let out = bp.blocks.J.obj()
+    let out = bp.core.J.obj()
     for i in 0..j.keys.len() {
         let name = j.keys[i]
         if want.contains(name) {
@@ -382,9 +382,9 @@ priv fn pick_fields(j: bp.blocks.J, want: Vec<str>) -> bp.blocks.J {
 }
 
 /// Drops the members a context does not show; `table` as in `fields_for`.
-priv fn pick_context(move j: bp.blocks.J, f: Fields, table: str) -> bp.blocks.J {
+priv fn pick_context(move j: bp.core.J, f: Fields, table: str) -> bp.core.J {
     if j.kind != .Obj { return j }
-    let out = bp.blocks.J.obj()
+    let out = bp.core.J.obj()
     for i in 0..j.keys.len() {
         let known = table.starts_with("${j.keys[i]}:") || table.contains(" ${j.keys[i]}:")
         if !known || f.names.contains(j.keys[i]) { out.set(j.keys[i], j.items[i].clone()) }
@@ -393,7 +393,7 @@ priv fn pick_context(move j: bp.blocks.J, f: Fields, table: str) -> bp.blocks.J 
 }
 
 /// Answers with a tree, reduced to `_fields` and with embedded resources added.
-priv fn answer(x: Cx, r: Req, move j: bp.blocks.J) -> Out needs { RestServices } {
+priv fn answer(x: Cx, r: Req, move j: bp.core.J) -> Out needs { RestServices } {
     let want = if j.kind == .List { r.f.want.clone() } else { [if w.starts_with("_links.") { "_links" } else { w.clone() } for w in r.f.want] }
     let body = if want.len() == 0 { j } else { pick_fields(j, want) }
     if !(r.embed is .No) {
@@ -407,21 +407,21 @@ priv fn answer(x: Cx, r: Req, move j: bp.blocks.J) -> Out needs { RestServices }
     Out { body: body.encode() }
 }
 
-priv fn embed_tree(mut s: Sink, x: Cx, r: Req, mut j: bp.blocks.J) needs { RestServices } {
+priv fn embed_tree(mut s: Sink, x: Cx, r: Req, mut j: bp.core.J) needs { RestServices } {
     let links = j.copy_at(["_links"])
     if links.kind != .Obj { return }
-    let out = bp.blocks.J.obj()
+    let out = bp.core.J.obj()
     for i in 0..links.keys.len() {
         if r.embed is .Only(rels) { if !rels.contains(links.keys[i]) { continue } }
-        let all = bp.blocks.J.list()
+        let all = bp.core.J.list()
         let some = false
         for l in links.items[i].items {
             let href = l.str_at(["href"])
             if !l.truthy("embeddable") || !href.starts_with(x.root) {
-                all.items.push(bp.blocks.J.list())
+                all.items.push(bp.core.J.list())
                 continue
             }
-            let b = bp.blocks.J.parse(embedded(mut s, x, href)) ?? bp.blocks.J.list()
+            let b = bp.core.J.parse(embedded(mut s, x, href)) ?? bp.core.J.list()
             if b.items.len() > 0 { some = true }
             all.items.push(b)
         }

@@ -18,12 +18,12 @@ priv fn use_theme(mut f: Fixture, dir: str) needs { bp.rest.RestServices } fails
 }
 
 /// The settings a post's editor starts with.
-priv fn settings_in(html: str) -> bp.blocks.J {
-    let mark = html.find("wp.editPost.initializeEditor( 'editor', ") ?? return bp.blocks.J.null()
-    let from = html.find_from("{", mark) ?? return bp.blocks.J.null()
-    let end = html.find_from(" ) );\n\t\t} );", from) ?? return bp.blocks.J.null()
+priv fn settings_in(html: str) -> bp.core.J {
+    let mark = html.find("wp.editPost.initializeEditor( 'editor', ") ?? return bp.core.J.null()
+    let from = html.find_from("{", mark) ?? return bp.core.J.null()
+    let end = html.find_from(" ) );\n\t\t} );", from) ?? return bp.core.J.null()
     let args = html[from..end].clone()
-    bp.blocks.J.parse(args[..std.text.rfind(args, ", ") ?? args.len()].clone()) ?? bp.blocks.J.null()
+    bp.core.J.parse(args[..std.text.rfind(args, ", ") ?? args.len()].clone()) ?? bp.core.J.null()
 }
 
 test "editor layout: classic themes get WordPress's column and their own styles, block themes get neither" {

@@ -147,9 +147,9 @@ priv fn save_option(env: AdminEnv, c: AdminCtx, name: str, value: str) -> bool n
 
 priv fn request_admin_email(env: AdminEnv, c: AdminCtx, email: str) needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let hash = random_password(32, false)?
-    let j = bp.blocks.J.obj()
-    j.set("hash", bp.blocks.J.str(hash))
-    j.set("newemail", bp.blocks.J.str(email))
+    let j = bp.core.J.obj()
+    j.set("hash", bp.core.J.str(hash))
+    j.set("newemail", bp.core.J.str(email))
     bp.db.set_option("adminhash", j.encode(), false)?
     bp.db.set_option("new_admin_email", email, true)?
     let blog = bp.core.decode_entities(blog_name(c, env))
@@ -159,7 +159,7 @@ priv fn request_admin_email(env: AdminEnv, c: AdminCtx, email: str) needs { bp.r
 /// The link in that message.
 priv fn confirm_admin_email(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     need_cap(c, "manage_options")?
-    let saved = bp.blocks.J.parse(bp.db.get_option("adminhash")? ?? "") ?? bp.blocks.J.obj()
+    let saved = bp.core.J.parse(bp.db.get_option("adminhash")? ?? "") ?? bp.core.J.obj()
     let want = saved.str_at(["hash"])
     let email = saved.str_at(["newemail"])
     if want.is_empty() || !is_email(email) || !std.crypto.ct_eq(std.bytes.of_str(want), std.bytes.of_str(get_arg(c, "adminhash"))) { return redirect(admin_url(env, "options-general.php?updated=false")) }

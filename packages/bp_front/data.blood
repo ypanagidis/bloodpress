@@ -198,7 +198,7 @@ pub fn load_media(ids: [i64]) -> Vec<bp.blocks.Media> needs { bp.db.Database, bp
 pub fn media_of(r: [Option<Vec<u8>>]) -> bp.blocks.Media {
     let file = bp.db.col_str(r, 4)
     let url = if file.starts_with("http://") || file.starts_with("https://") { file.clone() } else if file.len() > 0 { "/wp-content/uploads/${file.trim_matches("/")}" } else { bp.db.col_str(r, 1) }
-    let data = bp.blocks.J.parse(bp.db.col_str(r, 5)) ?? bp.blocks.J.obj()
+    let data = bp.core.J.parse(bp.db.col_str(r, 5)) ?? bp.core.J.obj()
     let out = bp.blocks.Media { id: bp.db.col_i64(r, 0), parent: bp.db.col_i64(r, 2), url: url.clone(), alt: bp.db.col_str(r, 6), caption: bp.db.col_str(r, 3), width: data.i64_or("width", 0), height: data.i64_or("height", 0) }
     let slash = url.rfind("/") ?? 0
     let folder = part(url, 0, slash + 1)

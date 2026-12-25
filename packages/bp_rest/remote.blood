@@ -76,7 +76,7 @@ priv fn url_details(x: Cx, r: Req) -> Out needs { RestServices } fails { RestErr
     if url.len() == 0 || !is_web_url(url) { fail err("rest_invalid_url", "Invalid URL", 404) }
     let now = std.sys.Clock.now()
     let key = bp.core.sha256_hex(std.bytes.of_str(url))
-    if bp.db.ObjectCache.get("rest_url_details", key, now) is .Some(text) { return answer(x, r, bp.blocks.J.parse(text) ?? bp.blocks.J.obj()) }
+    if bp.db.ObjectCache.get("rest_url_details", key, now) is .Some(text) { return answer(x, r, bp.core.J.parse(text) ?? bp.core.J.obj()) }
     let no_response = err("no_response", "URL not found. Response returned a non-200 status code for this URL.", 404)
     let .Some(got) = remote_get(x, url, 2_000_000) else { fail no_response }
     if got.status != 200 { fail no_response }
@@ -89,7 +89,7 @@ priv fn url_details(x: Cx, r: Req) -> Out needs { RestServices } fails { RestErr
 }
 
 /// Title, icon, description and image that a page's head announces.
-priv fn page_details(head: str, url: str) -> bp.blocks.J {
+priv fn page_details(head: str, url: str) -> bp.core.J {
     let title = ""
     let open = tag_start(head, 0, "title")
     if open < head.len() {
@@ -110,11 +110,11 @@ priv fn page_details(head: str, url: str) -> bp.blocks.J {
         if description.len() == 0 && (name == "description" || name == "og:description" || property == "og:description") { description = attr_in(t, "content") }
         if image.len() == 0 && (property == "og:image" || property == "og:image:url") { image = attr_in(t, "content") }
     }
-    let j = bp.blocks.J.obj()
-    j.set("title", bp.blocks.J.str(text_field(bp.core.decode_entities(title))))
-    j.set("icon", bp.blocks.J.str(absolute(clean_or_data(icon), url)))
-    j.set("description", bp.blocks.J.str(text_field(description)))
-    j.set("image", bp.blocks.J.str(absolute(clean_url(image), url)))
+    let j = bp.core.J.obj()
+    j.set("title", bp.core.J.str(text_field(bp.core.decode_entities(title))))
+    j.set("icon", bp.core.J.str(absolute(clean_or_data(icon), url)))
+    j.set("description", bp.core.J.str(text_field(description)))
+    j.set("image", bp.core.J.str(absolute(clean_url(image), url)))
     j
 }
 
@@ -150,7 +150,7 @@ priv fn post_from_url(x: Cx, url: str) -> Option<bp.core.Post> needs { RestServi
 }
 
 /// `get_oembed_response_data()`
-priv fn oembed_data(x: Cx, p: bp.core.Post, max_width: i64) -> Option<bp.blocks.J> needs { RestServices } fails { bp.core.BpError } {
+priv fn oembed_data(x: Cx, p: bp.core.Post, max_width: i64) -> Option<bp.core.J> needs { RestServices } fails { bp.core.BpError } {
     let viewable = if x.env.registry.get_post_type(p.post_type) is .Some(pt) { pt.viewable } else { false }
     if !viewable || p.post_password.len() > 0 || (p.post_status != "publish" && !(p.post_type == "attachment" && p.post_status == "inherit")) { return .None }
     let width = std.num.clamp(max_width, 200, 600)
@@ -158,35 +158,35 @@ priv fn oembed_data(x: Cx, p: bp.core.Post, max_width: i64) -> Option<bp.blocks.
     let c = x.env.config
     let title = shown_title(p)
     let url = post_link(x, p)?
-    let j = bp.blocks.J.obj()
-    j.set("version", bp.blocks.J.str("1.0"))
-    j.set("provider_name", bp.blocks.J.str(c.blog_name))
-    j.set("provider_url", bp.blocks.J.str(home_url(x)))
+    let j = bp.core.J.obj()
+    j.set("version", bp.core.J.str("1.0"))
+    j.set("provider_name", bp.core.J.str(c.blog_name))
+    j.set("provider_url", bp.core.J.str(home_url(x)))
     let author = bp.db.get_user(p.post_author)?
-    j.set("author_name", bp.blocks.J.str(if author is .Some(u) { u.display_name } else { c.blog_name }))
-    j.set("author_url", bp.blocks.J.str(if author is .Some(u) { "${home_url(x)}/author/${u.user_nicename}/" } else { home_url(x) }))
-    j.set("title", bp.blocks.J.str(title))
-    j.set("type", bp.blocks.J.str("rich"))
-    j.set("width", bp.blocks.J.int(width))
-    j.set("height", bp.blocks.J.int(height))
+    j.set("author_name", bp.core.J.str(if author is .Some(u) { u.display_name } else { c.blog_name }))
+    j.set("author_url", bp.core.J.str(if author is .Some(u) { "${home_url(x)}/author/${u.user_nicename}/" } else { home_url(x) }))
+    j.set("title", bp.core.J.str(title))
+    j.set("type", bp.core.J.str("rich"))
+    j.set("width", bp.core.J.int(width))
+    j.set("height", bp.core.J.int(height))
     let secret = cut(random_password() catch { std.os.Errno { .. } => "bloodpress" }, 0, 10)
     let frame = "${if url.contains("?") { "$url&embed=true" } else { "${url}embed/" }}#?secret=$secret"
     let html = "<blockquote class=\"wp-embedded-content\" data-secret=\"$secret\"><a href=\"${esc_html(url)}\">$title</a></blockquote><iframe sandbox=\"allow-scripts\" security=\"restricted\" src=\"${esc_html(frame)}\" width=\"$width\" height=\"$height\" title=\"&#8220;${esc_html(title)}&#8221; &#8212; ${esc_html(c.blog_name)}\" data-secret=\"$secret\" frameborder=\"0\" marginwidth=\"0\" marginheight=\"0\" scrolling=\"no\" class=\"wp-embedded-content\"></iframe>"
     let script = if c.wp_assets_dir.len() > 0 { read_file("${c.wp_assets_dir}/wp-includes/js/wp-embed.min.js").trim() } else { "" }
     if script.len() > 0 { html.push("<script>\n$script\n//# sourceURL=${c.site_url}/wp-includes/js/wp-embed.min.js\n</script>\n") }
-    j.set("html", bp.blocks.J.str(html))
+    j.set("html", bp.core.J.str(html))
     let image = if p.post_type == "attachment" { p.id } else { p.featured_media }
     if image > 0 { if image_for_width(x, image, width)? is .Some(m) {
-        j.set("thumbnail_url", bp.blocks.J.str(m.0))
-        j.set("thumbnail_width", bp.blocks.J.int(m.1))
-        j.set("thumbnail_height", bp.blocks.J.int(m.2))
+        j.set("thumbnail_url", bp.core.J.str(m.0))
+        j.set("thumbnail_width", bp.core.J.int(m.1))
+        j.set("thumbnail_height", bp.core.J.int(m.2))
     } }
     .Some(j)
 }
 
 priv fn oembed_out(x: Cx, r: Req) -> Out needs { RestServices } fails { RestErr, bp.core.BpError } {
     let width = if p_int(r, "maxwidth") > 0 { p_int(r, "maxwidth") } else { 600 }
-    let found = if post_from_url(x, p_text(r, "url"))? is .Some(p) { oembed_data(x, p, width)? } else { Option<bp.blocks.J>.None }
+    let found = if post_from_url(x, p_text(r, "url"))? is .Some(p) { oembed_data(x, p, width)? } else { Option<bp.core.J>.None }
     let .Some(j) = found else { fail err("oembed_invalid_url", "Not Found", 404) }
     if p_text(r, "format") == "xml" { return Out { body: j.encode() } }
     answer(x, r, j)
@@ -211,7 +211,7 @@ priv fn oembed_proxy(x: Cx, r: Req) -> Out needs { RestServices } fails { RestEr
     let width = if p_int(r, "maxwidth") > 0 { p_int(r, "maxwidth") } else { 600 }
     if post_from_url(x, url)? is .Some(p) { if oembed_data(x, p, width)? is .Some(j) { return answer(x, r, j) } }
     let key = "oembed_${bp.core.md5_hex(std.bytes.of_str("$url:$width:${p_int(r, "maxheight")}"))}"
-    if bp.db.get_transient(key)? is .Some(text) { if bp.blocks.J.parse(text) is .Some(j) { return answer(x, r, j) } }
+    if bp.db.get_transient(key)? is .Some(text) { if bp.core.J.parse(text) is .Some(j) { return answer(x, r, j) } }
     let host = std.text.lower(before(after(origin_of(url), "://"), ":"))
     let endpoint = ""
     for p in PROVIDERS { if host == p.0 || host.ends_with(".${p.0}") { endpoint = p.1.clone() } }
@@ -221,7 +221,7 @@ priv fn oembed_proxy(x: Cx, r: Req) -> Out needs { RestServices } fails { RestEr
     ask = "$ask&maxwidth=$width${if p_int(r, "maxheight") > 0 { "&maxheight=${p_int(r, "maxheight")}" } else { "" }}"
     let .Some(got) = remote_get(x, ask, 1_000_000) else { fail invalid }
     if got.status != 200 { fail invalid }
-    let j = bp.blocks.J.parse(std.text.from_utf8_lossy(got.body)) ?? fail invalid
+    let j = bp.core.J.parse(std.text.from_utf8_lossy(got.body)) ?? fail invalid
     if j.kind != .Obj { fail invalid }
     clean_embed(mut j, url, trusted)?
     bp.db.set_transient(key, j.encode(), 86_400)?
@@ -244,7 +244,7 @@ priv fn discover(x: Cx, url: str) -> str needs { RestServices } {
 
 /// `data2html()` and `wp_filter_oembed_result()`: providers nobody vouched for may only give an
 /// `<iframe>`, which then runs without the rights of this site.
-priv fn clean_embed(mut j: bp.blocks.J, url: str, trusted: bool) fails { RestErr } {
+priv fn clean_embed(mut j: bp.core.J, url: str, trusted: bool) fails { RestErr } {
     let invalid = err("oembed_invalid_url", "Not Found", 404)
     j.remove("scripts")
     let title = esc_html(j.copy_at(["title"]).scalar())
@@ -252,7 +252,7 @@ priv fn clean_embed(mut j: bp.blocks.J, url: str, trusted: bool) fails { RestErr
         "photo" => {
             let src = clean_url(j.str_at(["url"]))
             if src.len() == 0 { fail invalid }
-            j.set("html", bp.blocks.J.str("<a href=\"${esc_html(url)}\"><img src=\"${esc_html(src)}\" alt=\"$title\" width=\"${j.i64_or("width", 0)}\" height=\"${j.i64_or("height", 0)}\" /></a>"))
+            j.set("html", bp.core.J.str("<a href=\"${esc_html(url)}\"><img src=\"${esc_html(src)}\" alt=\"$title\" width=\"${j.i64_or("width", 0)}\" height=\"${j.i64_or("height", 0)}\" /></a>"))
         }
         "video" | "rich" => {
             if trusted { return }
@@ -260,9 +260,9 @@ priv fn clean_embed(mut j: bp.blocks.J, url: str, trusted: bool) fails { RestErr
             let src = ""
             if bp.blocks.find_tag(html, 0, ["iframe"]) is .Some(t) { src = clean_url(bp.core.decode_entities(t.attr(html, "src") ?? "")) }
             if !is_web_url(src) { fail invalid }
-            j.set("html", bp.blocks.J.str("<iframe class=\"wp-embedded-content\" sandbox=\"allow-scripts\" security=\"restricted\" title=\"$title\" src=\"${esc_html(src)}\" width=\"${j.i64_or("width", 600)}\" height=\"${j.i64_or("height", 338)}\" frameborder=\"0\"></iframe>"))
+            j.set("html", bp.core.J.str("<iframe class=\"wp-embedded-content\" sandbox=\"allow-scripts\" security=\"restricted\" title=\"$title\" src=\"${esc_html(src)}\" width=\"${j.i64_or("width", 600)}\" height=\"${j.i64_or("height", 338)}\" frameborder=\"0\"></iframe>"))
         }
-        "link" => j.set("html", bp.blocks.J.str("<a href=\"${esc_html(url)}\">$title</a>"))
+        "link" => j.set("html", bp.core.J.str("<a href=\"${esc_html(url)}\">$title</a>"))
         _ => fail invalid
     }
 }

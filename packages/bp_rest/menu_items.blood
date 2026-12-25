@@ -32,7 +32,7 @@ priv fn load_item(x: Cx, p: bp.core.Post) -> MenuItem needs { RestServices } fai
             "menu_item_parent" => { m.parent = to_int(v) }
             "url" => { m.url = v.clone() }
             "target" => { m.target = v.clone() }
-            "classes" => { m.classes = if v.starts_with("[") { as_strs(bp.blocks.J.parse(v) ?? bp.blocks.J.list()) } else { std.text.split_whitespace(v) } }
+            "classes" => { m.classes = if v.starts_with("[") { as_strs(bp.core.J.parse(v) ?? bp.core.J.list()) } else { std.text.split_whitespace(v) } }
             "xfn" => { m.xfn = v.clone() }
             _ => {}
         }
@@ -108,7 +108,7 @@ priv fn write_menu_item(mut s: Sink, x: Cx, set: PostSet, p: bp.core.Post) needs
     put_j(mut s, f, "classes", str_list(m.classes))
     put_j(mut s, f, "xfn", str_list(m.xfn.split(" ")))
     put_bool(mut s, f, "invalid", m.invalid)
-    put_j(mut s, f, "meta", bp.blocks.J.list())
+    put_j(mut s, f, "meta", bp.core.J.list())
     if has(f, "menus") {
         let terms = terms_of(set, p.id)
         if terms.len() > 0 { s.w.field_i64("menus", terms[0].term_id) }

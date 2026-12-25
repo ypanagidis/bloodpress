@@ -28,7 +28,7 @@ pub struct BlockTheme {
     priv emoji_js: str = ""
     priv font_css: str = ""
     /// `script-modules-packages.php`: versions and dependencies of the script modules.
-    priv modules: bp.blocks.J = bp.blocks.J {}
+    priv modules: bp.core.J = bp.core.J {}
     /// Icons and names for the social link block.
     priv social: Map<str, (str, str)> = Map.new()
     /// For the attributes of blocks that this package renders itself; see `wrapper_attrs()`.
@@ -137,7 +137,7 @@ priv fn with_patterns(markup: str, patterns: Map<str, str>) -> str {
             let end = (out.find_from("-->", from) ?? out.len())
             let attrs = part(out, from + 16, end).trim()
             if attrs.ends_with("/") { attrs = part(attrs, 0, attrs.len() - 1) }
-            let slug = (bp.blocks.J.parse(attrs.trim()) ?? bp.blocks.J.obj()).s("slug")
+            let slug = (bp.core.J.parse(attrs.trim()) ?? bp.core.J.obj()).s("slug")
             next.push(pattern_markup(patterns, slug))
             at = std.num.min(end + 3, out.len())
         }
@@ -187,7 +187,7 @@ priv fn apply_functions(mut t: BlockTheme, functions: str, mut env: bp.blocks.Re
         }
     }
     if functions.contains("block_type_metadata") && functions.contains("'core/search'") && functions.contains("['ariaLabel']") {
-        for i in 0..env.registry.blocks.len() { if env.registry.blocks[i].name == "core/search" { env.registry.blocks[i].supports.set("ariaLabel", bp.blocks.J.bool(true)) } }
+        for i in 0..env.registry.blocks.len() { if env.registry.blocks[i].name == "core/search" { env.registry.blocks[i].supports.set("ariaLabel", bp.core.J.bool(true)) } }
     }
 }
 
@@ -231,12 +231,12 @@ const STAND_IN: str = "core/site-tagline"
 
 priv fn make_wrappers(mut t: BlockTheme, env: bp.blocks.RenderEnv) {
     // Only what a font size depends on, because every block type gets a copy.
-    let settings = bp.blocks.J.obj()
+    let settings = bp.core.J.obj()
     for path in [["typography", "fluid"], ["layout", "contentSize"], ["layout", "wideSize"]] {
         let v = env.theme.data.copy_at(["settings", path[0].clone(), path[1].clone()])
         if !v.is_null() { settings.set_at(["settings", path[0].clone(), path[1].clone()], v) }
     }
-    settings.set("version", bp.blocks.J.int(3))
+    settings.set("version", bp.core.J.int(3))
     let text = settings.encode()
     for name in OWN_BLOCKS {
         let .Some(d) = env.registry.find(name) else { continue }
@@ -245,7 +245,7 @@ priv fn make_wrappers(mut t: BlockTheme, env: bp.blocks.RenderEnv) {
         copy.is_dynamic = true
         copy.supports.remove("layout")
         copy.supports.remove("__experimentalLayout")
-        copy.provides_context = bp.blocks.J.obj()
+        copy.provides_context = bp.core.J.obj()
         let reg = bp.blocks.BlockRegistry.new()
         reg.register(copy)
         t.wrappers.insert(name.clone(), bp.blocks.RenderEnv { registry: reg, theme: bp.blocks.merge_theme_json(bp.blocks.BlockRegistry.new(), "", text, []), expand: false })
@@ -256,11 +256,11 @@ priv fn make_wrappers(mut t: BlockTheme, env: bp.blocks.RenderEnv) {
 const CLASS_MARK: str = "bp-mark"
 
 /// `get_block_wrapper_attributes()` of a block this package renders. `class` comes first.
-priv fn wrapper_attrs(t: BlockTheme, name: str, attrs: bp.blocks.J, class: str) -> str {
+priv fn wrapper_attrs(t: BlockTheme, name: str, attrs: bp.core.J, class: str) -> str {
     let short = name.replace("core/", "").replace("/", "-")
     let plain = "class=\"${if class.len() > 0 { "${esc(class)} " } else { "" }}wp-block-$short\""
     let .Some(env) = t.wrappers.get_view(name) else { return plain }
-    let raw = if attrs.kind == .Obj { attrs.clone() } else { bp.blocks.J.obj() }
+    let raw = if attrs.kind == .Obj { attrs.clone() } else { bp.core.J.obj() }
     raw.remove("layout")
     raw.remove("metadata")
     raw.remove("textAlign")
@@ -274,7 +274,7 @@ priv fn wrapper_attrs(t: BlockTheme, name: str, attrs: bp.blocks.J, class: str) 
         raw.set("style", style)
     }
     // Without a digit at its end a style class has no variation, so it passes through as it is.
-    if numbered { raw.set("className", bp.blocks.J.str("$own $CLASS_MARK".trim())) }
+    if numbered { raw.set("className", bp.core.J.str("$own $CLASS_MARK".trim())) }
     let block = bp.blocks.Block { name: STAND_IN.clone(), attrs_json: raw.encode() }
     let ctx = bp.blocks.RenderContext { site: bp.core.SiteConfig { blog_description: "x" } }
     let st = bp.blocks.RenderState.new()

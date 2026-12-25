@@ -3,9 +3,9 @@ namespace bp.rest
 // The media library: `/wp/v2/media`.
 
 /// What is stored about an attachment besides its post.
-priv struct MediaInfo { file: str = "", alt: str = "", root: i64 = 0, meta: bp.blocks.J }
+priv struct MediaInfo { file: str = "", alt: str = "", root: i64 = 0, meta: bp.core.J }
 
-priv fn no_info() -> MediaInfo { MediaInfo { meta: bp.blocks.J.obj() } }
+priv fn no_info() -> MediaInfo { MediaInfo { meta: bp.core.J.obj() } }
 
 priv fn load_media(x: Cx, ids: [i64]) -> Map<i64, MediaInfo> needs { RestServices } fails { bp.core.BpError } {
     let out: Map<i64, MediaInfo> = Map.new()
@@ -18,7 +18,7 @@ priv fn load_media(x: Cx, ids: [i64]) -> Map<i64, MediaInfo> needs { RestService
         match bp.db.col_str(row, 1) {
             "_wp_attached_file" => { one.file = v.trim_matches("/") }
             "_wp_attachment_metadata" => {
-                let j = bp.blocks.J.parse(v) ?? bp.blocks.J.obj()
+                let j = bp.core.J.parse(v) ?? bp.core.J.obj()
                 if j.kind == .Obj { one.meta = j }
             }
             "_wp_attachment_image_alt" => { one.alt = v }
@@ -31,7 +31,7 @@ priv fn load_media(x: Cx, ids: [i64]) -> Map<i64, MediaInfo> needs { RestService
 
 priv fn media_info(x: Cx, id: i64) -> MediaInfo needs { RestServices } fails { bp.core.BpError } { load_media(x, [id])?.lookup(id) ?? no_info() }
 
-priv fn save_info(x: Cx, id: i64, file: str, meta: bp.blocks.J) needs { RestServices } fails { bp.core.BpError } {
+priv fn save_info(x: Cx, id: i64, file: str, meta: bp.core.J) needs { RestServices } fails { bp.core.BpError } {
     if file.len() > 0 { bp.db.set_postmeta(id, "_wp_attached_file", file)? }
     bp.db.set_postmeta(id, "_wp_attachment_metadata", meta.encode())?
 }
@@ -106,25 +106,25 @@ priv fn image_for_width(x: Cx, id: i64, width: i64) -> Option<(str, i64, i64)> n
 // Answers.
 
 /// `media_details`: the stored metadata with the address of every size.
-priv fn details_json(m: bp.blocks.Media, info: MediaInfo, mime: str) -> bp.blocks.J {
+priv fn details_json(m: bp.blocks.Media, info: MediaInfo, mime: str) -> bp.core.J {
     let j = info.meta.clone()
     if j.items.len() == 0 { return j }
-    let sizes = bp.blocks.J.obj()
+    let sizes = bp.core.J.obj()
     let stored = j.copy_at(["sizes"])
     for i in 0..stored.keys.len() {
         let one = stored.items[i].clone()
         if one.get("mime-type") is .Some(v) { one.set("mime_type", v.to_owned()) }
         one.remove("mime-type")
-        for s in m.sizes { if s.name == stored.keys[i] { one.set("source_url", bp.blocks.J.str(s.url)) } }
+        for s in m.sizes { if s.name == stored.keys[i] { one.set("source_url", bp.core.J.str(s.url)) } }
         sizes.set(stored.keys[i], one)
     }
     if stored.items.len() > 0 {
-        let full = bp.blocks.J.obj()
-        full.set("file", bp.blocks.J.str(base_name(m.url)))
-        full.set("width", bp.blocks.J.int(m.width))
-        full.set("height", bp.blocks.J.int(m.height))
-        full.set("mime_type", bp.blocks.J.str(mime))
-        full.set("source_url", bp.blocks.J.str(m.url))
+        let full = bp.core.J.obj()
+        full.set("file", bp.core.J.str(base_name(m.url)))
+        full.set("width", bp.core.J.int(m.width))
+        full.set("height", bp.core.J.int(m.height))
+        full.set("mime_type", bp.core.J.str(mime))
+        full.set("source_url", bp.core.J.str(m.url))
         sizes.set("full", full)
     }
     j.set("sizes", sizes)
@@ -232,9 +232,9 @@ priv fn write_encoding(mut s: Sink, f: Fields, info: MediaInfo, mime: str) {
     put_int(mut s, f, "exif_orientation", std.num.max(1, as_int(info.meta.copy_at(["image_meta", "orientation"]))))
     if has(f, "image_output_format") { s.w.field_null("image_output_format") }
     put_bool(mut s, f, "image_save_progressive", false)
-    let q = bp.blocks.J.obj()
-    q.set("default", bp.blocks.J.int(if mime == "image/webp" { 86 } else { 82 }))
-    q.set("sizes", bp.blocks.J.list())
+    let q = bp.core.J.obj()
+    q.set("default", bp.core.J.int(if mime == "image/webp" { 86 } else { 82 }))
+    q.set("sizes", bp.core.J.list())
     put_j(mut s, f, "image_quality", q)
 }
 
@@ -243,7 +243,7 @@ priv fn media_links(x: Cx, set: PostSet, p: bp.core.Post, move l: Vec<Link>) -> 
     if p.post_parent > 0 {
         if bp.db.get_post(p.post_parent)? is .Some(up) {
             let route = post_route_of(x, up.post_type, up.id)
-            if route.len() > 0 { l.push(Link { attrs: [("post_type", bp.blocks.J.str(up.post_type).encode()), ("id", "${up.id}")], ..embeddable("wp:attached-to", "${x.root}$route") }) }
+            if route.len() > 0 { l.push(Link { attrs: [("post_type", bp.core.J.str(up.post_type).encode()), ("id", "${up.id}")], ..embeddable("wp:attached-to", "${x.root}$route") }) }
         }
     }
     let root = (set.media.lookup(p.id) ?? no_info()).root
@@ -465,7 +465,7 @@ priv fn finish_media(x: Cx, mut r: Req, p: bp.core.Post) -> Out needs { RestServ
                 let turn = to_int(photo_meta(bytes).str_at(["orientation"]))
                 let side = turn >= 5 && turn <= 8
                 let sizes = info.meta.copy_at(["sizes"])
-                if sizes.kind != .Obj { sizes = bp.blocks.J.obj() }
+                if sizes.kind != .Obj { sizes = bp.core.J.obj() }
                 make_sizes("${x.env.config.uploads_dir}/${folder_of(source)}", n.0, n.1, p.post_mime_type, upright(raw, turn), if side { d.1 } else { d.0 }, if side { d.0 } else { d.1 }, image_sizes(x)?, mut sizes)
                 info.meta.set("sizes", sizes)
                 save_info(x, p.id, "", info.meta)?
@@ -479,36 +479,36 @@ priv fn finish_media(x: Cx, mut r: Req, p: bp.core.Post) -> Out needs { RestServ
 
 // Editing.
 
-priv fn percent(size: u32, j: bp.blocks.J) -> u64 { std.num.clamp(rounded(size.to_f64() * as_num(j) / 100.0), 0, size.to_i64()).to_u64() }
+priv fn percent(size: u32, j: bp.core.J) -> u64 { std.num.clamp(rounded(size.to_f64() * as_num(j) / 100.0), 0, size.to_i64()).to_u64() }
 
 /// The changes asked for, as `modifiers` or as the older flat parameters.
-priv fn image_changes(r: Req) -> Vec<bp.blocks.J> {
+priv fn image_changes(r: Req) -> Vec<bp.core.J> {
     let given_list = r.p.copy_at(["modifiers"])
     if given_list.kind == .List { return given_list.items.clone() }
-    let out: Vec<bp.blocks.J> = []
+    let out: Vec<bp.core.J> = []
     let flip = r.p.copy_at(["flip"])
     if flip.kind == .Obj {
-        let j = bp.blocks.J.obj()
-        j.set("type", bp.blocks.J.str("flip"))
+        let j = bp.core.J.obj()
+        j.set("type", bp.core.J.str("flip"))
         j.set_at(["args", "flip"], flip)
         out.push(j)
     }
     if p_int(r, "rotation") != 0 {
-        let j = bp.blocks.J.obj()
-        j.set("type", bp.blocks.J.str("rotate"))
-        j.set_at(["args", "angle"], bp.blocks.J.int(p_int(r, "rotation")))
+        let j = bp.core.J.obj()
+        j.set("type", bp.core.J.str("rotate"))
+        j.set_at(["args", "angle"], bp.core.J.int(p_int(r, "rotation")))
         out.push(j)
     }
     if given(r, "x") && given(r, "y") && given(r, "width") && given(r, "height") {
-        let j = bp.blocks.J.obj()
-        j.set("type", bp.blocks.J.str("crop"))
+        let j = bp.core.J.obj()
+        j.set("type", bp.core.J.str("crop"))
         for e in [("left", "x"), ("top", "y"), ("width", "width"), ("height", "height")] { j.set_at(["args", e.0.clone()], r.p.copy_at([e.1.clone()])) }
         out.push(j)
     }
     out
 }
 
-priv fn changed_image(move im: image.Image, changes: Vec<bp.blocks.J>) -> image.Image {
+priv fn changed_image(move im: image.Image, changes: Vec<bp.core.J>) -> image.Image {
     let now = im
     for c in changes {
         let a = c.copy_at(["args"])
@@ -572,11 +572,11 @@ priv fn edit_media(x: Cx, mut r: Req, p: bp.core.Post) -> Out needs { RestServic
     let old = info.meta.copy_at(["image_meta"])
     for i in 0..old.keys.len() { if photo.kind == .Obj && !old.items[i].is_empty() && photo.copy_at([old.keys[i].clone()]).is_empty() { photo.set(old.keys[i], old.items[i].clone()) } }
     if photo.kind == .Obj {
-        if as_int(photo.copy_at(["orientation"])) > 0 { photo.set("orientation", bp.blocks.J.int(1)) }
+        if as_int(photo.copy_at(["orientation"])) > 0 { photo.set("orientation", bp.core.J.int(1)) }
         done.0.set("image_meta", photo)
     }
-    done.0.set_at(["parent_image", "attachment_id"], bp.blocks.J.int(p.id))
-    done.0.set_at(["parent_image", "file"], bp.blocks.J.str(source))
+    done.0.set_at(["parent_image", "attachment_id"], bp.core.J.int(p.id))
+    done.0.set_at(["parent_image", "file"], bp.core.J.str(source))
     bp.db.set_postmeta(made.id, "_wp_attachment_edit_root_id", "${if info.root > 0 { info.root } else { p.id }}")?
     save_info(x, made.id, done.1, done.0)?
     posts_changed(x)
@@ -594,7 +594,7 @@ priv fn is_special_size(name: str) -> bool {
 }
 
 /// Size names of `image_size`; more than one may only be regular sizes.
-priv fn size_names(v: bp.blocks.J, param: str, defs: Vec<SizeDef>) -> Vec<str> fails { RestErr } {
+priv fn size_names(v: bp.core.J, param: str, defs: Vec<SizeDef>) -> Vec<str> fails { RestErr } {
     let names = if v.kind == .List { as_strs(v) } else { [v.scalar()].to_vec() }
     for n in names {
         let known = n == "full" || (v.kind != .List && is_special_size(n))
@@ -645,25 +645,25 @@ priv fn sideload_media(x: Cx, r: Req, p: bp.core.Post) -> Out needs { RestServic
         a.name.clone()
     } else { stored_file(x, a)? }
     let dims = size ?? (0, 0)
-    let j = bp.blocks.J.obj()
+    let j = bp.core.J.obj()
     j.set("image_size", asked)
     let whole = one == "scaled" || one == "original"
     if whole {
         let rel = below(a.folder, name)
         bp.db.set_postmeta(p.id, "_wp_attached_file", rel)?
-        j.set("original_image", bp.blocks.J.str(base_name(info.file)))
-        j.set("width", bp.blocks.J.int(dims.0))
-        j.set("height", bp.blocks.J.int(dims.1))
-        j.set("filesize", bp.blocks.J.int(a.bytes.len().to_i64()))
-        j.set("file", bp.blocks.J.str(rel))
+        j.set("original_image", bp.core.J.str(base_name(info.file)))
+        j.set("width", bp.core.J.int(dims.0))
+        j.set("height", bp.core.J.int(dims.1))
+        j.set("filesize", bp.core.J.int(a.bytes.len().to_i64()))
+        j.set("file", bp.core.J.str(rel))
     } else if is_special_size(one) {
-        j.set("file", bp.blocks.J.str(name))
+        j.set("file", bp.core.J.str(name))
     } else {
-        j.set("width", bp.blocks.J.int(dims.0))
-        j.set("height", bp.blocks.J.int(dims.1))
-        j.set("file", bp.blocks.J.str(name))
-        j.set("mime_type", bp.blocks.J.str(a.mime))
-        j.set("filesize", bp.blocks.J.int(a.bytes.len().to_i64()))
+        j.set("width", bp.core.J.int(dims.0))
+        j.set("height", bp.core.J.int(dims.1))
+        j.set("file", bp.core.J.str(name))
+        j.set("mime_type", bp.core.J.str(a.mime))
+        j.set("filesize", bp.core.J.int(a.bytes.len().to_i64()))
     }
     for key in ["file", "original_image"] { if j.str_at([key.clone()]).len() > 0 { let _ = bp.db.add_postmeta(p.id, SIDELOADED, j.str_at([key.clone()]))? } }
     answer(x, r, j)
@@ -699,23 +699,23 @@ priv fn finalize_media(x: Cx, mut r: Req, p: bp.core.Post) -> Out needs { RestSe
         let v = s.copy_at(["image_size"])
         let name = v.scalar()
         if v.kind != .List && (name == "original" || name == "scaled") {
-            for key in ["width", "height", "filesize"] { meta.set(key, bp.blocks.J.int(as_int(s.copy_at([key.clone()])))) }
-            meta.set("file", bp.blocks.J.str(file))
+            for key in ["width", "height", "filesize"] { meta.set(key, bp.core.J.int(as_int(s.copy_at([key.clone()])))) }
+            meta.set("file", bp.core.J.str(file))
             if s.str_at(["original_image"]).len() > 0 { meta.set("original_image", s.copy_at(["original_image"])) }
-            if as_int(meta.copy_at(["image_meta", "orientation"])) > 0 { meta.set_at(["image_meta", "orientation"], bp.blocks.J.int(1)) }
+            if as_int(meta.copy_at(["image_meta", "orientation"])) > 0 { meta.set_at(["image_meta", "orientation"], bp.core.J.int(1)) }
             continue
         }
         if v.kind != .List && is_special_size(name) {
-            meta.set(if name == "source_original" { "source_image" } else { name }, bp.blocks.J.str(file))
+            meta.set(if name == "source_original" { "source_image" } else { name }, bp.core.J.str(file))
             continue
         }
-        let one = bp.blocks.J.obj()
-        one.set("width", bp.blocks.J.int(as_int(s.copy_at(["width"]))))
-        one.set("height", bp.blocks.J.int(as_int(s.copy_at(["height"]))))
-        one.set("file", bp.blocks.J.str(file))
-        one.set("mime-type", bp.blocks.J.str(s.str_at(["mime_type"])))
-        one.set("filesize", bp.blocks.J.int(as_int(s.copy_at(["filesize"]))))
-        if meta.copy_at(["sizes"]).kind != .Obj { meta.set("sizes", bp.blocks.J.obj()) }
+        let one = bp.core.J.obj()
+        one.set("width", bp.core.J.int(as_int(s.copy_at(["width"]))))
+        one.set("height", bp.core.J.int(as_int(s.copy_at(["height"]))))
+        one.set("file", bp.core.J.str(file))
+        one.set("mime-type", bp.core.J.str(s.str_at(["mime_type"])))
+        one.set("filesize", bp.core.J.int(as_int(s.copy_at(["filesize"]))))
+        if meta.copy_at(["sizes"]).kind != .Obj { meta.set("sizes", bp.core.J.obj()) }
         for n in if v.kind == .List { as_strs(v) } else { [name].to_vec() } { meta.set_at(["sizes", n.clone()], one.clone()) }
     }
     save_info(x, p.id, "", meta)?

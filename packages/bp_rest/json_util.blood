@@ -8,26 +8,26 @@ priv struct RestErr {
     code: str
     message: str
     status: u16
-    data: bp.blocks.J
+    data: bp.core.J
     /// `additional_data`, for errors that WordPress reports with more than one.
-    more: Option<bp.blocks.J> = .None
+    more: Option<bp.core.J> = .None
 }
 
 priv fn err(code: str, message: str, status: u16) -> RestErr {
-    let d = bp.blocks.J.obj()
-    d.set("status", bp.blocks.J.int(status.to_i64()))
+    let d = bp.core.J.obj()
+    d.set("status", bp.core.J.int(status.to_i64()))
     RestErr { code: code.clone(), message: message.clone(), status, data: d }
 }
 
 /// An error found while checking a value, which has no status of its own.
 priv fn bad(code: str, message: str) -> RestErr {
-    RestErr { code: code.clone(), message: message.clone(), status: 400, data: bp.blocks.J.null() }
+    RestErr { code: code.clone(), message: message.clone(), status: 400, data: bp.core.J.null() }
 }
 
-priv fn err_json(e: RestErr) -> bp.blocks.J {
-    let j = bp.blocks.J.obj()
-    j.set("code", bp.blocks.J.str(e.code))
-    j.set("message", bp.blocks.J.str(e.message))
+priv fn err_json(e: RestErr) -> bp.core.J {
+    let j = bp.core.J.obj()
+    j.set("code", bp.core.J.str(e.code))
+    j.set("message", bp.core.J.str(e.message))
     j.set("data", e.data.clone())
     if e.more is .Some(m) { j.set("additional_data", m.clone()) }
     j
@@ -35,7 +35,7 @@ priv fn err_json(e: RestErr) -> bp.blocks.J {
 
 /// An error WordPress returns without a status, which makes it a 500.
 priv fn unplanned(code: str, message: str) -> RestErr {
-    RestErr { code: code.clone(), message: message.clone(), status: 500, data: bp.blocks.J.null() }
+    RestErr { code: code.clone(), message: message.clone(), status: 500, data: bp.core.J.null() }
 }
 
 // Text.
@@ -112,7 +112,7 @@ priv const JSON_DEPTH: u64 = 128
 
 /// Parses a request body. Unlike `J.parse`, the time it takes does not grow with the square of the
 /// number of members, which a client chooses.
-priv fn parse_json(text: str) -> Option<bp.blocks.J> needs { std.sys.Random } {
+priv fn parse_json(text: str) -> Option<bp.core.J> needs { std.sys.Random } {
     try {
         let doc = std.json.Doc.parse_with(text, std.json.ParseOptions { max_depth: JSON_DEPTH })?
         .Some(from_node(doc.root())?)
@@ -122,14 +122,14 @@ priv fn parse_json(text: str) -> Option<bp.blocks.J> needs { std.sys.Random } {
     }
 }
 
-priv fn from_node(n: std.json.DocNode) -> bp.blocks.J needs { std.sys.Random } fails { std.sys.IoError } {
+priv fn from_node(n: std.json.DocNode) -> bp.core.J needs { std.sys.Random } fails { std.sys.IoError } {
     match n.kind() {
-        .Null => bp.blocks.J.null()
-        .Bool => bp.blocks.J.bool(n.as_bool() ?? false)
-        .Number => bp.blocks.J.num(std.text.from_utf8_lossy(n.raw_bytes()))
-        .Str => bp.blocks.J { kind: .Str, text: n.as_str() ?? "" }
+        .Null => bp.core.J.null()
+        .Bool => bp.core.J.bool(n.as_bool() ?? false)
+        .Number => bp.core.J.num(std.text.from_utf8_lossy(n.raw_bytes()))
+        .Str => bp.core.J { kind: .Str, text: n.as_str() ?? "" }
         .Array => {
-            let out = bp.blocks.J.list()
+            let out = bp.core.J.list()
             let it = n.elems()
             while it.next(n) is .Some(e) { out.items.push(from_node(e)?) }
             out
@@ -138,8 +138,8 @@ priv fn from_node(n: std.json.DocNode) -> bp.blocks.J needs { std.sys.Random } f
     }
 }
 
-priv fn object_from(n: std.json.DocNode) -> bp.blocks.J needs { std.sys.Random } fails { std.sys.IoError } {
-    let out = bp.blocks.J.obj()
+priv fn object_from(n: std.json.DocNode) -> bp.core.J needs { std.sys.Random } fails { std.sys.IoError } {
+    let out = bp.core.J.obj()
     let it = n.fields()
     if n.len() <= PLAIN_MEMBERS {
         while it.next(n) is .Some(f) { out.set(f.key_str(), from_node(f.value)?) }
@@ -163,16 +163,16 @@ priv fn object_from(n: std.json.DocNode) -> bp.blocks.J needs { std.sys.Random }
 
 /// PHP's `parse_str()`: `a[b][]=1` builds nested arrays. The number of pairs is limited by
 /// `bp.core.parse_query`.
-priv fn php_params(query: str) -> bp.blocks.J {
-    let out = bp.blocks.J.obj()
-    for pair in bp.core.parse_query(query) { put_param(mut out, pair.0, bp.blocks.J.str(pair.1)) }
+priv fn php_params(query: str) -> bp.core.J {
+    let out = bp.core.J.obj()
+    for pair in bp.core.parse_query(query) { put_param(mut out, pair.0, bp.core.J.str(pair.1)) }
     out
 }
 
 /// PHP nests at most 64 levels.
 priv const PARAM_DEPTH: u64 = 64
 
-priv fn put_param(mut out: bp.blocks.J, name: str, move value: bp.blocks.J) {
+priv fn put_param(mut out: bp.core.J, name: str, move value: bp.core.J) {
     let open = index_of(name, "[") ?? name.len()
     // PHP turns dots and spaces of the outer name into underscores.
     let first = cut(name, 0, open).replace(".", "_").replace(" ", "_")
@@ -188,13 +188,13 @@ priv fn put_param(mut out: bp.blocks.J, name: str, move value: bp.blocks.J) {
         out.set(first, move value)
         return
     }
-    if out.index_of(first) is .None { out.set(first, bp.blocks.J.list()) }
+    if out.index_of(first) is .None { out.set(first, bp.core.J.list()) }
     let i = out.index_of(first) ?? 0
-    if !out.items[i].is_arr() { out.items[i] = bp.blocks.J.list() }
+    if !out.items[i].is_arr() { out.items[i] = bp.core.J.list() }
     put_nested(mut out.items[i], path, move value)
 }
 
-priv fn put_nested(mut at: bp.blocks.J, path: [str], move value: bp.blocks.J) {
+priv fn put_nested(mut at: bp.core.J, path: [str], move value: bp.core.J) {
     let key = path[0]
     let last = path.len() == 1
     let next = if last { value } else { nest(path[1..], move value) }
@@ -215,19 +215,19 @@ priv fn put_nested(mut at: bp.blocks.J, path: [str], move value: bp.blocks.J) {
 }
 
 /// The value inside arrays for the rest of a path.
-priv fn nest(path: [str], move value: bp.blocks.J) -> bp.blocks.J {
+priv fn nest(path: [str], move value: bp.core.J) -> bp.core.J {
     let out = value
     let i = path.len()
     while i > 0 {
         i -= 1
-        let one = if path[i].len() == 0 || path[i] == "0" { bp.blocks.J.list() } else { bp.blocks.J.obj() }
+        let one = if path[i].len() == 0 || path[i] == "0" { bp.core.J.list() } else { bp.core.J.obj() }
         if one.kind == .List { one.items.push(out) } else { one.set(path[i], out) }
         out = one
     }
     out
 }
 
-priv fn merge_param(mut at: bp.blocks.J, more: bp.blocks.J) {
+priv fn merge_param(mut at: bp.core.J, more: bp.core.J) {
     if at.kind == .List && more.kind == .List {
         for x in more.items { at.items.push(x.clone()) }
         return
@@ -242,7 +242,7 @@ priv fn merge_param(mut at: bp.blocks.J, more: bp.blocks.J) {
     }
 }
 
-priv fn to_object(mut j: bp.blocks.J) {
+priv fn to_object(mut j: bp.core.J) {
     j.kind = .Obj
     j.keys = []
     for i in 0..j.items.len() { j.keys.push("$i") }
@@ -251,7 +251,7 @@ priv fn to_object(mut j: bp.blocks.J) {
 // PHP's loose view of values.
 
 /// `is_numeric()`.
-priv fn is_numeric(j: bp.blocks.J) -> bool {
+priv fn is_numeric(j: bp.core.J) -> bool {
     if j.kind == .Num { return true }
     if j.kind != .Str { return false }
     let t = j.text.trim()
@@ -262,7 +262,7 @@ priv fn is_numeric(j: bp.blocks.J) -> bool {
 }
 
 /// `(int)`: what follows the leading number is ignored and the result is held in range.
-priv fn as_int(j: bp.blocks.J) -> i64 {
+priv fn as_int(j: bp.core.J) -> i64 {
     match j.kind {
         .Num | .Str => int_text(j.text)
         .Bool => if j.text == "true" { 1 } else { 0 }
@@ -290,18 +290,18 @@ priv fn int_text(s: str) -> i64 {
     }
 }
 
-priv fn as_num(j: bp.blocks.J) -> f64 {
+priv fn as_num(j: bp.core.J) -> f64 {
     if j.kind == .Num || j.kind == .Str { std.num.parse_f64(j.text.trim()) ?? 0.0 } else { as_int(j).to_f64() }
 }
 
 /// `rest_sanitize_boolean()`.
-priv fn as_bool(j: bp.blocks.J) -> bool {
+priv fn as_bool(j: bp.core.J) -> bool {
     if j.kind == .Str && std.text.lower(j.text) == "false" { return false }
     !j.is_empty()
 }
 
 /// The integers of a list, also of one written "1,2,3".
-priv fn as_ints(j: bp.blocks.J) -> Vec<i64> {
+priv fn as_ints(j: bp.core.J) -> Vec<i64> {
     match j.kind {
         .List | .Obj => [as_int(x) for x in j.items]
         .Null => []
@@ -309,7 +309,7 @@ priv fn as_ints(j: bp.blocks.J) -> Vec<i64> {
     }
 }
 
-priv fn as_strs(j: bp.blocks.J) -> Vec<str> {
+priv fn as_strs(j: bp.core.J) -> Vec<str> {
     match j.kind {
         .List | .Obj => [x.scalar() for x in j.items]
         .Null => []
@@ -317,26 +317,26 @@ priv fn as_strs(j: bp.blocks.J) -> Vec<str> {
     }
 }
 
-priv fn str_list(items: [str]) -> bp.blocks.J {
-    let out = bp.blocks.J.list()
-    for s in items { out.items.push(bp.blocks.J.str(s)) }
+priv fn str_list(items: [str]) -> bp.core.J {
+    let out = bp.core.J.list()
+    for s in items { out.items.push(bp.core.J.str(s)) }
     out
 }
 
-priv fn int_list(items: [i64]) -> bp.blocks.J {
-    let out = bp.blocks.J.list()
-    for n in items { out.items.push(bp.blocks.J.int(n)) }
+priv fn int_list(items: [i64]) -> bp.core.J {
+    let out = bp.core.J.list()
+    for n in items { out.items.push(bp.core.J.int(n)) }
     out
 }
 
 /// An empty map the way PHP writes it, `[]`.
-priv fn php_map(move j: bp.blocks.J) -> bp.blocks.J {
-    if j.kind == .Obj && j.items.len() == 0 { bp.blocks.J.list() } else { j }
+priv fn php_map(move j: bp.core.J) -> bp.core.J {
+    if j.kind == .Obj && j.items.len() == 0 { bp.core.J.list() } else { j }
 }
 
 // JSON Schema.
 
-priv fn is_type(j: bp.blocks.J, t: str) -> bool {
+priv fn is_type(j: bp.core.J, t: str) -> bool {
     match t {
         "array" => j.kind == .List || (j.kind == .Obj && j.items.len() == 0) || j.kind == .Str || j.kind == .Num || j.kind == .Bool
         "object" => j.is_arr() || (j.kind == .Str && j.text.len() == 0)
@@ -349,13 +349,13 @@ priv fn is_type(j: bp.blocks.J, t: str) -> bool {
     }
 }
 
-priv fn is_integer(j: bp.blocks.J) -> bool {
+priv fn is_integer(j: bp.core.J) -> bool {
     if !is_numeric(j) { return false }
     let x = as_num(j)
     x.floor() == x
 }
 
-priv fn is_boolean(j: bp.blocks.J) -> bool {
+priv fn is_boolean(j: bp.core.J) -> bool {
     match j.kind {
         .Bool => true
         .Num => j.text == "0" || j.text == "1"
@@ -368,7 +368,7 @@ priv fn is_boolean(j: bp.blocks.J) -> bool {
 }
 
 /// The schema's type for this value, "" when none fits.
-priv fn type_for(v: bp.blocks.J, schema: bp.blocks.J) -> str {
+priv fn type_for(v: bp.core.J, schema: bp.core.J) -> str {
     let .Some(t) = schema.get("type") else { return "any" }
     if t.kind == .Str { return t.text.clone() }
     let types = as_strs(t)
@@ -378,14 +378,14 @@ priv fn type_for(v: bp.blocks.J, schema: bp.blocks.J) -> str {
 }
 
 /// The elements of a value taken as an array.
-priv fn elements(v: bp.blocks.J) -> Vec<bp.blocks.J> {
+priv fn elements(v: bp.core.J) -> Vec<bp.core.J> {
     if v.is_arr() { return v.items.clone() }
     if v.kind == .Null { return [] }
-    [bp.blocks.J.str(s) for s in wp_list(v.scalar())]
+    [bp.core.J.str(s) for s in wp_list(v.scalar())]
 }
 
 /// `rest_validate_value_from_schema()`.
-priv fn validate(v: bp.blocks.J, schema: bp.blocks.J, param: str) fails { RestErr } {
+priv fn validate(v: bp.core.J, schema: bp.core.J, param: str) fails { RestErr } {
     if schema.get("oneOf") is .Some(options) { validate_one_of(v, schema, options, param)? }
     let t = type_for(v, schema)
     if t.len() == 0 {
@@ -410,12 +410,12 @@ priv fn validate(v: bp.blocks.J, schema: bp.blocks.J, param: str) fails { RestEr
 
 priv fn bad_type(param: str, t: str) -> RestErr {
     let e = bad("rest_invalid_type", "$param is not of type $t.")
-    e.data = bp.blocks.J.obj()
-    e.data.set("param", bp.blocks.J.str(param))
+    e.data = bp.core.J.obj()
+    e.data.set("param", bp.core.J.str(param))
     e
 }
 
-priv fn validate_one_of(v: bp.blocks.J, schema: bp.blocks.J, options: bp.blocks.J, param: str) fails { RestErr } {
+priv fn validate_one_of(v: bp.core.J, schema: bp.core.J, options: bp.core.J, param: str) fails { RestErr } {
     let hits: u64 = 0
     let first: Option<RestErr> = .None
     let failed: u64 = 0
@@ -450,7 +450,7 @@ priv fn validate_one_of(v: bp.blocks.J, schema: bp.blocks.J, options: bp.blocks.
     fail bad("rest_no_matching_schema", "$param does not match any of the expected formats.")
 }
 
-priv fn validate_number(v: bp.blocks.J, schema: bp.blocks.J, param: str, t: str) fails { RestErr } {
+priv fn validate_number(v: bp.core.J, schema: bp.core.J, param: str, t: str) fails { RestErr } {
     if !is_numeric(v) { fail bad_type(param, t) }
     let x = as_num(v)
     let min = schema.get("minimum")
@@ -476,7 +476,7 @@ priv fn char_len(s: str) -> i64 {
 
 priv fn plural(n: i64, one: str, many: str) -> str { if n == 1 { one.clone() } else { many.clone() } }
 
-priv fn validate_string(v: bp.blocks.J, schema: bp.blocks.J, param: str) fails { RestErr } {
+priv fn validate_string(v: bp.core.J, schema: bp.core.J, param: str) fails { RestErr } {
     if v.kind != .Str { fail bad_type(param, "string") }
     if schema.get("minLength") is .Some(m) {
         let n = as_int(m)
@@ -508,7 +508,7 @@ priv fn is_plugin_name(s: str) -> bool {
     true
 }
 
-priv fn validate_array(v: bp.blocks.J, schema: bp.blocks.J, param: str) fails { RestErr } {
+priv fn validate_array(v: bp.core.J, schema: bp.core.J, param: str) fails { RestErr } {
     if !is_type(v, "array") { fail bad_type(param, "array") }
     let items = elements(v)
     if schema.get("items") is .Some(one) {
@@ -533,7 +533,7 @@ priv fn validate_array(v: bp.blocks.J, schema: bp.blocks.J, param: str) fails { 
     }
 }
 
-priv fn validate_object(v: bp.blocks.J, schema: bp.blocks.J, param: str) fails { RestErr } {
+priv fn validate_object(v: bp.core.J, schema: bp.core.J, param: str) fails { RestErr } {
     if !is_type(v, "object") { fail bad_type(param, "object") }
     let props = schema.get("properties")
     if schema.get("required") is .Some(names) {
@@ -561,7 +561,7 @@ priv fn validate_object(v: bp.blocks.J, schema: bp.blocks.J, param: str) fails {
     }
 }
 
-priv fn validate_enum(v: bp.blocks.J, t: str, options: bp.blocks.J, param: str) fails { RestErr } {
+priv fn validate_enum(v: bp.core.J, t: str, options: bp.core.J, param: str) fails { RestErr } {
     let value = match t {
         "integer" => "${as_int(v)}"
         "boolean" => if as_bool(v) { "1" } else { "" }
@@ -635,11 +635,11 @@ priv fn is_email(s: str) -> bool {
 }
 
 /// `rest_sanitize_value_from_schema()`, for a value that was found valid.
-priv fn sanitize(v: bp.blocks.J, schema: bp.blocks.J) -> bp.blocks.J {
+priv fn sanitize(v: bp.core.J, schema: bp.core.J) -> bp.core.J {
     let t = type_for(v, schema)
     match t {
         "array" => {
-            let out = bp.blocks.J.list()
+            let out = bp.core.J.list()
             let one = schema.get("items")
             for x in elements(v) {
                 match one {
@@ -650,27 +650,27 @@ priv fn sanitize(v: bp.blocks.J, schema: bp.blocks.J) -> bp.blocks.J {
             out
         }
         "object" => sanitize_object(v, schema)
-        "null" => bp.blocks.J.null()
-        "integer" => bp.blocks.J.int(as_int(v))
-        "number" => if v.kind == .Num { v.clone() } else { bp.blocks.J.num(v.text.trim()) }
-        "boolean" => bp.blocks.J.bool(as_bool(v))
+        "null" => bp.core.J.null()
+        "integer" => bp.core.J.int(as_int(v))
+        "number" => if v.kind == .Num { v.clone() } else { bp.core.J.num(v.text.trim()) }
+        "boolean" => bp.core.J.bool(as_bool(v))
         "string" => match schema.str_at(["format"]) {
-            "date-time" | "email" | "ip" | "uuid" | "text-field" => bp.blocks.J.str(text_field(v.text))
-            "uri" => bp.blocks.J.str(clean_url(v.text))
-            _ => bp.blocks.J.str(v.scalar())
+            "date-time" | "email" | "ip" | "uuid" | "text-field" => bp.core.J.str(text_field(v.text))
+            "uri" => bp.core.J.str(clean_url(v.text))
+            _ => bp.core.J.str(v.scalar())
         }
         _ => v.clone()
     }
 }
 
-priv fn sanitize_object(v: bp.blocks.J, schema: bp.blocks.J) -> bp.blocks.J {
+priv fn sanitize_object(v: bp.core.J, schema: bp.core.J) -> bp.core.J {
     // `oneOf` keeps its defaults and types in the options.
     if schema.get("oneOf") is .Some(options) {
         for o in options.items { if (try validate(v, o, "")).is_ok() { return sanitize(v, o) } }
     }
     let src = v.clone()
     if src.kind == .List { to_object(mut src) }
-    if src.kind != .Obj { return bp.blocks.J.obj() }
+    if src.kind != .Obj { return bp.core.J.obj() }
     let props = schema.get("properties")
     for i in 0..src.keys.len() {
         if props is .Some(ps) {

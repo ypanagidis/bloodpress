@@ -276,12 +276,12 @@ priv fn comment_notice(c: AdminCtx) -> str {
 /// Moves a comment to a status. Trash and spam remember the old one, so that Undo can go back.
 fn set_comment_status(env: AdminEnv, cm: bp.core.Comment, action: str) -> bp.core.Comment needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let n = cm.clone()
-    let meta = bp.blocks.J.parse(cm.meta_json) ?? bp.blocks.J.obj()
+    let meta = bp.core.J.parse(cm.meta_json) ?? bp.core.J.obj()
     match action {
         "approve" => { n.comment_approved = "1" }
         "unapprove" => { n.comment_approved = "0" }
         "spam" | "trash" => {
-            if cm.comment_approved == "0" || cm.comment_approved == "1" { meta.set("_wp_trash_meta_status", bp.blocks.J.str(cm.comment_approved)) }
+            if cm.comment_approved == "0" || cm.comment_approved == "1" { meta.set("_wp_trash_meta_status", bp.core.J.str(cm.comment_approved)) }
             n.comment_approved = action.clone()
         }
         "unspam" | "untrash" => {

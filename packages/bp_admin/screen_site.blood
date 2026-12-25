@@ -313,8 +313,8 @@ priv fn theme_json(env: AdminEnv, c: AdminCtx, t: ThemeInfo, active: bool) -> st
 // ---------------------------------------------------------------------------
 
 priv fn save_plugins(env: AdminEnv, files: [str]) needs { bp.rest.RestServices } fails { bp.core.BpError } {
-    let j = bp.blocks.J.list()
-    for f in files { j.items.push(bp.blocks.J.str(f)) }
+    let j = bp.core.J.list()
+    for f in files { j.items.push(bp.core.J.str(f)) }
     bp.db.set_option("active_plugins", j.encode(), true)?
 }
 

@@ -85,7 +85,7 @@ priv fn home_sections(env: FrontEnv, options: SiteOptions, most: u64) -> Vec<Sec
 
 priv fn home_terms(env: FrontEnv, options: SiteOptions) -> Vec<bp.core.Term> needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     let out: Vec<bp.core.Term> = []
-    for s in (bp.blocks.J.parse(opt(options, "bp_front_home_sections", "")) ?? bp.blocks.J.list()).items {
+    for s in (bp.core.J.parse(opt(options, "bp_front_home_sections", "")) ?? bp.core.J.list()).items {
         if out.len() >= 20 { break }
         if bp.db.get_term_by_slug(s.scalar(), "category")? is .Some(t) { out.push(t) }
     }
@@ -429,7 +429,7 @@ priv fn news_comments(env: FrontEnv, info: PageInfo, mut b: Build, p: bp.core.Po
     }
     if open {
         b.comment_script = true
-        out.push(comment_form(env, info, bp.blocks.J.obj(), Place { post: .Some(p) }))
+        out.push(comment_form(env, info, bp.core.J.obj(), Place { post: .Some(p) }))
     }
     out.push("</section>")
     out
@@ -444,26 +444,26 @@ priv fn article_head(env: FrontEnv, info: PageInfo, n: News, p: bp.core.Post, su
     if image.len() > 0 { out.push("<meta property=\"og:image\" content=\"${esc_url(image)}\">\n<meta name=\"twitter:card\" content=\"summary_large_image\">\n") }
     if p.post_type == "page" { return out }
     let gap = gap_of(p.post_date, p.post_date_gmt)
-    let data = bp.blocks.J.obj()
-    data.set("@context", bp.blocks.J.str("https://schema.org"))
-    data.set("@type", bp.blocks.J.str("NewsArticle"))
-    data.set("headline", bp.blocks.J.str(title))
-    data.set("datePublished", bp.blocks.J.str(date_text("c", p.post_date, gap)))
-    data.set("dateModified", bp.blocks.J.str(date_text("c", p.post_modified, gap)))
-    data.set("mainEntityOfPage", bp.blocks.J.str(info.url))
-    if image.len() > 0 { data.set("image", bp.blocks.J.str(image)) }
-    let people = bp.blocks.J.list()
+    let data = bp.core.J.obj()
+    data.set("@context", bp.core.J.str("https://schema.org"))
+    data.set("@type", bp.core.J.str("NewsArticle"))
+    data.set("headline", bp.core.J.str(title))
+    data.set("datePublished", bp.core.J.str(date_text("c", p.post_date, gap)))
+    data.set("dateModified", bp.core.J.str(date_text("c", p.post_modified, gap)))
+    data.set("mainEntityOfPage", bp.core.J.str(info.url))
+    if image.len() > 0 { data.set("image", bp.core.J.str(image)) }
+    let people = bp.core.J.list()
     for w in writers(p, n.facts, env) {
-        let one = bp.blocks.J.obj()
-        one.set("@type", bp.blocks.J.str("Person"))
-        one.set("name", bp.blocks.J.str(w.0))
-        one.set("url", bp.blocks.J.str(w.1))
+        let one = bp.core.J.obj()
+        one.set("@type", bp.core.J.str("Person"))
+        one.set("name", bp.core.J.str(w.0))
+        one.set("url", bp.core.J.str(w.1))
         people.items.push(one)
     }
     data.set("author", people)
-    let house = bp.blocks.J.obj()
-    house.set("@type", bp.blocks.J.str("NewsMediaOrganization"))
-    house.set("name", bp.blocks.J.str(env.config.blog_name))
+    let house = bp.core.J.obj()
+    house.set("@type", bp.core.J.str("NewsMediaOrganization"))
+    house.set("name", bp.core.J.str(env.config.blog_name))
     data.set("publisher", house)
     out.push("<script type=\"application/ld+json\">${script_safe(data.encode())}</script>\n")
     out

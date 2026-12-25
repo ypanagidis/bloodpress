@@ -76,13 +76,13 @@ priv fn term_url(x: Cx, t: bp.core.Term) -> str needs { RestServices } fails { b
 }
 
 /// Settings of the site's menus: which theme location shows which menu, and which menus take new pages.
-priv struct Menus { locations: bp.blocks.J, auto_add: Vec<i64> }
+priv struct Menus { locations: bp.core.J, auto_add: Vec<i64> }
 
 priv fn load_menus(x: Cx) -> Menus needs { RestServices } fails { bp.core.BpError } {
-    let mods = bp.blocks.J.parse(bp.db.get_option("theme_mods_${x.env.config.active_theme}")? ?? "{}") ?? bp.blocks.J.obj()
-    let opts = bp.blocks.J.parse(bp.db.get_option("nav_menu_options")? ?? "{}") ?? bp.blocks.J.obj()
+    let mods = bp.core.J.parse(bp.db.get_option("theme_mods_${x.env.config.active_theme}")? ?? "{}") ?? bp.core.J.obj()
+    let opts = bp.core.J.parse(bp.db.get_option("nav_menu_options")? ?? "{}") ?? bp.core.J.obj()
     let at = mods.copy_at(["nav_menu_locations"])
-    Menus { locations: if at.kind == .Obj { at } else { bp.blocks.J.obj() }, auto_add: as_ints(opts.copy_at(["auto_add"])) }
+    Menus { locations: if at.kind == .Obj { at } else { bp.core.J.obj() }, auto_add: as_ints(opts.copy_at(["auto_add"])) }
 }
 
 priv fn locations_of(m: Menus, id: i64) -> Vec<str> {
@@ -112,7 +112,7 @@ priv fn write_term(mut s: Sink, x: Cx, r: Req, t: bp.core.Term, fallback: i64, m
     put_str(mut s, f, "slug", t.slug)
     put_str(mut s, f, "taxonomy", t.taxonomy)
     if def.hierarchical { put_int(mut s, f, "parent", t.parent) }
-    put_j(mut s, f, "meta", bp.blocks.J.list())
+    put_j(mut s, f, "meta", bp.core.J.list())
     let base = "${x.root}${term_base(def)}"
     let links: Vec<Link> = [Link { allow: term_methods(x, def, t.taxonomy == "category" && t.term_id == fallback), ..link("self", "$base/${t.term_id}") }, link("collection", base), link("about", "${x.root}/wp/v2/taxonomies/${t.taxonomy}")]
     if t.parent > 0 && def.hierarchical { links.push(embeddable("up", "$base/${t.parent}")) }
@@ -202,7 +202,7 @@ priv fn term_text(x: Cx, s: str) -> str { if can(x, "unfiltered_html") { s.clone
 
 priv fn term_exists(t: bp.core.Term, tree: bool) -> RestErr {
     let e = err("term_exists", if tree { "A term with the name provided already exists with this parent." } else { "A term with the name provided already exists in this taxonomy." }, 400)
-    e.data.set("term_id", bp.blocks.J.int(t.term_id))
+    e.data.set("term_id", bp.core.J.int(t.term_id))
     e.more = .Some(int_list([t.term_id]))
     e
 }
@@ -252,7 +252,7 @@ priv fn create_term(x: Cx, mut r: Req) -> Out needs { RestServices } fails { Res
 
 priv fn menu_exists(name: str, old: bp.core.Term) -> RestErr {
     let e = err("menu_exists", "The menu name <strong>$name</strong> conflicts with another menu name. Please try another.", 400)
-    e.data.set("term_id", bp.blocks.J.int(old.term_id))
+    e.data.set("term_id", bp.core.J.int(old.term_id))
     e.more = .Some(int_list([old.term_id]))
     e
 }
@@ -303,9 +303,9 @@ priv fn delete_term(x: Cx, mut r: Req, t: bp.core.Term) -> Out needs { RestServi
 
 /// Theme locations by name, with their description: those a site registers in `bp_menu_locations`.
 /// Block themes have none.
-priv fn menu_locations(x: Cx) -> bp.blocks.J needs { RestServices } fails { bp.core.BpError } {
-    let j = bp.blocks.J.parse(bp.db.get_option("bp_menu_locations")? ?? "{}") ?? bp.blocks.J.obj()
-    if j.kind == .Obj { j } else { bp.blocks.J.obj() }
+priv fn menu_locations(x: Cx) -> bp.core.J needs { RestServices } fails { bp.core.BpError } {
+    let j = bp.core.J.parse(bp.db.get_option("bp_menu_locations")? ?? "{}") ?? bp.core.J.obj()
+    if j.kind == .Obj { j } else { bp.core.J.obj() }
 }
 
 priv fn save_menu_settings(x: Cx, r: Req, t: bp.core.TaxonomyDef, id: i64) needs { RestServices } fails { RestErr, bp.core.BpError } {
@@ -313,22 +313,22 @@ priv fn save_menu_settings(x: Cx, r: Req, t: bp.core.TaxonomyDef, id: i64) needs
     if given(r, "locations") {
         let known = menu_locations(x)?
         let key = "theme_mods_${x.env.config.active_theme}"
-        let mods = bp.blocks.J.parse(bp.db.get_option(key)? ?? "{}") ?? bp.blocks.J.obj()
+        let mods = bp.core.J.parse(bp.db.get_option(key)? ?? "{}") ?? bp.core.J.obj()
         let now = load_menus(x)?.locations
         for name in locations_of(Menus { locations: now.clone(), auto_add: [] }, id) { now.remove(name) }
         for name in p_strs(r, "locations") {
             if !known.has(name) {
                 let e = err("rest_invalid_menu_location", "Invalid menu location.", 400)
-                e.data.set("location", bp.blocks.J.str(name))
+                e.data.set("location", bp.core.J.str(name))
                 fail e
             }
-            now.set(name, bp.blocks.J.int(id))
+            now.set(name, bp.core.J.int(id))
         }
         mods.set("nav_menu_locations", now)
         bp.db.set_option(key, mods.encode(), true)?
     }
     if given(r, "auto_add") {
-        let opts = bp.blocks.J.parse(bp.db.get_option("nav_menu_options")? ?? "{}") ?? bp.blocks.J.obj()
+        let opts = bp.core.J.parse(bp.db.get_option("nav_menu_options")? ?? "{}") ?? bp.core.J.obj()
         let ids: Vec<i64> = []
         for one in as_ints(opts.copy_at(["auto_add"])) { if one != id { ids.push(one) } }
         if p_flag(r, "auto_add") { ids.push(id) }
@@ -339,12 +339,12 @@ priv fn save_menu_settings(x: Cx, r: Req, t: bp.core.TaxonomyDef, id: i64) needs
 
 priv fn permit_locations(x: Cx) fails { RestErr } { if !can(x, "edit_theme_options") { fail refuse(x, "rest_cannot_view", "Sorry, you are not allowed to view menu locations.") } }
 
-priv fn location_json(x: Cx, known: bp.blocks.J, m: Menus, name: str) -> bp.blocks.J {
-    let j = bp.blocks.J.obj()
+priv fn location_json(x: Cx, known: bp.core.J, m: Menus, name: str) -> bp.core.J {
+    let j = bp.core.J.obj()
     let menu = m.locations.i64_or(name, 0)
-    j.set("name", bp.blocks.J.str(name))
-    j.set("description", bp.blocks.J.str(known.str_at([name.clone()])))
-    j.set("menu", bp.blocks.J.int(menu))
+    j.set("name", bp.core.J.str(name))
+    j.set("description", bp.core.J.str(known.str_at([name.clone()])))
+    j.set("menu", bp.core.J.int(menu))
     let base = "${x.root}/wp/v2/menu-locations"
     let links: Vec<Link> = [Link { allow: ["GET"], ..link("self", "$base/$name") }, link("collection", base)]
     if menu > 0 { links.push(embeddable("wp:menu", "${x.root}/wp/v2/menus/$menu")) }
@@ -359,7 +359,7 @@ priv fn locations_out(x: Cx, r: Req) -> Out needs { RestServices } fails { RestE
         if !known.has(one) { fail err("rest_menu_location_invalid", "Invalid menu location.", 404) }
         return answer(x, r, location_json(x, known, m, one))
     }
-    let out = bp.blocks.J.obj()
+    let out = bp.core.J.obj()
     for name in known.keys { out.set(name, location_json(x, known, m, name)) }
     answer(x, r, php_map(out))
 }

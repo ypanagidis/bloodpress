@@ -284,7 +284,7 @@ test "post-new.php: auto-draft, lock, boot scripts, preload and editor DOM" {
         let end = html.find_from(" ) );\n\t\t} );", at) ?? 0
         let args = html[at + boot.len()..end].clone()
         let split = std.text.rfind(args, ", {\"title\"") ?? 0
-        let settings = bp.blocks.J.parse(args[..split].clone()) ?? bp.blocks.J.null()
+        let settings = bp.core.J.parse(args[..split].clone()) ?? bp.core.J.null()
         let problem = ""
         for key in ["styles", "__experimentalFeatures", "colors", "gradients", "fontSizes", "spacingSizes", "allowedBlockTypes", "allowedMimeTypes", "imageSizes", "maxUploadFileSize", "autosaveInterval", "postLock", "postLockUtils", "richEditingEnabled", "__unstableResolvedAssets", "blockCategories", "availableTemplates"] {
             if !settings.has(key) { problem = "settings.$key" }
@@ -292,7 +292,7 @@ test "post-new.php: auto-draft, lock, boot scripts, preload and editor DOM" {
         assert problem == ""
         assert settings.str_at(["postLock", "activePostLock"]).ends_with(":1")
         assert settings.str_at(["__unstableResolvedAssets", "styles"]).contains("wp-block-library-css")
-        assert (bp.blocks.J.parse(args[split + 2..].clone()) ?? bp.blocks.J.null()).str_at(["title"]) == "Ideas</script>"
+        assert (bp.core.J.parse(args[split + 2..].clone()) ?? bp.core.J.null()).str_at(["title"]) == "Ideas</script>"
         // Only answers the REST API gives are preloaded, under the exact address the editor asks for.
         let c = ctx_of(f, cookie)?
         let t = f.env.rest.registry.get_post_type("page") ?? fail bp.core.BpError.Internal("page")
@@ -312,12 +312,12 @@ test "post-new.php: auto-draft, lock, boot scripts, preload and editor DOM" {
 }
 
 /// The object given to the preloading middleware.
-priv fn preloaded(html: str) -> bp.blocks.J {
-    bp.blocks.J.parse(between(html, "createPreloadingMiddleware( ", " ) );\n")) ?? bp.blocks.J.null()
+priv fn preloaded(html: str) -> bp.core.J {
+    bp.core.J.parse(between(html, "createPreloadingMiddleware( ", " ) );\n")) ?? bp.core.J.null()
 }
 
 /// A preloaded answer's body, `null` when there is none.
-priv fn answer_of(html: str, path: str) -> bp.blocks.J { preloaded(html).copy_at([path.clone(), "body"]) }
+priv fn answer_of(html: str, path: str) -> bp.core.J { preloaded(html).copy_at([path.clone(), "body"]) }
 
 test "preload cache: a contributor never gets what was prepared for an administrator" {
     provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
@@ -362,7 +362,7 @@ test "preload cache: a contributor never gets what was prepared for an administr
             assert answer_of(html, "/wp/v2/types?context=view").has("post")
             // What a contributor gets is what the API answers a contributor.
             let made = answer_paths(f.env, w, [("GET", "/wp/v2/taxonomies?context=edit"), ("OPTIONS", "/wp/v2/pages"), ("GET", "/wp/v2/themes?context=edit&status=active")])
-            let direct = bp.blocks.J.parse("{${made.gets},\"OPTIONS\":{${made.options}}}") ?? bp.blocks.J.null()
+            let direct = bp.core.J.parse("{${made.gets},\"OPTIONS\":{${made.options}}}") ?? bp.core.J.null()
             assert preloaded(html).copy_at(["OPTIONS", "/wp/v2/pages"]).encode() == direct.copy_at(["OPTIONS", "/wp/v2/pages"]).encode()
             assert answer_of(html, "/wp/v2/taxonomies?context=edit").encode() == direct.copy_at(["/wp/v2/taxonomies?context=edit", "body"]).encode()
             assert answer_of(html, "/wp/v2/themes?context=edit&status=active").encode() == direct.copy_at(["/wp/v2/themes?context=edit&status=active", "body"]).encode()
@@ -456,7 +456,7 @@ test "editors: modules the REST API names, and the styles of functions.php" {
         let cookie = log_in(f, "admin", "s3cret-Pass")
         for url in ["/wp-admin/post-new.php", "/wp-admin/site-editor.php"] {
             let html = body_of(send(f, "GET", url, cookie, ""))
-            let map = bp.blocks.J.parse(between(html, "<script id=\"wp-importmap\" type=\"importmap\">\n", "\n</script>")) ?? bp.blocks.J.null()
+            let map = bp.core.J.parse(between(html, "<script id=\"wp-importmap\" type=\"importmap\">\n", "\n</script>")) ?? bp.core.J.null()
             for id in ["@wordpress/core-fields/post_type_supports", "@wordpress/core-actions/post_type_supports", "@wordpress/core-fields/attachment", "@wordpress/a11y", "@wordpress/route"] { assert map.copy_at(["imports", id.clone()]).text.starts_with("$SITE/wp-includes/js/dist/script-modules/") }
             assert missing(html, ["id=\"a11y-speak-assertive\"", "registerBlockStyle( \"core/code\", {\"name\":\"evening\",\"label\":\"Evening\"} )", "<style id=\"wp-block-library-inline-css\">\n.wp-block-code.is-style-evening{", "wp-emoji-styles-inline-css"]) == ""
             assert html.contains("id=\"wp-emoji-settings\"") == url.contains("site-editor")
@@ -581,7 +581,7 @@ test "admin-ajax.php: refusals, rest-nonce, heartbeat, locks" {
         let nonce_ = nonce(f.env, c, "heartbeat-nonce")
         let beat = send(f, "POST", ajax, cookie, "action=heartbeat&_nonce=$nonce_&interval=10&screen_id=post&data%5Bwp-refresh-post-lock%5D%5Bpost_id%5D=1&data%5Bwp-refresh-post-lock%5D%5Block%5D=&data%5Bwp-auth-check%5D=true")
         assert beat.content_type.starts_with("application/json")
-        let j = bp.blocks.J.parse(body_of(beat)) ?? bp.blocks.J.null()
+        let j = bp.core.J.parse(body_of(beat)) ?? bp.core.J.null()
         assert j.str_at(["wp-refresh-post-lock", "new_lock"]).ends_with(":1") && j.truthy("wp-auth-check") && j.i64_or("server_time", 0) > 0
         let lock = j.str_at(["wp-refresh-post-lock", "new_lock"])
         assert (bp.db.get_lock(1)? ?? bp.core.PostLock {}).user_id == 1
@@ -590,7 +590,7 @@ test "admin-ajax.php: refusals, rest-nonce, heartbeat, locks" {
 
         // An old nonce comes back renewed; one that is no nonce ends the conversation.
         let old = bp.core.wp_create_nonce("heartbeat-nonce", 1, c.token, c.now - 43200)
-        let renewed = bp.blocks.J.parse(body_of(send(f, "POST", ajax, cookie, "action=heartbeat&_nonce=$old"))) ?? bp.blocks.J.null()
+        let renewed = bp.core.J.parse(body_of(send(f, "POST", ajax, cookie, "action=heartbeat&_nonce=$old"))) ?? bp.core.J.null()
         assert renewed.str_at(["heartbeat_nonce"]) == nonce_ && renewed.str_at(["rest_nonce"]) == fresh && !renewed.has("nonces_expired")
         assert body_of(send(f, "POST", ajax, cookie, "action=heartbeat&_nonce=0000000000")).contains("\"nonces_expired\":true")
 
@@ -756,7 +756,7 @@ test "async-upload.php: stores the image with its sizes and describes it" {
         provide { bp.db.Database.Using(f.db) } {
         let cookie = log_in(f, "admin", "s3cret-Pass")
         let r = upload(f, cookie, "Η φωτογραφία μου.png", image.png_encode(picture(1200, 800))?)?
-        let j = bp.blocks.J.parse(body_of(r)) ?? bp.blocks.J.null()
+        let j = bp.core.J.parse(body_of(r)) ?? bp.core.J.null()
         assert r.status == 200 && j.truthy("success")
         let d = j.copy_at(["data"])
         let problem = ""

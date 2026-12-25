@@ -10,7 +10,7 @@ enum PhpToken { Str(str), Num(str), Id(str), Var(str), Op(str), End }
 struct PhpRun {
     tokens: Vec<PhpToken> = []
     at: u64 = 0
-    vars: Map<str, bp.blocks.J> = Map.new()
+    vars: Map<str, bp.core.J> = Map.new()
     out: str = ""
     theme_uri: str = ""
     home: str = ""
@@ -220,10 +220,10 @@ priv fn php_statement(mut r: PhpRun) {
     let _ = php_eat(mut r, ";")
 }
 
-priv fn php_expr(mut r: PhpRun) -> bp.blocks.J {
+priv fn php_expr(mut r: PhpRun) -> bp.core.J {
     if r.depth >= PHP_MAX_DEPTH {
         r.at = r.tokens.len()
-        return bp.blocks.J.null()
+        return bp.core.J.null()
     }
     r.depth += 1
     let v = php_concat(mut r)
@@ -237,22 +237,22 @@ priv fn php_expr(mut r: PhpRun) -> bp.blocks.J {
     v
 }
 
-priv fn php_concat(mut r: PhpRun) -> bp.blocks.J {
+priv fn php_concat(mut r: PhpRun) -> bp.core.J {
     let v = php_value(mut r)
     while php_eat(mut r, ".") {
         let next = php_value(mut r)
-        v = bp.blocks.J.str("${v.scalar()}${next.scalar()}")
+        v = bp.core.J.str("${v.scalar()}${next.scalar()}")
     }
     v
 }
 
-priv fn php_value(mut r: PhpRun) -> bp.blocks.J {
+priv fn php_value(mut r: PhpRun) -> bp.core.J {
     let t = php_peek(r)
     r.at += 1
     match t {
-        .Str(s) => bp.blocks.J.str(s)
-        .Num(s) => bp.blocks.J.num(s)
-        .Var(name) => r.vars.lookup(name) ?? bp.blocks.J.null()
+        .Str(s) => bp.core.J.str(s)
+        .Num(s) => bp.core.J.num(s)
+        .Var(name) => r.vars.lookup(name) ?? bp.core.J.null()
         .Op(op) if op == "(" => {
             let v = php_expr(mut r)
             let _ = php_eat(mut r, ")")
@@ -261,22 +261,22 @@ priv fn php_value(mut r: PhpRun) -> bp.blocks.J {
         .Op(op) if op == "[" => php_array(mut r, "]")
         .Op(op) if op == "!" => {
             let v = php_value(mut r)
-            bp.blocks.J.bool(v.is_empty())
+            bp.core.J.bool(v.is_empty())
         }
         .Id(name) => {
-            if !php_eat(mut r, "(") { return if name == "true" { bp.blocks.J.bool(true) } else { bp.blocks.J.null() } }
+            if !php_eat(mut r, "(") { return if name == "true" { bp.core.J.bool(true) } else { bp.core.J.null() } }
             if name == "array" { return php_array(mut r, ")") }
             let args = php_array(mut r, ")")
             php_call(mut r, name, args.items)
         }
-        _ => bp.blocks.J.null()
+        _ => bp.core.J.null()
     }
 }
 
 /// The items up to a closing bracket: a list, or an object when they have keys.
-priv fn php_array(mut r: PhpRun, close: str) -> bp.blocks.J {
-    let list = bp.blocks.J.list()
-    let object = bp.blocks.J.obj()
+priv fn php_array(mut r: PhpRun, close: str) -> bp.core.J {
+    let list = bp.core.J.list()
+    let object = bp.core.J.obj()
     if r.depth >= PHP_MAX_DEPTH {
         r.at = r.tokens.len()
         return list
@@ -299,7 +299,7 @@ priv fn php_array(mut r: PhpRun, close: str) -> bp.blocks.J {
     if object.items.len() > 0 { object } else { list }
 }
 
-priv fn php_call(mut r: PhpRun, name: str, args: [bp.blocks.J]) -> bp.blocks.J {
+priv fn php_call(mut r: PhpRun, name: str, args: [bp.core.J]) -> bp.core.J {
     let first = if args.len() > 0 { args[0].scalar() } else { "" }
     let text = match name {
         "__" | "_x" | "wp_kses_post" | "wp_kses" | "esc_textarea" => first
@@ -323,14 +323,14 @@ priv fn php_call(mut r: PhpRun, name: str, args: [bp.blocks.J]) -> bp.blocks.J {
         "get_template_directory_uri" | "get_stylesheet_directory_uri" => r.theme_uri.clone()
         "get_theme_file_uri" | "get_parent_theme_file_uri" => "${r.theme_uri}/${first.trim_matches("/")}"
         "serialize_block_attributes" => if args.len() > 0 { args[0].encode().replace("--", "\\u002d\\u002d").replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026").replace("\\\"", "\\u0022") } else { "" }
-        "is_rtl" => return bp.blocks.J.bool(false)
-        _ => return bp.blocks.J.null()
+        "is_rtl" => return bp.core.J.bool(false)
+        _ => return bp.core.J.null()
     }
-    bp.blocks.J.str(text)
+    bp.core.J.str(text)
 }
 
 /// `sprintf()` with `%s`, `%d`, `%1$s` and `%%`.
-priv fn php_format(format: str, args: [bp.blocks.J]) -> str {
+priv fn php_format(format: str, args: [bp.core.J]) -> str {
     let out = ""
     let next: u64 = 1
     let i: u64 = 0
@@ -355,8 +355,8 @@ priv fn php_format(format: str, args: [bp.blocks.J]) -> str {
 }
 
 /// The arguments of every call of one function in a PHP file, such as `register_block_style`.
-priv fn php_calls(source: str, name: str) -> Vec<bp.blocks.J> {
-    let out: Vec<bp.blocks.J> = []
+priv fn php_calls(source: str, name: str) -> Vec<bp.core.J> {
+    let out: Vec<bp.core.J> = []
     let at: u64 = 0
     while (try source.find_from("$name(", at)).ok() is .Some(found) {
         at = found + name.len() + 1

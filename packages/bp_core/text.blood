@@ -1,0 +1,42 @@
+namespace bp.core
+
+// Shared general-purpose text, header, and slice utilities used across all BloodPress packages.
+
+/// True when `needle` appears in `list`.
+pub fn in_list(list: [str], needle: str) -> bool {
+    for item in list {
+        if item == needle { return true }
+    }
+    false
+}
+
+/// First header value matching `name` (ASCII case-insensitive), or `.None`.
+pub fn header_value(headers: [(str, str)], name: str) -> Option<str> {
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.0, name) { return .Some(h.1.clone()) }
+    }
+    .None
+}
+
+/// Text strictly before the first occurrence of `sep` (or the whole string if absent).
+pub fn before(s: str, sep: str) -> str {
+    let at = s.find(sep) ?? return s.clone()
+    s[..at].clone()
+}
+
+/// Text strictly after the first occurrence of `sep` (or `""` if absent).
+pub fn after(s: str, sep: str) -> str {
+    let at = s.find(sep) ?? return ""
+    s[at + sep.len()..].clone()
+}
+
+/// Prefix of `s` at most `max_bytes` bytes long, cut cleanly on a UTF-8 character boundary.
+pub fn cut_bytes(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    s[..s.floor_char_boundary(max_bytes)].clone()
+}
+
+/// Parses a base-10 integer, returning `fallback` on empty or invalid input.
+pub fn parse_int_or(s: str, fallback: i64) -> i64 {
+    std.num.parse_i64(s.trim()) ?? fallback
+}

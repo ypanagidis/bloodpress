@@ -12,7 +12,7 @@ priv struct CommentSet {
     posts: Map<i64, bp.core.Post>
     children: Map<i64, i64>
     /// Reactions to each note.
-    reactions: Map<i64, bp.blocks.J>
+    reactions: Map<i64, bp.core.J>
 }
 
 priv fn comment_post(set: CommentSet, c: bp.core.Comment) -> Option<bp.core.Post> { set.posts.lookup(c.comment_post_id) }
@@ -44,10 +44,10 @@ priv fn load_reactions(x: Cx, mut set: CommentSet, posts: [i64], notes: [i64]) n
         let emoji = bp.db.col_str(row, 1)
         if !REACTIONS.contains(" $emoji ") { continue }
         let note = bp.db.col_i64(row, 0)
-        let j = set.reactions.lookup(note) ?? bp.blocks.J.obj()
-        let one = bp.blocks.J.obj()
-        one.set("count", bp.blocks.J.int(bp.db.col_i64(row, 2)))
-        one.set("current_user_reaction", bp.blocks.J.int(bp.db.col_i64(row, 3)))
+        let j = set.reactions.lookup(note) ?? bp.core.J.obj()
+        let one = bp.core.J.obj()
+        one.set("count", bp.core.J.int(bp.db.col_i64(row, 2)))
+        one.set("current_user_reaction", bp.core.J.int(bp.db.col_i64(row, 3)))
         j.set(emoji, one)
         set.reactions.insert(note, j)
     }
@@ -292,12 +292,12 @@ priv fn write_comment(mut s: Sink, x: Cx, r: Req, set: CommentSet, c: bp.core.Co
     put_str(mut s, f, "type", if c.comment_type.len() == 0 { "comment" } else { c.comment_type })
     if has(f, "author_avatar_urls") { put_j(mut s, f, "author_avatar_urls", avatar_urls(c.comment_author_email)) }
     if has(f, "meta") {
-        let status = (bp.blocks.J.parse(c.meta_json) ?? bp.blocks.J.obj()).str_at(["_wp_note_status"])
-        let meta = bp.blocks.J.obj()
-        meta.set("_wp_note_status", if status == "resolved" || status == "reopen" { bp.blocks.J.str(status) } else { bp.blocks.J.null() })
+        let status = (bp.core.J.parse(c.meta_json) ?? bp.core.J.obj()).str_at(["_wp_note_status"])
+        let meta = bp.core.J.obj()
+        meta.set("_wp_note_status", if status == "resolved" || status == "reopen" { bp.core.J.str(status) } else { bp.core.J.null() })
         put_j(mut s, f, "meta", meta)
     }
-    if c.comment_type == "note" { put_j(mut s, f, "reaction_summary", set.reactions.lookup(c.comment_id) ?? bp.blocks.J.list()) }
+    if c.comment_type == "note" { put_j(mut s, f, "reaction_summary", set.reactions.lookup(c.comment_id) ?? bp.core.J.list()) }
     write_links(mut s, x, r, comment_links(x, r, set, c, post))
     s.w.end_object()
 }
@@ -457,7 +457,7 @@ priv fn apply_comment(x: Cx, r: Req, mut c: bp.core.Comment) needs { RestService
     if r.p.get("meta") is .Some(meta) {
         if meta.has("_wp_note_status") {
             let v = meta.copy_at(["_wp_note_status"])
-            let j = bp.blocks.J.parse(c.meta_json) ?? bp.blocks.J.obj()
+            let j = bp.core.J.parse(c.meta_json) ?? bp.core.J.obj()
             if v.is_null() { j.remove("_wp_note_status") } else {
                 if v.text != "resolved" && v.text != "reopen" { fail err("rest_not_in_enum", "meta._wp_note_status is not one of resolved and reopen.", 400) }
                 j.set("_wp_note_status", v)
@@ -564,13 +564,13 @@ priv const STATUS_BEFORE: str = "_wp_trash_meta_status"
 
 /// `handle_status_param()`
 priv fn change_status(mut c: bp.core.Comment, name: str) {
-    let j = bp.blocks.J.parse(c.meta_json) ?? bp.blocks.J.obj()
+    let j = bp.core.J.parse(c.meta_json) ?? bp.core.J.obj()
     let next = stored_comment_status(name, c.comment_approved)
     if name == "untrash" || name == "unspam" {
         next = if j.has(STATUS_BEFORE) { j.str_at([STATUS_BEFORE]) } else { "0" }
         j.remove(STATUS_BEFORE)
     } else if (next == "trash" || next == "spam") && c.comment_approved != next {
-        j.set(STATUS_BEFORE, bp.blocks.J.str(c.comment_approved))
+        j.set(STATUS_BEFORE, bp.core.J.str(c.comment_approved))
     }
     c.comment_approved = next
     c.meta_json = j.encode()

@@ -8,10 +8,10 @@ priv const INACTIVE: str = "wp_inactive_widgets"
 /// The site's sidebars with their widgets, and the settings of every widget.
 priv struct Bars {
     /// What the theme registered, in the form of `$$wp_registered_sidebars`.
-    defs: Vec<bp.blocks.J>
+    defs: Vec<bp.core.J>
     names: Vec<str>
     lists: Vec<Vec<str>>
-    settings: Map<str, bp.blocks.J>
+    settings: Map<str, bp.core.J>
 }
 
 priv fn permit_widgets(x: Cx, r: Req) needs { RestServices } fails { RestErr, bp.core.BpError } {
@@ -25,7 +25,7 @@ priv fn widget_parts(id: str) -> (str, i64) {
     if is_digits(last) && last.len() < 10 && id.len() > last.len() + 1 { (cut(id, 0, id.len() - last.len() - 1), to_int(last)) } else { (id.clone(), 0) }
 }
 
-priv fn widget_settings(b: Bars, id: str) -> Option<bp.blocks.J> {
+priv fn widget_settings(b: Bars, id: str) -> Option<bp.core.J> {
     let p = widget_parts(id)
     let .Some(all) = b.settings.get_view(p.0) else { return .None }
     if p.1 <= 0 { return .None }
@@ -41,17 +41,17 @@ priv fn load_bars(x: Cx) -> Bars needs { RestServices } fails { bp.core.BpError 
     for a in php_calls(read_file("${theme_path(x, theme)}/functions.php"), "register_sidebar", PhpSite { theme_uri: theme_uri(x, theme), home: home_url(x) }) {
         if a.len() == 0 { continue }
         let d = a[0].clone()
-        if d.str_at(["id"]).len() == 0 { d.set("id", bp.blocks.J.str("sidebar-${b.defs.len() + 1}")) }
-        if d.str_at(["name"]).len() == 0 { d.set("name", bp.blocks.J.str("Sidebar ${b.defs.len() + 1}")) }
-        for e in [("before_widget", "<li id=\"%1$$s\" class=\"widget %2$$s\">"), ("after_widget", "</li>\n"), ("before_title", "<h2 class=\"widgettitle\">"), ("after_title", "</h2>\n")] { if !d.has(e.0) { d.set(e.0, bp.blocks.J.str(e.1)) } }
+        if d.str_at(["id"]).len() == 0 { d.set("id", bp.core.J.str("sidebar-${b.defs.len() + 1}")) }
+        if d.str_at(["name"]).len() == 0 { d.set("name", bp.core.J.str("Sidebar ${b.defs.len() + 1}")) }
+        for e in [("before_widget", "<li id=\"%1$$s\" class=\"widget %2$$s\">"), ("after_widget", "</li>\n"), ("before_title", "<h2 class=\"widgettitle\">"), ("after_title", "</h2>\n")] { if !d.has(e.0) { d.set(e.0, bp.core.J.str(e.1)) } }
         b.names.push(d.str_at(["id"]))
         b.lists.push([])
         b.defs.push(d)
     }
-    let placed = bp.blocks.J.obj()
+    let placed = bp.core.J.obj()
     for row in bp.db.Database.query("SELECT option_name, option_value FROM bp_options WHERE option_name = 'sidebars_widgets' OR option_name LIKE 'widget\\_%'", [], 0)?.rows {
         let name = bp.db.col_str(row, 0)
-        let j = bp.blocks.J.parse(bp.db.col_str(row, 1)) ?? bp.blocks.J.obj()
+        let j = bp.core.J.parse(bp.db.col_str(row, 1)) ?? bp.core.J.obj()
         if name == "sidebars_widgets" { placed = j } else { b.settings.insert(cut(name, 7, name.len()), j) }
     }
     let seen: std.SecureMap<str, bool> = std.SecureMap.new() catch { std.sys.IoError { .. } => return b }
@@ -77,9 +77,9 @@ priv fn load_bars(x: Cx) -> Bars needs { RestServices } fails { bp.core.BpError 
 }
 
 priv fn save_places(x: Cx, b: Bars) needs { RestServices } fails { bp.core.BpError } {
-    let j = bp.blocks.J.obj()
+    let j = bp.core.J.obj()
     for i in 0..b.names.len() { j.set(b.names[i], str_list(b.lists[i])) }
-    j.set("array_version", bp.blocks.J.int(3))
+    j.set("array_version", bp.core.J.int(3))
     bp.db.set_option("sidebars_widgets", j.encode(), true)?
     for g in ["options", "pages"] { bp.db.ObjectCache.flush_group(g) }
 }
@@ -100,15 +100,15 @@ priv fn place(mut b: Bars, id: str, bar: str) {
 
 // Sidebars.
 
-priv fn bar_json(x: Cx, r: Req, b: Bars, at: u64) -> bp.blocks.J needs { std.sys.Fs } {
-    let j = bp.blocks.J.obj()
+priv fn bar_json(x: Cx, r: Req, b: Bars, at: u64) -> bp.core.J needs { std.sys.Fs } {
+    let j = bp.core.J.obj()
     let id = b.names[at]
-    let d = if at > 0 { b.defs[at - 1].clone() } else { bp.blocks.J.obj() }
-    j.set("id", bp.blocks.J.str(id))
-    j.set("name", bp.blocks.J.str(if at > 0 { d.str_at(["name"]) } else { "Inactive widgets" }))
-    for k in ["description", "class", "before_widget", "after_widget", "before_title", "after_title"] { j.set(k, bp.blocks.J.str(d.str_at([k.clone()]))) }
+    let d = if at > 0 { b.defs[at - 1].clone() } else { bp.core.J.obj() }
+    j.set("id", bp.core.J.str(id))
+    j.set("name", bp.core.J.str(if at > 0 { d.str_at(["name"]) } else { "Inactive widgets" }))
+    for k in ["description", "class", "before_widget", "after_widget", "before_title", "after_title"] { j.set(k, bp.core.J.str(d.str_at([k.clone()]))) }
     let block_theme = file_exists("${theme_path(x, x.env.config.active_theme)}/templates/index.html")
-    j.set("status", bp.blocks.J.str(if at > 0 && !block_theme { "active" } else { "inactive" }))
+    j.set("status", bp.core.J.str(if at > 0 && !block_theme { "active" } else { "inactive" }))
     j.set("widgets", str_list([w.clone() for w in b.lists[at] if widget_settings(b, w).is_some()]))
     if !r.f.links { return j }
     let base = "${x.root}/wp/v2/sidebars"
@@ -118,7 +118,7 @@ priv fn bar_json(x: Cx, r: Req, b: Bars, at: u64) -> bp.blocks.J needs { std.sys
 priv fn sidebars_out(x: Cx, r: Req) -> Out needs { RestServices } fails { RestErr, bp.core.BpError } {
     let b = load_bars(x)?
     if r.route.kind is .Sidebars {
-        let list = bp.blocks.J.list()
+        let list = bp.core.J.list()
         for i in 0..b.names.len() { list.items.push(bar_json(x, r, b, i)) }
         return answer(x, r, list)
     }
@@ -136,12 +136,12 @@ priv fn sidebars_out(x: Cx, r: Req) -> Out needs { RestServices } fails { RestEr
 // Widget types.
 
 priv fn widget_types_out(x: Cx, r: Req) -> Out needs { RestServices } fails { RestErr } {
-    let list = bp.blocks.J.list()
+    let list = bp.core.J.list()
     let base = "${x.root}/wp/v2/widget-types"
     let only = r.route.kind is .WidgetType
     for t in WIDGET_TYPES {
         if only && t.0 != p_text(r, "id") { continue }
-        let j = bp.blocks.J.parse(t.1) ?? continue
+        let j = bp.core.J.parse(t.1) ?? continue
         if r.f.links { j = with_links(j, [link("collection", base), Link { allow: ["GET"], ..link("self", "$base/${t.0}") }]) }
         if only { return answer(x, r, j) }
         list.items.push(j)
@@ -172,19 +172,19 @@ priv const WIDGET_FIELDS: [(str, str, str, str, str); 40] = [
 ]
 
 /// The settings a widget keeps of what was sent, as its `update()` would.
-priv fn clean_widget(x: Cx, base: str, sent: bp.blocks.J, old: bp.blocks.J) -> bp.blocks.J {
+priv fn clean_widget(x: Cx, base: str, sent: bp.core.J, old: bp.core.J) -> bp.core.J {
     let j = old.clone()
-    if j.kind != .Obj { j = bp.blocks.J.obj() }
+    if j.kind != .Obj { j = bp.core.J.obj() }
     for i in 0..sent.keys.len() {
         let k = sent.keys[i]
         let v = sent.items[i]
         let kind = if base == "text" && k == "title" { "text" } else { "" }
         for f in WIDGET_FIELDS { if f.0 == base && f.1 == k { kind = f.3.clone() } }
         let clean = match kind {
-            "area" => bp.blocks.J.str(if can(x, "unfiltered_html") { v.scalar() } else { bp.core.kses_post(v.scalar()) })
-            "check" => if v.is_true() || v.kind == .Bool { bp.blocks.J.bool(as_bool(v)) } else { bp.blocks.J.int(if v.is_empty() { 0 } else { 1 }) }
-            "number" => bp.blocks.J.int(as_int(v).abs())
-            "url" => bp.blocks.J.str(clean_url(v.scalar()))
+            "area" => bp.core.J.str(if can(x, "unfiltered_html") { v.scalar() } else { bp.core.kses_post(v.scalar()) })
+            "check" => if v.is_true() || v.kind == .Bool { bp.core.J.bool(as_bool(v)) } else { bp.core.J.int(if v.is_empty() { 0 } else { 1 }) }
+            "number" => bp.core.J.int(as_int(v).abs())
+            "url" => bp.core.J.str(clean_url(v.scalar()))
             "ids" => int_list(as_ints(v))
             _ => clean_tree(v, 0)
         }
@@ -194,16 +194,16 @@ priv fn clean_widget(x: Cx, base: str, sent: bp.blocks.J, old: bp.blocks.J) -> b
 }
 
 /// Settings without rules of their own: text without markup, numbers and flags as they are.
-priv fn clean_tree(j: bp.blocks.J, depth: u64) -> bp.blocks.J {
-    if j.kind == .Str { return bp.blocks.J.str(text_field(j.text)) }
+priv fn clean_tree(j: bp.core.J, depth: u64) -> bp.core.J {
+    if j.kind == .Str { return bp.core.J.str(text_field(j.text)) }
     if !j.is_arr() { return j.clone() }
-    if depth > 10 { return bp.blocks.J.list() }
+    if depth > 10 { return bp.core.J.list() }
     let out = j.clone()
     for one in mut out.items { one = clean_tree(one, depth + 1) }
     out
 }
 
-priv fn widget_form(base: str, number: str, s: bp.blocks.J) -> str {
+priv fn widget_form(base: str, number: str, s: bp.core.J) -> str {
     let out = ""
     for f in WIDGET_FIELDS {
         if f.0 != base { continue }
@@ -230,8 +230,8 @@ priv fn rendered_markup(x: Cx, markup: str) -> str needs { RestServices } fails 
 }
 
 /// What a widget shows. The old widgets are drawn by the blocks that replaced them.
-priv fn widget_body(x: Cx, base: str, s: bp.blocks.J) -> str needs { RestServices } fails { bp.core.BpError } {
-    let a = bp.blocks.J.obj()
+priv fn widget_body(x: Cx, base: str, s: bp.core.J) -> str needs { RestServices } fails { bp.core.BpError } {
+    let a = bp.core.J.obj()
     let number = std.num.clamp(s.i64_or("number", 5), 1, 100)
     let url = esc_html(clean_url(s.str_at(["url"])))
     let block = match base {
@@ -245,27 +245,27 @@ priv fn widget_body(x: Cx, base: str, s: bp.blocks.J) -> str needs { RestService
         "meta" => return "<ul><li><a href=\"${x.env.config.site_url}/wp-login.php\">Log in</a></li><li><a href=\"${home_url(x)}/feed/\">Entries feed</a></li><li><a href=\"${home_url(x)}/comments/feed/\">Comments feed</a></li><li><a href=\"https://wordpress.org/\">WordPress.org</a></li></ul>"
         "nav_menu" => return classic_menu(x, s.i64_or("nav_menu", 0))?
         "archives" | "categories" => {
-            a.set("displayAsDropdown", bp.blocks.J.bool(s.truthy("dropdown")))
-            a.set("showPostCounts", bp.blocks.J.bool(s.truthy("count")))
-            if base == "categories" { a.set("showHierarchy", bp.blocks.J.bool(s.truthy("hierarchical"))) }
+            a.set("displayAsDropdown", bp.core.J.bool(s.truthy("dropdown")))
+            a.set("showPostCounts", bp.core.J.bool(s.truthy("count")))
+            if base == "categories" { a.set("showHierarchy", bp.core.J.bool(s.truthy("hierarchical"))) }
             base.clone()
         }
         "pages" => "page-list"
         "recent-posts" => {
-            a.set("postsToShow", bp.blocks.J.int(number))
-            a.set("displayPostDate", bp.blocks.J.bool(s.truthy("show_date")))
+            a.set("postsToShow", bp.core.J.int(number))
+            a.set("displayPostDate", bp.core.J.bool(s.truthy("show_date")))
             "latest-posts"
         }
         "recent-comments" => {
-            a.set("commentsToShow", bp.blocks.J.int(number))
+            a.set("commentsToShow", bp.core.J.int(number))
             "latest-comments"
         }
         "rss" => {
-            a.set("feedURL", bp.blocks.J.str(clean_url(s.str_at(["url"]))))
+            a.set("feedURL", bp.core.J.str(clean_url(s.str_at(["url"]))))
             "rss"
         }
         "tag_cloud" => {
-            if s.str_at(["taxonomy"]).len() > 0 { a.set("taxonomy", bp.blocks.J.str(key_text(s.str_at(["taxonomy"])))) }
+            if s.str_at(["taxonomy"]).len() > 0 { a.set("taxonomy", bp.core.J.str(key_text(s.str_at(["taxonomy"])))) }
             "tag-cloud"
         }
         "calendar" | "search" => base.clone()
@@ -285,10 +285,10 @@ priv fn classic_menu(x: Cx, menu: i64) -> str needs { RestServices } fails { bp.
 }
 
 /// `the_widget()`: a widget between the theme's markup, `d` being the sidebar's.
-priv fn widget_html(x: Cx, base: str, id: str, s: bp.blocks.J, d: bp.blocks.J) -> str needs { RestServices } fails { bp.core.BpError } {
+priv fn widget_html(x: Cx, base: str, id: str, s: bp.core.J, d: bp.core.J) -> str needs { RestServices } fails { bp.core.BpError } {
     let title = s.str_at(["title"])
     if title.len() == 0 { for f in WIDGET_FIELDS { if f.0 == base && f.1 == "title" { title = f.4.clone() } } }
-    let class = (from_table(WIDGET_TYPES, base) ?? bp.blocks.J.obj()).str_at(["classname"])
+    let class = (from_table(WIDGET_TYPES, base) ?? bp.core.J.obj()).str_at(["classname"])
     let open = d.str_at(["before_widget"]).replace("%1$$s", id).replace("%2$$s", class)
     let head = if title.len() > 0 && base != "block" { "${d.str_at(["before_title"])}${esc_html(title)}${d.str_at(["after_title"])}" } else { "" }
     "$open$head${widget_body(x, base, s)?}${d.str_at(["after_widget"])}".trim()
@@ -296,7 +296,7 @@ priv fn widget_html(x: Cx, base: str, id: str, s: bp.blocks.J, d: bp.blocks.J) -
 
 // PHP's serialized form, in which the editor sends settings back.
 
-priv fn php_text(mut out: str, j: bp.blocks.J) {
+priv fn php_text(mut out: str, j: bp.core.J) {
     match j.kind {
         .Null => out.push("N;")
         .Bool => out.push(if as_bool(j) { "b:1;" } else { "b:0;" })
@@ -315,12 +315,12 @@ priv fn php_text(mut out: str, j: bp.blocks.J) {
 }
 
 /// The value at `at`, which moves behind it. Objects are refused: only data is ever read.
-priv fn php_value(d: [u8], mut at: u64, depth: u64) -> Option<bp.blocks.J> {
+priv fn php_value(d: [u8], mut at: u64, depth: u64) -> Option<bp.core.J> {
     if at + 2 > d.len() || depth > 20 { return .None }
     let kind = d[at]
     if kind == 'N' {
         at += 2
-        return .Some(bp.blocks.J.null())
+        return .Some(bp.core.J.null())
     }
     let from = at + 2
     let end = from
@@ -330,28 +330,28 @@ priv fn php_value(d: [u8], mut at: u64, depth: u64) -> Option<bp.blocks.J> {
     match kind {
         'i' | 'd' | 'b' => {
             at = end + 1
-            if kind == 'b' { return .Some(bp.blocks.J.bool(text == "1")) }
+            if kind == 'b' { return .Some(bp.core.J.bool(text == "1")) }
             std.num.parse_f64(text) catch { std.Malformed { .. } => return .None }
-            .Some(bp.blocks.J.num(text))
+            .Some(bp.core.J.num(text))
         }
         's' => {
             let n = std.num.parse_u64(text) ?? d.len()
             if n > d.len() || end + 2 + n + 2 > d.len() { return .None }
             at = end + 2 + n + 2
-            .Some(bp.blocks.J.str(span_text(d, end + 2, end + 2 + n)))
+            .Some(bp.core.J.str(span_text(d, end + 2, end + 2 + n)))
         }
         'a' => {
             let n = std.num.parse_u64(text) ?? d.len()
             at = end + 2
             if n > d.len() { return .None }
-            let out = bp.blocks.J.obj()
+            let out = bp.core.J.obj()
             for _ in 0..n {
                 let k = php_value(d, mut at, depth + 1) ?? return .None
                 let v = php_value(d, mut at, depth + 1) ?? return .None
                 out.set(k.scalar(), v)
             }
             at += 1
-            .Some(if n == 0 { bp.blocks.J.list() } else { out })
+            .Some(if n == 0 { bp.core.J.list() } else { out })
         }
         _ => .None
     }
@@ -359,18 +359,18 @@ priv fn php_value(d: [u8], mut at: u64, depth: u64) -> Option<bp.blocks.J> {
 
 priv fn widget_hash(text: str) -> str needs { bp.core.Secrets } { bp.core.hmac_md5_hex(bp.core.wp_salt("auth"), text) }
 
-priv fn encoded_instance(s: bp.blocks.J) -> bp.blocks.J needs { bp.core.Secrets } {
+priv fn encoded_instance(s: bp.core.J) -> bp.core.J needs { bp.core.Secrets } {
     let text = ""
     php_text(mut text, s)
-    let j = bp.blocks.J.obj()
-    j.set("encoded", bp.blocks.J.str(std.enc.base64_str(std.bytes.of_str(text), .Standard)))
-    j.set("hash", bp.blocks.J.str(widget_hash(text)))
-    j.set("raw", if s.items.len() == 0 { bp.blocks.J.obj() } else { s.clone() })
+    let j = bp.core.J.obj()
+    j.set("encoded", bp.core.J.str(std.enc.base64_str(std.bytes.of_str(text), .Standard)))
+    j.set("hash", bp.core.J.str(widget_hash(text)))
+    j.set("raw", if s.items.len() == 0 { bp.core.J.obj() } else { s.clone() })
     j
 }
 
 /// Settings from `instance`: as they are in `raw`, or encoded with the hash this site gave them.
-priv fn sent_instance(j: bp.blocks.J) -> bp.blocks.J needs { bp.core.Secrets } fails { RestErr } {
+priv fn sent_instance(j: bp.core.J) -> bp.core.J needs { bp.core.Secrets } fails { RestErr } {
     if j.get("raw") is .Some(raw) { return raw.to_owned() }
     if !j.has("encoded") || !j.has("hash") { fail err("rest_invalid_widget", "The provided instance is invalid. Must contain raw OR encoded and hash.", 400) }
     let malformed = err("rest_invalid_widget", "The provided instance is malformed.", 400)
@@ -382,7 +382,7 @@ priv fn sent_instance(j: bp.blocks.J) -> bp.blocks.J needs { bp.core.Secrets } f
 }
 
 /// The settings in a widget's form, sent as `widget-text[2][title]=..`.
-priv fn form_settings(form: str, base: str) -> Option<bp.blocks.J> {
+priv fn form_settings(form: str, base: str) -> Option<bp.core.J> {
     let all = php_params(form).copy_at(["widget-$base"])
     if all.items.len() > 0 { .Some(all.items[0].clone()) } else { .None }
 }
@@ -390,19 +390,19 @@ priv fn form_settings(form: str, base: str) -> Option<bp.blocks.J> {
 /// `/widget-types/{id}/encode`: the form, a preview and the settings to send back.
 priv fn encode_widget(x: Cx, r: Req) -> Out needs { RestServices } fails { RestErr, bp.core.BpError } {
     let base = p_text(r, "id")
-    let s = if r.p.copy_at(["instance"]).has("encoded") { sent_instance(r.p.copy_at(["instance"]))? } else { bp.blocks.J.list() }
+    let s = if r.p.copy_at(["instance"]).has("encoded") { sent_instance(r.p.copy_at(["instance"]))? } else { bp.core.J.list() }
     if form_settings(p_text(r, "form_data"), base) is .Some(sent) { s = clean_widget(x, base, sent, s) }
-    let j = bp.blocks.J.obj()
-    j.set("form", bp.blocks.J.str(widget_form(base, if p_int(r, "number") > 0 { "${p_int(r, "number")}" } else { "-1" }, s)))
-    j.set("preview", bp.blocks.J.str(widget_html(x, base, "", s, preview_bar(x, base))?))
+    let j = bp.core.J.obj()
+    j.set("form", bp.core.J.str(widget_form(base, if p_int(r, "number") > 0 { "${p_int(r, "number")}" } else { "-1" }, s)))
+    j.set("preview", bp.core.J.str(widget_html(x, base, "", s, preview_bar(x, base))?))
     j.set("instance", encoded_instance(s))
     Out { body: j.encode() }
 }
 
 /// The markup around a widget that is in no sidebar.
-priv fn preview_bar(x: Cx, base: str) -> bp.blocks.J {
-    let d = bp.blocks.J.obj()
-    for e in [("before_widget", "<div class=\"widget %2$$s\">"), ("after_widget", "</div>"), ("before_title", "<h2 class=\"widgettitle\">"), ("after_title", "</h2>")] { d.set(e.0, bp.blocks.J.str(e.1)) }
+priv fn preview_bar(x: Cx, base: str) -> bp.core.J {
+    let d = bp.core.J.obj()
+    for e in [("before_widget", "<div class=\"widget %2$$s\">"), ("after_widget", "</div>"), ("before_title", "<h2 class=\"widgettitle\">"), ("after_title", "</h2>")] { d.set(e.0, bp.core.J.str(e.1)) }
     d
 }
 
@@ -410,33 +410,33 @@ priv fn preview_bar(x: Cx, base: str) -> bp.blocks.J {
 priv fn render_widget(x: Cx, r: Req) -> Out needs { RestServices } fails { RestErr, bp.core.BpError } {
     let base = p_text(r, "id")
     let sent = r.p.copy_at(["instance"])
-    let s = if sent.items.len() > 0 { sent_instance(sent)? } else { bp.blocks.J.obj() }
+    let s = if sent.items.len() > 0 { sent_instance(sent)? } else { bp.core.J.obj() }
     let html = widget_html(x, base, "", s, preview_bar(x, base))?
     let theme = "${theme_uri(x, x.env.config.active_theme)}/style.css"
     let page = "<!doctype html>\n<html lang=\"en-US\">\n<head>\n<meta charset=\"UTF-8\" />\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n<link rel=\"stylesheet\" href=\"${esc_html(theme)}\" media=\"all\" />\n<style>\nhtml, body, #page, #content {\npadding: 0 !important;\nmargin: 0 !important;\n}\n</style>\n</head>\n<body>\n<div id=\"page\" class=\"site\">\n<div id=\"content\" class=\"site-content\">\n$html\n</div>\n</div>\n</body>\n</html>\n"
-    let j = bp.blocks.J.obj()
-    j.set("preview", bp.blocks.J.str(page))
+    let j = bp.core.J.obj()
+    j.set("preview", bp.core.J.str(page))
     Out { body: j.encode() }
 }
 
 // Widgets.
 
-priv fn widget_json(x: Cx, r: Req, b: Bars, id: str, at: u64) -> Option<bp.blocks.J> needs { RestServices } fails { bp.core.BpError } {
+priv fn widget_json(x: Cx, r: Req, b: Bars, id: str, at: u64) -> Option<bp.core.J> needs { RestServices } fails { bp.core.BpError } {
     let .Some(s) = widget_settings(b, id) else { return .None }
     let p = widget_parts(id)
-    let j = bp.blocks.J.obj()
-    j.set("id", bp.blocks.J.str(id))
-    j.set("id_base", bp.blocks.J.str(p.0))
-    j.set("sidebar", bp.blocks.J.str(b.names[at]))
-    j.set("rendered", bp.blocks.J.str(if at > 0 && has(r.f, "rendered") { widget_html(x, p.0, id, s, b.defs[at - 1])? } else { "" }))
-    if has(r.f, "rendered_form") { j.set("rendered_form", bp.blocks.J.str(widget_form(p.0, "${p.1}", s))) }
+    let j = bp.core.J.obj()
+    j.set("id", bp.core.J.str(id))
+    j.set("id_base", bp.core.J.str(p.0))
+    j.set("sidebar", bp.core.J.str(b.names[at]))
+    j.set("rendered", bp.core.J.str(if at > 0 && has(r.f, "rendered") { widget_html(x, p.0, id, s, b.defs[at - 1])? } else { "" }))
+    if has(r.f, "rendered_form") { j.set("rendered_form", bp.core.J.str(widget_form(p.0, "${p.1}", s))) }
     if has(r.f, "instance") { j.set("instance", encoded_instance(s)) }
     if !r.f.links { return .Some(j) }
     let base = "${x.root}/wp/v2/widgets"
     .Some(with_links(j, [Link { allow: ["GET", "POST", "PUT", "PATCH", "DELETE"], ..link("self", "$base/$id") }, link("collection", base), embeddable("about", "${x.root}/wp/v2/widget-types/${p.0}"), link("wp:sidebar", "${x.root}/wp/v2/sidebars/${b.names[at]}/")]))
 }
 
-priv fn shown_widget(x: Cx, r: Req, b: Bars, id: str) -> bp.blocks.J needs { RestServices } fails { RestErr, bp.core.BpError } {
+priv fn shown_widget(x: Cx, r: Req, b: Bars, id: str) -> bp.core.J needs { RestServices } fails { RestErr, bp.core.BpError } {
     widget_json(x, r, b, id, bar_of(b, id) ?? 0)? ?? fail err("rest_invalid_widget", "The requested widget is invalid.", 500)
 }
 
@@ -445,7 +445,7 @@ priv fn save_widget(x: Cx, r: Req, mut b: Bars, old_id: str) -> str needs { Rest
     let base = if old_id.len() > 0 { widget_parts(old_id).0 } else { p_text(r, "id_base") }
     if base.len() == 0 { fail err("rest_invalid_widget", "Widget type (id_base) is required.", 400) }
     if from_table(WIDGET_TYPES, base) is .None { fail err("rest_invalid_widget", "The provided widget type (id_base) cannot be updated.", 400) }
-    let all = bp.blocks.J.obj()
+    let all = bp.core.J.obj()
     let highest: i64 = 1
     if b.settings.lookup(base) is .Some(had) {
         for i in 0..had.items.len() {
@@ -456,9 +456,9 @@ priv fn save_widget(x: Cx, r: Req, mut b: Bars, old_id: str) -> str needs { Rest
     }
     let number = if old_id.len() > 0 { widget_parts(old_id).1 } else { highest + 1 }
     let old = all.copy_at(["$number"])
-    let sent = if given(r, "instance") { Option<bp.blocks.J>.Some(sent_instance(r.p.copy_at(["instance"]))?) } else { form_settings(p_text(r, "form_data"), base) }
-    all.set("$number", clean_widget(x, base, sent ?? bp.blocks.J.obj(), old))
-    all.set("_multiwidget", bp.blocks.J.int(1))
+    let sent = if given(r, "instance") { Option<bp.core.J>.Some(sent_instance(r.p.copy_at(["instance"]))?) } else { form_settings(p_text(r, "form_data"), base) }
+    all.set("$number", clean_widget(x, base, sent ?? bp.core.J.obj(), old))
+    all.set("_multiwidget", bp.core.J.int(1))
     bp.db.set_option("widget_$base", all.encode(), true)?
     b.settings.insert(base.clone(), all)
     "$base-$number"
@@ -476,7 +476,7 @@ priv fn widgets_out(x: Cx, mut r: Req) -> Out needs { RestServices } fails { Res
             out.status = 201
             return out
         }
-        let list = bp.blocks.J.list()
+        let list = bp.core.J.list()
         for i in 0..b.names.len() {
             if given(r, "sidebar") && p_text(r, "sidebar") != b.names[i] { continue }
             for id in b.lists[i] { if widget_json(x, r, b, id, i)? is .Some(j) { list.items.push(j) } }
@@ -497,7 +497,7 @@ priv fn widgets_out(x: Cx, mut r: Req) -> Out needs { RestServices } fails { Res
             r.f.links = false
             let previous = shown_widget(x, r, b, id)?
             let p = widget_parts(id)
-            let all = b.settings.lookup(p.0) ?? bp.blocks.J.obj()
+            let all = b.settings.lookup(p.0) ?? bp.core.J.obj()
             if all.kind == .Obj { all.remove("${p.1}") }
             bp.db.set_option("widget_${p.0}", all.encode(), true)?
             place(mut b, id, "")

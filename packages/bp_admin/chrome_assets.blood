@@ -93,7 +93,7 @@ fn default_inlines(env: AdminEnv, c: AdminCtx, menu: [MenuItem]) -> Vec<InlineSc
     let prefs = (try bp.db.get_usermeta(c.user.id, "${env.rest.config.table_prefix}persisted_preferences")).ok() ?? []
     if prefs.is_empty() { prefs = (try bp.db.get_usermeta(c.user.id, "persisted_preferences")).ok() ?? [] }
     let saved = if prefs.is_empty() { "[]" } else { prefs[0].clone() }
-    let server_data = if bp.blocks.J.parse(saved) is .Some(j) && j.is_arr() { script_json(j.encode()) } else { "[]" }
+    let server_data = if bp.core.J.parse(saved) is .Some(j) && j.is_arr() { script_json(j.encode()) } else { "[]" }
     let root = js_str(rest_root(env))
     let out: Vec<InlineScript> = [
         InlineScript { handle: "wp-i18n", after: ["wp.i18n.setLocaleData( { 'text direction\\u0004ltr': [ 'ltr' ] } );"] },

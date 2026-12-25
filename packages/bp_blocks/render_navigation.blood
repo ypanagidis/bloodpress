@@ -10,7 +10,7 @@ const CLOSE_ICON: str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 
 /// The overlay's close block has an icon of its own.
 const OVERLAY_CLOSE_ICON: str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" focusable="false"><path d="M13 11.8l6.1-6.3-1.1-1-6.1 6.2-6.1-6.2-1.1 1 6.1 6.3-6.5 6.7 1.1 1 6.5-6.6 6.5 6.6 1.1-1z" /></svg>"#
 
-priv fn render_navigation_block(b: Block, d: BlockTypeDef, a: J, sc: Scope, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
+priv fn render_navigation_block(b: Block, d: BlockTypeDef, a: bp.core.J, sc: Scope, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
     match d.name {
         "core/navigation" => navigation(b, d, a, sc, ctx, env, mut st)
         "core/navigation-link" => navigation_link(b, d, a, sc, ctx, env, mut st)
@@ -27,7 +27,7 @@ priv fn render_navigation_block(b: Block, d: BlockTypeDef, a: J, sc: Scope, ctx:
 }
 
 /// Classes and styles for a pair of text and background colors, named or custom.
-priv fn nav_colors(a: J, text: str, custom_text: str, background: str, custom_background: str) -> (str, str) {
+priv fn nav_colors(a: bp.core.J, text: str, custom_text: str, background: str, custom_background: str) -> (str, str) {
     let classes = ""
     let css = ""
     if a.has(text) { classes.push("has-text-color has-${a.s(text)}-color ") } else if a.has(custom_text) {
@@ -42,7 +42,7 @@ priv fn nav_colors(a: J, text: str, custom_text: str, background: str, custom_ba
 }
 
 /// The blocks of the menu: those inside the block, or those of the menu it refers to.
-priv fn menu_blocks(b: Block, a: J, ctx: RenderContext) -> Vec<Block> {
+priv fn menu_blocks(b: Block, a: bp.core.J, ctx: RenderContext) -> Vec<Block> {
     let ref = a.i64_or("ref", a.i64_or("navigationMenuId", 0))
     let out: Vec<Block> = []
     if ref != 0 || b.inner_blocks.len() == 0 {
@@ -59,7 +59,7 @@ priv fn holds_navigation(blocks: [Block]) -> bool {
     false
 }
 
-priv fn navigation(b: Block, d: BlockTypeDef, a: J, sc: Scope, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
+priv fn navigation(b: Block, d: BlockTypeDef, a: bp.core.J, sc: Scope, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
     let blocks = menu_blocks(b, a, ctx)
     if holds_navigation(blocks) { return "" }
     let responsive = a.s("overlayMenu") != "never" || a.truthy("isResponsive")
@@ -100,7 +100,7 @@ priv fn navigation(b: Block, d: BlockTypeDef, a: J, sc: Scope, ctx: RenderContex
     "<$tag $wrap>$items</$tag>"
 }
 
-priv fn submenu_visibility(a: J) -> str {
+priv fn submenu_visibility(a: bp.core.J) -> str {
     if a.get("openSubmenusOnClick") is .Some(v) { return if v.is_empty() { "hover" } else { "click" } }
     if a.truthy("submenuVisibility") { a.s("submenuVisibility") } else { "hover" }
 }
@@ -160,7 +160,7 @@ priv fn submenu_directives(html: str, visibility: str) -> str {
 }
 
 /// The button that opens the menu on small screens, and the dialog with the menu in it.
-priv fn overlay(items: str, a: J, sc: Scope, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
+priv fn overlay(items: str, a: bp.core.J, sc: Scope, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
     st.unique += 1
     let id = "modal-${st.unique}"
     let always = a.s("overlayMenu") == "always"
@@ -225,9 +225,9 @@ priv fn without_overlays(markup: str) -> str {
 
 priv fn plain_navigation(mut b: Block) {
     if b.name == "core/navigation" {
-        let a = J.parse(b.attrs_json) ?? J.obj()
-        a.set("overlayMenu", J.str("never"))
-        if !a.has("_isWithinOverlayTemplatePart") { a.set("_isWithinOverlayTemplatePart", J.bool(true)) }
+        let a = bp.core.J.parse(b.attrs_json) ?? bp.core.J.obj()
+        a.set("overlayMenu", bp.core.J.str("never"))
+        if !a.has("_isWithinOverlayTemplatePart") { a.set("_isWithinOverlayTemplatePart", bp.core.J.bool(true)) }
         b.attrs_json = a.encode()
     }
     for i in 0..b.inner_blocks.len() { plain_navigation(mut b.inner_blocks[i]) }
@@ -247,13 +247,13 @@ priv fn close_directives(html: str) -> str {
 }
 
 /// Whether a menu item is for the page that is being shown.
-priv fn is_current(a: J, ctx: RenderContext) -> bool {
+priv fn is_current(a: bp.core.J, ctx: RenderContext) -> bool {
     let id = a.i64_or("id", 0)
     if id == 0 { return false }
     if a.s("kind") == "taxonomy" { id == ctx.queried_term_id } else { id == ctx.queried_post_id }
 }
 
-priv fn link_attrs(a: J, current: bool) -> str {
+priv fn link_attrs(a: bp.core.J, current: bool) -> str {
     let out = ""
     if current { out.push(" aria-current=\"page\"") }
     if a.truthy("opensInNewTab") { out.push(" target=\"_blank\"  ") }
@@ -262,13 +262,13 @@ priv fn link_attrs(a: J, current: bool) -> str {
     out
 }
 
-priv fn item_text(a: J) -> str {
+priv fn item_text(a: bp.core.J) -> str {
     let out = "<span class=\"wp-block-navigation-item__label\">${kses(a.s("label"))}</span>"
     if a.truthy("description") { out.push("<span class=\"wp-block-navigation-item__description\">${kses(a.s("description"))}</span>") }
     out
 }
 
-priv fn navigation_link(b: Block, d: BlockTypeDef, a: J, sc: Scope, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
+priv fn navigation_link(b: Block, d: BlockTypeDef, a: bp.core.J, sc: Scope, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
     if !a.truthy("label") { return "" }
     let inner = render_list(b.inner_blocks, sc, ctx, env, mut st)
     let children = inner.trim_view().len() > 0
@@ -286,7 +286,7 @@ priv fn navigation_link(b: Block, d: BlockTypeDef, a: J, sc: Scope, ctx: RenderC
     out
 }
 
-priv fn navigation_submenu(b: Block, d: BlockTypeDef, a: J, sc: Scope, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
+priv fn navigation_submenu(b: Block, d: BlockTypeDef, a: bp.core.J, sc: Scope, ctx: RenderContext, env: RenderEnv, mut st: RenderState) -> str {
     if !a.truthy("label") { return "" }
     let inner = render_list(b.inner_blocks, sc, ctx, env, mut st)
     let children = inner.trim_view().len() > 0
@@ -317,10 +317,10 @@ priv fn navigation_submenu(b: Block, d: BlockTypeDef, a: J, sc: Scope, ctx: Rend
         if sc.context.has("overlayBackgroundColor") { own.set("backgroundColor", sc.context.copy_at(["overlayBackgroundColor"])) }
         if sc.context.has("customOverlayTextColor") { own.set_at(["style", "color", "text"], sc.context.copy_at(["customOverlayTextColor"])) }
         if sc.context.has("customOverlayBackgroundColor") { own.set_at(["style", "color", "background"], sc.context.copy_at(["customOverlayBackgroundColor"])) }
-        let colors = J.obj()
+        let colors = bp.core.J.obj()
         colors.set("text", preset_or(own, "textColor", "color", ["style", "color", "text"]))
         colors.set("background", preset_or(own, "backgroundColor", "color", ["style", "color", "background"]))
-        let styles = J.obj()
+        let styles = bp.core.J.obj()
         styles.set("color", colors)
         let r = style_engine(styles, true)
         out.push("<ul ${wrapper(d, a, "wp-block-navigation__submenu-container ${std.text.join(r.classes, " ")}", [("style", css_text(r.decls))], env)}>$inner</ul>")

@@ -32,9 +32,9 @@ priv fn spec_endpoints(pattern: str) -> Vec<Endpoint> {
 priv const JWT_ARGS: str = r#"{"username":{"type":"string","!":"skip"},"password":{"type":"string","!":"skip"}}"#
 
 /// The arguments of one endpoint, with the rules marked "!" still in them.
-priv fn args_of(env: RestEnv, rt: Route, e: Endpoint) -> bp.blocks.J {
+priv fn args_of(env: RestEnv, rt: Route, e: Endpoint) -> bp.core.J {
     let text = if e.args < ARGS.len() { ARGS[e.args].clone() } else if rt.kind is .JwtToken { JWT_ARGS } else { "{}" }
-    let args = bp.blocks.J.parse(text) ?? bp.blocks.J.obj()
+    let args = bp.core.J.parse(text) ?? bp.core.J.obj()
     if is_captured(rt) {
         if rt.kind is .Search { allow_subtypes(mut args, env) }
         return args
@@ -65,15 +65,15 @@ priv const FEATURES: [(str, str); 9] = [
     ("comment_status", "comments"), ("ping_status", "comments"), ("format", "post-formats"), ("meta", "custom-fields"),
 ]
 
-priv fn describe(text: str, kind: str) -> bp.blocks.J {
-    let j = bp.blocks.J.obj()
-    j.set("description", bp.blocks.J.str(text))
-    j.set("type", bp.blocks.J.str(kind))
+priv fn describe(text: str, kind: str) -> bp.core.J {
+    let j = bp.core.J.obj()
+    j.set("description", bp.core.J.str(text))
+    j.set("type", bp.core.J.str(kind))
     j
 }
 
 /// Turns the properties of a post, in a schema or as arguments, into those of another type.
-priv fn adapt_members(mut m: bp.blocks.J, env: RestEnv, rt: Route, in_schema: bool) {
+priv fn adapt_members(mut m: bp.core.J, env: RestEnv, rt: Route, in_schema: bool) {
     let .Some(pt) = rt.pt else { return }
     for one in FEATURES { if !pt.supports.contains(one.1) { m.remove(one.0) } }
     for name in ["sticky", "categories", "tags"] { m.remove(name) }
@@ -82,20 +82,20 @@ priv fn adapt_members(mut m: bp.blocks.J, env: RestEnv, rt: Route, in_schema: bo
     if !(pt.viewable && pt.public) { for name in ["permalink_template", "generated_slug", "class_list"] { m.remove(name) } }
     for t in rest_taxonomies(env, pt) {
         let d = describe("The terms assigned to the post in the ${t.slug} taxonomy.", "array")
-        let items = bp.blocks.J.obj()
-        items.set("type", bp.blocks.J.str("integer"))
+        let items = bp.core.J.obj()
+        items.set("type", bp.core.J.str("integer"))
         d.set("items", items)
         add_member(mut m, rest_base(t.slug, t.rest_base), d, in_schema)
     }
 }
 
-priv fn add_member(mut m: bp.blocks.J, name: str, move d: bp.blocks.J, in_schema: bool) {
-    if in_schema { d.set("context", str_list(["view", "edit"])) } else { d.set("required", bp.blocks.J.bool(false)) }
+priv fn add_member(mut m: bp.core.J, name: str, move d: bp.core.J, in_schema: bool) {
+    if in_schema { d.set("context", str_list(["view", "edit"])) } else { d.set("required", bp.core.J.bool(false)) }
     m.set(name, d)
 }
 
 /// The query parameters of posts for another type.
-priv fn adapt_listing(mut m: bp.blocks.J, env: RestEnv, rt: Route) {
+priv fn adapt_listing(mut m: bp.core.J, env: RestEnv, rt: Route) {
     let .Some(pt) = rt.pt else { return }
     let tree = m.copy_at(["categories"])
     let tree_not = m.copy_at(["categories_exclude"])
@@ -111,32 +111,32 @@ priv fn adapt_listing(mut m: bp.blocks.J, env: RestEnv, rt: Route) {
     }
     if pt.hierarchical {
         let d = describe("Limit result set to items with particular parent IDs.", "array")
-        let items = bp.blocks.J.obj()
-        items.set("type", bp.blocks.J.str("integer"))
+        let items = bp.core.J.obj()
+        items.set("type", bp.core.J.str("integer"))
         d.set("items", items)
-        d.set("default", bp.blocks.J.list())
-        d.set("required", bp.blocks.J.bool(false))
+        d.set("default", bp.core.J.list())
+        d.set("required", bp.core.J.bool(false))
         m.set("parent", d.clone())
-        d.set("description", bp.blocks.J.str("Limit result set to all items except those of a particular parent ID."))
+        d.set("description", bp.core.J.str("Limit result set to all items except those of a particular parent ID."))
         m.set("parent_exclude", d)
     }
     if pt.supports.contains("page-attributes") {
         m.set("menu_order", describe("Limit result set to posts with a specific menu_order value.", "integer"))
-        if m.index_of("orderby") is .Some(i) { if m.items[i].index_of("enum") is .Some(k) { m.items[i].items[k].items.push(bp.blocks.J.str("menu_order")) } }
+        if m.index_of("orderby") is .Some(i) { if m.items[i].index_of("enum") is .Some(k) { m.items[i].items[k].items.push(bp.core.J.str("menu_order")) } }
     }
     for t in taxes {
         let base = rest_base(t.slug, t.rest_base)
         let d = if t.hierarchical { tree.clone() } else { flat.clone() }
-        d.set("description", bp.blocks.J.str("Limit result set to items with specific terms assigned in the $base taxonomy."))
+        d.set("description", bp.core.J.str("Limit result set to items with specific terms assigned in the $base taxonomy."))
         m.set(base, d)
         let not = if t.hierarchical { tree_not.clone() } else { flat_not.clone() }
-        not.set("description", bp.blocks.J.str("Limit result set to items except those with specific terms assigned in the $base taxonomy."))
+        not.set("description", bp.core.J.str("Limit result set to items except those with specific terms assigned in the $base taxonomy."))
         m.set("${base}_exclude", not)
     }
 }
 
 /// Lets the search find the site's own types and taxonomies.
-priv fn allow_subtypes(mut args: bp.blocks.J, env: RestEnv) {
+priv fn allow_subtypes(mut args: bp.core.J, env: RestEnv) {
     let names: Vec<str> = []
     for t in env.registry.post_types { if t.show_in_rest && t.public && t.slug != "attachment" { names.push(t.slug.clone()) } }
     for t in env.registry.taxonomies { if t.show_in_rest && t.public { names.push(t.slug.clone()) } }
@@ -173,25 +173,25 @@ priv fn context_table(env: RestEnv, rt: Route) -> str {
     std.text.join(out, " ")
 }
 
-priv fn schema_of(env: RestEnv, rt: Route, root: str) -> Option<bp.blocks.J> {
+priv fn schema_of(env: RestEnv, rt: Route, root: str) -> Option<bp.core.J> {
     let .Some(i) = spec_index(rt.spec) else { return .None }
     if ROUTES[i].2 < 0 { return .None }
     let text = SCHEMAS[ROUTES[i].2.to_u64()].0.replace("{root}", root)
-    if is_captured(rt) { return bp.blocks.J.parse(text) }
-    let j = bp.blocks.J.parse(text.replace("$root${rt.family}/", "$root${rt.base}/")) ?? bp.blocks.J.obj()
+    if is_captured(rt) { return bp.core.J.parse(text) }
+    let j = bp.core.J.parse(text.replace("$root${rt.family}/", "$root${rt.base}/")) ?? bp.core.J.obj()
     if j.index_of("properties") is .Some(k) {
         if rt.kind is .Posts | .Post { adapt_members(mut j.items[k], env, rt, true) }
     }
-    if rt.pt is .Some(pt) { if rt.kind is .Posts | .Post { j.set("title", bp.blocks.J.str(pt.slug)) } }
-    if rt.tax is .Some(t) { j.set("title", bp.blocks.J.str(if t.slug == "post_tag" { "tag" } else { t.slug })) }
+    if rt.pt is .Some(pt) { if rt.kind is .Posts | .Post { j.set("title", bp.core.J.str(pt.slug)) } }
+    if rt.tax is .Some(t) { j.set("title", bp.core.J.str(if t.slug == "post_tag" { "tag" } else { t.slug })) }
     if rt.pt.is_some() && (rt.kind is .Posts | .Post) { j.set("links", schema_links(env, rt, root, j.copy_at(["links"]))) }
     .Some(j)
 }
 
 /// The actions of posts that apply to this type.
-priv fn schema_links(env: RestEnv, rt: Route, root: str, all: bp.blocks.J) -> bp.blocks.J {
+priv fn schema_links(env: RestEnv, rt: Route, root: str, all: bp.core.J) -> bp.core.J {
     let pt = post_type(rt)
-    let out = bp.blocks.J.list()
+    let out = bp.core.J.list()
     for l in all.items {
         let rel = after(l.str_at(["rel"]), "https://api.w.org/")
         let keep = rel == "action-publish" || rel == "action-unfiltered-html" || rel == "action-trash" || (rel == "action-assign-author" && pt.supports.contains("author"))
@@ -200,13 +200,13 @@ priv fn schema_links(env: RestEnv, rt: Route, root: str, all: bp.blocks.J) -> bp
     for t in rest_taxonomies(env, pt) {
         let base = rest_base(t.slug, t.rest_base)
         for verb in ["assign", "create"] {
-            let l = bp.blocks.J.obj()
-            l.set("rel", bp.blocks.J.str("https://api.w.org/action-$verb-$base"))
-            l.set("title", bp.blocks.J.str("The current user can $verb terms in the ${t.slug} taxonomy."))
-            l.set("href", bp.blocks.J.str("$root${rt.base}/{id}"))
-            l.set_at(["targetSchema", "type"], bp.blocks.J.str("object"))
-            l.set_at(["targetSchema", "properties", base.clone(), "type"], bp.blocks.J.str("array"))
-            l.set_at(["targetSchema", "properties", base.clone(), "items", "type"], bp.blocks.J.str("integer"))
+            let l = bp.core.J.obj()
+            l.set("rel", bp.core.J.str("https://api.w.org/action-$verb-$base"))
+            l.set("title", bp.core.J.str("The current user can $verb terms in the ${t.slug} taxonomy."))
+            l.set("href", bp.core.J.str("$root${rt.base}/{id}"))
+            l.set_at(["targetSchema", "type"], bp.core.J.str("object"))
+            l.set_at(["targetSchema", "properties", base.clone(), "type"], bp.core.J.str("array"))
+            l.set_at(["targetSchema", "properties", base.clone(), "items", "type"], bp.core.J.str("integer"))
             out.items.push(l)
         }
     }
@@ -216,22 +216,22 @@ priv fn schema_links(env: RestEnv, rt: Route, root: str, all: bp.blocks.J) -> bp
 // Descriptions: OPTIONS and the index.
 
 /// `get_data_for_route()`: `help` adds the schema.
-priv fn describe_route(env: RestEnv, rt: Route, root: str, help: bool) -> bp.blocks.J {
-    let j = bp.blocks.J.obj()
+priv fn describe_route(env: RestEnv, rt: Route, root: str, help: bool) -> bp.core.J {
+    let j = bp.core.J.obj()
     let pattern = real_pattern(rt)
     let ns = if spec_index(rt.spec) is .Some(i) { ROUTES[i].1.clone() } else { "jwt-auth/v1" }
     if rt.pt is .Some(pt) { ns = pt.rest_namespace.clone() }
     if rt.tax is .Some(t) { ns = t.rest_namespace.clone() }
-    j.set("namespace", bp.blocks.J.str(ns))
-    let methods = bp.blocks.J.list()
-    let list = bp.blocks.J.list()
+    j.set("namespace", bp.core.J.str(ns))
+    let methods = bp.core.J.list()
+    let list = bp.core.J.list()
     for e in spec_endpoints(rt.spec) {
-        for m in e.methods { methods.items.push(bp.blocks.J.str(m)) }
-        let one = bp.blocks.J.obj()
+        for m in e.methods { methods.items.push(bp.core.J.str(m)) }
+        let one = bp.core.J.obj()
         one.set("methods", str_list(e.methods))
         if e.batch is .Some(yes) {
-            let v = bp.blocks.J.obj()
-            v.set("v1", bp.blocks.J.bool(yes))
+            let v = bp.core.J.obj()
+            v.set("v1", bp.core.J.bool(yes))
             one.set("allow_batch", v)
         }
         let args = args_of(env, rt, e)
@@ -246,10 +246,10 @@ priv fn describe_route(env: RestEnv, rt: Route, root: str, help: bool) -> bp.blo
     j
 }
 
-priv fn self_href(href: str) -> bp.blocks.J {
-    let l = bp.blocks.J.obj()
-    l.set("href", bp.blocks.J.str(href))
-    let out = bp.blocks.J.list()
+priv fn self_href(href: str) -> bp.core.J {
+    let l = bp.core.J.obj()
+    l.set("href", bp.core.J.str(href))
+    let out = bp.core.J.list()
     out.items.push(l)
     out
 }
@@ -335,8 +335,8 @@ priv fn owner_of(pattern: str, table: [(str, str)]) -> Option<str> {
 }
 
 /// Descriptions of the site's routes, or of those in one namespace.
-priv fn routes_json(env: RestEnv, root: str, ns: str) -> bp.blocks.J {
-    let out = bp.blocks.J.obj()
+priv fn routes_json(env: RestEnv, root: str, ns: str) -> bp.core.J {
+    let out = bp.core.J.obj()
     for rt in all_routes(env) {
         let j = describe_route(env, rt, root, false)
         if ns.len() > 0 && j.str_at(["namespace"]) != ns { continue }
@@ -356,7 +356,7 @@ priv fn namespaces(env: RestEnv) -> Vec<str> {
 // Checking a request.
 
 /// Validates and sanitizes the parameters in place, after filling in the defaults.
-priv fn check_args(x: Cx, mut r: Req, args: bp.blocks.J) fails { RestErr } {
+priv fn check_args(x: Cx, mut r: Req, args: bp.core.J) fails { RestErr } {
     let missing: Vec<str> = []
     for i in 0..args.keys.len() {
         let a = args.items[i]
@@ -371,15 +371,15 @@ priv fn check_args(x: Cx, mut r: Req, args: bp.blocks.J) fails { RestErr } {
         e.data.set("params", str_list(missing))
         fail e
     }
-    let params = bp.blocks.J.obj()
-    let details = bp.blocks.J.obj()
+    let params = bp.core.J.obj()
+    let details = bp.core.J.obj()
     for i in 0..args.keys.len() {
         let name = args.keys[i]
         let .Some(v) = r.p.get(name) else { continue }
         match try checked(x, r, name, v, args.items[i]) {
             .Ok(clean) => r.p.set(name, clean)
             .Err(e) => {
-                params.set(name, bp.blocks.J.str(e.message))
+                params.set(name, bp.core.J.str(e.message))
                 details.set(name, err_json(e))
             }
         }
@@ -391,7 +391,7 @@ priv fn check_args(x: Cx, mut r: Req, args: bp.blocks.J) fails { RestErr } {
     fail e
 }
 
-priv fn checked(x: Cx, r: Req, name: str, v: bp.blocks.J, a: bp.blocks.J) -> bp.blocks.J fails { RestErr } {
+priv fn checked(x: Cx, r: Req, name: str, v: bp.core.J, a: bp.core.J) -> bp.core.J fails { RestErr } {
     let rule = a.str_at(["!"])
     match rule {
         "skip" | "template" => v.clone()
@@ -406,11 +406,11 @@ priv fn checked(x: Cx, r: Req, name: str, v: bp.blocks.J, a: bp.blocks.J) -> bp.
         }
         "slug" => {
             validate(v, a, name)?
-            bp.blocks.J.str(bp.core.sanitize_title(v.scalar()))
+            bp.core.J.str(bp.core.sanitize_title(v.scalar()))
         }
         "text" => {
             validate(v, a, name)?
-            bp.blocks.J.str(text_field(v.scalar()))
+            bp.core.J.str(text_field(v.scalar()))
         }
         "username" => {
             validate(v, a, name)?
@@ -420,9 +420,9 @@ priv fn checked(x: Cx, r: Req, name: str, v: bp.blocks.J, a: bp.blocks.J) -> bp.
         // `WP_REST_Users_Controller::check_reassign()`
         "reassign" => {
             let text = v.scalar()
-            if text.len() == 0 || text == "false" { return bp.blocks.J.bool(false) }
+            if text.len() == 0 || text == "false" { return bp.core.J.bool(false) }
             std.num.parse_f64(text.trim()) catch { std.Malformed { .. } => fail bad("rest_invalid_param", "Invalid user parameter(s).") }
-            bp.blocks.J.int(as_int(v))
+            bp.core.J.int(as_int(v))
         }
         "poststatus" => post_statuses(x, r, name, v, a)?
         "commentstatus" => str_list([key_text(s) for s in as_strs(v)])
@@ -442,7 +442,7 @@ priv fn checked(x: Cx, r: Req, name: str, v: bp.blocks.J, a: bp.blocks.J) -> bp.
 }
 
 /// `sanitize_post_statuses()`: anything but the default needs the right to edit.
-priv fn post_statuses(x: Cx, r: Req, name: str, v: bp.blocks.J, a: bp.blocks.J) -> bp.blocks.J fails { RestErr } {
+priv fn post_statuses(x: Cx, r: Req, name: str, v: bp.core.J, a: bp.core.J) -> bp.core.J fails { RestErr } {
     let out: Vec<str> = []
     let fallback = a.copy_at(["default"]).scalar()
     let caps = bp.core.post_type_caps(post_type(r.route).slug)

@@ -239,7 +239,7 @@ priv fn load_refs(x: Cx, mut ctx: bp.blocks.RenderContext, b: bp.blocks.Block, d
         if ctx.custom_rendered.contains(key) { return }
         // Set first, so that a pattern holding itself ends here.
         ctx.custom_rendered.insert(key.clone(), "")
-        let id = (bp.blocks.J.parse(b.attrs_json) ?? bp.blocks.J.obj()).i64_or("ref", 0)
+        let id = (bp.core.J.parse(b.attrs_json) ?? bp.core.J.obj()).i64_or("ref", 0)
         let .Some(p) = bp.db.get_post(id)? else { return }
         if p.post_type != "wp_block" || p.post_status != "publish" || p.post_password.len() > 0 { return }
         load_markup(x, mut ctx, p.post_content, depth + 1)?
@@ -355,12 +355,12 @@ priv fn meta_names(pt: bp.core.PostTypeDef) -> Vec<str> {
     out
 }
 
-priv fn meta_json(pt: bp.core.PostTypeDef, stored: str) -> bp.blocks.J {
+priv fn meta_json(pt: bp.core.PostTypeDef, stored: str) -> bp.core.J {
     let names = meta_names(pt)
-    let out = bp.blocks.J.obj()
+    let out = bp.core.J.obj()
     if names.len() == 0 { return php_map(out) }
-    let j = if stored.len() > 2 { bp.blocks.J.parse(stored) ?? bp.blocks.J.obj() } else { bp.blocks.J.obj() }
-    for n in names { out.set(n, bp.blocks.J.str(j.copy_at([n.clone()]).scalar())) }
+    let j = if stored.len() > 2 { bp.core.J.parse(stored) ?? bp.core.J.obj() } else { bp.core.J.obj() }
+    for n in names { out.set(n, bp.core.J.str(j.copy_at([n.clone()]).scalar())) }
     out
 }
 

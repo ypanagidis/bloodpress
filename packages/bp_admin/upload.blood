@@ -350,10 +350,10 @@ priv fn store_upload(env: AdminEnv, c: AdminCtx, parent: i64) -> bp.core.Post ne
     std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => fail .Io("Unable to create the uploads directory. Is its parent directory writable by the server?") }
     let file = create_file(dir, name, data)?
 
-    let meta = bp.blocks.J.obj()
+    let meta = bp.core.J.obj()
     let main = file.clone()
     if is_raster(ext) { main = store_image(c, dir, sub_dir, file, ext, data, mut meta)? }
-    meta.set("filesize", bp.blocks.J.int(if main == file { data.len().to_i64() } else { file_size("$dir/$main") }))
+    meta.set("filesize", bp.core.J.int(if main == file { data.len().to_i64() } else { file_size("$dir/$main") }))
 
     let dot = std.text.rfind(given, ".") ?? given.len()
     let title = clean_text(given[..dot].clone())
@@ -399,13 +399,13 @@ priv fn free_slug(env: AdminEnv, slug: str) -> str needs { bp.rest.RestServices 
 
 /// Measures an image, turns it upright, scales a very large one down and writes the smaller
 /// sizes. Answers with the name of the file to show and fills in `_wp_attachment_metadata`.
-priv fn store_image(c: AdminCtx, dir: str, sub_dir: str, file: str, ext: str, data: [u8], mut meta: bp.blocks.J) -> str needs { std.sys.Fs } fails { bp.core.BpError } {
+priv fn store_image(c: AdminCtx, dir: str, sub_dir: str, file: str, ext: str, data: [u8], mut meta: bp.core.J) -> str needs { std.sys.Fs } fails { bp.core.BpError } {
     let caps = image.Caps { max_pixels: MAX_IMAGE_PIXELS }
     let .Some(head) = image.probe(data, image.Caps { max_pixels: 1_000_000_000 }) else { return file.clone() }
     let main = file.clone()
     let w = head.w.to_i64()
     let h = head.h.to_i64()
-    let sizes = bp.blocks.J.obj()
+    let sizes = bp.core.J.obj()
     let stem = file[..std.text.rfind(file, ".") ?? file.len()].clone()
     if (try image.decode(data, caps)).ok() is .Some(raw) {
         let turn = exif_orientation(data)
@@ -431,25 +431,25 @@ priv fn store_image(c: AdminCtx, dir: str, sub_dir: str, file: str, ext: str, da
         }
         if !suffix.is_empty() {
             main = "$stem$suffix.$ext"
-            meta.set("original_image", bp.blocks.J.str(file))
+            meta.set("original_image", bp.core.J.str(file))
         }
         for rule in size_rules(c) {
             let .Some(small) = make_size(full, rule) else { continue }
             let .Some(bytes) = encode_image(small, ext) else { continue }
             let name = "$stem-${small.w}x${small.h}.$ext"
             save_file(dir, name, bytes)?
-            let one = bp.blocks.J.obj()
-            one.set("file", bp.blocks.J.str(name))
-            one.set("width", bp.blocks.J.int(small.w.to_i64()))
-            one.set("height", bp.blocks.J.int(small.h.to_i64()))
-            one.set("mime-type", bp.blocks.J.str(upload_mime(ext)))
-            one.set("filesize", bp.blocks.J.int(bytes.len().to_i64()))
+            let one = bp.core.J.obj()
+            one.set("file", bp.core.J.str(name))
+            one.set("width", bp.core.J.int(small.w.to_i64()))
+            one.set("height", bp.core.J.int(small.h.to_i64()))
+            one.set("mime-type", bp.core.J.str(upload_mime(ext)))
+            one.set("filesize", bp.core.J.int(bytes.len().to_i64()))
             sizes.set(rule.name, one)
         }
     }
-    meta.set("width", bp.blocks.J.int(w))
-    meta.set("height", bp.blocks.J.int(h))
-    meta.set("file", bp.blocks.J.str("$sub_dir$main"))
+    meta.set("width", bp.core.J.int(w))
+    meta.set("height", bp.core.J.int(h))
+    meta.set("file", bp.core.J.str("$sub_dir$main"))
     meta.set("sizes", sizes)
     meta.set("image_meta", json_const("{\"aperture\":\"0\",\"credit\":\"\",\"camera\":\"\",\"caption\":\"\",\"created_timestamp\":\"0\",\"copyright\":\"\",\"focal_length\":\"0\",\"iso\":\"0\",\"shutter_speed\":\"0\",\"title\":\"\",\"orientation\":\"0\",\"keywords\":[]}"))
     main
@@ -493,18 +493,18 @@ priv struct MediaItem {
     width: i64
     height: i64
     bytes: u64
-    meta: bp.blocks.J
+    meta: bp.core.J
 }
 
 priv fn load_media(env: AdminEnv, p: bp.core.Post) -> MediaItem needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let file = ""
     let alt = ""
-    let meta = bp.blocks.J.obj()
+    let meta = bp.core.J.obj()
     for m in bp.db.get_all_postmeta(p.id)? {
         match m.meta_key {
             "_wp_attached_file" => { file = m.meta_value.clone() }
             "_wp_attachment_image_alt" => { alt = m.meta_value.clone() }
-            "_wp_attachment_metadata" => { meta = bp.blocks.J.parse(m.meta_value) ?? bp.blocks.J.obj() }
+            "_wp_attachment_metadata" => { meta = bp.core.J.parse(m.meta_value) ?? bp.core.J.obj() }
             _ => {}
         }
     }
@@ -553,77 +553,77 @@ priv fn thumbnail_html(env: AdminEnv, m: MediaItem) -> str {
 priv fn shape(w: i64, h: i64) -> str { if h > w { "portrait" } else { "landscape" } }
 
 /// `wp_prepare_attachment_for_js()`.
-priv fn attachment_json(env: AdminEnv, c: AdminCtx, p: bp.core.Post) -> bp.blocks.J needs { bp.rest.RestServices } fails { bp.core.BpError } {
+priv fn attachment_json(env: AdminEnv, c: AdminCtx, p: bp.core.Post) -> bp.core.J needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let m = load_media(env, p)?
-    let j = bp.blocks.J.obj()
+    let j = bp.core.J.obj()
     let may_edit = bp.core.user_can_edit_post(c.user, p)
-    j.set("id", bp.blocks.J.int(p.id))
-    for (key, value) in [("title", p.post_title.clone()), ("filename", m.filename.clone()), ("url", m.url.clone()), ("link", permalink(env, c, p)), ("alt", m.alt.clone()), ("author", "${p.post_author}"), ("description", p.post_content.clone()), ("caption", p.post_excerpt.clone()), ("name", p.post_name.clone()), ("status", p.post_status.clone())] { j.set(key, bp.blocks.J.str(value)) }
-    j.set("uploadedTo", bp.blocks.J.int(p.post_parent))
-    j.set("date", bp.blocks.J.int((bp.core.iso_to_unix(p.post_date_gmt) ?? 0) * 1000))
-    j.set("modified", bp.blocks.J.int((bp.core.iso_to_unix(p.post_modified_gmt) ?? 0) * 1000))
-    j.set("menuOrder", bp.blocks.J.int(p.menu_order))
-    for (key, value) in [("mime", p.post_mime_type.clone()), ("type", m.kind.clone()), ("subtype", m.subtype.clone()), ("icon", type_icon(env, m)), ("dateFormatted", php_date("F j, Y", p.post_date))] { j.set(key, bp.blocks.J.str(value)) }
-    let nonces = bp.blocks.J.obj()
-    let no = bp.blocks.J.bool(false)
-    nonces.set("update", if may_edit { bp.blocks.J.str(nonce(env, c, "update-post_${p.id}")) } else { no.clone() })
-    nonces.set("delete", if bp.core.user_can_delete_post(c.user, p) { bp.blocks.J.str(nonce(env, c, "delete-post_${p.id}")) } else { no.clone() })
-    nonces.set("edit", if may_edit { bp.blocks.J.str(nonce(env, c, "image_editor-${p.id}")) } else { no.clone() })
+    j.set("id", bp.core.J.int(p.id))
+    for (key, value) in [("title", p.post_title.clone()), ("filename", m.filename.clone()), ("url", m.url.clone()), ("link", permalink(env, c, p)), ("alt", m.alt.clone()), ("author", "${p.post_author}"), ("description", p.post_content.clone()), ("caption", p.post_excerpt.clone()), ("name", p.post_name.clone()), ("status", p.post_status.clone())] { j.set(key, bp.core.J.str(value)) }
+    j.set("uploadedTo", bp.core.J.int(p.post_parent))
+    j.set("date", bp.core.J.int((bp.core.iso_to_unix(p.post_date_gmt) ?? 0) * 1000))
+    j.set("modified", bp.core.J.int((bp.core.iso_to_unix(p.post_modified_gmt) ?? 0) * 1000))
+    j.set("menuOrder", bp.core.J.int(p.menu_order))
+    for (key, value) in [("mime", p.post_mime_type.clone()), ("type", m.kind.clone()), ("subtype", m.subtype.clone()), ("icon", type_icon(env, m)), ("dateFormatted", php_date("F j, Y", p.post_date))] { j.set(key, bp.core.J.str(value)) }
+    let nonces = bp.core.J.obj()
+    let no = bp.core.J.bool(false)
+    nonces.set("update", if may_edit { bp.core.J.str(nonce(env, c, "update-post_${p.id}")) } else { no.clone() })
+    nonces.set("delete", if bp.core.user_can_delete_post(c.user, p) { bp.core.J.str(nonce(env, c, "delete-post_${p.id}")) } else { no.clone() })
+    nonces.set("edit", if may_edit { bp.core.J.str(nonce(env, c, "image_editor-${p.id}")) } else { no.clone() })
     j.set("nonces", nonces)
-    j.set("editLink", if may_edit { bp.blocks.J.str(admin_url(env, "post.php?post=${p.id}&action=edit")) } else { no.clone() })
+    j.set("editLink", if may_edit { bp.core.J.str(admin_url(env, "post.php?post=${p.id}&action=edit")) } else { no.clone() })
     j.set("meta", no.clone())
     if bp.db.get_user(p.post_author)? is .Some(u) {
-        j.set("authorName", bp.blocks.J.str(u.display_name))
-        j.set("authorLink", bp.blocks.J.str(if u.id == c.user.id { admin_url(env, "profile.php") } else { admin_url(env, "user-edit.php?user_id=${u.id}") }))
+        j.set("authorName", bp.core.J.str(u.display_name))
+        j.set("authorLink", bp.core.J.str(if u.id == c.user.id { admin_url(env, "profile.php") } else { admin_url(env, "user-edit.php?user_id=${u.id}") }))
     } else {
-        j.set("authorName", bp.blocks.J.str("(no author)"))
+        j.set("authorName", bp.core.J.str("(no author)"))
     }
     if p.post_parent > 0 && bp.db.get_post(p.post_parent)? is .Some(parent) && bp.core.user_can_read_post(c.user, parent) {
-        j.set("uploadedToTitle", bp.blocks.J.str(shown_title(parent)))
-        j.set("uploadedToLink", bp.blocks.J.str(admin_url(env, "post.php?post=${parent.id}&action=edit")))
+        j.set("uploadedToTitle", bp.core.J.str(shown_title(parent)))
+        j.set("uploadedToLink", bp.core.J.str(admin_url(env, "post.php?post=${parent.id}&action=edit")))
     }
     if m.bytes > 0 {
-        j.set("filesizeInBytes", bp.blocks.J.int(m.bytes.to_i64()))
-        j.set("filesizeHumanReadable", bp.blocks.J.str(size_text(m.bytes)))
+        j.set("filesizeInBytes", bp.core.J.int(m.bytes.to_i64()))
+        j.set("filesizeHumanReadable", bp.core.J.str(size_text(m.bytes)))
     }
-    j.set("context", bp.blocks.J.str(""))
+    j.set("context", bp.core.J.str(""))
     if m.kind == "image" { add_sizes(env, m, mut j) }
-    let compat = bp.blocks.J.obj()
-    compat.set("item", bp.blocks.J.str(""))
-    compat.set("meta", bp.blocks.J.str(""))
+    let compat = bp.core.J.obj()
+    compat.set("item", bp.core.J.str(""))
+    compat.set("meta", bp.core.J.str(""))
     j.set("compat", compat)
     j
 }
 
-priv fn add_sizes(env: AdminEnv, m: MediaItem, mut j: bp.blocks.J) {
-    let sizes = bp.blocks.J.obj()
+priv fn add_sizes(env: AdminEnv, m: MediaItem, mut j: bp.core.J) {
+    let sizes = bp.core.J.obj()
     let base = "${site_url(env)}/wp-content/uploads/${m.folder}"
     for name in ["thumbnail", "medium", "large"] {
         let s = m.meta.copy_at(["sizes", name.clone()])
         if s.str_at(["file"]).is_empty() { continue }
         let w = s.i64_or("width", 0)
         let h = s.i64_or("height", 0)
-        let one = bp.blocks.J.obj()
-        one.set("height", bp.blocks.J.int(h))
-        one.set("width", bp.blocks.J.int(w))
-        one.set("url", bp.blocks.J.str("$base${s.str_at(["file"])}"))
-        one.set("orientation", bp.blocks.J.str(shape(w, h)))
+        let one = bp.core.J.obj()
+        one.set("height", bp.core.J.int(h))
+        one.set("width", bp.core.J.int(w))
+        one.set("url", bp.core.J.str("$base${s.str_at(["file"])}"))
+        one.set("orientation", bp.core.J.str(shape(w, h)))
         sizes.set(name, one)
     }
-    let full = bp.blocks.J.obj()
-    full.set("url", bp.blocks.J.str(m.url))
-    full.set("height", bp.blocks.J.int(m.height))
-    full.set("width", bp.blocks.J.int(m.width))
-    full.set("orientation", bp.blocks.J.str(shape(m.width, m.height)))
+    let full = bp.core.J.obj()
+    full.set("url", bp.core.J.str(m.url))
+    full.set("height", bp.core.J.int(m.height))
+    full.set("width", bp.core.J.int(m.width))
+    full.set("orientation", bp.core.J.str(shape(m.width, m.height)))
     sizes.set("full", full)
     let original = m.meta.str_at(["original_image"])
     if !original.is_empty() {
-        j.set("originalImageURL", bp.blocks.J.str("$base$original"))
-        j.set("originalImageName", bp.blocks.J.str(original))
+        j.set("originalImageURL", bp.core.J.str("$base$original"))
+        j.set("originalImageName", bp.core.J.str(original))
     }
-    j.set("height", bp.blocks.J.int(m.height))
-    j.set("width", bp.blocks.J.int(m.width))
-    j.set("orientation", bp.blocks.J.str(shape(m.width, m.height)))
+    j.set("height", bp.core.J.int(m.height))
+    j.set("width", bp.core.J.int(m.width))
+    j.set("orientation", bp.core.J.str(shape(m.width, m.height)))
     j.set("sizes", sizes)
 }
 
@@ -632,17 +632,17 @@ priv fn add_sizes(env: AdminEnv, m: MediaItem, mut j: bp.blocks.J) {
 // ---------------------------------------------------------------------------
 
 /// `wp_send_json_success()` and `wp_send_json_error()`.
-priv fn json_reply(ok: bool, move data: bp.blocks.J) -> str {
-    let j = bp.blocks.J.obj()
-    j.set("success", bp.blocks.J.bool(ok))
+priv fn json_reply(ok: bool, move data: bp.core.J) -> str {
+    let j = bp.core.J.obj()
+    j.set("success", bp.core.J.bool(ok))
     j.set("data", move data)
     j.encode()
 }
 
-priv fn upload_error(message: str, filename: str) -> bp.blocks.J {
-    let d = bp.blocks.J.obj()
-    d.set("message", bp.blocks.J.str(message))
-    d.set("filename", bp.blocks.J.str(filename))
+priv fn upload_error(message: str, filename: str) -> bp.core.J {
+    let d = bp.core.J.obj()
+    d.set("message", bp.core.J.str(message))
+    d.set("filename", bp.core.J.str(filename))
     d
 }
 

@@ -7,7 +7,7 @@ namespace bp.front
 /// Blocks whose HTML depends on the post around them.
 const POST_BLOCKS: [str; 6] = ["core/avatar", "core/post-author-biography", "core/post-comments-count", "core/post-comments-link", "core/post-time-to-read", "bp/comments-cta"]
 
-priv fn own_block(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Block, a: bp.blocks.J, pl: Place) -> bp.blocks.Block needs { bp.db.Database, bp.db.Io, bp.core.Secrets } fails { bp.core.BpError } {
+priv fn own_block(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Block, a: bp.core.J, pl: Place) -> bp.blocks.Block needs { bp.db.Database, bp.db.Io, bp.core.Secrets } fails { bp.core.BpError } {
     let by_comment = pl.comment.is_some() && x.name == "core/avatar"
     if in_list(POST_BLOCKS, x.name) && !by_comment && !a.has("userId") {
         let class = if x.name == "core/avatar" { "" } else { text_class(a) }
@@ -50,7 +50,7 @@ priv fn own_block(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Bloc
 }
 
 /// A block that depends on one post.
-priv fn post_block_html(env: FrontEnv, info: PageInfo, name: str, a: bp.blocks.J, wrap: str, p: bp.core.Post, facts: PostFacts) -> str {
+priv fn post_block_html(env: FrontEnv, info: PageInfo, name: str, a: bp.core.J, wrap: str, p: bp.core.Post, facts: PostFacts) -> str {
     let url = post_url(p, facts, env.config, env.registry)
     let title = title_of(p)
     let open = p.comment_status == "open"
@@ -93,7 +93,7 @@ priv fn word_count(html: str) -> i64 {
     words
 }
 
-priv fn reading_text(p: bp.core.Post, a: bp.blocks.J) -> str {
+priv fn reading_text(p: bp.core.Post, a: bp.core.J) -> str {
     let words = if p.post_password.len() > 0 { 0 } else { word_count(p.post_content) }
     if a.s("displayMode") == "words" { return "${thousands(words)} word${if words == 1 { "" } else { "s" }}" }
     let rate = std.num.max(1, a.i64_or("averageReadingSpeed", 189))
@@ -106,7 +106,7 @@ priv fn reading_text(p: bp.core.Post, a: bp.blocks.J) -> str {
     "$n minute${if n == 1 { "" } else { "s" }}"
 }
 
-priv fn avatar_block(env: FrontEnv, a: bp.blocks.J, wrap: str, name: str, email: str, url: str) -> str {
+priv fn avatar_block(env: FrontEnv, a: bp.core.J, wrap: str, name: str, email: str, url: str) -> str {
     let size = std.num.clamp(a.i64_or("size", 96), 1, 1024)
     let img = avatar_img(email, size, "$name Avatar", "wp-block-avatar__image", avatar_style(a))
     if a.truthy("isLink") && url.len() > 0 {
@@ -118,7 +118,7 @@ priv fn avatar_block(env: FrontEnv, a: bp.blocks.J, wrap: str, name: str, email:
 }
 
 /// The corners of an avatar; it is what the block's border controls are used for.
-priv fn avatar_style(a: bp.blocks.J) -> str {
+priv fn avatar_style(a: bp.core.J) -> str {
     let r = a.copy_at(["style", "border", "radius"])
     let css = ""
     if r.kind == .Obj {
@@ -129,7 +129,7 @@ priv fn avatar_style(a: bp.blocks.J) -> str {
     if css.len() > 0 { " style=\"${esc(css)}\"" } else { "" }
 }
 
-priv fn social_link(env: FrontEnv, a: bp.blocks.J, pl: Place) -> str {
+priv fn social_link(env: FrontEnv, a: bp.core.J, pl: Place) -> str {
     let url = a.s("url")
     if url.len() == 0 { return "" }
     let service = if a.s("service").len() > 0 { a.s("service") } else { "Icon" }
@@ -162,7 +162,7 @@ pub fn is_archive(info: PageInfo) -> bool { in_list(["category", "tag", "taxonom
 /// Text from a visitor cannot be a shortcode.
 priv fn no_shortcodes(s: str) -> str { s.replace("[", "&#091;") }
 
-priv fn query_title(env: FrontEnv, info: PageInfo, a: bp.blocks.J) -> str {
+priv fn query_title(env: FrontEnv, info: PageInfo, a: bp.core.J) -> str {
     let kind = a.s("type")
     let title = ""
     if kind == "archive" && is_archive(info) { title = archive_title(info, !a.has("showPrefix") || a.truthy("showPrefix")) }
@@ -174,7 +174,7 @@ priv fn query_title(env: FrontEnv, info: PageInfo, a: bp.blocks.J) -> str {
     "<$tag ${wrapper_attrs(env.theme, "core/query-title", a, if align.len() > 0 { "has-text-align-$align" } else { "" })}>$title</$tag>"
 }
 
-priv fn query_total(env: FrontEnv, a: bp.blocks.J, q: LoopInfo) -> str {
+priv fn query_total(env: FrontEnv, a: bp.core.J, q: LoopInfo) -> str {
     let start = if q.total == 0 { 0 } else { (q.page - 1) * q.per_page + 1 }
     let end = std.num.min(start + q.per_page - 1, q.total)
     let text = if a.s("displayType") != "range-display" { "${q.total} result${if q.total == 1 { "" } else { "s" }} found" } else if start == end { "Displaying $start of ${q.total}" } else { "Displaying $start – $end of ${q.total}" }
@@ -184,7 +184,7 @@ priv fn query_total(env: FrontEnv, a: bp.blocks.J, q: LoopInfo) -> str {
 /// The address of a page of a loop.
 priv fn loop_url(env: FrontEnv, info: PageInfo, q: LoopInfo, page: i64) -> str { if q.inherit { paged_url(info.url, page, env.config) } else { bp.core.add_query_arg(paged_url(info.url, info.listing.page, env.config), q.key, "$page") } }
 
-priv fn page_step(env: FrontEnv, info: PageInfo, name: str, a: bp.blocks.J, q: LoopInfo) -> str {
+priv fn page_step(env: FrontEnv, info: PageInfo, name: str, a: bp.core.J, q: LoopInfo) -> str {
     let next = name == "core/query-pagination-next"
     if (next && q.page >= q.pages) || (!next && (q.page <= 1 || (!q.inherit && q.page > q.pages))) { return "" }
     let kind = if next { "next" } else { "previous" }
@@ -225,12 +225,12 @@ priv fn number_links(env: FrontEnv, info: PageInfo, q: LoopInfo, mid: i64) -> st
     std.text.join(out, "\n")
 }
 
-priv fn page_numbers(env: FrontEnv, info: PageInfo, a: bp.blocks.J, q: LoopInfo) -> str {
+priv fn page_numbers(env: FrontEnv, info: PageInfo, a: bp.core.J, q: LoopInfo) -> str {
     let links = number_links(env, info, q, std.num.clamp(a.i64_or("midSize", 2), 0, 10))
     if links.len() == 0 { "" } else { "<div ${wrapper_attrs(env.theme, "core/query-pagination-numbers", a, "")}>$links</div>" }
 }
 
-priv fn term_block(env: FrontEnv, info: PageInfo, name: str, a: bp.blocks.J) -> str {
+priv fn term_block(env: FrontEnv, info: PageInfo, name: str, a: bp.core.J) -> str {
     let .Some(t) = info.term else { return "" }
     let wrap = wrapper_attrs(env.theme, name, a, text_class(a))
     match name {
@@ -263,7 +263,7 @@ pub fn neighbour_id(p: bp.core.Post, next: bool) -> Option<i64> needs { bp.db.Da
     if res.rows.len() == 0 { .None } else { .Some(bp.db.col_i64(res.rows[0], 0)) }
 }
 
-priv fn neighbour_link(env: FrontEnv, a: bp.blocks.J, pl: Place) -> str needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
+priv fn neighbour_link(env: FrontEnv, a: bp.core.J, pl: Place) -> str needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     let .Some(here) = pl.post else { return "" }
     if pl.in_loop { return "" }
     let next = a.s("type") != "previous"
@@ -322,7 +322,7 @@ struct MenuStyle {
     overlay: str
 }
 
-priv fn page_list(env: FrontEnv, info: PageInfo, mut b: Build, a: bp.blocks.J, pl: Place) -> str needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
+priv fn page_list(env: FrontEnv, info: PageInfo, mut b: Build, a: bp.core.J, pl: Place) -> str needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     let rows = menu_pages(env, mut b)?
     if rows.len() == 0 { return "" }
     let nav = pl.nav
@@ -381,7 +381,7 @@ priv fn page_items(env: FrontEnv, rows: [PageRow], parent: i64, depth: u64, m: M
     out
 }
 
-priv fn home_link(env: FrontEnv, info: PageInfo, a: bp.blocks.J, pl: Place) -> str {
+priv fn home_link(env: FrontEnv, info: PageInfo, a: bp.core.J, pl: Place) -> str {
     let class = "wp-block-home-link wp-block-navigation-item"
     if pl.nav.has("fontSize") { class.push(" has-${pl.nav.s("fontSize")}-font-size") }
     let label = if a.s("label").len() > 0 { bp.core.kses_post(a.s("label")) } else { "Home" }
@@ -396,7 +396,7 @@ priv fn logout_url(env: FrontEnv, info: PageInfo, back: str) -> str needs { bp.c
     "${site_of(env.config)}/wp-login.php?action=logout${if back.len() > 0 { "&redirect_to=${bp.core.url_encode(back)}" } else { "" }}&_wpnonce=${bp.core.wp_create_nonce("log-out", id, info.token, info.now)}"
 }
 
-priv fn loginout(env: FrontEnv, info: PageInfo, a: bp.blocks.J) -> str needs { bp.core.Secrets } {
+priv fn loginout(env: FrontEnv, info: PageInfo, a: bp.core.J) -> str needs { bp.core.Secrets } {
     let back = if a.truthy("redirectToCurrent") || !a.has("redirectToCurrent") { info.url.clone() } else { "" }
     let inside = info.user.is_some()
     let link = if inside { "<a rel=\"nofollow\" href=\"${esc_url(logout_url(env, info, back))}\">Log out</a>" } else { "<a rel=\"nofollow\" href=\"${esc_url(login_url(env, back))}\">Log in</a>" }
@@ -406,7 +406,7 @@ priv fn loginout(env: FrontEnv, info: PageInfo, a: bp.blocks.J) -> str needs { b
 // Lists.
 
 /// `wp_get_archives()` by month or year.
-priv fn archives(env: FrontEnv, a: bp.blocks.J) -> str needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
+priv fn archives(env: FrontEnv, a: bp.core.J) -> str needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     let yearly = a.s("type") == "yearly"
     let rows: Vec<(str, str, i64)> = []
     for m in bp.db.get_month_counts("post")? {
@@ -433,7 +433,7 @@ priv fn archives(env: FrontEnv, a: bp.blocks.J) -> str needs { bp.db.Database, b
 }
 
 /// `wp_tag_cloud()`: the most used terms by name, larger ones for more posts.
-priv fn tag_cloud(env: FrontEnv, a: bp.blocks.J) -> str needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
+priv fn tag_cloud(env: FrontEnv, a: bp.core.J) -> str needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     let taxonomy = if a.s("taxonomy").len() > 0 { a.s("taxonomy") } else { "post_tag" }
     let .Some(d) = env.registry.get_taxonomy(taxonomy) else { return "" }
     if !d.public { return "" }

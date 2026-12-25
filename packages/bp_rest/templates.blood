@@ -27,7 +27,7 @@ priv fn tmpl_id(t: Tmpl) -> str { "${t.theme}//${t.slug}" }
 
 /// Title and description WordPress gives a template by its name.
 priv fn default_type(slug: str) -> Option<(str, str)> {
-    for t in (bp.blocks.J.parse(DEFAULT_TEMPLATE_TYPES) ?? bp.blocks.J.list()).items { if t.str_at(["slug"]) == slug { return .Some((t.str_at(["title"]), t.str_at(["description"]))) } }
+    for t in (bp.core.J.parse(DEFAULT_TEMPLATE_TYPES) ?? bp.core.J.list()).items { if t.str_at(["slug"]) == slug { return .Some((t.str_at(["title"]), t.str_at(["description"]))) } }
     .None
 }
 
@@ -36,9 +36,9 @@ priv fn inject_theme(mut blocks: Vec<bp.blocks.Block>, theme: str, depth: u64) {
     if depth > bp.blocks.MAX_BLOCK_DEPTH { return }
     for b in mut blocks {
         if b.name == "core/template-part" {
-            let a = bp.blocks.J.parse(b.attrs_json) ?? bp.blocks.J.obj()
+            let a = bp.core.J.parse(b.attrs_json) ?? bp.core.J.obj()
             if !a.has("theme") {
-                a.set("theme", bp.blocks.J.str(theme))
+                a.set("theme", bp.core.J.str(theme))
                 b.attrs_json = a.encode()
             }
         }
@@ -49,7 +49,7 @@ priv fn inject_theme(mut blocks: Vec<bp.blocks.Block>, theme: str, depth: u64) {
 priv fn template_dirs(kind: str) -> [str; 2] { if kind == "wp_template" { ["templates", "block-templates"] } else { ["parts", "block-template-parts"] } }
 
 /// `_build_block_template_result_from_file()`
-priv fn file_template(x: Cx, kind: str, slug: str, theme: bp.blocks.J) -> Option<Tmpl> needs { RestServices } {
+priv fn file_template(x: Cx, kind: str, slug: str, theme: bp.core.J) -> Option<Tmpl> needs { RestServices } {
     if !is_safe_name(slug) { return .None }
     let name = x.env.config.active_theme
     let text = ""
@@ -62,7 +62,7 @@ priv fn file_template(x: Cx, kind: str, slug: str, theme: bp.blocks.J) -> Option
     .Some(t)
 }
 
-priv fn describe_file(mut t: Tmpl, theme: bp.blocks.J) {
+priv fn describe_file(mut t: Tmpl, theme: bp.core.J) {
     if t.kind == "wp_template" {
         for c in theme.copy_at(["customTemplates"]).items {
             if c.str_at(["name"]) != t.slug { continue }
@@ -85,14 +85,14 @@ priv fn describe_file(mut t: Tmpl, theme: bp.blocks.J) {
 
 /// `_filter_block_template_part_area()`
 priv fn known_area(area: str) -> str {
-    for a in (bp.blocks.J.parse(TEMPLATE_PART_AREAS) ?? bp.blocks.J.list()).items { if a.str_at(["area"]) == area { return area.clone() } }
+    for a in (bp.core.J.parse(TEMPLATE_PART_AREAS) ?? bp.core.J.list()).items { if a.str_at(["area"]) == area { return area.clone() } }
     "uncategorized"
 }
 
 /// `_build_block_template_result_from_post()`
 priv fn post_template(x: Cx, p: bp.core.Post, theme: str) -> Tmpl needs { RestServices } fails { bp.core.BpError } {
     let t = Tmpl { slug: p.post_name.clone(), theme: theme.clone(), kind: p.post_type.clone(), content: p.post_content.clone(), title: p.post_title.clone(), description: p.post_excerpt.clone(), source: "custom", status: p.post_status.clone(), wp_id: p.id, author: p.post_author, date: p.post_date.clone(), modified: p.post_modified.clone() }
-    let meta = bp.blocks.J.parse(p.meta_json) ?? bp.blocks.J.obj()
+    let meta = bp.core.J.parse(p.meta_json) ?? bp.core.J.obj()
     t.origin = meta.str_at(["origin"])
     for dir in template_dirs(t.kind) { if is_safe_name(t.slug) && file_exists("${theme_path(x, theme)}/$dir/${t.slug}.html") { t.has_file = true } }
     if t.kind == "wp_template" {
@@ -183,38 +183,38 @@ priv fn author_text(x: Cx, t: Tmpl) -> str needs { RestServices } fails { bp.cor
 }
 
 /// `prepare_item_for_response()`; `self_path` and `extra` are for revisions.
-priv fn template_json(x: Cx, r: Req, t: Tmpl, patterns: [PatternDef]) -> bp.blocks.J needs { RestServices } fails { bp.core.BpError } {
+priv fn template_json(x: Cx, r: Req, t: Tmpl, patterns: [PatternDef]) -> bp.core.J needs { RestServices } fails { bp.core.BpError } {
     let f = r.f
     let part = t.kind == "wp_template_part"
-    let j = bp.blocks.J.obj()
-    j.set("id", bp.blocks.J.str(tmpl_id(t)))
-    j.set("theme", bp.blocks.J.str(t.theme))
+    let j = bp.core.J.obj()
+    j.set("id", bp.core.J.str(tmpl_id(t)))
+    j.set("theme", bp.core.J.str(t.theme))
     if has(f, "content") {
         let blocks = resolve_patterns(bp.blocks.parse_blocks(t.content), patterns, [])
         if t.source == "theme" { inject_theme(mut blocks, t.theme, 0) }
         let raw = bp.blocks.serialize_blocks(blocks)
-        let c = bp.blocks.J.obj()
-        c.set("raw", bp.blocks.J.str(raw))
-        if has(f, "content.block_version") { c.set("block_version", bp.blocks.J.int(block_version(raw))) }
+        let c = bp.core.J.obj()
+        c.set("raw", bp.core.J.str(raw))
+        if has(f, "content.block_version") { c.set("block_version", bp.core.J.int(block_version(raw))) }
         j.set("content", c)
     }
-    j.set("slug", bp.blocks.J.str(t.slug))
-    j.set("source", bp.blocks.J.str(t.source))
-    j.set("origin", if t.origin.len() > 0 { bp.blocks.J.str(t.origin) } else { bp.blocks.J.null() })
-    j.set("type", bp.blocks.J.str(t.kind))
-    j.set("description", bp.blocks.J.str(t.description))
+    j.set("slug", bp.core.J.str(t.slug))
+    j.set("source", bp.core.J.str(t.source))
+    j.set("origin", if t.origin.len() > 0 { bp.core.J.str(t.origin) } else { bp.core.J.null() })
+    j.set("type", bp.core.J.str(t.kind))
+    j.set("description", bp.core.J.str(t.description))
     j.set("title", both(t.title, if t.wp_id > 0 { bp.core.wptexturize(t.title) } else { t.title }))
-    j.set("status", bp.blocks.J.str(t.status))
-    j.set("wp_id", bp.blocks.J.int(t.wp_id))
-    j.set("has_theme_file", bp.blocks.J.bool(t.has_file))
-    if !part { j.set("is_custom", bp.blocks.J.bool(t.is_custom)) }
-    j.set("author", bp.blocks.J.int(t.author))
-    if part { j.set("area", bp.blocks.J.str(t.area)) }
-    j.set("modified", if t.modified.len() > 0 { bp.blocks.J.str(t.modified) } else { bp.blocks.J.null() })
-    j.set("date", if t.date.len() > 0 { bp.blocks.J.str(t.date) } else { bp.blocks.J.null() })
-    if has(f, "author_text") { j.set("author_text", bp.blocks.J.str(author_text(x, t)?)) }
-    j.set("original_source", bp.blocks.J.str(original_source(t)))
-    let out = bp.blocks.J.obj()
+    j.set("status", bp.core.J.str(t.status))
+    j.set("wp_id", bp.core.J.int(t.wp_id))
+    j.set("has_theme_file", bp.core.J.bool(t.has_file))
+    if !part { j.set("is_custom", bp.core.J.bool(t.is_custom)) }
+    j.set("author", bp.core.J.int(t.author))
+    if part { j.set("area", bp.core.J.str(t.area)) }
+    j.set("modified", if t.modified.len() > 0 { bp.core.J.str(t.modified) } else { bp.core.J.null() })
+    j.set("date", if t.date.len() > 0 { bp.core.J.str(t.date) } else { bp.core.J.null() })
+    if has(f, "author_text") { j.set("author_text", bp.core.J.str(author_text(x, t)?)) }
+    j.set("original_source", bp.core.J.str(original_source(t)))
+    let out = bp.core.J.obj()
     for i in 0..j.keys.len() { if f.names.contains(j.keys[i]) { out.set(j.keys[i], j.items[i].clone()) } }
     out
 }
@@ -235,7 +235,7 @@ priv fn template_links(x: Cx, r: Req, t: Tmpl) -> Vec<Link> needs { RestServices
     out
 }
 
-priv fn full_template(x: Cx, r: Req, t: Tmpl, patterns: [PatternDef]) -> bp.blocks.J needs { RestServices } fails { bp.core.BpError } {
+priv fn full_template(x: Cx, r: Req, t: Tmpl, patterns: [PatternDef]) -> bp.core.J needs { RestServices } fails { bp.core.BpError } {
     let j = template_json(x, r, t, patterns)?
     if r.f.links { with_links(j, template_links(x, r, t)?) } else { j }
 }
@@ -251,7 +251,7 @@ priv fn permit_templates(x: Cx, method: str) fails { RestErr } {
 
 priv fn templates_out(x: Cx, r: Req) -> Out needs { RestServices } fails { bp.core.BpError } {
     let patterns = load_patterns(x)
-    let list = bp.blocks.J.list()
+    let list = bp.core.J.list()
     for t in list_templates(x, post_type(r.route).slug)? {
         if given(r, "wp_id") && p_int(r, "wp_id") != t.wp_id { continue }
         if p_text(r, "area").len() > 0 && p_text(r, "area") != t.area { continue }
@@ -429,11 +429,11 @@ priv fn permit_template_history(x: Cx, r: Req, method: str) fails { RestErr } {
 }
 
 /// A revision looks like the template it is of, with its own content.
-priv fn template_rev_json(x: Cx, r: Req, t: Tmpl, v: bp.core.Revision, patterns: [PatternDef]) -> bp.blocks.J needs { RestServices } fails { bp.core.BpError } {
+priv fn template_rev_json(x: Cx, r: Req, t: Tmpl, v: bp.core.Revision, patterns: [PatternDef]) -> bp.core.J needs { RestServices } fails { bp.core.BpError } {
     let date = site_time(x, "${v.created_at}Z")?
     let own = Tmpl { content: v.post_content.clone(), title: v.post_title.clone(), description: v.post_excerpt.clone(), wp_id: v.id, author: v.author_id, date: date.clone(), modified: date, status: "inherit", ..t.clone() }
     let j = template_json(x, r, own, patterns)?
-    if has(r.f, "parent") { j.set("parent", bp.blocks.J.int(v.post_id)) }
+    if has(r.f, "parent") { j.set("parent", bp.core.J.int(v.post_id)) }
     if !r.f.links { return j }
     let base = "${x.root}${type_base(post_type(r.route))}/${tmpl_id(t)}"
     with_links(j, [link("self", "$base/${if v.is_autosave { "autosaves" } else { "revisions" }}/${v.id}"), link("parent", base)])
@@ -445,7 +445,7 @@ priv fn template_history(x: Cx, mut r: Req) -> Out needs { RestServices } fails 
     let patterns = load_patterns(x)
     match kind {
         .TemplateRevisions => {
-            let list = bp.blocks.J.list()
+            let list = bp.core.J.list()
             for v in bp.db.list_revisions(p.id)? { list.items.push(template_rev_json(x, r, t, v, patterns)?) }
             for v in bp.db.list_autosaves(p.id)? { list.items.push(template_rev_json(x, r, t, v, patterns)?) }
             let total = list.items.len().to_i64()
@@ -471,7 +471,7 @@ priv fn template_history(x: Cx, mut r: Req) -> Out needs { RestServices } fails 
         }
         _ => {
             if r.method == "GET" {
-                let list = bp.blocks.J.list()
+                let list = bp.core.J.list()
                 for v in bp.db.list_autosaves(p.id)? { list.items.push(template_rev_json(x, r, t, v, patterns)?) }
                 return answer(x, r, list)
             }

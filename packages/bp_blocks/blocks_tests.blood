@@ -9,13 +9,13 @@ priv fn read_data(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError
     std.sys.Fs.read_text(if std.sys.Fs.exists(here)? { here } else { "testdata/$name" })?
 }
 
-priv fn golden(name: str) -> J needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, NotFound } {
-    let .Some(j) = J.parse(read_data(name)?) else { fail NotFound {} }
+priv fn golden(name: str) -> bp.core.J needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, NotFound } {
+    let .Some(j) = bp.core.J.parse(read_data(name)?) else { fail NotFound {} }
     j
 }
 
 /// Equality of decoded JSON in PHP's terms: an empty list is an empty object, and 1.0 is 1.
-priv fn same_json(a: J, b: J) -> bool {
+priv fn same_json(a: bp.core.J, b: bp.core.J) -> bool {
     if a.is_arr() && b.is_arr() {
         if a.items.len() != b.items.len() { return false }
         if a.items.len() == 0 { return true }
@@ -69,25 +69,25 @@ test "text helpers match WordPress" {
 }
 
 /// Our blocks in the shape `parse_blocks()` returns.
-priv fn block_json(b: Block) -> J {
-    let j = J.obj()
-    j.set("blockName", if b.name.len() == 0 { J.null() } else { J.str(b.name) })
-    j.set("attrs", J.parse(b.attrs_json) ?? J.null())
-    let inner = J.list()
+priv fn block_json(b: Block) -> bp.core.J {
+    let j = bp.core.J.obj()
+    j.set("blockName", if b.name.len() == 0 { bp.core.J.null() } else { bp.core.J.str(b.name) })
+    j.set("attrs", bp.core.J.parse(b.attrs_json) ?? bp.core.J.null())
+    let inner = bp.core.J.list()
     for x in b.inner_blocks { inner.items.push(block_json(x)) }
     j.set("innerBlocks", inner)
-    j.set("innerHTML", J.str(b.inner_html))
-    let content = J.list()
+    j.set("innerHTML", bp.core.J.str(b.inner_html))
+    let content = bp.core.J.list()
     for c in b.inner_content {
-        content.items.push(match c { .Some(html) => J.str(html), .None => J.null() })
+        content.items.push(match c { .Some(html) => bp.core.J.str(html), .None => bp.core.J.null() })
     }
     j.set("innerContent", content)
     j
 }
 
 /// WordPress keeps `null` for attributes it could not decode; we use an empty object.
-priv fn without_null_attrs(mut j: J) {
-    if j.has("attrs") && j.get("attrs") is .None { j.set("attrs", J.obj()) }
+priv fn without_null_attrs(mut j: bp.core.J) {
+    if j.has("attrs") && j.get("attrs") is .None { j.set("attrs", bp.core.J.obj()) }
     for i in 0..j.items.len() { without_null_attrs(mut j.items[i]) }
 }
 
@@ -97,7 +97,7 @@ test "parse_blocks and serialize_blocks match WordPress on every delimiter form"
         assert cases.items.len() >= 36
         for c in cases.items {
             let doc = c.str_at(["doc"])
-            let got = J.list()
+            let got = bp.core.J.list()
             let blocks = parse_blocks(doc)
             for b in blocks { got.items.push(block_json(b)) }
             let want = c.copy_at(["blocks"])
@@ -172,14 +172,14 @@ test "attributes set in code are escaped so that they cannot end the comment" {
     let s = serialize_block(b)
     assert_text("escaped", s, "<!-- wp:x {\"a\":\"\\u002d\\u002d\\u003e \\u003cb\\u003e \\u0026 \\u0022q\\u0022 \\u005c\"} /-->")
     let back = parse_blocks(s)
-    let .Some(j) = J.parse(back[0].attrs_json) else { fail NotFound {} }
+    let .Some(j) = bp.core.J.parse(back[0].attrs_json) else { fail NotFound {} }
     assert j.str_at(["a"]) == "--> <b> & \"q\" \\"
 }
 
 test "the registry gives the editor the definitions WordPress gives it" {
     provide { std.sys.Host } {
         let reg = BlockRegistry.load_from_wp_dir(REF_WP)
-        let .Some(got) = J.parse(bootstrap_definitions_json(reg)) else { fail NotFound {} }
+        let .Some(got) = bp.core.J.parse(bootstrap_definitions_json(reg)) else { fail NotFound {} }
         let want = golden("defs.json")?
         std.test.assert_eq("blocks", got.items.len(), want.items.len())
         for i in 0..want.keys.len() {
@@ -239,14 +239,14 @@ test "plugin blocks register from fields or from a block.json" {
     reg.register_custom_block(BlockTypeDef { name: "kwikmotion/player", raw_block_json: r#"{"apiVersion":2,"title":"Player","viewScript":["file:./a.js","file:./b.js"],"style":"file:./s.css"}"# })
     let .Some(s) = reg.find("acme-notes/article-summary") else { fail NotFound {} }
     assert s.is_dynamic && s.editor_script_handles[0] == "acme-notes-editor"
-    let .Some(a) = J.parse(s.attributes_json) else { fail NotFound {} }
+    let .Some(a) = bp.core.J.parse(s.attributes_json) else { fail NotFound {} }
     assert a.has("summary") && a.has("lock") && a.has("align") && a.has("backgroundColor") && a.has("className")
     let .Some(k) = reg.find("kwikmotion/player") else { fail NotFound {} }
     assert k.api_version == 2 && k.title == "Player"
     std.test.assert_eq("handles", std.text.join(k.view_script_handles, " "), "kwikmotion-player-view-script kwikmotion-player-view-script-2")
     std.test.assert_eq("style", k.style_handles[0], "kwikmotion-player-style")
     let json = bootstrap_definitions_json(reg)
-    assert !json.contains("</script>") && J.parse(json) is .Some(_)
+    assert !json.contains("</script>") && bp.core.J.parse(json) is .Some(_)
     reg.register_custom_block(BlockTypeDef { name: "kwikmotion/player", title: "New" })
     assert reg.len() == 2
 }
@@ -266,7 +266,7 @@ test "the merged settings are WordPress's, and the editor gets them in its own s
     provide { std.sys.Host } {
         for name in ["twentytwentyfive", "twentytwentyfour", "twentytwentythree", "ipsum"] {
             let t = theme(name)
-            let .Some(got) = J.parse(t.settings_json()) else { fail NotFound {} }
+            let .Some(got) = bp.core.J.parse(t.settings_json()) else { fail NotFound {} }
             let want = golden("$name.settings.json")?
             for k in want.keys {
                 let a = got.copy_at([k.clone()])
@@ -280,7 +280,7 @@ test "the merged settings are WordPress's, and the editor gets them in its own s
             }
             std.test.assert_eq("$name sections", got.keys.len(), want.keys.len())
         }
-        let .Some(e) = J.parse(theme("ipsum").editor_settings_features_json()) else { fail NotFound {} }
+        let .Some(e) = bp.core.J.parse(theme("ipsum").editor_settings_features_json()) else { fail NotFound {} }
         for k in ["__experimentalFeatures", "colors", "gradients", "fontSizes", "spacingSizes", "styles", "disableCustomColors", "enableCustomSpacing"] { assert e.has(k) }
         assert e.copy_at(["colors"]).items.any({ c => c.str_at(["slug"]) == "accent-1" })
         assert e.copy_at(["styles"]).items.len() == 5 && e.at(["__experimentalFeatures", "color", "custom"]) is .None
@@ -293,11 +293,11 @@ test "shortcodes and their attributes match WordPress" {
         let st = ShortcodeState {}
         for c in all.copy_at(["shortcodes"]).items { assert_text(c.str_at(["in"]), do_shortcodes(c.str_at(["in"]), 0, [], mut st), c.str_at(["out"])) }
         for c in all.copy_at(["atts"]).items {
-            let got = J.obj()
-            for a in shortcode_atts(c.str_at(["in"])) { got.set(a.0, J.str(a.1)) }
+            let got = bp.core.J.obj()
+            for a in shortcode_atts(c.str_at(["in"])) { got.set(a.0, bp.core.J.str(a.1)) }
             let want = c.copy_at(["out"])
             if want.kind == .List {
-                let named = J.obj()
+                let named = bp.core.J.obj()
                 for i in 0..want.items.len() { named.set("$i", want.items[i].clone()) }
                 want = named
             }
@@ -334,7 +334,7 @@ test "embeds are built for known sites only, and cannot carry markup" {
     assert do_shortcodes("[embed]https://example.org/?a=1&b=2[/embed]", 0, [], mut st) == "<a href=\"https://example.org/?a=1&#038;b=2\">https://example.org/?a=1&amp;b=2</a>"
 }
 
-priv fn as_post(j: J) -> bp.core.Post {
+priv fn as_post(j: bp.core.J) -> bp.core.Post {
     bp.core.Post {
         id: j.i64_or("ID", 0)
         post_author: j.i64_or("post_author", 1)
@@ -349,7 +349,7 @@ priv fn as_post(j: J) -> bp.core.Post {
     }
 }
 
-priv fn as_term(j: J) -> bp.core.Term {
+priv fn as_term(j: bp.core.J) -> bp.core.Term {
     bp.core.Term { term_id: j.i64_or("term_id", 0), taxonomy: j.str_at(["taxonomy"]), name: j.str_at(["name"]), slug: j.str_at(["slug"]), parent: j.i64_or("parent", 0), count: j.i64_or("count", 0) }
 }
 
@@ -384,13 +384,13 @@ test "every block renders as in WordPress, with the same generated CSS" {
         // The case for embeds has a test of its own: do_blocks() leaves the link to a later filter.
         env.expand = false
         // The theme has a filter that gives the search block a label.
-        let search = J.parse(std.sys.Fs.read_text("$REF_WP/wp-includes/blocks/search/block.json")?) ?? J.obj()
-        search.set_at(["supports", "ariaLabel"], J.bool(true))
+        let search = bp.core.J.parse(std.sys.Fs.read_text("$REF_WP/wp-includes/blocks/search/block.json")?) ?? bp.core.J.obj()
+        search.set_at(["supports", "ariaLabel"], bp.core.J.bool(true))
         if def_from_block_json(search.encode(), true) is .Some(def) { env.registry.register(def) }
         let wrong = ""
         let seen: u64 = 0
         for line in read_data("render.jsonl")?.lines() {
-            let .Some(c) = J.parse(line) else { fail NotFound {} }
+            let .Some(c) = bp.core.J.parse(line) else { fail NotFound {} }
             let st = RenderState.new()
             let html = render_blocks_with(parse_blocks(c.str_at(["doc"])), ctx, env, mut st)
             let name = c.str_at(["name"])

@@ -18,7 +18,7 @@ priv fn load_comments(env: FrontEnv, mut b: Build, post_id: i64) -> Vec<bp.core.
     found
 }
 
-priv fn expand_comments(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Block, a: bp.blocks.J, pl: Place) -> bp.blocks.Block needs { bp.db.Database, bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
+priv fn expand_comments(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Block, a: bp.core.J, pl: Place) -> bp.blocks.Block needs { bp.db.Database, bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
     let .Some(p) = pl.post else { return finished(x, "") }
     if pl.in_loop || locked(p) { return finished(x, "") }
     let all = load_comments(env, mut b, p.id)?
@@ -83,7 +83,7 @@ priv fn commenter_name(c: bp.core.Comment) -> str { if c.comment_author.trim_vie
 priv fn comment_text(c: bp.core.Comment) -> str { no_shortcodes(bp.core.wpautop(bp.core.wptexturize(bp.core.kses_post(c.comment_content)))) }
 
 /// A block that stands for one comment.
-priv fn comment_block_html(env: FrontEnv, info: PageInfo, b: Build, name: str, a: bp.blocks.J, c: bp.core.Comment, pl: Place) -> str {
+priv fn comment_block_html(env: FrontEnv, info: PageInfo, b: Build, name: str, a: bp.core.J, c: bp.core.Comment, pl: Place) -> str {
     let .Some(p) = pl.post else { return "" }
     let who = commenter_name(c)
     let url = if c.comment_author_url == "http://" || c.comment_author_url == "https://" { "" } else { c.comment_author_url.clone() }
@@ -124,7 +124,7 @@ priv fn comment_block_html(env: FrontEnv, info: PageInfo, b: Build, name: str, a
     }
 }
 
-priv fn comments_title(env: FrontEnv, a: bp.blocks.J, pl: Place) -> str {
+priv fn comments_title(env: FrontEnv, a: bp.core.J, pl: Place) -> str {
     let .Some(p) = pl.post else { return "" }
     let n = p.comment_count
     if n == 0 || locked(p) { return "" }
@@ -139,7 +139,7 @@ priv fn comments_title(env: FrontEnv, a: bp.blocks.J, pl: Place) -> str {
 }
 
 /// `comment_form()` as block themes get it.
-priv fn comment_form(env: FrontEnv, info: PageInfo, a: bp.blocks.J, pl: Place) -> str needs { bp.core.Secrets } {
+priv fn comment_form(env: FrontEnv, info: PageInfo, a: bp.core.J, pl: Place) -> str needs { bp.core.Secrets } {
     let .Some(p) = pl.post else { return "" }
     if p.comment_status != "open" || locked(p) || pl.in_loop { return "" }
     let wrap = wrapper_attrs(env.theme, "core/post-comments-form", a, "comment-respond ${text_class(a)}".trim())
@@ -199,7 +199,7 @@ priv fn recent_comments(env: FrontEnv, post_id: Option<i64>, count: i64) -> Rece
     out
 }
 
-priv fn latest_comments(env: FrontEnv, a: bp.blocks.J) -> str needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
+priv fn latest_comments(env: FrontEnv, a: bp.core.J) -> str needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     let on = "displayAvatar"
     let avatars = !a.has(on) || a.truthy(on)
     let dates = !a.has("displayDate") || a.truthy("displayDate")

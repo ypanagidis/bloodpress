@@ -140,9 +140,9 @@ priv fn text_diff(old: str, new: str) -> str {
 // ---------------------------------------------------------------------------
 
 /// `wp_get_revision_ui_diff()` as JSON. Without `from`, everything in `to` is new.
-fn revision_diff(from: Option<bp.core.Revision>, to: bp.core.Revision) -> bp.blocks.J {
+fn revision_diff(from: Option<bp.core.Revision>, to: bp.core.Revision) -> bp.core.J {
     let old = if from is .Some(r) { r.clone() } else { bp.core.Revision {} }
-    let out = bp.blocks.J.list()
+    let out = bp.core.J.list()
     let shown = if to.post_title.is_empty() { "(no title)" } else { to.post_title.clone() }
     for (id, name, a, b) in [("post_title", "Title", old.post_title.clone(), shown.clone()), ("post_content", "Content", old.post_content.clone(), to.post_content.clone()), ("post_excerpt", "Excerpt", old.post_excerpt.clone(), to.post_excerpt.clone())] {
         let diff = text_diff(a, b)
@@ -151,10 +151,10 @@ fn revision_diff(from: Option<bp.core.Revision>, to: bp.core.Revision) -> bp.blo
             diff = "<table class=\"diff\"><colgroup><col class=\"content diffsplit left\"><col class=\"content diffsplit middle\"><col class=\"content diffsplit right\"></colgroup><tbody><tr><td>${esc_text(shown)}</td><td></td><td>${esc_text(shown)}</td></tr></tbody></table>"
         }
         if diff.is_empty() { continue }
-        let one = bp.blocks.J.obj()
-        one.set("id", bp.blocks.J.str(id))
-        one.set("name", bp.blocks.J.str(name))
-        one.set("diff", bp.blocks.J.str(diff))
+        let one = bp.core.J.obj()
+        one.set("id", bp.core.J.str(id))
+        one.set("name", bp.core.J.str(name))
+        one.set("diff", bp.core.J.str(diff))
         out.items.push(one)
     }
     out
@@ -181,23 +181,23 @@ fn all_revisions(env: AdminEnv, post_id: i64) -> Vec<bp.core.Revision> needs { b
     out
 }
 
-priv fn revision_json(env: AdminEnv, c: AdminCtx, post: bp.core.Post, r: bp.core.Revision, author: bp.core.User, current: bool) -> bp.blocks.J needs { bp.core.Secrets } {
+priv fn revision_json(env: AdminEnv, c: AdminCtx, post: bp.core.Post, r: bp.core.Revision, author: bp.core.User, current: bool) -> bp.core.J needs { bp.core.Secrets } {
     let when = bp.core.iso_to_unix(r.created_at) ?? 0
     let local = bp.core.unix_to_iso(when + c.tz_offset)
-    let j = bp.blocks.J.obj()
-    j.set("id", bp.blocks.J.int(r.id))
-    j.set("title", bp.blocks.J.str(post.post_title))
-    let who = bp.blocks.J.obj()
-    who.set("id", bp.blocks.J.int(r.author_id))
-    who.set("avatar", bp.blocks.J.str(if option(c, "show_avatars") == "1" { avatar(author.user_email, 32) } else { "" }))
-    who.set("name", bp.blocks.J.str(author.display_name))
+    let j = bp.core.J.obj()
+    j.set("id", bp.core.J.int(r.id))
+    j.set("title", bp.core.J.str(post.post_title))
+    let who = bp.core.J.obj()
+    who.set("id", bp.core.J.int(r.author_id))
+    who.set("avatar", bp.core.J.str(if option(c, "show_avatars") == "1" { avatar(author.user_email, 32) } else { "" }))
+    who.set("name", bp.core.J.str(author.display_name))
     j.set("author", who)
-    j.set("date", bp.blocks.J.str(php_date("M j, Y @ H:i", local)))
-    j.set("dateShort", bp.blocks.J.str(php_date("j M Y @ H:i", local)))
-    j.set("timeAgo", bp.blocks.J.str("${time_diff(when, c.now)} ago"))
-    j.set("autosave", bp.blocks.J.bool(r.is_autosave))
-    j.set("current", bp.blocks.J.bool(current))
-    j.set("restoreUrl", bp.blocks.J.str("${admin_url(env, "revision.php")}?revision=${r.id}&action=restore&_wpnonce=${nonce(env, c, "restore-post_${r.id}")}"))
+    j.set("date", bp.core.J.str(php_date("M j, Y @ H:i", local)))
+    j.set("dateShort", bp.core.J.str(php_date("j M Y @ H:i", local)))
+    j.set("timeAgo", bp.core.J.str("${time_diff(when, c.now)} ago"))
+    j.set("autosave", bp.core.J.bool(r.is_autosave))
+    j.set("current", bp.core.J.bool(current))
+    j.set("restoreUrl", bp.core.J.str("${admin_url(env, "revision.php")}?revision=${r.id}&action=restore&_wpnonce=${nonce(env, c, "restore-post_${r.id}")}"))
     j
 }
 
@@ -208,33 +208,33 @@ priv fn revisions_settings(env: AdminEnv, c: AdminCtx, post: bp.core.Post, selec
     for r in all {
         if !r.is_autosave { newest = r.id }
     }
-    let data = bp.blocks.J.list()
-    let ids = bp.blocks.J.list()
+    let data = bp.core.J.list()
+    let ids = bp.core.J.list()
     let previous: Option<bp.core.Revision> = .None
     let last: Option<bp.core.Revision> = .None
     let authors: Map<i64, bp.core.User> = Map.new()
     for r in all {
         if !authors.contains(r.author_id) { authors.insert(r.author_id, bp.db.get_user(r.author_id)? ?? bp.core.User {}) }
         data.items.push(revision_json(env, c, post, r, authors.lookup(r.author_id) ?? bp.core.User {}, r.id == newest))
-        ids.items.push(bp.blocks.J.int(r.id))
+        ids.items.push(bp.core.J.int(r.id))
         if (from > 0 && r.id == from) || (from == 0 && r.id == selected.id) { previous = if from > 0 { .Some(r.clone()) } else { last.clone() } }
         last = .Some(r.clone())
     }
     let before = if previous is .Some(p) { p.id } else { 0 }
-    let diffs = bp.blocks.J.list()
-    let one = bp.blocks.J.obj()
-    one.set("id", bp.blocks.J.str("$before:${selected.id}"))
+    let diffs = bp.core.J.list()
+    let one = bp.core.J.obj()
+    one.set("id", bp.core.J.str("$before:${selected.id}"))
     one.set("fields", revision_diff(previous, selected))
     diffs.items.push(one)
-    let j = bp.blocks.J.obj()
-    j.set("postId", bp.blocks.J.str("${post.id}"))
-    j.set("nonce", bp.blocks.J.str(nonce(env, c, "revisions-ajax-nonce")))
+    let j = bp.core.J.obj()
+    j.set("postId", bp.core.J.str("${post.id}"))
+    j.set("nonce", bp.core.J.str(nonce(env, c, "revisions-ajax-nonce")))
     j.set("revisionData", data)
-    j.set("to", bp.blocks.J.str("${selected.id}"))
-    j.set("from", bp.blocks.J.str("$before"))
+    j.set("to", bp.core.J.str("${selected.id}"))
+    j.set("from", bp.core.J.str("$before"))
     j.set("diffData", diffs)
-    j.set("baseUrl", bp.blocks.J.str("${site_path(env)}wp-admin/revision.php"))
-    j.set("compareTwoMode", bp.blocks.J.str(if from > 0 { "1" } else { "0" }))
+    j.set("baseUrl", bp.core.J.str("${site_path(env)}wp-admin/revision.php"))
+    j.set("compareTwoMode", bp.core.J.str(if from > 0 { "1" } else { "0" }))
     j.set("revisionIds", ids)
     "var _wpRevisionsSettings = ${script_json(j.encode())};"
 }

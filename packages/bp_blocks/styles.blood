@@ -67,7 +67,7 @@ const STYLE_DEFS: [StyleDef; 38] = [
 ]
 
 /// `wp_style_engine_get_styles()`. With `to_classes`, presets become class names instead of variables.
-priv fn style_engine(styles: J, to_classes: bool) -> StyleOut {
+priv fn style_engine(styles: bp.core.J, to_classes: bool) -> StyleOut {
     let out = StyleOut {}
     for d in STYLE_DEFS { apply_style(d, styles, to_classes, mut out) }
     out
@@ -83,7 +83,7 @@ priv fn put_decl(mut decls: Vec<(str, str)>, prop: str, value: str) {
     decls.push((prop.clone(), value.clone()))
 }
 
-priv fn apply_style(d: StyleDef, styles: J, to_classes: bool, mut out: StyleOut) {
+priv fn apply_style(d: StyleDef, styles: bp.core.J, to_classes: bool, mut out: StyleOut) {
     let .Some(group) = styles.get(d.group) else { return }
     if d.key.len() == 0 {
         apply_value(d, group, to_classes, mut out)
@@ -92,7 +92,7 @@ priv fn apply_style(d: StyleDef, styles: J, to_classes: bool, mut out: StyleOut)
     if group.get(d.key) is .Some(v) { apply_value(d, v, to_classes, mut out) }
 }
 
-priv fn apply_value(d: StyleDef, v: J, to_classes: bool, mut out: StyleOut) {
+priv fn apply_value(d: StyleDef, v: bp.core.J, to_classes: bool, mut out: StyleOut) {
     if v.is_empty() && !(v.kind == .Str && v.text == "0") { return }
     if d.class.len() > 0 && !v.is_empty() && !out.classes.contains(d.class) { out.classes.push(d.class.clone()) }
     if d.slug_class.len() > 0 && v.kind == .Str {

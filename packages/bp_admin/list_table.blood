@@ -179,7 +179,7 @@ fn dash(what: str) -> str { "<span aria-hidden=\"true\">&#8212;</span><span clas
 fn hidden_columns(env: AdminEnv, c: AdminCtx, screen: str) -> Vec<str> needs { bp.rest.RestServices } {
     let saved = (try bp.db.get_usermeta(c.user.id, "manage${screen}columnshidden")).ok() ?? []
     if saved.is_empty() { return [] }
-    let .Some(j) = bp.blocks.J.parse(saved[0]) else { return [] }
+    let .Some(j) = bp.core.J.parse(saved[0]) else { return [] }
     let out: Vec<str> = []
     for x in j.items {
         if !x.text.is_empty() { out.push(clean_key(x.text)) }

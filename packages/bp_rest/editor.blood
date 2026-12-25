@@ -13,40 +13,40 @@ priv fn permit_block_types(x: Cx, r: Req) fails { RestErr } {
 }
 
 /// A member of block.json, `null` when it is missing.
-priv fn raw_at(raw: bp.blocks.J, key: str) -> bp.blocks.J { raw.copy_at([key.clone()]) }
+priv fn raw_at(raw: bp.core.J, key: str) -> bp.core.J { raw.copy_at([key.clone()]) }
 
-priv fn first_or_null(items: Vec<str>) -> bp.blocks.J { if items.len() > 0 { bp.blocks.J.str(items[0]) } else { bp.blocks.J.null() } }
+priv fn first_or_null(items: Vec<str>) -> bp.core.J { if items.len() > 0 { bp.core.J.str(items[0]) } else { bp.core.J.null() } }
 
-priv fn list_or_empty(j: bp.blocks.J) -> bp.blocks.J { if j.is_arr() && j.items.len() > 0 { j.clone() } else { bp.blocks.J.list() } }
+priv fn list_or_empty(j: bp.core.J) -> bp.core.J { if j.is_arr() && j.items.len() > 0 { j.clone() } else { bp.core.J.list() } }
 
 /// JSON as PHP keeps it: an empty object is an empty array.
-priv fn php_empties(j: bp.blocks.J) -> bp.blocks.J {
+priv fn php_empties(j: bp.core.J) -> bp.core.J {
     if !j.is_arr() { return j.clone() }
-    if j.items.len() == 0 { return bp.blocks.J.list() }
+    if j.items.len() == 0 { return bp.core.J.list() }
     let out = j.clone()
     for one in mut out.items { if one.is_arr() { one = php_empties(one) } }
     out
 }
 
 /// Styles the active theme adds to blocks, from its PHP and its `styles` folder: block, style.
-priv fn theme_block_styles(x: Cx) -> Vec<(str, bp.blocks.J)> needs { std.sys.Fs } {
+priv fn theme_block_styles(x: Cx) -> Vec<(str, bp.core.J)> needs { std.sys.Fs } {
     let theme = x.env.config.active_theme
     let dir = theme_path(x, theme)
-    let out: Vec<(str, bp.blocks.J)> = []
+    let out: Vec<(str, bp.core.J)> = []
     for args in php_calls(read_file("$dir/functions.php"), "register_block_style", PhpSite { theme_uri: theme_uri(x, theme), home: home_url(x) }) {
         if args.len() < 2 { continue }
         let names = if args[0].is_arr() { as_strs(args[0]) } else { [args[0].scalar()].to_vec() }
-        let style = bp.blocks.J.obj()
+        let style = bp.core.J.obj()
         for key in ["name", "label", "inline_style", "style_handle", "is_default"] { if args[1].get(key) is .Some(v) { style.set(key, v.to_owned()) } }
         for n in names { out.push((n.clone(), style.clone())) }
     }
     for at in ["$dir/styles", "$dir/styles/blocks"] {
         for file in dir_names(at) {
             if !file.ends_with(".json") { continue }
-            let j = bp.blocks.J.parse(read_file("$at/$file")) ?? continue
+            let j = bp.core.J.parse(read_file("$at/$file")) ?? continue
             let slug = j.str_at(["slug"])
-            let style = bp.blocks.J.obj()
-            style.set("name", bp.blocks.J.str(if slug.len() > 0 { slug } else { bp.core.sanitize_title(j.str_at(["title"])) }))
+            let style = bp.core.J.obj()
+            style.set("name", bp.core.J.str(if slug.len() > 0 { slug } else { bp.core.sanitize_title(j.str_at(["title"])) }))
             style.set("label", j.copy_at(["title"]))
             for n in as_strs(j.copy_at(["blockTypes"])) { out.push((n.clone(), style.clone())) }
         }
@@ -55,28 +55,28 @@ priv fn theme_block_styles(x: Cx) -> Vec<(str, bp.blocks.J)> needs { std.sys.Fs 
 }
 
 /// `build_template_part_block_variations()`: the areas, then every template part there is.
-priv fn part_variations(x: Cx, areas: bp.blocks.J) -> bp.blocks.J needs { RestServices } fails { bp.core.BpError } {
+priv fn part_variations(x: Cx, areas: bp.core.J) -> bp.core.J needs { RestServices } fails { bp.core.BpError } {
     let parts = list_templates(x, "wp_template_part")?
-    let out = bp.blocks.J.list()
+    let out = bp.core.J.list()
     for a in areas.items {
         let one = a.clone()
         let used = false
         for t in parts { if t.area == a.str_at(["attributes", "area"]) { used = true } }
-        if used { one.set("scope", bp.blocks.J.list()) }
+        if used { one.set("scope", bp.core.J.list()) }
         out.items.push(one)
     }
-    let icons = bp.blocks.J.parse(TEMPLATE_PART_AREAS) ?? bp.blocks.J.list()
+    let icons = bp.core.J.parse(TEMPLATE_PART_AREAS) ?? bp.core.J.list()
     for t in parts {
-        let attrs = bp.blocks.J.obj()
-        for e in [("slug", t.slug.clone()), ("theme", t.theme.clone()), ("area", t.area.clone())] { attrs.set(e.0, bp.blocks.J.str(e.1)) }
-        let one = bp.blocks.J.obj()
-        one.set("name", bp.blocks.J.str("instance_${bp.core.sanitize_title(t.slug)}"))
-        one.set("title", bp.blocks.J.str(t.title))
+        let attrs = bp.core.J.obj()
+        for e in [("slug", t.slug.clone()), ("theme", t.theme.clone()), ("area", t.area.clone())] { attrs.set(e.0, bp.core.J.str(e.1)) }
+        let one = bp.core.J.obj()
+        one.set("name", bp.core.J.str("instance_${bp.core.sanitize_title(t.slug)}"))
+        one.set("title", bp.core.J.str(t.title))
         // PHP's `||` makes this true whatever the description is.
-        one.set("description", bp.blocks.J.str("1"))
+        one.set("description", bp.core.J.str("1"))
         one.set("attributes", attrs.clone())
-        one.set("scope", if t.area == "navigation-overlay" { bp.blocks.J.list() } else { str_list(["inserter"]) })
-        one.set("icon", bp.blocks.J.null())
+        one.set("scope", if t.area == "navigation-overlay" { bp.core.J.list() } else { str_list(["inserter"]) })
+        one.set("icon", bp.core.J.null())
         for i in icons.items { if i.str_at(["area"]) == t.area { one.set("icon", i.copy_at(["icon"])) } }
         one.set_at(["example", "attributes"], attrs)
         out.items.push(one)
@@ -84,8 +84,8 @@ priv fn part_variations(x: Cx, areas: bp.blocks.J) -> bp.blocks.J needs { RestSe
     out
 }
 
-priv fn block_type_json(x: Cx, r: Req, d: bp.blocks.BlockTypeDef, styles: Vec<(str, bp.blocks.J)>) -> bp.blocks.J needs { RestServices } fails { bp.core.BpError } {
-    let raw = bp.blocks.J.parse(d.raw_block_json) ?? bp.blocks.J.obj()
+priv fn block_type_json(x: Cx, r: Req, d: bp.blocks.BlockTypeDef, styles: Vec<(str, bp.core.J)>) -> bp.core.J needs { RestServices } fails { bp.core.BpError } {
+    let raw = bp.core.J.parse(d.raw_block_json) ?? bp.core.J.obj()
     let f = r.f
     let editor_styles = d.editor_style_handles.clone()
     let own_styles = d.style_handles.clone()
@@ -95,15 +95,15 @@ priv fn block_type_json(x: Cx, r: Req, d: bp.blocks.BlockTypeDef, styles: Vec<(s
         own_styles = ["wp-block-page-list-item"]
     }
     if d.name == "core/post-comments" { editor_styles = [] }
-    let j = bp.blocks.J.obj()
+    let j = bp.core.J.obj()
     if has(f, "attributes") { j.set("attributes", php_empties(d.attributes)) }
-    j.set("is_dynamic", bp.blocks.J.bool(d.is_dynamic))
-    j.set("api_version", bp.blocks.J.int(d.api_version))
-    j.set("name", bp.blocks.J.str(d.name))
-    j.set("title", bp.blocks.J.str(d.title))
-    j.set("description", bp.blocks.J.str(d.description))
-    j.set("icon", if d.icon.len() > 0 { bp.blocks.J.str(d.icon) } else { bp.blocks.J.null() })
-    j.set("category", if d.category.len() > 0 { bp.blocks.J.str(d.category) } else { bp.blocks.J.null() })
+    j.set("is_dynamic", bp.core.J.bool(d.is_dynamic))
+    j.set("api_version", bp.core.J.int(d.api_version))
+    j.set("name", bp.core.J.str(d.name))
+    j.set("title", bp.core.J.str(d.title))
+    j.set("description", bp.core.J.str(d.description))
+    j.set("icon", if d.icon.len() > 0 { bp.core.J.str(d.icon) } else { bp.core.J.null() })
+    j.set("category", if d.category.len() > 0 { bp.core.J.str(d.category) } else { bp.core.J.null() })
     j.set("keywords", list_or_empty(raw_at(raw, "keywords")))
     j.set("parent", raw_at(raw, "parent"))
     j.set("ancestor", raw_at(raw, "ancestor"))
@@ -116,7 +116,7 @@ priv fn block_type_json(x: Cx, r: Req, d: bp.blocks.BlockTypeDef, styles: Vec<(s
     for s in styles { if s.0 == d.name { looks.items.push(s.1.clone()) } }
     j.set("styles", looks)
     let domain = raw.str_at(["textdomain"])
-    j.set("textdomain", if domain.len() > 0 && domain != "default" { bp.blocks.J.str(domain) } else { bp.blocks.J.null() })
+    j.set("textdomain", if domain.len() > 0 && domain != "default" { bp.core.J.str(domain) } else { bp.core.J.null() })
     j.set("example", php_empties(raw_at(raw, "example")))
     j.set("editor_script_handles", str_list(d.editor_script_handles))
     j.set("script_handles", str_list(d.script_handles))
@@ -124,9 +124,9 @@ priv fn block_type_json(x: Cx, r: Req, d: bp.blocks.BlockTypeDef, styles: Vec<(s
     j.set("view_script_module_ids", str_list(d.view_script_module_ids))
     j.set("editor_style_handles", str_list(editor_styles))
     j.set("style_handles", str_list(own_styles))
-    j.set("view_style_handles", bp.blocks.J.list())
+    j.set("view_style_handles", bp.core.J.list())
     if has(f, "variations") {
-        let all = list_or_empty(if d.variations_json.len() > 0 { bp.blocks.J.parse(d.variations_json) ?? bp.blocks.J.list() } else { raw_at(raw, "variations") })
+        let all = list_or_empty(if d.variations_json.len() > 0 { bp.core.J.parse(d.variations_json) ?? bp.core.J.list() } else { raw_at(raw, "variations") })
         j.set("variations", if d.name == "core/template-part" { part_variations(x, all)? } else { all })
     }
     j.set("block_hooks", list_or_empty(raw_at(raw, "blockHooks")))
@@ -150,7 +150,7 @@ priv fn block_types_out(x: Cx, r: Req) -> Out needs { RestServices } fails { Res
         let .Some(d) = reg.find("$ns/${p_text(r, "name")}") else { fail err("rest_block_type_invalid", "Invalid block type.", 404) }
         return answer(x, r, block_type_json(x, r, d, styles)?)
     }
-    let list = bp.blocks.J.list()
+    let list = bp.core.J.list()
     // The blocks of the widgets screen are registered before all others.
     for first in [true, false] { for d in reg.blocks {
         if (d.name == "core/legacy-widget" || d.name == "core/widget-group") != first { continue }
@@ -177,10 +177,10 @@ priv fn block_preview(x: Cx, r: Req) -> Out needs { RestServices } fails { RestE
     let .Some(d) = x.env.render_env.registry.find(name) else { fail err("block_invalid", "Invalid block.", 404) }
     if !d.is_dynamic { fail err("block_invalid", "Invalid block.", 404) }
     let attrs = r.p.copy_at(["attributes"])
-    let schema = bp.blocks.J.obj()
-    schema.set("type", bp.blocks.J.str("object"))
+    let schema = bp.core.J.obj()
+    schema.set("type", bp.core.J.str("object"))
     schema.set("properties", d.attributes.clone())
-    schema.set("additionalProperties", bp.blocks.J.bool(false))
+    schema.set("additionalProperties", bp.core.J.bool(false))
     if !attrs.is_null() {
         match try validate(attrs, schema, "attributes") {
             .Ok(_) => { attrs = sanitize(attrs, schema) }
@@ -201,8 +201,8 @@ priv fn block_preview(x: Cx, r: Req) -> Out needs { RestServices } fails { RestE
     } }
     load_markup(x, mut ctx, bp.blocks.serialize_block(b), 0)?
     let st = bp.blocks.RenderState.new()
-    let j = bp.blocks.J.obj()
-    j.set("rendered", bp.blocks.J.str(bp.blocks.render_blocks_with([b], ctx, x.env.render_env, mut st)))
+    let j = bp.core.J.obj()
+    j.set("rendered", bp.core.J.str(bp.blocks.render_blocks_with([b], ctx, x.env.render_env, mut st)))
     answer(x, r, j)
 }
 
@@ -220,15 +220,15 @@ priv fn patterns_out(x: Cx, r: Req) -> Out needs { RestServices } {
         asked.push((q, "", "pattern-directory/theme"))
     }
     for a in asked {
-        for p in (directory_patterns(x, "page=1&per_page=100&order=desc&orderby=date${a.0}") ?? bp.blocks.J.list()).items {
+        for p in (directory_patterns(x, "page=1&per_page=100&order=desc&orderby=date${a.0}") ?? bp.core.J.list()).items {
             let slug = bp.core.sanitize_title(p.str_at(["title"]))
             let name = "${a.1}$slug"
             if names.contains(name) || names.contains("core/$slug") { continue }
-            let j = bp.blocks.J.obj()
-            j.set("name", bp.blocks.J.str(name))
+            let j = bp.core.J.obj()
+            j.set("name", bp.core.J.str(name))
             for key in ["title", "content", "description", "viewport_width", "categories", "keywords", "block_types"] { j.set(key, p.copy_at([key.clone()])) }
-            j.set("content", bp.blocks.J.str(hooked(p.str_at(["content"]), x.env.config.active_theme)))
-            j.set("source", bp.blocks.J.str(a.2))
+            j.set("content", bp.core.J.str(hooked(p.str_at(["content"]), x.env.config.active_theme)))
+            j.set("source", bp.core.J.str(a.2))
             names.push(name)
             list.items.push(j)
         }
@@ -238,12 +238,12 @@ priv fn patterns_out(x: Cx, r: Req) -> Out needs { RestServices } {
     for p in mut list.items {
         if !p.str_at(["content"]).contains("<!-- wp:pattern ") { continue }
         if all.len() == 0 { all = load_patterns(x) }
-        p.set("content", bp.blocks.J.str(bp.blocks.serialize_blocks(resolve_patterns(bp.blocks.parse_blocks(p.str_at(["content"])), all, []))))
+        p.set("content", bp.core.J.str(bp.blocks.serialize_blocks(resolve_patterns(bp.blocks.parse_blocks(p.str_at(["content"])), all, []))))
     }
     answer(x, r, list)
 }
 
-priv fn pattern_categories_out(x: Cx, r: Req) -> Out needs { RestServices } { answer(x, r, bp.blocks.J.parse(PATTERN_CATEGORIES) ?? bp.blocks.J.list()) }
+priv fn pattern_categories_out(x: Cx, r: Req) -> Out needs { RestServices } { answer(x, r, bp.core.J.parse(PATTERN_CATEGORIES) ?? bp.core.J.list()) }
 
 // Icons.
 
@@ -253,11 +253,11 @@ priv fn permit_icons(x: Cx, r: Req) fails { RestErr } {
 }
 
 /// WordPress's icons, from its manifest and the SVG files beside it.
-priv fn icons_json(x: Cx) -> bp.blocks.J needs { RestServices } {
+priv fn icons_json(x: Cx) -> bp.core.J needs { RestServices } {
     let now = std.sys.Clock.now()
     let key = x.env.config.wp_assets_dir
-    if bp.db.ObjectCache.get("rest_icons", key, now) is .Some(text) { if bp.blocks.J.parse(text) is .Some(j) { return j } }
-    let out = bp.blocks.J.list()
+    if bp.db.ObjectCache.get("rest_icons", key, now) is .Some(text) { if bp.core.J.parse(text) is .Some(j) { return j } }
+    let out = bp.core.J.list()
     let inc = "$key/wp-includes"
     let site = PhpSite { theme_uri: "", home: home_url(x) }
     let list = php_returned(read_file("$inc/assets/icon-library-manifest.php"), site)
@@ -265,11 +265,11 @@ priv fn icons_json(x: Cx) -> bp.blocks.J needs { RestServices } {
         let e = list.items[i]
         let file = e.str_at(["filePath"])
         if !is_safe_name(file) || !as_strs(e.copy_at(["collections"])).contains("core") { continue }
-        let j = bp.blocks.J.obj()
-        j.set("name", bp.blocks.J.str("core/${list.keys[i]}"))
+        let j = bp.core.J.obj()
+        j.set("name", bp.core.J.str("core/${list.keys[i]}"))
         j.set("label", e.copy_at(["label"]))
-        j.set("content", bp.blocks.J.str(read_file("$inc/images/icon-library/$file")))
-        j.set("collection", bp.blocks.J.str("core"))
+        j.set("content", bp.core.J.str(read_file("$inc/images/icon-library/$file")))
+        j.set("collection", bp.core.J.str("core"))
         j.set("keywords", list_or_empty(e.copy_at(["keywords"])))
         out.items.push(j)
     }
@@ -279,10 +279,10 @@ priv fn icons_json(x: Cx) -> bp.blocks.J needs { RestServices } {
 
 priv fn icons_out(x: Cx, r: Req) -> Out needs { RestServices } fails { RestErr } {
     if r.route.kind is .IconCollections | .IconCollection {
-        let j = bp.blocks.J.obj()
-        for e in [("slug", "core"), ("label", "WordPress"), ("description", "Default icon collection.")] { j.set(e.0, bp.blocks.J.str(e.1)) }
+        let j = bp.core.J.obj()
+        for e in [("slug", "core"), ("label", "WordPress"), ("description", "Default icon collection.")] { j.set(e.0, bp.core.J.str(e.1)) }
         if r.route.kind is .IconCollections {
-            let list = bp.blocks.J.list()
+            let list = bp.core.J.list()
             list.items.push(j)
             return answer(x, r, list)
         }
@@ -297,7 +297,7 @@ priv fn icons_out(x: Cx, r: Req) -> Out needs { RestServices } fails { RestErr }
     let set = p_text(r, "collection")
     if set.len() > 0 && set != "core" { fail err("rest_icon_collection_not_found", "Icon collection not found: \"$set\".", 404) }
     let search = std.text.lower(p_text(r, "search"))
-    let list = bp.blocks.J.list()
+    let list = bp.core.J.list()
     for i in all.items { if search.len() == 0 || std.text.lower(i.str_at(["name"])).contains(search) || std.text.lower(i.str_at(["label"])).contains(search) { list.items.push(i.clone()) } }
     answer(x, r, list)
 }
@@ -326,7 +326,7 @@ priv fn permit_entity(x: Cx, r: Req) fails { RestErr } {
     if !can(x, cap) { fail refuse(x, "rest_cannot_read", words.1) }
 }
 
-priv fn entity_entry(kind: Kind, key: str) -> Option<bp.blocks.J> {
+priv fn entity_entry(kind: Kind, key: str) -> Option<bp.core.J> {
     match kind {
         .ViewConfig => from_table(VIEW_CONFIGS, key)
         .EntityActions => from_table(ENTITY_ACTIONS, key)
@@ -345,24 +345,24 @@ priv fn entity_out(x: Cx, r: Req) -> Out needs { RestServices } {
     let model = if known { "$kind/$name" } else if pt is .Some(p) {
         if p.hierarchical && !(what is .ViewConfig) { "postType/page" } else { "postType/post" }
     } else if kind == "taxonomy" { "taxonomy/category" } else { "root/comment" }
-    let j = entity_entry(what, model) ?? bp.blocks.J.obj()
-    j.set("kind", bp.blocks.J.str(kind))
-    j.set("name", bp.blocks.J.str(name))
+    let j = entity_entry(what, model) ?? bp.core.J.obj()
+    j.set("kind", bp.core.J.str(kind))
+    j.set("name", bp.core.J.str(name))
     if !known { if pt is .Some(p) { fit_entity(mut j, p) } }
     if name == "wp_template" && what is .ViewConfig { name_theme(mut j, theme_name(x, x.env.config.active_theme)) }
     answer(x, r, j)
 }
 
 /// Titles for the type, and only the fields it supports.
-priv fn fit_entity(mut j: bp.blocks.J, pt: bp.core.PostTypeDef) {
+priv fn fit_entity(mut j: bp.core.J, pt: bp.core.PostTypeDef) {
     let lists = j.copy_at(["view_list"])
     if lists.items.len() > 0 {
-        lists.items[0].set("title", bp.blocks.J.str(pt.name))
+        lists.items[0].set("title", bp.core.J.str(pt.name))
         j.set("view_list", lists)
     }
     let fields = j.copy_at(["fields"])
     if fields.kind != .List { return }
-    let kept = bp.blocks.J.list()
+    let kept = bp.core.J.list()
     for one in fields.items {
         let id = one.str_at(["id"])
         let missing = false
@@ -374,10 +374,10 @@ priv fn fit_entity(mut j: bp.blocks.J, pt: bp.core.PostTypeDef) {
 }
 
 /// Templates are listed by their author, which for a theme's own is the theme.
-priv fn name_theme(mut j: bp.blocks.J, name: str) {
+priv fn name_theme(mut j: bp.core.J, name: str) {
     let lists = j.copy_at(["view_list"])
     if lists.items.len() < 2 { return }
-    lists.items[1] = bp.blocks.J.parse("{\"title\":${bp.blocks.J.str(name).encode()},\"slug\":${bp.blocks.J.str(name).encode()},\"view\":{\"filters\":[{\"field\":\"author\",\"operator\":\"is\",\"value\":${bp.blocks.J.str(name).encode()},\"isLocked\":true}]}}") ?? bp.blocks.J.obj()
+    lists.items[1] = bp.core.J.parse("{\"title\":${bp.core.J.str(name).encode()},\"slug\":${bp.core.J.str(name).encode()},\"view\":{\"filters\":[{\"field\":\"author\",\"operator\":\"is\",\"value\":${bp.core.J.str(name).encode()},\"isLocked\":true}]}}") ?? bp.core.J.obj()
     j.set("view_list", lists)
 }
 
@@ -396,8 +396,8 @@ priv fn fallback_out(x: Cx, r: Req) -> Out needs { RestServices } fails { bp.cor
         posts_changed(x)
         made
     }
-    let j = bp.blocks.J.obj()
-    j.set("id", bp.blocks.J.int(p.id))
+    let j = bp.core.J.obj()
+    j.set("id", bp.core.J.int(p.id))
     if r.f.links { j = with_links(j, [Link { allow: post_methods(x, p), ..embeddable("self", "${x.root}/wp/v2/navigation/${p.id}") }]) }
     answer(x, r, j)
 }
@@ -408,28 +408,28 @@ priv fn directory_error(code: str) -> RestErr { err(code, "An unexpected error o
 
 /// Patterns of the pattern directory in the form of the API, kept for an hour. A failure is
 /// remembered for a minute, so that the editor does not wait for it again and again.
-priv fn directory_patterns(x: Cx, query: str) -> Option<bp.blocks.J> needs { RestServices } {
+priv fn directory_patterns(x: Cx, query: str) -> Option<bp.core.J> needs { RestServices } {
     let now = std.sys.Clock.now()
     if bp.db.ObjectCache.get("rest_pattern_directory", query, now) is .Some(text) {
-        let kept = bp.blocks.J.parse(text) ?? bp.blocks.J.null()
+        let kept = bp.core.J.parse(text) ?? bp.core.J.null()
         return if kept.kind == .List { .Some(kept) } else { .None }
     }
-    let raw = bp.blocks.J.null()
-    if remote_get(x, "https://api.wordpress.org/patterns/1.0/?$query&locale=en_US&wp-version=${bp.core.url_encode(x.env.config.wp_version)}", 10_000_000) is .Some(got) { raw = bp.blocks.J.parse(std.text.from_utf8_lossy(got.body)) ?? bp.blocks.J.null() }
+    let raw = bp.core.J.null()
+    if remote_get(x, "https://api.wordpress.org/patterns/1.0/?$query&locale=en_US&wp-version=${bp.core.url_encode(x.env.config.wp_version)}", 10_000_000) is .Some(got) { raw = bp.core.J.parse(std.text.from_utf8_lossy(got.body)) ?? bp.core.J.null() }
     if raw.kind != .List {
         bp.db.ObjectCache.set("rest_pattern_directory", query, "null", 60_000_000_000, now)
         return .None
     }
-    let list = bp.blocks.J.list()
+    let list = bp.core.J.list()
     for p in raw.items {
-        let j = bp.blocks.J.obj()
-        j.set("id", bp.blocks.J.int(as_int(p.copy_at(["id"])).abs()))
-        j.set("title", bp.blocks.J.str(text_field(p.str_at(["title", "rendered"]))))
-        j.set("content", bp.blocks.J.str(bp.core.kses_post(p.str_at(["pattern_content"]))))
+        let j = bp.core.J.obj()
+        j.set("id", bp.core.J.int(as_int(p.copy_at(["id"])).abs()))
+        j.set("title", bp.core.J.str(text_field(p.str_at(["title", "rendered"]))))
+        j.set("content", bp.core.J.str(bp.core.kses_post(p.str_at(["pattern_content"]))))
         j.set("categories", str_list([bp.core.sanitize_title(c) for c in as_strs(p.copy_at(["category_slugs"]))]))
         j.set("keywords", str_list([text_field(k) for k in p.str_at(["meta", "wpop_keywords"]).split(",")]))
-        j.set("description", bp.blocks.J.str(text_field(p.str_at(["meta", "wpop_description"]))))
-        j.set("viewport_width", bp.blocks.J.int(as_int(p.copy_at(["meta", "wpop_viewport_width"])).abs()))
+        j.set("description", bp.core.J.str(text_field(p.str_at(["meta", "wpop_description"]))))
+        j.set("viewport_width", bp.core.J.int(as_int(p.copy_at(["meta", "wpop_viewport_width"])).abs()))
         j.set("block_types", str_list([text_field(k) for k in as_strs(p.copy_at(["meta", "wpop_block_types"]))]))
         list.items.push(j)
     }
@@ -449,38 +449,38 @@ priv fn directory_out(x: Cx, r: Req) -> Out needs { RestServices } fails { RestE
 }
 
 /// Plugins that add a block.
-priv fn directory_blocks(x: Cx, r: Req) -> bp.blocks.J needs { RestServices } fails { RestErr } {
+priv fn directory_blocks(x: Cx, r: Req) -> bp.core.J needs { RestServices } fails { RestErr } {
     let ask = "https://api.wordpress.org/plugins/info/1.2/?action=query_plugins&request[block]=${bp.core.url_encode(p_text(r, "term"))}&request[per_page]=${p_int(r, "per_page")}&request[page]=${p_int(r, "page")}&request[locale]=en_US&request[wp_version]=${bp.core.url_encode(x.env.config.wp_version)}"
     let failed = directory_error("plugins_api_failed")
     let .Some(got) = remote_get(x, ask, 10_000_000) else { fail failed }
-    let found = (bp.blocks.J.parse(std.text.from_utf8_lossy(got.body)) ?? fail failed).copy_at(["plugins"])
+    let found = (bp.core.J.parse(std.text.from_utf8_lossy(got.body)) ?? fail failed).copy_at(["plugins"])
     if !found.is_arr() { fail failed }
     let installed = plugin_names(x)
-    let list = bp.blocks.J.list()
+    let list = bp.core.J.list()
     for p in found.items {
         let blocks = p.copy_at(["blocks"])
         if blocks.items.len() == 0 { continue }
         let b = blocks.items[0]
         let slug = p.str_at(["slug"])
         let when = directory_time(p.str_at(["last_updated"]))
-        let j = bp.blocks.J.obj()
+        let j = bp.core.J.obj()
         j.set("name", b.copy_at(["name"]))
         j.set("title", if b.str_at(["title"]).len() > 0 { b.copy_at(["title"]) } else { p.copy_at(["name"]) })
         let words = std.text.split_whitespace(text_field(p.str_at(["short_description"])))
         let more = words.len() > 30
         words.truncate(30)
-        j.set("description", bp.blocks.J.str("${std.text.join(words, " ")}${if more { "..." } else { "" }}"))
-        j.set("id", bp.blocks.J.str(slug))
+        j.set("description", bp.core.J.str("${std.text.join(words, " ")}${if more { "..." } else { "" }}"))
+        j.set("id", bp.core.J.str(slug))
         j.set("rating", stars(p.copy_at(["rating"])))
-        j.set("rating_count", bp.blocks.J.int(as_int(p.copy_at(["num_ratings"]))))
-        j.set("active_installs", bp.blocks.J.int(as_int(p.copy_at(["active_installs"]))))
+        j.set("rating_count", bp.core.J.int(as_int(p.copy_at(["num_ratings"]))))
+        j.set("active_installs", bp.core.J.int(as_int(p.copy_at(["active_installs"]))))
         j.set("author_block_rating", stars(p.copy_at(["author_block_rating"])))
-        j.set("author_block_count", bp.blocks.J.int(as_int(p.copy_at(["author_block_count"]))))
-        j.set("author", bp.blocks.J.str(text_field(p.str_at(["author"]))))
+        j.set("author_block_count", bp.core.J.int(as_int(p.copy_at(["author_block_count"]))))
+        j.set("author", bp.core.J.str(text_field(p.str_at(["author"]))))
         let icon = p.str_at(["icons", "1x"])
-        j.set("icon", bp.blocks.J.str(if icon.len() > 0 { icon } else { "block-default" }))
-        j.set("last_updated", bp.blocks.J.str(cut(bp.core.unix_to_iso(when), 0, 19)))
-        j.set("humanized_updated", bp.blocks.J.str("${ago_text(x.now - when)} ago"))
+        j.set("icon", bp.core.J.str(if icon.len() > 0 { icon } else { "block-default" }))
+        j.set("last_updated", bp.core.J.str(cut(bp.core.unix_to_iso(when), 0, 19)))
+        j.set("humanized_updated", bp.core.J.str("${ago_text(x.now - when)} ago"))
         let links: Vec<Link> = [link("wp:install-plugin", "${x.root}/wp/v2/plugins?slug=${bp.core.url_encode(slug)}")]
         for n in installed { if n.starts_with("$slug/") { links.push(embeddable("wp:plugin", "${x.root}/wp/v2/plugins/$n")) } }
         list.items.push(if r.f.links { with_links(j, links) } else { j })
@@ -500,12 +500,12 @@ priv fn ago_text(seconds: i64) -> str {
 }
 
 /// Ratings come out of 100 and are shown out of 5.
-priv fn stars(j: bp.blocks.J) -> bp.blocks.J {
+priv fn stars(j: bp.core.J) -> bp.core.J {
     let v = as_num(j) / 20.0
     let text = ""
     std.text.push_f64(mut text, v, 2)
     while text.contains(".") && (text.ends_with("0") || text.ends_with(".")) { text = cut(text, 0, text.len() - 1) }
-    bp.blocks.J.num(text)
+    bp.core.J.num(text)
 }
 
 /// `2026-06-13 3:48pm GMT`
