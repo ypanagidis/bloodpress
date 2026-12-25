@@ -9,9 +9,28 @@ bp_server ─┬─ bp_admin ── bp_rest ─┐
 ```
 
 - One process has any number of workers. Cached pages are answered on the thread that reads the sockets.
-- A loaded site (`bp.server.AppState`) never changes. After a change of settings a new one takes its place, and requests that are running keep the old one.
-- Public pages stay in the page cache until something they show changes. Every page is stored with tags such as `post:5` and `term:3`, and a write makes those tags stale.
-- Reads of the database are cached in the process and, when there is one, in Redis.
+- A loaded site (`bp.server.AppState`, `bp.front.FrontEnv`, `bp.admin.AdminEnv`, `bp.rest.RestEnv`) is a pure immutable snapshot with zero connection pools, caches, or secret keys inside it. After a change of settings a new snapshot takes its place and `bp.front.PageStore.purge()` invalidates cached pages and advances the route epoch.
+- All runtime infrastructure is modeled as Blood `shareable service` layers composed at boot via `provide { ... }`.
+
+## Core Services
+
+Every stateful resource is injected through Blood's service/layer system (no globals, no hardcoded secrets, and automatic cleanup via `defer` inside owning layers):
+
+| Service | Layers | Responsibility |
+| --- | --- | --- |
+| `bp.core.Secrets` | `Secrets.FromKeys(keys, plugin_secrets)`, `Secrets.Fixed(keys)` | Auth cookies, nonces, JWT signing, and `PLUGIN_SECRET_*` keys. No default layer — callers must supply keys explicitly. |
+| `bp.db.Database` | `Database.Postgres(move db)`, `Database.Using(db)` | Single unified PostgreSQL 18 pool, transactions, query cache stats, and Redis-backed DB reads. |
+| `bp.db.ObjectCache` | `ObjectCache.Live(move cache)`, `ObjectCache.None` | Sharded in-process + optional Redis 7 object cache shared across REST, admin preloading, and front lists. |
+| `bp.search.Search` | `Search.Postgres`, `Search.Elasticsearch(cfg)` | Full-text + Greek-normalized trigram search, transparent PostgreSQL fallback on ES I/O errors, and post index sync. |
+| `bp.front.PageStore` | `PageStore.Memory(move cache)`, `PageStore.Using(cache)`, `PageStore.Disabled` | Tag-based full-page HTTP cache, pre-gzipped responses, and monotonic route-API cache epoch. |
+
+`bp.server.SiteServices` bundles host I/O (`SiteIo`) with all five core services.
+
+## HTML & Admin Components
+
+- `bp.core.HtmlBuf` (`packages/bp_core/html.blood`) provides typed, auto-escaping HTML construction (`open`, `close`, `el_text`, `el_raw`, `void_el`, `hidden`, `option`, `link`, `kv`, `flag`). All text and attribute values escape automatically; trusted markup requires explicit `.raw(...)`.
+- `packages/bp_admin/components.blood` builds reusable WordPress-compatible admin UI components (`notice`, `notice_text`, form rows, inputs, checkboxes, radios, selects, submit buttons, nonce fields, auth-check dialog, and contextual help) on top of `HtmlBuf`.
+- Admin screens are split into focused per-screen modules (`list_table.blood`, `screen_posts.blood`, `screen_media.blood`, `screen_terms.blood`, `screen_comments.blood`, `screen_users.blood`, `screen_dashboard.blood`, `screen_site.blood`, `settings.blood`, `editor.blood`, `editor_preload.blood`, `editor_revisions.blood`, `chrome.blood`, `chrome_assets.blood`).
 
 ## Database
 
@@ -25,7 +44,7 @@ bp_server ─┬─ bp_admin ── bp_rest ─┐
 
 # Plugins
 
-A site can add its own code without a change to BloodPress. Hooks are Blood services with a default for every operation. A site writes layers with the operations it wants and starts the server with them. There are four services:
+A site can add its own code without a change to BloodPress. Hooks are Blood services with a default for every operation. A site composes BloodPress's core services and its own plugin layers in `main()`, then calls `bp.server.serve_ready(config)`. There are four plugin services:
 
 | Service | For |
 | --- | --- |
@@ -34,9 +53,9 @@ A site can add its own code without a change to BloodPress. Hooks are Blood serv
 | `bp.front.FrontPlugins` | Public addresses, themes in Blood, the route API, the `<head>` |
 | `bp.front.BlockPlugins` | Blocks rendered on the server |
 
-`bp.server.NoPlugins` is a bundle of the four defaults, and `bp.server.Plugins` names the four services in a `needs`. [DEPLOY.md](DEPLOY.md#your-own-site-on-bloodpress) has a whole site to start from.
+`bp.server.NoPlugins` is a bundle of the four defaults, and `bp.server.Plugins` names the four services in a `needs`. [DEPLOY.md](DEPLOY.md#your-own-site-on-bloodpress) has a complete site `main.blood` showing service + plugin composition.
 
-All four are `shareable`: every worker calls the same layer at once. Keep state in a `let` of the layer, as an `Atomic` or `Mutex`. When two layers share state, give each a `Shared` handle. A layer that reads the database or the clock says `needs { bp.server.SiteIo }`.
+All four are `shareable`: every worker calls the same layer at once. Keep mutable state in a `let` of the layer as an `Atomic` or `Mutex`. When two layers share state, give each a `Shared` handle. A plugin layer provided inside `provide { Secrets, Database, ObjectCache, PageStore } { provide { Search } { ... } }` can declare `needs { bp.server.SiteServices }` (or any subset such as `needs { bp.db.Database, bp.db.Io }`).
 
 ## Site
 
@@ -44,21 +63,23 @@ All four are `shareable`: every worker calls the same layer at once. Keep state 
 pub shareable service bp.server.SitePlugins {
     fn extra_schemas() -> Vec<str>
     fn register_types(mut reg: bp.core.SiteRegistry)
-    fn handle_rest(env: AppState, method: str, path: str, query: str, headers: [(str, str)], body: [u8]) -> Option<http.Response>
-    fn on_post_write(db: bp.db.Db, before: Option<bp.core.Post>, after: Option<bp.core.Post>) fails { bp.core.BpError }
-    fn on_tick(db: bp.db.Db, site: bp.core.SiteConfig) fails { bp.core.BpError }
+    fn handle_rest(env: AppState, method: str, path: str, query: str, headers: [(str, str)], body: [u8]) -> Option<bp.rest.PluginResponse>
+    fn on_post_write(before: Option<bp.core.Post>, after: Option<bp.core.Post>) fails { bp.core.BpError }
+    fn on_tick(site: bp.core.SiteConfig) fails { bp.core.BpError }
 }
 ```
 
-- `extra_schemas()` runs in one transaction, in `init-db` and at every start. Write statements that can run again, such as `CREATE TABLE IF NOT EXISTS`.
+- `extra_schemas()` runs in one transaction in `init-db` (via `bp.server.run_cli(args, schemas)`) and at every start. Write idempotent SQL (`CREATE TABLE IF NOT EXISTS`).
 - `register_types()` also takes capabilities: `reg.register_role_cap("editor", "manage_layouts")`. A taxonomy with `rewrite_slug: "/"` has its terms right below the home page.
 - `handle_rest()` gets `/acme/v1/things` for `/wp-json/acme/v1/things`. Ask `bp.rest.authenticate(env.admin.rest, headers, query, bp.server.is_secure(headers), true)` who is asking.
-- `on_post_write()` covers the REST API, batch requests and the admin screens. `before` is `.None` for a new post and `after` for a deleted one.
+- `on_post_write()` covers the REST API, batch requests, and admin screens. `before` is `.None` for a new post and `after` for a deleted one. Use `bp.db.Database.*` directly.
 - `on_tick()` runs every ten seconds in one thread, and once more when the server stops.
 
-A successful write by a plugin empties the page cache. Say what changed to keep more of it: `bp.server.with_change(response, .Nothing)`, `.Comments { post }`, `.Posts { ids }` or `.Everything`. `.Posts` also brings the search index up to date.
+`handle_rest()` and `AdminPlugins.handle_ajax()` return `Option<bp.rest.PluginResponse>`:
+- `bp.rest.PluginResponse.of(response)` uses the default invalidation rule (reads keep the cache; successful writes purge it).
+- `bp.rest.PluginResponse.with_change(response, change)` declares an explicit `bp.core.Change`: `.Nothing`, `.Comments { post }`, `.Posts { ids }` (also resyncs external search), or `.Everything`.
 
-Keys for a plugin come from the environment: `PLUGIN_SECRET_WIRE=...` is `env.config.plugin_secrets.lookup("wire")`, and the same in `SiteConfig.plugin_secrets`.
+Keys for a plugin come from the environment: `PLUGIN_SECRET_WIRE=...` is read via `bp.core.Secrets.plugin_secret("wire")`.
 
 ## Admin
 
@@ -67,7 +88,7 @@ pub shareable service bp.admin.AdminPlugins {
     fn plugins_list() -> Vec<PluginDescriptor>
     fn admin_menu_items(env: AdminEnv, c: AdminCtx) -> Vec<AdminMenuItem>
     fn handle_admin_page(env: AdminEnv, c: AdminCtx, page: str) -> Option<http.Response> fails { bp.core.BpError }
-    fn handle_ajax(env: AdminEnv, c: AdminCtx, action: str) -> Option<http.Response> fails { bp.core.BpError }
+    fn handle_ajax(env: AdminEnv, c: AdminCtx, action: str) -> Option<bp.rest.PluginResponse> fails { bp.core.BpError }
     fn editor_assets(env: AdminEnv, c: AdminCtx, post: bp.core.Post) -> EditorPluginAssets fails { bp.core.BpError }
     fn editor_metaboxes(env: AdminEnv, c: AdminCtx, post: bp.core.Post) -> Vec<EditorMetaBox> fails { bp.core.BpError }
     fn save_metaboxes(env: AdminEnv, c: AdminCtx, post: bp.core.Post) fails { bp.core.BpError }
@@ -79,7 +100,7 @@ pub shareable service bp.admin.AdminPlugins {
 - `EditorPluginAssets` has scripts, styles, inline scripts, block definitions, editor settings, toolbars of the Classic block, and the layout of classic themes. `bundle_facts()` reads the `index.asset.php` that `wp-scripts` writes.
 - Before `save_metaboxes()` the nonce of the form and the right to edit the post have been checked.
 
-`packages/bp_admin/plugins.blood` describes every field, and `admin_plugins_tests.blood` uses each hook.
+`packages/bp_admin/plugins.blood` describes every field, and `admin_plugins_tests.blood` exercises each hook.
 
 ## Public pages
 
@@ -97,9 +118,9 @@ pub shareable service bp.front.BlockPlugins {
 ```
 
 - `handle_front()` sees every public request that is not in the page cache, forms included. It can answer with a redirect, `ads.txt`, a sitemap, or every page of a theme written in Blood.
-- `FrontAnswer.tags` say what a page shows, so that it is made anew when that changes. `keep: false` leaves it out of the page cache. The key of that cache has the path and only the parameters WordPress knows, so do not keep a page that depends on another one.
-- For a theme in Blood, `resolve()` finds what an address shows, `load_page()` loads it and `render_article_html()` renders the text of a post. `list_posts()`, `post_url()`, `term_url()`, `load_facts()` and the lists of `kept.blood` are public as well.
-- `handle_route_api()` answers [the route API](ASTRO_API.md) with a document of its own. It does not know the redirects of `handle_front()`; answer those addresses with `redirect_document()`.
+- `FrontAnswer.tags` say what a page shows, so that it is made anew when that changes. `keep: false` leaves it out of the page cache.
+- For a theme in Blood, `resolve()` finds what an address shows, `load_page()` loads it, and `render_article_html()` renders the text of a post. `list_posts()`, `post_url()`, `term_url()`, `load_facts()`, `route_epoch()`, and the lists of `kept.blood` are public as well.
+- `handle_route_api()` answers [the route API](ASTRO_API.md) with a document of its own. Answer redirects with `redirect_document()`.
 - `render_seo_head()` replaces the title, robots, description and canonical link that WordPress writes, in pages and in the `seo` of the route API.
 - `page_slots()` puts HTML at the end of the head, after the header, before and after the content, before the footer, and in place of the comments. It works in block themes and in the news theme.
 

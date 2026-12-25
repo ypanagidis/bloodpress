@@ -123,17 +123,36 @@ Package {
 ```blood
 namespace my.site
 
+priv fn my_schemas() -> Vec<str> {
+    ["CREATE TABLE IF NOT EXISTS my_redirects (source TEXT PRIMARY KEY, target TEXT NOT NULL)"]
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        provide { bp.server.SitePlugins.Mine, bp.admin.AdminPlugins.Mine, bp.front.FrontPlugins.Mine, bp.front.BlockPlugins.None } {
-            bp.server.run_with_plugins(std.os.args())
+        let args = std.os.args()
+        if bp.server.run_cli(args, my_schemas()) is .Some(code) { return code }
+        let .Some(r) = bp.server.boot_from_env() else { return 1 }
+        let bp.server.BootResources { config, secrets, db, cache, pages } = move r
+        let es = config.es.clone()
+        let plugin_secrets = config.plugin_secrets.clone()
+        provide {
+            bp.core.Secrets.FromKeys(secrets, plugin_secrets),
+            bp.db.Database.Postgres(move db),
+            bp.db.ObjectCache.Live(move cache),
+            bp.front.PageStore.Memory(move pages),
+        } {
+            provide { bp.search.Search.Elasticsearch(es) } {
+                provide { bp.server.SitePlugins.Mine, bp.admin.AdminPlugins.Mine, bp.front.FrontPlugins.Mine, bp.front.BlockPlugins.None } {
+                    bp.server.serve_ready(config)
+                }
+            }
         }
     }
 }
 
 /// A table for redirects, and a post type.
 layer bp.server.SitePlugins.Mine: bp.server.SitePlugins {
-    fn extra_schemas() -> Vec<str> { ["CREATE TABLE IF NOT EXISTS my_redirects (source TEXT PRIMARY KEY, target TEXT NOT NULL)"] }
+    fn extra_schemas() -> Vec<str> { my_schemas() }
 
     fn register_types(mut reg: bp.core.SiteRegistry) {
         reg.register_post_type(bp.core.PostTypeDef { slug: "event", name: "Events", singular_name: "Event", has_archive: true, menu_icon: "dashicons-calendar", supports: ["title", "editor"] })
@@ -141,7 +160,7 @@ layer bp.server.SitePlugins.Mine: bp.server.SitePlugins {
 }
 
 /// A screen where editors write the redirects.
-layer bp.admin.AdminPlugins.Mine: bp.admin.AdminPlugins needs { bp.server.SiteIo } {
+layer bp.admin.AdminPlugins.Mine: bp.admin.AdminPlugins needs { bp.server.SiteServices } {
     fn plugins_list() -> Vec<bp.admin.PluginDescriptor> { [bp.admin.PluginDescriptor { file: "redirects/redirects.php", name: "Redirects", description: "Sends old addresses to new ones.", always_on: true }] }
 
     fn admin_menu_items(_env: bp.admin.AdminEnv, _c: bp.admin.AdminCtx) -> Vec<bp.admin.AdminMenuItem> { [bp.admin.AdminMenuItem { slug: "redirects", title: "Redirects", parent: "tools.php" }] }
@@ -150,17 +169,25 @@ layer bp.admin.AdminPlugins.Mine: bp.admin.AdminPlugins needs { bp.server.SiteIo
         if page != "redirects" { return .None }
         if bp.admin.is_post(c) {
             bp.admin.need_nonce(env, c, "redirects")?
-            let _ = env.rest.db.exec("INSERT INTO my_redirects VALUES ($1, $2) ON CONFLICT (source) DO UPDATE SET target = EXCLUDED.target", [bp.db.p_str(bp.admin.post_arg(c, "source")), bp.db.p_str(bp.admin.post_arg(c, "target"))], 0)?
+            let _ = bp.db.Database.exec("INSERT INTO my_redirects VALUES ($1, $2) ON CONFLICT (source) DO UPDATE SET target = EXCLUDED.target", [bp.db.p_str(bp.admin.post_arg(c, "source")), bp.db.p_str(bp.admin.post_arg(c, "target"))], 0)?
         }
-        let form = "<form method=\"post\">${bp.admin.nonce_field(env, c, "redirects", "_wpnonce")}<input name=\"source\" placeholder=\"/old/\"> <input name=\"target\" placeholder=\"/new/\"> <button class=\"button button-primary\">Save</button></form>"
-        .Some(bp.admin.render_admin_page(env, c, bp.admin.plugin_page(c, "Redirects", form)))
+        let b = bp.core.HtmlBuf.new()
+        b.open("form", [("method", "post")])
+        b.raw(bp.admin.nonce_field(env, c, "redirects", "_wpnonce"))
+        b.void_el("input", [("name", "source"), ("placeholder", "/old/")])
+        b.raw(" ")
+        b.void_el("input", [("name", "target"), ("placeholder", "/new/")])
+        b.raw(" ")
+        b.el_text("button", [("class", "button button-primary")], "Save")
+        b.close("form")
+        .Some(bp.admin.render_admin_page(env, c, bp.admin.plugin_page(c, "Redirects", b.into_str())))
     }
 }
 
 /// The redirects themselves.
-layer bp.front.FrontPlugins.Mine: bp.front.FrontPlugins needs { bp.server.SiteIo } {
-    fn handle_front(env: bp.front.FrontEnv, req: bp.front.FrontReq) -> Option<bp.front.FrontAnswer> fails { bp.core.BpError } {
-        let res = env.db.query("SELECT target FROM my_redirects WHERE source = $1", [bp.db.p_str(req.path)], 0)?
+layer bp.front.FrontPlugins.Mine: bp.front.FrontPlugins needs { bp.server.SiteServices } {
+    fn handle_front(_env: bp.front.FrontEnv, req: bp.front.FrontReq) -> Option<bp.front.FrontAnswer> fails { bp.core.BpError } {
+        let res = bp.db.Database.query("SELECT target FROM my_redirects WHERE source = $1", [bp.db.p_str(req.path)], 0)?
         if res.rows.is_empty() { return .None }
         .Some(bp.front.FrontAnswer.redirect(bp.db.col_str(res.rows[0], 0), 301))
     }

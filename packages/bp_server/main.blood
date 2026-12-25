@@ -33,12 +33,144 @@ priv const USAGE: str = """
       PLUGIN_SECRET_...                                                keys for the plugins of this site
     """
 
-/// BloodPress as it is, without plugins.
-pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } { provide { NoPlugins } { run_with_plugins(std.os.args()) } }
+/// Resources opened at server startup, ready to be moved into BloodPress's core service layers.
+pub struct BootResources {
+    pub config: ServerConfig
+    pub secrets: bp.core.SecretKeys
+    pub db: bp.db.Db
+    pub cache: bp.db.BpCache
+    pub pages: bp.front.PageCache
 }
 
-/// The whole program with the plugins of a site; `args` are those of the command line. See `plugins.blood`.
+/// BloodPress as it is, without plugins.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if run_cli(args, []) is .Some(code) { return code }
+        let .Some(r) = boot_from_env() else { return 1 }
+        let BootResources { config, secrets, db, cache, pages } = move r
+        let es = config.es.clone()
+        let plugin_secrets = config.plugin_secrets.clone()
+        provide {
+            bp.core.Secrets.FromKeys(secrets, plugin_secrets),
+            bp.db.Database.Postgres(move db),
+            bp.db.ObjectCache.Live(move cache),
+            bp.front.PageStore.Memory(move pages),
+        } {
+            provide { bp.search.Search.Elasticsearch(es) } {
+                provide { NoPlugins } { serve_ready(config) }
+            }
+        }
+    }
+}
+
+/// Handles non-`serve` CLI commands (`help`, `version`, `init-db`, `seed-news`, `es-reindex`).
+/// Returns `.Some(exit_code)` if the command completed, or `.None` when `serve` was requested.
+pub fn run_cli(args: Vec<str>, extra_schemas: Vec<str>) -> Option<u8> needs { SiteIo, std.sys.Env, std.sys.Stdio } {
+    let command = args.get_cloned(0) ?? "serve"
+    if command == "help" || command == "--help" || command == "-h" {
+        say(USAGE)
+        return .Some(0)
+    }
+    if command == "version" || command == "--version" {
+        say("bloodpress ${bp.core.VERSION}\n")
+        return .Some(0)
+    }
+    if command == "serve" { return .None }
+    if command != "init-db" && command != "seed-news" && command != "es-reindex" {
+        std.sys.Stdio.eprintln("bloodpress: unknown command \"$command\"\n\n$USAGE")
+        return .Some(2)
+    }
+    let code: u8 = try {
+        let config = ServerConfig.from_env(std.sys.Env.snapshot()) catch { ConfigError { message } => fail Stop { message } }
+        match command {
+            "init-db" => init_db_with_schemas(config, args, extra_schemas)?
+            "seed-news" => seed_news(config, args)?
+            _ => es_reindex(config, args)?
+        }
+        0
+    } catch {
+        Stop { message } => {
+            std.sys.Stdio.eprintln("bloodpress: $message")
+            1
+        }
+    }
+    .Some(code)
+}
+
+/// Reads environment config, opens the Postgres pool, resolves persisted secrets, and initializes
+/// the object and page caches. Prints a clear error to stderr and returns `.None` on failure.
+pub fn boot_from_env() -> Option<BootResources> needs { SiteIo, std.sys.Env, std.sys.Stdio } {
+    let config = ServerConfig.from_env(std.sys.Env.snapshot()) catch {
+        ConfigError { message } => {
+            std.sys.Stdio.eprintln("bloodpress: $message")
+            return .None
+        }
+    }
+    if config.wp_assets_dir.is_empty() {
+        std.sys.Stdio.eprintln("bloodpress: set WP_ASSETS_DIR to a WordPress directory")
+        return .None
+    }
+    let db = bp.db.Db.open(config.db) catch {
+        e => {
+            std.sys.Stdio.eprintln("bloodpress: cannot use the database ${database(config)}: ${e.message()}")
+            return .None
+        }
+    }
+    let secrets_res = provide { bp.db.Database.Using(db) } {
+        try {
+            need_schema(config.db.schema)?
+            fill_secrets(config.secrets)?
+        }
+    }
+    let secrets = match secrets_res {
+        .Ok(k) => k
+        .Err(e) => {
+            db.close()
+            let m = e.message()
+            if m == NO_SCHEMA || m.contains("42P01") {
+                std.sys.Stdio.eprintln("bloodpress: the database ${database(config)} has no site yet; run: bloodpress init-db")
+            } else {
+                std.sys.Stdio.eprintln("bloodpress: cannot use the database ${database(config)}: $m")
+            }
+            return .None
+        }
+    }
+    let cache = bp.db.BpCache.open(bp.db.CacheConfig.from_db(config.db)) catch {
+        e => {
+            db.close()
+            std.sys.Stdio.eprintln("bloodpress: cannot start the object cache: ${e.message()}")
+            return .None
+        }
+    }
+    let pages = bp.front.PageCache.open(bp.front.PageCacheConfig {}) catch {
+        e => {
+            bp.db.BpCache.close(move cache)
+            db.close()
+            std.sys.Stdio.eprintln("bloodpress: cannot start the page cache: ${e.message()}")
+            return .None
+        }
+    }
+    .Some(BootResources { config, secrets, db: move db, cache: move cache, pages: move pages })
+}
+
+/// Runs the HTTP server once `SiteServices` (`Secrets`, `Database`, `ObjectCache`, `Search`,
+/// `PageStore`) and site `Plugins` have been provided by `main()`.
+pub fn serve_ready(c: ServerConfig) -> u8 needs { SiteServices, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, Plugins } {
+    try {
+        serve_with_services(c)?
+        0
+    } catch {
+        Stop { message } => {
+            std.sys.Stdio.eprintln("bloodpress: $message")
+            1
+        }
+    }
+}
+
+/// Convenience entrypoint for sites whose plugin layers need only `SiteIo` (no runtime services).
+/// Sites whose plugins use `Database`, `Secrets`, `ObjectCache`, `Search`, or `PageStore` should
+/// compose `run_cli` + `boot_from_env` + `serve_ready` in `main()` as shown in `docs/DEPLOY.md`.
 pub fn run_with_plugins(args: Vec<str>) -> u8 needs { SiteIo, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, Plugins } { run(args) }
 
 /// Why the program cannot go on.
@@ -101,6 +233,10 @@ priv fn read_schema(c: ServerConfig, name: str) -> str needs { std.sys.Fs } fail
 
 /// Creates what is missing and leaves everything else alone.
 priv fn init_db(c: ServerConfig, args: Vec<str>) needs { bp.db.Io, std.sys.Fs, std.sys.Stdio, SitePlugins } fails { Stop } {
+    init_db_with_schemas(c, args, SitePlugins.extra_schemas())?
+}
+
+priv fn init_db_with_schemas(c: ServerConfig, args: Vec<str>, extra_schemas: Vec<str>) needs { bp.db.Io, std.sys.Fs, std.sys.Stdio } fails { Stop } {
     if args.len() > 5 { fail Stop { message: "init-db takes at most SITE_URL, ADMIN_USER, ADMIN_PASS and ADMIN_EMAIL" } }
     let given = args.get_cloned(1) ?? c.site_url
     let url = if given.is_empty() { "http://${if c.host == "0.0.0.0" { "127.0.0.1" } else { c.host }}:${c.port}" } else { bare(given) }
@@ -122,7 +258,7 @@ priv fn init_db(c: ServerConfig, args: Vec<str>) needs { bp.db.Io, std.sys.Fs, s
             // The name was checked when the pool was opened.
             let _ = bp.db.Database.simple_query("CREATE SCHEMA IF NOT EXISTS ${c.db.schema}") catch { e => fail stop("cannot create the schema", e) }
         }
-        bp.db.apply_schema(core, SitePlugins.extra_schemas()) catch { e => fail stop("cannot create the tables", e) }
+        bp.db.apply_schema(core, extra_schemas) catch { e => fail stop("cannot create the tables", e) }
         let had = (try { bp.db.get_user_by_login(user)? } catch { e => fail stop("cannot read the users", e) }).is_some()
         bp.db.seed_default_site(url, "BloodPress", user, hash, email) catch { e => fail stop("cannot create the site", e) }
         say("database  ${database(c)}\nsite      $url\n")
@@ -328,31 +464,33 @@ priv fn banner(c: ServerConfig, live: Live, port: u16) -> str needs { SiteIo } {
     text
 }
 
-priv fn serve(c: ServerConfig) needs { SiteIo, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, Plugins } fails { Stop } {
+priv fn serve_with_services(c: ServerConfig) needs { SiteServices, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, Plugins } fails { Stop } {
     let addr = bind_address(c.host) catch { ConfigError { message } => fail Stop { message } }
     // Before any thread starts, so that all of them leave these signals to the watcher.
     let signals = std.sys.Signals.open([.Int, .Term]) catch { e => fail Stop { message: "cannot watch for signals: $e" } }
     defer { let _ = try std.sys.Signals.close(move signals) }
+    let live = open_live(c)?
+    defer live.close()
+    let limits = http.Config { max_body: MAX_FORM_BYTES, max_requests: 0, idle_ms: 75_000, read_progress_ms: 20_000 }
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr, port: c.port, config: limits, drain_ms: 10_000 }) catch {
+        e => fail Stop { message: "cannot listen on ${c.host}:${c.port}: $e" }
+    }
+    defer handle.release()
+    say(banner(c, live, handle.port()))
+    let fault = serve_live(live, move server, c.workers, signals)
+    if !fault.is_empty() { fail Stop { message: fault } }
+    say("bloodpress: stopped\n")
+}
+
+priv fn serve(c: ServerConfig) needs { SiteIo, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, Plugins } fails { Stop } {
     let db = bp.db.Db.open(c.db) catch { e => fail stop("cannot use the database ${database(c)}", e) }
     provide { bp.db.Database.Postgres(move db) } {
         let pages = bp.front.PageCache.open(bp.front.PageCacheConfig {}) catch { e => fail stop("cannot start the page cache", e) }
         provide { bp.front.PageStore.Memory(move pages), bp.search.Search.Elasticsearch(c.es) } {
-            let live = open_live(c)?
-            defer live.close()
-            let s = live.state()
-            let keys = Shared.with(s, { state => state.config.secrets.clone() })
-            drop_state(move s)
+            let keys = fill_secrets(c.secrets) catch { e => fail stop("cannot load secret keys", e) }
             let cache = bp.db.BpCache.open(bp.db.CacheConfig.from_db(c.db)) catch { e => fail stop("cannot start the object cache", e) }
             provide { bp.core.Secrets.FromKeys(keys, c.plugin_secrets), bp.db.ObjectCache.Live(move cache) } {
-                let limits = http.Config { max_body: MAX_FORM_BYTES, max_requests: 0, idle_ms: 75_000, read_progress_ms: 20_000 }
-                let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr, port: c.port, config: limits, drain_ms: 10_000 }) catch {
-                    e => fail Stop { message: "cannot listen on ${c.host}:${c.port}: $e" }
-                }
-                defer handle.release()
-                say(banner(c, live, handle.port()))
-                let fault = serve_live(live, move server, c.workers, signals)
-                if !fault.is_empty() { fail Stop { message: fault } }
-                say("bloodpress: stopped\n")
+                serve_with_services(c)?
             }
         }
     }
