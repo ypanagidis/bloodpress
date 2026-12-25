@@ -1581,65 +1581,76 @@ const EDITOR_DEFAULTS: str = r#"		<script>
 				</script>
 "#
 
-const LINK_DIALOG: str = r#"				<div id="wp-link-backdrop" style="display: none"></div>
-		<div id="wp-link-wrap" class="wp-core-ui" style="display: none" role="dialog" aria-modal="true" aria-labelledby="link-modal-title">
-		<form id="wp-link" tabindex="-1">
-		<input type="hidden" id="_ajax_linking_nonce" name="_ajax_linking_nonce" value="[[nonce:internal-linking]]" />		<h1 id="link-modal-title">Insert/edit link</h1>
-		<button type="button" id="wp-link-close"><span class="screen-reader-text">
-			Close		</span></button>
-		<div id="link-selector">
-			<div id="link-options">
-				<p class="howto" id="wplink-enter-url">Enter the destination URL</p>
-				<div>
-					<label><span>URL</span>
-					<input id="wp-link-url" type="text" aria-describedby="wplink-enter-url" /></label>
-				</div>
-				<div class="wp-link-text-field">
-					<label><span>Link Text</span>
-					<input id="wp-link-text" type="text" /></label>
-				</div>
-				<div class="link-target">
-					<label><span></span>
-					<input type="checkbox" id="wp-link-target" /> Open link in a new tab</label>
-				</div>
-			</div>
-			<p class="howto" id="wplink-link-existing-content">Or link to existing content</p>
-			<div id="search-panel">
-				<div class="link-search-wrapper">
-					<label>
-						<span class="search-label">Search</span>
-						<input type="search" id="wp-link-search" class="link-search-field" autocomplete="off" aria-describedby="wplink-link-existing-content" />
-						<span class="spinner"></span>
-					</label>
-				</div>
-				<div id="search-results" class="query-results" tabindex="0">
-					<ul></ul>
-					<div class="river-waiting">
-						<span class="spinner"></span>
-					</div>
-				</div>
-				<div id="most-recent-results" class="query-results" tabindex="0">
-					<div class="query-notice" id="query-notice-message">
-						<em class="query-notice-default">No search term specified. Showing recent items.</em>
-						<em class="query-notice-hint screen-reader-text">
-							Search or use up and down arrow keys to select an item.						</em>
-					</div>
-					<ul></ul>
-					<div class="river-waiting">
-						<span class="spinner"></span>
-					</div>
-				</div>
-			</div>
-		</div>
-		<div class="submitbox">
-			<div id="wp-link-cancel">
-				<button type="button" class="button">Cancel</button>
-			</div>
-			<div id="wp-link-update">
-				<input type="submit" value="Add Link" class="button button-primary" id="wp-link-submit" name="wp-link-submit">
-			</div>
-		</div>
-		</form>
-		</div>
-		
-"#
+/// The Insert/edit link modal (`_WP_Editors::wp_link_dialog()`).
+fn link_dialog_html(env: AdminEnv, c: AdminCtx) -> str needs { bp.core.Secrets } {
+    let b = bp.core.HtmlBuf.new()
+    b.el_empty("div", [("id", "wp-link-backdrop"), ("style", "display: none")])
+    b.open("div", [("id", "wp-link-wrap"), ("class", "wp-core-ui"), ("style", "display: none"), ("role", "dialog"), ("aria-modal", "true"), ("aria-labelledby", "link-modal-title")])
+    b.open("form", [("id", "wp-link"), ("tabindex", "-1")])
+    b.hidden_id("_ajax_linking_nonce", "_ajax_linking_nonce", nonce(env, c, "internal-linking"))
+    b.el_text("h1", [("id", "link-modal-title")], "Insert/edit link")
+    b.open("button", [("type", "button"), ("id", "wp-link-close")])
+    b.el_text("span", [("class", "screen-reader-text")], "Close")
+    b.close("button")
+    b.open("div", [("id", "link-selector")])
+    b.open("div", [("id", "link-options")])
+    b.el_text("p", [("class", "howto"), ("id", "wplink-enter-url")], "Enter the destination URL")
+    b.open("div", [])
+    b.open("label", [])
+    b.el_text("span", [], "URL")
+    b.void_el("input", [("id", "wp-link-url"), ("type", "text"), ("aria-describedby", "wplink-enter-url")])
+    b.close("label")
+    b.close("div")
+    b.open("div", [("class", "wp-link-text-field")])
+    b.open("label", [])
+    b.el_text("span", [], "Link Text")
+    b.void_el("input", [("id", "wp-link-text"), ("type", "text")])
+    b.close("label")
+    b.close("div")
+    b.open("div", [("class", "link-target")])
+    b.open("label", [])
+    b.el_empty("span", [])
+    b.void_el("input", [("type", "checkbox"), ("id", "wp-link-target")])
+    b.text(" Open link in a new tab")
+    b.close("label")
+    b.close("div")
+    b.close("div")
+    b.el_text("p", [("class", "howto"), ("id", "wplink-link-existing-content")], "Or link to existing content")
+    b.open("div", [("id", "search-panel")])
+    b.open("div", [("class", "link-search-wrapper")])
+    b.open("label", [])
+    b.el_text("span", [("class", "search-label")], "Search")
+    b.void_el("input", [("type", "search"), ("id", "wp-link-search"), ("class", "link-search-field"), ("autocomplete", "off"), ("aria-describedby", "wplink-link-existing-content")])
+    b.el_empty("span", [("class", "spinner")])
+    b.close("label")
+    b.close("div")
+    b.open("div", [("id", "search-results"), ("class", "query-results"), ("tabindex", "0")])
+    b.el_empty("ul", [])
+    b.open("div", [("class", "river-waiting")])
+    b.el_empty("span", [("class", "spinner")])
+    b.close("div")
+    b.close("div")
+    b.open("div", [("id", "most-recent-results"), ("class", "query-results"), ("tabindex", "0")])
+    b.open("div", [("class", "query-notice"), ("id", "query-notice-message")])
+    b.el_text("em", [("class", "query-notice-default")], "No search term specified. Showing recent items.")
+    b.el_text("em", [("class", "query-notice-hint screen-reader-text")], "Search or use up and down arrow keys to select an item.")
+    b.close("div")
+    b.el_empty("ul", [])
+    b.open("div", [("class", "river-waiting")])
+    b.el_empty("span", [("class", "spinner")])
+    b.close("div")
+    b.close("div")
+    b.close("div")
+    b.close("div")
+    b.open("div", [("class", "submitbox")])
+    b.open("div", [("id", "wp-link-cancel")])
+    b.el_text("button", [("type", "button"), ("class", "button")], "Cancel")
+    b.close("div")
+    b.open("div", [("id", "wp-link-update")])
+    b.void_el("input", [("type", "submit"), ("value", "Add Link"), ("class", "button button-primary"), ("id", "wp-link-submit"), ("name", "wp-link-submit")])
+    b.close("div")
+    b.close("div")
+    b.close("form")
+    b.close("div")
+    b.into_str()
+}

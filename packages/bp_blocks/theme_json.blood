@@ -168,7 +168,7 @@ const LINK_STATES: [str; 7] = [":link", ":any-link", ":visited", ":hover", ":foc
 const INPUT_STATES: [str; 6] = [":required", ":user-valid", ":user-invalid", ":focus", ":focus-visible", "::placeholder"]
 const BLOCK_STATES: [str; 4] = [":hover", ":focus", ":focus-visible", ":active"]
 
-priv fn element_states(element: str) -> Vec<str> {
+fn element_states(element: str) -> Vec<str> {
     match element {
         "link" | "button" => LINK_STATES.to_vec()
         "textInput" => INPUT_STATES.to_vec()
@@ -177,7 +177,7 @@ priv fn element_states(element: str) -> Vec<str> {
     }
 }
 
-priv fn block_states(name: str) -> Vec<str> {
+fn block_states(name: str) -> Vec<str> {
     if name == "core/button" || name == "core/navigation-link" { BLOCK_STATES.to_vec() } else { [] }
 }
 
@@ -212,12 +212,12 @@ pub fn merge_theme_json(reg: BlockRegistry, core_json: str, theme_json: str, par
 }
 
 /// What a block theme that calls no `add_theme_support()` gets: `get_from_editor_settings()`.
-priv fn theme_supports() -> bp.core.J {
+fn theme_supports() -> bp.core.J {
     bp.core.J.parse(r#"{"version":3,"settings":{"color":{"custom":true,"customGradient":true},"typography":{"customFontSize":true,"lineHeight":false},"spacing":{"units":false,"padding":false}}}"#) ?? bp.core.J.obj()
 }
 
 /// Styles and block gaps that block.json files give.
-priv fn block_defaults(reg: BlockRegistry) -> bp.core.J {
+fn block_defaults(reg: BlockRegistry) -> bp.core.J {
     let blocks = bp.core.J.obj()
     for d in reg.blocks {
         let node = d.supports.copy_at(["__experimentalStyle"])
@@ -234,7 +234,7 @@ priv fn block_defaults(reg: BlockRegistry) -> bp.core.J {
 }
 
 /// What the constructor of `WP_Theme_JSON` does to one origin's data.
-priv fn prepare(move j: bp.core.J, origin: str, reg: BlockRegistry) -> bp.core.J {
+fn prepare(move j: bp.core.J, origin: str, reg: BlockRegistry) -> bp.core.J {
     migrate(mut j, origin)
     j.remove("$$schema")
     if j.index_of("settings") is .Some(at) {
@@ -269,7 +269,7 @@ priv fn prepare(move j: bp.core.J, origin: str, reg: BlockRegistry) -> bp.core.J
     j
 }
 
-priv fn migrate(mut j: bp.core.J, origin: str) {
+fn migrate(mut j: bp.core.J, origin: str) {
     let version = j.i64_or("version", 0)
     if version < 3 && version > 0 && origin != "custom" {
         if j.at(["settings", "typography", "fontSizes"]) is .Some(_) { j.set_at(["settings", "typography", "defaultFontSizes"], bp.core.J.bool(false)) }
@@ -285,7 +285,7 @@ priv fn migrate(mut j: bp.core.J, origin: str) {
 }
 
 /// A settings node without the keys WordPress does not know.
-priv fn valid_settings(node: bp.core.J, root: bool) -> bp.core.J {
+fn valid_settings(node: bp.core.J, root: bool) -> bp.core.J {
     let out = bp.core.J.obj()
     for i in 0..node.keys.len() {
         for v in VALID_SETTINGS {
@@ -308,7 +308,7 @@ priv fn valid_settings(node: bp.core.J, root: bool) -> bp.core.J {
 }
 
 /// `appearanceTools` turns on what the node does not mention.
-priv fn opt_in(mut node: bp.core.J) {
+fn opt_in(mut node: bp.core.J) {
     if node.get("appearanceTools") is .Some(a) { if !a.is_true() { return } } else { return }
     for p in APPEARANCE_TOOLS {
         let known = if node.get(p.0) is .Some(s) { s.has(p.1) } else { false }
@@ -318,14 +318,14 @@ priv fn opt_in(mut node: bp.core.J) {
 }
 
 /// Files each list of presets under its origin.
-priv fn by_origin(mut settings: bp.core.J, origin: str) {
+fn by_origin(mut settings: bp.core.J, origin: str) {
     wrap_presets(mut settings, origin)
     if settings.index_of("blocks") is .Some(b) {
         for i in 0..settings.items[b].items.len() { wrap_presets(mut settings.items[b].items[i], origin) }
     }
 }
 
-priv fn wrap_presets(mut node: bp.core.J, origin: str) {
+fn wrap_presets(mut node: bp.core.J, origin: str) {
     for p in PRESETS {
         let list = node.copy_at([p.section.clone(), p.key.clone()])
         if list.kind != .List { continue }
@@ -335,7 +335,7 @@ priv fn wrap_presets(mut node: bp.core.J, origin: str) {
     }
 }
 
-priv fn spacing_scale(mut settings: bp.core.J, origin: str) {
+fn spacing_scale(mut settings: bp.core.J, origin: str) {
     let scale = settings.copy_at(["spacing", "spacingScale"])
     if !scale.is_arr() { return }
     if !scale.keys.any({ k => k == "default" || k == "theme" || k == "custom" || k == "blocks" }) {
@@ -348,7 +348,7 @@ priv fn spacing_scale(mut settings: bp.core.J, origin: str) {
 }
 
 /// `compute_spacing_sizes()`: the sizes a scale of steps stands for.
-priv fn scale_sizes(scale: bp.core.J) -> bp.core.J {
+fn scale_sizes(scale: bp.core.J) -> bp.core.J {
     let out = bp.core.J.list()
     let steps = scale.i64_or("steps", 0)
     let operator = scale.str_at(["operator"])
@@ -394,7 +394,7 @@ priv fn scale_sizes(scale: bp.core.J) -> bp.core.J {
     out
 }
 
-priv fn size_preset(name: str, slug: i64, size: f64, unit: str) -> bp.core.J {
+fn size_preset(name: str, slug: i64, size: f64, unit: str) -> bp.core.J {
     let p = bp.core.J.obj()
     p.set("name", bp.core.J.str(name))
     p.set("slug", bp.core.J.str("$slug"))
@@ -403,7 +403,7 @@ priv fn size_preset(name: str, slug: i64, size: f64, unit: str) -> bp.core.J {
 }
 
 /// Sizes of a scale with the theme's own over them, in the order of their numbers.
-priv fn merge_sizes(move base: bp.core.J, move own: bp.core.J) -> bp.core.J {
+fn merge_sizes(move base: bp.core.J, move own: bp.core.J) -> bp.core.J {
     if base.items.len() == 0 { return if own.is_arr() { own } else { bp.core.J.list() } }
     for o in own.items {
         let slug = o.str_at(["slug"])
@@ -419,7 +419,7 @@ priv fn merge_sizes(move base: bp.core.J, move own: bp.core.J) -> bp.core.J {
 }
 
 /// Turns "var:preset|color|x" into "var(--wp--preset--color--x)" everywhere.
-priv fn resolve_vars(mut j: bp.core.J) {
+fn resolve_vars(mut j: bp.core.J) {
     if j.kind == .Str && j.text.starts_with("var:") {
         let parts = sub(j.text, 4, j.text.len()).split("|")
         if parts.len() == 3 && parts[0] == "preset" { parts[2] = kebab(parts[2]) }
@@ -431,7 +431,7 @@ priv fn resolve_vars(mut j: bp.core.J) {
 
 /// `WP_Theme_JSON::merge()`: `incoming` wins, except that its presets do not replace default ones
 /// unless the settings allow it.
-priv fn merge_origin(mut data: bp.core.J, move incoming: bp.core.J) {
+fn merge_origin(mut data: bp.core.J, move incoming: bp.core.J) {
     data.merge(incoming)
     merge_scales(data, mut incoming)
     if incoming.get("settings") is .None { return }
@@ -443,7 +443,7 @@ priv fn merge_origin(mut data: bp.core.J, move incoming: bp.core.J) {
     replace_images(mut data, incoming)
 }
 
-priv fn merge_scales(data: bp.core.J, mut incoming: bp.core.J) {
+fn merge_scales(data: bp.core.J, mut incoming: bp.core.J) {
     let flat = bp.core.J.obj()
     for o in ORIGINS {
         let base = data.copy_at(["settings", "spacing", "spacingScale", o.clone()])
@@ -456,14 +456,14 @@ priv fn merge_scales(data: bp.core.J, mut incoming: bp.core.J) {
     }
 }
 
-priv fn full_path(node: [str], rest: [str]) -> Vec<str> {
+fn full_path(node: [str], rest: [str]) -> Vec<str> {
     let p: Vec<str> = ["settings"]
     for x in node { p.push(x.clone()) }
     for x in rest { p.push(x.clone()) }
     p
 }
 
-priv fn merge_presets(mut data: bp.core.J, incoming: bp.core.J, node: Vec<str>, defaults: bp.core.J) {
+fn merge_presets(mut data: bp.core.J, incoming: bp.core.J, node: Vec<str>, defaults: bp.core.J) {
     let units = full_path(node, ["spacing", "units"])
     if incoming.at(units) is .Some(u) { data.set_at(units, u.to_owned()) }
     for p in PRESETS {
@@ -487,7 +487,7 @@ priv fn merge_presets(mut data: bp.core.J, incoming: bp.core.J, node: Vec<str>, 
     }
 }
 
-priv fn name_from_defaults(mut list: bp.core.J, base: bp.core.J) {
+fn name_from_defaults(mut list: bp.core.J, base: bp.core.J) {
     for i in 0..list.items.len() {
         if list.items[i].has("name") { continue }
         for b in base.items {
@@ -496,7 +496,7 @@ priv fn name_from_defaults(mut list: bp.core.J, base: bp.core.J) {
     }
 }
 
-priv fn without_defaults(mut list: bp.core.J, base: bp.core.J, global: bp.core.J) {
+fn without_defaults(mut list: bp.core.J, base: bp.core.J, global: bp.core.J) {
     if base.items.len() + global.items.len() == 0 { return }
     let kept = bp.core.J.list()
     for x in list.items {
@@ -506,7 +506,7 @@ priv fn without_defaults(mut list: bp.core.J, base: bp.core.J, global: bp.core.J
     list = kept
 }
 
-priv fn replace_images(mut data: bp.core.J, incoming: bp.core.J) {
+fn replace_images(mut data: bp.core.J, incoming: bp.core.J) {
     let path: Vec<str> = ["styles", "background", "backgroundImage"]
     if incoming.at(path) is .Some(v) { data.set_at(path, v.to_owned()) }
     for name in incoming.copy_at(["styles", "blocks"]).keys {
@@ -515,953 +515,3 @@ priv fn replace_images(mut data: bp.core.J, incoming: bp.core.J) {
     }
 }
 
-// Block selectors.
-
-/// Selectors separated by commas that are not inside parentheses.
-priv fn split_selectors(s: str) -> Vec<str> {
-    let out: Vec<str> = []
-    let depth: i64 = 0
-    let from: u64 = 0
-    let quote: u8 = 0
-    for i in 0..s.len() {
-        let c = s.byte(i)
-        if quote != 0 {
-            if c == quote { quote = 0 }
-            continue
-        }
-        match c {
-            '"' | '\'' => { quote = c }
-            '(' => { depth += 1 }
-            ')' => { depth -= 1 }
-            ',' if depth == 0 => {
-                out.push(sub(s, from, i).trim())
-                from = i + 1
-            }
-            _ => {}
-        }
-    }
-    out.push(sub(s, from, s.len()).trim())
-    out
-}
-
-priv fn append_to_selector(s: str, tail: str) -> str {
-    let parts = split_selectors(s)
-    for i in 0..parts.len() { parts[i].push(tail) }
-    std.text.join(parts, ", ")
-}
-
-priv fn prepend_to_selector(s: str, head: str) -> str {
-    let parts = split_selectors(s)
-    for i in 0..parts.len() { parts[i] = "$head${parts[i]}" }
-    std.text.join(parts, ", ")
-}
-
-priv fn scope_selector(scope: str, s: str) -> str {
-    if scope.len() == 0 || s.len() == 0 { return s.clone() }
-    let out: Vec<str> = []
-    for outer in split_selectors(scope) {
-        for inner in split_selectors(s) {
-            out.push(if outer.len() == 0 { inner.clone() } else if inner.len() == 0 { outer.clone() } else { "$outer $inner" })
-        }
-    }
-    std.text.join(out, ", ")
-}
-
-priv fn block_meta(d: BlockTypeDef) -> BlockMeta {
-    let own = d.selectors.str_at(["root"])
-    let old = d.supports.str_at(["__experimentalSelector"])
-    let root = if own.len() > 0 { own } else if old.len() > 0 { old } else { ".wp-block-${d.name.replace("core/", "").replace("/", "-")}" }
-    let selectors = d.selectors.clone()
-    if selectors.items.len() == 0 {
-        selectors = bp.core.J.obj()
-        selectors.set("root", bp.core.J.str(root))
-        for f in [("__experimentalBorder", "border"), ("color", "color"), ("dimensions", "dimensions"), ("spacing", "spacing"), ("typography", "typography")] {
-            let s = d.supports.str_at([f.0.clone(), "__experimentalSelector"])
-            if s.len() > 0 { selectors.set_at([f.1.clone(), "root"], bp.core.J.str(scope_selector(root, s))) }
-        }
-    }
-    let gap = d.supports.copy_at(["spacing", "blockGap", "__experimentalDefault"])
-    BlockMeta {
-        name: d.name.clone()
-        selector: root
-        duotone: selectors.str_at(["filter", "duotone"])
-        selectors: selectors
-        layout: has_support(d.supports, ["layout"]) || has_support(d.supports, ["__experimentalLayout"])
-        gap_default: gap.scalar()
-        states: d.selectors.copy_at(["states"])
-    }
-}
-
-priv fn element_selector(element: str) -> str {
-    for e in ELEMENTS { if e.0 == element { return e.1.clone() } }
-    ""
-}
-
-/// The selector of an element inside a block.
-priv fn block_element_selector(root: str, element: str) -> str {
-    let el = element_selector(element)
-    let out: Vec<str> = []
-    // WordPress splits on every comma here, also those inside parentheses.
-    for s in root.split(",") {
-        if s == el { return el }
-        out.push(prepend_to_selector(el, "$s "))
-    }
-    std.text.join(out, ",")
-}
-
-// Font sizes.
-
-struct Length {
-    value: f64
-    unit: str
-}
-
-priv fn round3(x: f64) -> f64 { (x * 1000.0).round() / 1000.0 }
-
-/// `wp_get_typography_value_and_unit()`: a size in px, em or rem, converted to `to` when given.
-priv fn parse_length(raw: str, to: str) -> Option<Length> {
-    let at: u64 = 0
-    let dots: u64 = 0
-    while at < raw.len() && (std.text.is_ascii_digit(raw.byte(at)) || raw.byte(at) == '.') {
-        if raw.byte(at) == '.' { dots += 1 }
-        at += 1
-    }
-    if at == 0 || dots > 1 || raw.byte(at - 1) == '.' || raw == "0" { return .None }
-    let digits = sub(raw, 0, at)
-    let value = std.num.parse_f64(if digits.starts_with(".") { "0$digits" } else { digits }) catch { std.Malformed { .. } => return .None }
-    let unit = if at == raw.len() { "px" } else { sub(raw, at, raw.len()) }
-    if unit != "px" && unit != "em" && unit != "rem" { return .None }
-    if to == "px" && unit != "px" {
-        value = value * 16.0
-        unit = "px"
-    } else if (to == "em" || to == "rem") && unit == "px" {
-        value = value / 16.0
-        unit = to.clone()
-    } else if (to == "em" || to == "rem") && unit != "px" {
-        unit = to.clone()
-    }
-    .Some(Length { value: round3(value), unit: unit })
-}
-
-/// `wp_get_typography_font_size_value()`: a fluid `clamp()` when the settings ask for one.
-/// `typography` and `layout` are those settings and `fluid` the preset's own, `null` when it has none.
-priv fn fluid_font_size(size: str, fluid: bp.core.J, typography: bp.core.J, layout: bp.core.J) -> str {
-    if fluid.kind == .Bool && !fluid.is_true() { return size.clone() }
-    if !typography.truthy("fluid") && fluid.is_empty() { return size.clone() }
-    let settings = typography.copy_at(["fluid"])
-    let wide = layout.str_at(["wideSize"])
-    let max_view = if parse_length(wide, "") is .Some(_) { wide } else { "1600px" }
-    if settings.str_at(["maxViewportWidth"]).len() > 0 { max_view = settings.str_at(["maxViewportWidth"]) }
-    let min_view = settings.str_at(["minViewportWidth"])
-    if min_view.len() == 0 { min_view = "320px" }
-    let limit_raw = settings.str_at(["minFontSize"])
-    if parse_length(limit_raw, "") is .None { limit_raw = "14px" }
-    let min_raw = fluid.copy_at(["min"]).scalar()
-    let max_raw = fluid.copy_at(["max"]).scalar()
-    let .Some(preferred) = parse_length(size, "") else { return size.clone() }
-    let limit = parse_length(limit_raw, preferred.unit)
-    if min_raw.len() == 0 && max_raw.len() == 0 {
-        if limit is .Some(l) { if preferred.value <= l.value { return size.clone() } }
-    }
-    if max_raw.len() == 0 { max_raw = "${bp.core.php_float(preferred.value)}${preferred.unit}" }
-    if min_raw.len() == 0 {
-        let px = if preferred.unit == "px" { preferred.value } else { preferred.value * 16.0 }
-        let factor = (1.0 - 0.075 * px.log2()).clamp(0.25, 0.75)
-        let least = round3(preferred.value * factor)
-        min_raw = "${bp.core.php_float(least)}${preferred.unit}"
-        if limit is .Some(l) { if least <= l.value { min_raw = "${bp.core.php_float(l.value)}${l.unit}" } }
-    }
-    fluid_clamp(min_raw, max_raw, min_view, max_view) ?? size.clone()
-}
-
-/// `wp_get_computed_fluid_typography_value()`.
-priv fn fluid_clamp(min_raw: str, max_raw: str, min_view: str, max_view: str) -> Option<str> {
-    let .Some(least) = parse_length(min_raw, "") else { return .None }
-    let unit = least.unit.clone()
-    let .Some(most) = parse_length(max_raw, unit) else { return .None }
-    let .Some(least_rem) = parse_length(min_raw, "rem") else { return .None }
-    let .Some(view_max) = parse_length(max_view, unit) else { return .None }
-    let .Some(view_min) = parse_length(min_view, unit) else { return .None }
-    let range = view_max.value - view_min.value
-    if range == 0.0 { return .None }
-    let offset = bp.core.php_float(round3(view_min.value / 100.0))
-    let factor = round3(100.0 * ((most.value - least.value) / range))
-    if factor == 0.0 { factor = 1.0 }
-    .Some("clamp($min_raw, ${bp.core.php_float(least_rem.value)}${least_rem.unit} + ((1vw - $offset$unit) * ${bp.core.php_float(factor)}), $max_raw)")
-}
-
-/// A font size as the theme's settings make it.
-priv fn theme_font_size(t: ThemeJson, size: str) -> str {
-    fluid_font_size(size, bp.core.J {}, t.data.copy_at(["settings", "typography"]), t.data.copy_at(["settings", "layout"]))
-}
-
-// The stylesheet.
-
-/// A scalar as CSS text, `.None` for anything else.
-priv fn css_value(v: bp.core.J) -> Option<str> {
-    match v.kind {
-        .Str => .Some(v.text.clone())
-        .Num => .Some(if bp.core.php_is_int(v.text) { v.text.clone() } else { bp.core.php_float(std.num.parse_f64(v.text) ?? 0.0) })
-        _ => .None
-    }
-}
-
-priv fn ruleset(selector: str, decls: [(str, str)]) -> str {
-    if decls.len() == 0 { return "" }
-    let out = "$selector{"
-    for d in decls { out.push("${d.0}: ${d.1};") }
-    out.push("}")
-    out
-}
-
-/// The value at a path of a styles node, following one `{"ref": "styles.x"}`.
-priv fn ThemeJson.style_value(t: ThemeJson, styles: bp.core.J, path: [str]) -> bp.core.J {
-    let v = styles.copy_at(path)
-    let target = v.str_at(["ref"])
-    if target.len() > 0 {
-        let to = t.data.copy_at(target.split("."))
-        if to.kind == .Str || to.str_at(["url"]).len() > 0 { return to }
-    }
-    v
-}
-
-/// `compute_style_properties()`.
-priv fn ThemeJson.properties(t: ThemeJson, styles: bp.core.J, root: bool) -> Vec<(str, str)> {
-    let out: Vec<(str, str)> = []
-    if styles.items.len() == 0 { return out }
-    let root_padding = root && theme_root_padding(t)
-    let doubled: Vec<str> = []
-    for p in PROPERTIES {
-        if p.0.len() == 0 { continue }
-        let is_root = p.0.starts_with("--wp--style--root--")
-        if is_root && !root_padding { continue }
-        if styles.get(p.1) is .None && !is_root { continue }
-        let path: Vec<str> = [p.1.clone()]
-        if p.2.len() > 0 { path.push(p.2.clone()) }
-        if p.3.len() > 0 { path.push(p.3.clone()) }
-        let v = t.style_value(styles, path)
-        if p.0 == "--wp--style--root--padding" && v.kind == .Str && v.text.len() > 0 { continue }
-        if is_root { doubled.push(sub(p.0, 19, p.0.len())) }
-        if p.0 == "background-image" { v = t.background_image(styles, v) }
-        if v.is_empty() && !root && styles.at(["background", "backgroundImage", "id"]) is .Some(_) {
-            if p.0 == "background-size" { v = bp.core.J.str("cover") }
-            if p.0 == "background-position" && styles.str_at(["background", "backgroundSize"]) == "contain" { v = bp.core.J.str("50% 50%") }
-        }
-        let .Some(value) = css_value(v) else { continue }
-        if value.len() == 0 { continue }
-        if p.0 == "font-size" { value = theme_font_size(t, value) }
-        if p.0 == "aspect-ratio" { out.push(("min-height", "unset")) }
-        out.push((p.0.clone(), value.clone()))
-        if p.0 == "background-clip" {
-            if value == "text" { out.push(("-webkit-background-clip", "text")) }
-            out.push(("-webkit-text-fill-color", if value == "text" { "transparent" } else { "currentColor" }))
-        }
-    }
-    for name in doubled {
-        for i in 0..out.len() {
-            if out[i].0 == name {
-                let _ = try out.remove(i)
-                break
-            }
-        }
-    }
-    out
-}
-
-priv fn ThemeJson.background_image(t: ThemeJson, styles: bp.core.J, image: bp.core.J) -> bp.core.J {
-    let b = bp.core.J.obj()
-    if !image.is_empty() { b.set("backgroundImage", image.clone()) }
-    if styles.at(["background", "gradient"]) is .Some(g) { b.set("gradient", g.to_owned()) }
-    if b.items.len() == 0 { return bp.core.J.null() }
-    let wrapped = bp.core.J.obj()
-    wrapped.set("background", b)
-    for d in style_engine(wrapped, false).decls { if d.0 == "background-image" { return bp.core.J.str(d.1.replace("file:./", "${t.theme_uri}/")) } }
-    bp.core.J.null()
-}
-
-priv fn theme_root_padding(t: ThemeJson) -> bool {
-    if t.data.at(["settings", "useRootPaddingAwareAlignments"]) is .Some(v) { v.is_true() } else { false }
-}
-
-priv fn theme_has_gap(t: ThemeJson) -> bool { t.data.at(["settings", "spacing", "blockGap"]) is .Some(_) }
-
-/// One origin's presets as (slug, value) in order, a later origin replacing the value of an earlier.
-priv fn ThemeJson.preset_values(t: ThemeJson, node: bp.core.J, p: Preset) -> Vec<(str, str)> {
-    let out: Vec<(str, str)> = []
-    let lists = node.copy_at([p.section.clone(), p.key.clone()])
-    for o in ["default", "theme", "custom"] {
-        for x in lists.copy_at([o.clone()]).items {
-            let slug = kebab(x.copy_at(["slug"]).scalar())
-            let value = css_value(x.copy_at([p.value_key.clone()])) ?? ""
-            if p.key == "fontSizes" {
-                let typography = node.copy_at(["typography"])
-                let layout = node.copy_at(["layout"])
-                if layout.is_null() { layout = t.data.copy_at(["settings", "layout"]) }
-                value = fluid_font_size(value, x.copy_at(["fluid"]), typography, layout)
-            }
-            put_decl(mut out, slug, value)
-        }
-    }
-    out
-}
-
-/// `flatten_tree()` for the variables of `settings.custom`.
-priv fn flatten(tree: bp.core.J, prefix: str, mut out: Vec<(str, str)>) {
-    for i in 0..tree.items.len() {
-        let key = if tree.kind == .Obj { tree.keys[i].clone() } else { "$i" }
-        let name = "$prefix${std.text.ascii_lower_str(kebab(key)).replace("/", "-")}"
-        if tree.items[i].is_arr() {
-            flatten(tree.items[i], "$name--", mut out)
-        } else if css_value(tree.items[i]) is .Some(v) {
-            put_decl(mut out, "--wp--custom--$name", v)
-        }
-    }
-}
-
-/// Settings nodes: the root and each block with settings of its own.
-priv fn ThemeJson.setting_nodes(t: ThemeJson) -> Vec<(str, bp.core.J)> {
-    let out: Vec<(str, bp.core.J)> = [(":root", t.data.copy_at(["settings"]))]
-    let blocks = t.data.copy_at(["settings", "blocks"])
-    for i in 0..blocks.keys.len() { out.push((blocks.keys[i].clone(), blocks.items[i].clone())) }
-    out
-}
-
-priv fn ThemeJson.meta(t: ThemeJson, name: str) -> Option<view BlockMeta> {
-    for i in 0..t.blocks.len() { if t.blocks[i].name == name { return .Some(t.blocks[i]) } }
-    .None
-}
-
-priv fn ThemeJson.variables(t: ThemeJson) -> str {
-    let out = ""
-    for node in t.setting_nodes() {
-        let selector = node.0.clone()
-        let features = bp.core.J.obj()
-        if node.0 != ":root" {
-            let .Some(m) = t.meta(node.0) else { continue }
-            selector = m.selector.clone()
-            features = m.selectors.clone()
-        }
-        let rules: Vec<(str, Vec<(str, str)>)> = [(selector.clone(), [])]
-        for p in PRESETS {
-            if p.var_name.len() == 0 { continue }
-            let values = t.preset_values(node.1, p)
-            if values.len() == 0 { continue }
-            let target = selector.clone()
-            if features.get(p.section) is .Some(f) {
-                let s = if f.kind == .Str { f.text.clone() } else { f.str_at(["root"]) }
-                if s.len() > 0 { target = s }
-            }
-            let at = rules.find_index({ r => r.0 == target }) ?? rules.len()
-            if at == rules.len() { rules.push((target, [])) }
-            for v in values { rules[at].1.push(("--wp--preset--${p.var_name}--${v.0}", v.1.clone())) }
-        }
-        flatten(node.1.copy_at(["custom"]), "", mut rules[0].1)
-        for r in rules { out.push(ruleset(r.0, r.1)) }
-    }
-    out
-}
-
-priv fn ThemeJson.preset_classes(t: ThemeJson) -> str {
-    let out = ""
-    for node in t.setting_nodes() {
-        let scope = ""
-        if node.0 != ":root" {
-            let .Some(m) = t.meta(node.0) else { continue }
-            scope = ":where(${m.selector})"
-        }
-        for p in PRESETS {
-            let values = t.preset_values(node.1, p)
-            for c in p.classes {
-                for v in values { out.push("$scope.has-${v.0}${c.0}{${c.1}: var(--wp--preset--${p.var_name}--${v.0}) !important;}") }
-            }
-        }
-    }
-    out
-}
-
-struct StyleNode {
-    path: Vec<str>
-    selector: str
-    name: str = ""
-    selectors: bp.core.J = bp.core.J {}
-    duotone: str = ""
-    media: str = ""
-    /// The state of an element this node is for, which lies under `path`.
-    state: str = ""
-    element: str = ""
-}
-
-/// `get_viewport_media_queries()`: the at-rule for each breakpoint key.
-priv fn theme_breakpoints(t: ThemeJson) -> [(str, str); 2] {
-    let v = t.data.copy_at(["settings", "viewport"])
-    let mobile = v.str_at(["mobile"])
-    let tablet = v.str_at(["tablet"])
-    if mobile.len() == 0 { mobile = "480px" }
-    if tablet.len() == 0 { tablet = "782px" }
-    [("@mobile", "@media (width <= $mobile)"), ("@tablet", "@media ($mobile < width <= $tablet)")]
-}
-
-priv fn extend(path: [str], more: [str]) -> Vec<str> {
-    let out = path.to_vec()
-    for m in more { out.push(m.clone()) }
-    out
-}
-
-/// `get_block_nodes()`: what a block's styles are made of, in output order.
-priv fn block_nodes(m: BlockMeta, node: bp.core.J, breakpoints: [(str, str); 2], mut out: Vec<StyleNode>) {
-    let path: Vec<str> = ["styles", "blocks", m.name.clone()]
-    out.push(StyleNode { path: path.clone(), selector: m.selector.clone(), name: m.name.clone(), selectors: m.selectors.clone(), duotone: m.duotone.clone() })
-    for b in breakpoints {
-        if node.get(b.0) is .Some(_) {
-            out.push(StyleNode { path: extend(path, [b.0.clone()]), selector: m.selector.clone(), name: m.name.clone(), selectors: m.selectors.clone(), media: b.1.clone() })
-        }
-    }
-    for s in block_states(m.name) {
-        let selectors = bp.core.J.obj()
-        for i in 0..m.selectors.keys.len() { selectors.set(m.selectors.keys[i], state_selectors(m.selectors.items[i], s)) }
-        let selector = append_to_selector(m.selector, s)
-        if node.get(s) is .Some(_) {
-            out.push(StyleNode { path: extend(path, [s.clone()]), selector: selector.clone(), name: m.name.clone(), selectors: selectors.clone(), duotone: m.duotone.clone() })
-        }
-        for b in breakpoints {
-            if node.at([b.0.clone(), s.clone()]) is .Some(_) {
-                out.push(StyleNode { path: extend(path, [b.0.clone(), s.clone()]), selector: selector.clone(), name: m.name.clone(), selectors: selectors.clone(), media: b.1.clone() })
-            }
-        }
-    }
-    let current = m.states.str_at(["-current"])
-    if current.len() > 0 && node.get("-current") is .Some(c) {
-        out.push(StyleNode { path: extend(path, ["-current"]), selector: current.clone(), name: m.name.clone(), selectors: m.selectors.clone(), duotone: m.duotone.clone() })
-        for s in block_states(m.name) {
-            if c.get(s) is .Some(_) { out.push(StyleNode { path: extend(path, ["-current", s.clone()]), selector: append_to_selector(current, s), name: m.name.clone(), selectors: m.selectors.clone(), duotone: m.duotone.clone() }) }
-        }
-    }
-    element_nodes(m, node, path, breakpoints, mut out)
-}
-
-priv fn state_selectors(s: bp.core.J, state: str) -> bp.core.J {
-    if s.kind == .Str { return bp.core.J.str(append_to_selector(s.text, state)) }
-    let out = bp.core.J.obj()
-    for i in 0..s.keys.len() { out.set(s.keys[i], state_selectors(s.items[i], state)) }
-    out
-}
-
-priv fn element_nodes(m: BlockMeta, node: bp.core.J, path: [str], breakpoints: [(str, str); 2], mut out: Vec<StyleNode>) {
-    let names = node.copy_at(["elements"]).keys.clone()
-    for b in breakpoints { for k in node.copy_at([b.0.clone(), "elements"]).keys { if !names.contains(k) { names.push(k.clone()) } } }
-    for e in names {
-        if element_selector(e).len() == 0 { continue }
-        let selector = block_element_selector(m.selector, e)
-        let own = extend(path, ["elements", e.clone()])
-        if node.at(["elements", e.clone()]) is .Some(_) { out.push(StyleNode { path: own.clone(), selector: selector.clone(), element: e.clone() }) }
-        for b in breakpoints {
-            if node.at([b.0.clone(), "elements", e.clone()]) is .Some(_) { out.push(StyleNode { path: extend(path, [b.0.clone(), "elements", e.clone()]), selector: selector.clone(), element: e.clone(), media: b.1.clone() }) }
-        }
-        for s in element_states(e) {
-            let with_state = append_to_selector(selector, s)
-            if node.at(["elements", e.clone(), s.clone()]) is .Some(_) { out.push(StyleNode { path: own.clone(), selector: with_state.clone(), element: e.clone(), state: s.clone() }) }
-            for b in breakpoints {
-                if node.at([b.0.clone(), "elements", e.clone(), s.clone()]) is .Some(_) { out.push(StyleNode { path: extend(path, [b.0.clone(), "elements", e.clone()]), selector: with_state.clone(), element: e.clone(), state: s.clone(), media: b.1.clone() }) }
-            }
-        }
-    }
-}
-
-priv fn ThemeJson.style_nodes(t: ThemeJson) -> Vec<StyleNode> {
-    let out: Vec<StyleNode> = []
-    if t.data.get("styles") is .None { return out }
-    out.push(StyleNode { path: ["styles"], selector: "body" })
-    for e in ELEMENTS {
-        let path: Vec<str> = ["styles", "elements", e.0.clone()]
-        let node = t.data.copy_at(path)
-        if node.is_null() { continue }
-        out.push(StyleNode { path: path.clone(), selector: e.1.clone(), element: e.0.clone() })
-        for s in element_states(e.0) {
-            if node.get(s) is .Some(_) { out.push(StyleNode { path: path.clone(), selector: append_to_selector(e.1, s), element: e.0.clone(), state: s.clone() }) }
-        }
-    }
-    let blocks = t.data.copy_at(["styles", "blocks"])
-    let breakpoints = theme_breakpoints(t)
-    for i in 0..blocks.keys.len() {
-        if t.meta(blocks.keys[i]) is .Some(m) { block_nodes(m, blocks.items[i], breakpoints, mut out) }
-    }
-    out
-}
-
-/// `get_feature_declarations_for_node()`: takes the styles that have a selector of their own out of
-/// the node.
-priv fn ThemeJson.feature_rules(t: ThemeJson, selectors: bp.core.J, name: str, mut node: bp.core.J) -> Vec<(str, Vec<(str, str)>)> {
-    let out: Vec<(str, Vec<(str, str)>)> = []
-    for i in 0..selectors.keys.len() {
-        let feature = selectors.keys[i]
-        if feature == "root" || feature == "css" || !node.truthy(feature) { continue }
-        let s = selectors.items[i]
-        if s.is_arr() && node.copy_at([feature.clone()]).is_arr() {
-            for k in 0..s.keys.len() {
-                let part = s.keys[k]
-                if part == "root" || !node.copy_at([feature.clone()]).truthy(part) { continue }
-                let one = bp.core.J.obj()
-                one.set_at([feature.clone(), part.clone()], node.copy_at([feature.clone(), part.clone()]))
-                add_decls(mut out, s.items[k].text, t.properties(one, false))
-                let rest = node.copy_at([feature.clone()])
-                rest.remove(part)
-                node.set(feature, rest)
-            }
-        }
-        let own = if s.kind == .Str { s.text.clone() } else { s.str_at(["root"]) }
-        if own.len() > 0 {
-            let one = bp.core.J.obj()
-            one.set(feature, node.copy_at([feature.clone()]))
-            add_decls(mut out, own, t.properties(one, false))
-            node.remove(feature)
-        }
-    }
-    if name == "core/paragraph" { t.paragraph_indent(mut out) }
-    t.button_widths(mut out)
-    out
-}
-
-priv fn add_decls(mut rules: Vec<(str, Vec<(str, str)>)>, selector: str, move decls: Vec<(str, str)>) {
-    for i in 0..rules.len() {
-        if rules[i].0 == selector {
-            for d in decls { rules[i].1.push((d.0.clone(), d.1.clone())) }
-            return
-        }
-    }
-    rules.push((selector.clone(), decls))
-}
-
-/// With `textIndent: all`, every paragraph is indented instead of each after the first.
-priv fn ThemeJson.paragraph_indent(t: ThemeJson, mut rules: Vec<(str, Vec<(str, str)>)>) {
-    let setting = t.data.str_at(["settings", "blocks", "core/paragraph", "typography", "textIndent"])
-    if setting.len() == 0 { setting = t.data.str_at(["settings", "typography", "textIndent"]) }
-    if setting != "all" { return }
-    for i in 0..rules.len() {
-        if rules[i].0 == ".wp-block-paragraph + .wp-block-paragraph" { rules[i].0 = ".wp-block-paragraph" }
-    }
-}
-
-/// A percentage width of a button leaves room for the gaps between buttons.
-priv fn ThemeJson.button_widths(t: ThemeJson, mut rules: Vec<(str, Vec<(str, str)>)>) {
-    for i in 0..rules.len() {
-        if rules[i].0 != ".wp-block-button" { continue }
-        for k in 0..rules[i].1.len() {
-            if rules[i].1[k].0 != "width" { continue }
-            let value = rules[i].1[k].1.clone()
-            if value.starts_with("var(--wp--preset--dimension--") && value.ends_with(")") {
-                let slug = sub(value, 29, value.len() - 1)
-                for o in ORIGINS {
-                    for p in t.data.copy_at(["settings", "blocks", "core/button", "dimensions", "dimensionSizes", o.clone()]).items {
-                        if p.str_at(["slug"]) == slug { value = p.str_at(["size"]) }
-                    }
-                }
-            }
-            if !value.ends_with("%") { continue }
-            let n = bp.core.php_float(std.num.parse_f64(sub(value, 0, value.len() - 1)) ?? 0.0)
-            rules[i].1[k].1 = "calc($n * 1% - (var(--wp--style--block-gap, 0.5em) * (1 - $n / 100)))"
-        }
-    }
-}
-
-/// `process_blocks_custom_css()`: the `css` of a block, where `&` stands for its selector.
-priv fn custom_css(css: str, selector: str) -> str {
-    let out = ""
-    for part in css.split("&") {
-        if part.len() == 0 { continue }
-        if !part.contains("{") {
-            out.push(":root :where(${selector.trim()}){${part.trim()}}")
-            continue
-        }
-        let halves = part.replace("}", "").split("{")
-        if halves.len() != 2 { continue }
-        let nested = halves[0].clone()
-        let pseudo = ""
-        if (try nested.find("::")) is .Ok(at) {
-            let from = at
-            while from > 0 && (is_ws(nested.byte(from - 1)) || nested.byte(from - 1) == '>' || nested.byte(from - 1) == '+' || nested.byte(from - 1) == '~') { from -= 1 }
-            let to = at + 2
-            while to < nested.len() && (std.text.is_ascii_alpha(nested.byte(to)) || nested.byte(to) == '-') { to += 1 }
-            pseudo = sub(nested, from, to)
-            nested = nested.replace(pseudo, "")
-        }
-        let full = if nested.starts_with(" ") { scope_selector(selector, nested) } else { append_to_selector(selector, nested) }
-        out.push(":root :where($full)$pseudo{${halves[1].trim()}}")
-    }
-    out
-}
-
-/// `get_styles_for_block()`.
-priv fn ThemeJson.node_css(t: ThemeJson, n: StyleNode) -> str {
-    let node = t.data.copy_at(n.path)
-    let root = n.selector == "body"
-    let features = t.feature_rules(n.selectors, n.name, mut node)
-    let decls = if n.state.len() > 0 { t.properties(node.copy_at([n.state.clone()]), root) } else { t.properties(node, root) }
-    let duotone: Vec<(str, str)> = []
-    let own: Vec<(str, str)> = []
-    let min_height = false
-    for d in decls {
-        if d.0 == "filter" {
-            if d.1 != "unset" { duotone.push((d.0.clone(), d.1.clone())) }
-            continue
-        }
-        if root && (d.0 == "background-image" || d.0 == "background") { min_height = true }
-        own.push((d.0.clone(), d.1.clone()))
-    }
-    let css = ""
-    if min_height { css.push("html{min-height: calc(100% - var(--wp-admin--admin-bar--height, 0px));}") }
-    if n.selector == ".wp-block-separator" { separator_color(mut own) }
-    let bare = root || (n.element.len() > 0 && n.element != "button" && n.element != "caption" && element_selector(n.element) == n.selector)
-    let general = if n.state.starts_with("::") {
-        ":root :where(${n.selector.replace(n.state, "")})${n.state}"
-    } else if bare {
-        n.selector.clone()
-    } else {
-        ":root :where(${n.selector})"
-    }
-    css.push(ruleset(general, own))
-    if n.duotone.len() > 0 { css.push(ruleset(n.duotone, duotone)) }
-    if !root && n.name.len() > 0 { css.push(t.layout_css(n.selector, n.name, node)) }
-    for f in features { css.push(ruleset(":root :where(${f.0})", f.1)) }
-    if !root {
-        if node.get("css") is .Some(c) {
-            let s = n.selectors.str_at(["css"])
-            if s.len() == 0 { s = n.selectors.str_at(["css", "root"]) }
-            if c.kind == .Str { css.push(custom_css(c.text, if s.len() > 0 { s } else { n.selector.clone() })) }
-        }
-    }
-    if n.media.len() > 0 && css.len() > 0 { "${n.media}{$css}" } else { css }
-}
-
-/// A separator with only a background color takes it as its text color too.
-priv fn separator_color(mut decls: Vec<(str, str)>) {
-    let background = ""
-    for d in decls {
-        if d.0 == "background-color" && background.len() == 0 { background = d.1.clone() }
-        if d.0 == "border-color" || d.0 == "color" { return }
-    }
-    if background.len() > 0 { decls.push(("color", background)) }
-}
-
-struct LayoutRule {
-    selector: str
-    decls: [(str, str); 3]
-}
-
-struct LayoutDef {
-    key: str
-    class: str
-    display: str = ""
-    base: [LayoutRule; 5]
-    /// Rules for the gap between blocks, where "" stands for the gap.
-    spacing: [LayoutRule; 3]
-}
-
-const NO_RULE: LayoutRule = LayoutRule { selector: "-", decls: [("", ""), ("", ""), ("", "")] }
-const ALIGN_LEFT: LayoutRule = LayoutRule { selector: " > .alignleft", decls: [("float", "left"), ("margin-left", "0"), ("margin-right", "2em")] }
-const ALIGN_RIGHT: LayoutRule = LayoutRule { selector: " > .alignright", decls: [("float", "right"), ("margin-left", "2em"), ("margin-right", "0")] }
-const ALIGN_CENTER: LayoutRule = LayoutRule { selector: " > .aligncenter", decls: [("margin-left", "auto !important"), ("margin-right", "auto !important"), ("", "")] }
-const NO_MARGIN: LayoutRule = LayoutRule { selector: " > :is(*, div)", decls: [("margin", "0"), ("", ""), ("", "")] }
-const FIRST_CHILD: LayoutRule = LayoutRule { selector: " > :first-child", decls: [("margin-block-start", "0"), ("", ""), ("", "")] }
-const LAST_CHILD: LayoutRule = LayoutRule { selector: " > :last-child", decls: [("margin-block-end", "0"), ("", ""), ("", "")] }
-const EACH_CHILD: LayoutRule = LayoutRule { selector: " > *", decls: [("margin-block-start", ""), ("margin-block-end", "0"), ("", "")] }
-const GAP: LayoutRule = LayoutRule { selector: "", decls: [("gap", ""), ("", ""), ("", "")] }
-
-const LAYOUTS: [LayoutDef; 4] = [
-    LayoutDef { key: "default", class: "is-layout-flow", base: [ALIGN_LEFT, ALIGN_RIGHT, ALIGN_CENTER, NO_RULE, NO_RULE], spacing: [FIRST_CHILD, LAST_CHILD, EACH_CHILD] },
-    LayoutDef {
-        key: "constrained"
-        class: "is-layout-constrained"
-        base: [
-            ALIGN_LEFT, ALIGN_RIGHT, ALIGN_CENTER,
-            LayoutRule { selector: " > :where(:not(.alignleft):not(.alignright):not(.alignfull))", decls: [("max-width", "var(--wp--style--global--content-size)"), ("margin-left", "auto !important"), ("margin-right", "auto !important")] },
-            LayoutRule { selector: " > .alignwide", decls: [("max-width", "var(--wp--style--global--wide-size)"), ("", ""), ("", "")] },
-        ]
-        spacing: [FIRST_CHILD, LAST_CHILD, EACH_CHILD]
-    },
-    LayoutDef { key: "flex", class: "is-layout-flex", display: "flex", base: [LayoutRule { selector: "", decls: [("flex-wrap", "wrap"), ("align-items", "center"), ("", "")] }, NO_MARGIN, NO_RULE, NO_RULE, NO_RULE], spacing: [GAP, NO_RULE, NO_RULE] },
-    LayoutDef { key: "grid", class: "is-layout-grid", display: "grid", base: [NO_MARGIN, NO_RULE, NO_RULE, NO_RULE, NO_RULE], spacing: [GAP, NO_RULE, NO_RULE] },
-]
-
-/// `get_layout_styles()`: rules for each kind of layout in a block, or in the page for "body".
-priv fn ThemeJson.layout_css(t: ThemeJson, selector: str, name: str, node: bp.core.J) -> str {
-    let root = selector == "body"
-    let default_gap = if root { "0.5em" } else { "" }
-    if !root {
-        let .Some(m) = t.meta(name) else { return "" }
-        if !m.layout { return "" }
-        default_gap = m.gap_default.clone()
-    }
-    let out = ""
-    let supported = theme_has_gap(t)
-    let gap = default_gap.clone()
-    let row = default_gap
-    if supported {
-        let v = t.style_value(node, ["spacing", "blockGap"])
-        gap = css_value(v) ?? ""
-        row = gap.clone()
-        if v.is_arr() && (v.get("top") is .Some(_) || v.get("left") is .Some(_)) {
-            row = css_value(t.style_value(node, ["spacing", "blockGap", "top"])) ?? "0"
-            let column = css_value(t.style_value(node, ["spacing", "blockGap", "left"])) ?? "0"
-            gap = if row == column { row.clone() } else { "$row $column" }
-        }
-    }
-    if gap.len() > 0 {
-        for l in LAYOUTS {
-            let block_flow = l.key == "default" || l.key == "constrained"
-            if !supported && block_flow { continue }
-            for r in l.spacing {
-                if r.selector == "-" { continue }
-                let decls: Vec<(str, str)> = []
-                for d in r.decls {
-                    if d.0.len() == 0 { continue }
-                    let value = if d.1.len() > 0 { d.1.clone() } else if block_flow { row.clone() } else { gap.clone() }
-                    if safe_css("${d.0}: $value").len() > 0 { decls.push((d.0.clone(), value)) }
-                }
-                let s = if !supported {
-                    if root { ":where(.${l.class}${r.selector})" } else { ":where($selector.${l.class}${r.selector})" }
-                } else if root {
-                    ":root :where(.${l.class})${r.selector}"
-                } else {
-                    ":root :where($selector-${l.class})${r.selector}"
-                }
-                out.push(ruleset(s, decls))
-            }
-        }
-    }
-    if root { out.push(t.base_layout_css()) }
-    out
-}
-
-priv fn ThemeJson.base_layout_css(t: ThemeJson) -> str {
-    let out = ""
-    let sizes = t.data.at(["settings", "layout", "contentSize"]) is .Some(_) || t.data.at(["settings", "layout", "wideSize"]) is .Some(_)
-    for l in LAYOUTS {
-        if l.display.len() > 0 { out.push("body .${l.class}{display: ${l.display};}") }
-        for r in l.base {
-            if r.selector == "-" { continue }
-            let decls: Vec<(str, str)> = []
-            for d in r.decls {
-                if d.0.len() == 0 || (d.1.contains("--global--") && !sizes) { continue }
-                decls.push((d.0.clone(), d.1.clone()))
-            }
-            out.push(ruleset(".${l.class}${r.selector}", decls))
-        }
-    }
-    out
-}
-
-/// `get_root_layout_rules()`.
-priv fn ThemeJson.root_css(t: ThemeJson) -> str {
-    let out = ""
-    let content = t.data.str_at(["settings", "layout", "contentSize"])
-    let wide = t.data.str_at(["settings", "layout", "wideSize"])
-    if content.len() + wide.len() > 0 {
-        if content.len() == 0 { content = wide.clone() }
-        if wide.len() == 0 { wide = content.clone() }
-        if safe_css("max-width: $content").len() == 0 { content = "initial" }
-        if safe_css("max-width: $wide").len() == 0 { wide = "initial" }
-        out.push(":root { --wp--style--global--content-size: $content;--wp--style--global--wide-size: $wide; }")
-    }
-    out.push(":where(body) { margin: 0; }")
-    if theme_root_padding(t) { out.push(ROOT_PADDING_CSS) }
-    out.push(".wp-site-blocks > .alignleft { float: left; margin-right: 2em; }")
-    out.push(".wp-site-blocks > .alignright { float: right; margin-left: 2em; }")
-    out.push(".wp-site-blocks > .aligncenter { justify-content: center; margin-left: auto; margin-right: auto; }")
-    if theme_has_gap(t) {
-        let gap = css_value(t.style_value(t.data, ["styles", "spacing", "blockGap"])) ?? ""
-        out.push(":where(.wp-site-blocks) > * { margin-block-start: $gap; margin-block-end: 0; }")
-        out.push(":where(.wp-site-blocks) > :first-child { margin-block-start: 0; }")
-        out.push(":where(.wp-site-blocks) > :last-child { margin-block-end: 0; }")
-        out.push(":root { --wp--style--block-gap: $gap; }")
-    }
-    out.push(t.layout_css("body", "", t.data.copy_at(["styles"])))
-    out
-}
-
-const ROOT_PADDING_CSS: str = ".wp-site-blocks { padding-top: var(--wp--style--root--padding-top); padding-bottom: var(--wp--style--root--padding-bottom); }.has-global-padding { padding-right: var(--wp--style--root--padding-right); padding-left: var(--wp--style--root--padding-left); }.has-global-padding > .alignfull { margin-right: calc(var(--wp--style--root--padding-right) * -1); margin-left: calc(var(--wp--style--root--padding-left) * -1); }.has-global-padding :where(:not(.alignfull.is-layout-flow) > .has-global-padding:not(.wp-block-block, .alignfull)) { padding-right: 0; padding-left: 0; }.has-global-padding :where(:not(.alignfull.is-layout-flow) > .has-global-padding:not(.wp-block-block, .alignfull)) > .alignfull { margin-left: 0; margin-right: 0; }"
-
-priv fn ThemeJson.styles_css(t: ThemeJson) -> str {
-    if t.data.get("styles") is .None { return "" }
-    let out = t.root_css()
-    for n in t.style_nodes() { out.push(t.node_css(n)) }
-    out
-}
-
-/// `wp_get_global_stylesheet()`: variables, layout rules, element and block styles, preset classes.
-pub fn ThemeJson.global_styles_css(t: ThemeJson) -> str {
-    let out = t.variables()
-    out.push(t.styles_css())
-    out.push(t.preset_classes())
-    out.replace("</style", "<\\/style")
-}
-
-/// `global_styles_css()` in the pieces a page prints when it loads styles only for its own blocks:
-/// everything but the rules of blocks, and then those as (block name, rules), one for each node of
-/// theme.json, as in `wp_add_global_styles_for_blocks()`.
-pub fn ThemeJson.global_styles_parts(t: ThemeJson) -> (str, Vec<(str, str)>) {
-    let base = t.variables()
-    let blocks: Vec<(str, str)> = []
-    if t.data.get("styles") is .Some(_) {
-        base.push(t.root_css())
-        for n in t.style_nodes() {
-            let css = t.node_css(n)
-            if css.len() == 0 { continue }
-            if n.path.len() > 2 && n.path[1] == "blocks" { blocks.push((n.path[2].clone(), style_safe(css))) } else { base.push(css) }
-        }
-    }
-    base.push(t.preset_classes())
-    (style_safe(base), blocks)
-}
-
-priv fn style_safe(css: str) -> str { css.replace("</style", "<\\/style") }
-
-/// The stylesheet the theme adds as plain CSS in `styles.css`.
-pub fn ThemeJson.custom_css(t: ThemeJson) -> str { t.data.str_at(["styles", "css"]) }
-
-/// The merged settings: `wp_get_global_settings()`.
-pub fn ThemeJson.settings_json(t: ThemeJson) -> str { t.data.copy_at(["settings"]).encode() }
-
-/// The part of the editor's settings that theme.json decides, as an object to merge into the rest:
-/// `__experimentalFeatures`, `colors`, `gradients`, `fontSizes`, `spacingSizes`, `styles` and the
-/// switches for custom values. It is safe inside a `<script>` element.
-pub fn ThemeJson.editor_settings_features_json(t: ThemeJson) -> str {
-    let features = t.data.copy_at(["settings"])
-    let out = bp.core.J.obj()
-    let styles = bp.core.J.list()
-    for s in [(t.variables(), "presets", true), (t.preset_classes(), "presets", true), (t.styles_css(), "theme", true), ("", "user", false), (t.custom_css(), "user", true)] {
-        if s.0.len() == 0 && s.1 != "user" { continue }
-        let one = bp.core.J.obj()
-        one.set("css", bp.core.J.str(s.0))
-        one.set("__unstableType", bp.core.J.str(s.1))
-        one.set("isGlobalStyles", bp.core.J.bool(s.2))
-        styles.items.push(one)
-    }
-    out.set("styles", styles)
-    for p in [("color", "palette", "colors"), ("color", "gradients", "gradients"), ("typography", "fontSizes", "fontSizes"), ("spacing", "spacingSizes", "spacingSizes")] {
-        for o in ["default", "theme", "custom"] {
-            let list = features.copy_at([p.0.clone(), p.1.clone(), o.clone()])
-            if list.is_arr() { out.set(p.2, list) }
-        }
-    }
-    for p in [
-        ("color", "custom", "disableCustomColors", true), ("color", "customGradient", "disableCustomGradients", true),
-        ("typography", "customFontSize", "disableCustomFontSizes", true), ("typography", "lineHeight", "enableCustomLineHeight", false),
-        ("spacing", "units", "enableCustomUnits", false), ("spacing", "padding", "enableCustomSpacing", false),
-        ("spacing", "customSpacingSize", "disableCustomSpacingSizes", true),
-    ] {
-        let v = features.copy_at([p.0.clone(), p.1.clone()])
-        if v.is_null() { continue }
-        out.set(p.2, if p.3 { bp.core.J.bool(v.is_empty()) } else { v })
-        let section = features.copy_at([p.0.clone()])
-        section.remove(p.1)
-        features.set(p.0, section)
-    }
-    out.set("__experimentalFeatures", features)
-    script_safe(out.encode())
-}
-
-// Block style variations: the "is-style-x" classes.
-
-/// The styles of a variation of a block, `null` when the theme has none.
-priv fn theme_variation(t: ThemeJson, block: str, name: str) -> bp.core.J {
-    t.data.copy_at(["styles", "blocks", block.clone(), "variations", name.clone()])
-}
-
-/// A selector with a class added to the first word of each of its parts.
-priv fn variation_selector(selector: str, class: str) -> str {
-    let parts = split_selectors(selector)
-    for i in 0..parts.len() {
-        let at: u64 = 0
-        while at < parts[i].len() && !is_ws(parts[i].byte(at)) && parts[i].byte(at) != ':' { at += 1 }
-        parts[i] = "${sub(parts[i], 0, at)}$class${sub(parts[i], at, parts[i].len())}"
-    }
-    std.text.join(parts, ", ")
-}
-
-/// The stylesheet for one use of a variation, whose class is `.is-style-INSTANCE`.
-priv fn theme_variation_css(t: ThemeJson, block: str, instance: str, data: bp.core.J) -> str {
-    let class = ".is-style-$instance"
-    let one = ThemeJson { data: bp.core.J.obj(), theme_uri: t.theme_uri.clone(), blocks: t.blocks.clone() }
-    one.data.set("settings", t.data.copy_at(["settings"]))
-    one.data.set_at(["settings", "spacing", "blockGap"], bp.core.J.bool(true))
-    let own = data.clone()
-    own.remove("elements")
-    own.remove("blocks")
-    let blocks = data.copy_at(["blocks"])
-    if !blocks.is_arr() { blocks = bp.core.J.obj() }
-    let out = ""
-    // Elements and other blocks inside this one.
-    for e in ELEMENTS {
-        let node = data.copy_at(["elements", e.0.clone()])
-        if node.is_null() { continue }
-        out.push(ruleset(":root :where(${scope_selector(class, e.1)})", one.properties(node, false)))
-        for s in element_states(e.0) {
-            if node.get(s) is .Some(v) { out.push(ruleset(":root :where(${scope_selector(class, append_to_selector(e.1, s))})", one.properties(v, false))) }
-        }
-    }
-    let nested = bp.core.J.obj()
-    nested.set("blocks", blocks)
-    one.data.set("styles", nested)
-    for n in one.style_nodes() {
-        if n.selector == "body" { continue }
-        let scoped = StyleNode { path: n.path.clone(), selector: scope_selector(class, n.selector), name: n.name.clone(), selectors: scope_selectors(class, n.selectors), duotone: n.duotone.clone(), media: n.media.clone(), state: n.state.clone(), element: n.element.clone() }
-        out.push(one.node_css(scoped))
-    }
-    let .Some(m) = t.meta(block) else { return out }
-    let selector = variation_selector(m.selector, class)
-    let node = own.clone()
-    for f in one.feature_rules(m.selectors, block, mut node) { out.push(ruleset(":root :where(${variation_selector(f.0, class)})", f.1)) }
-    out.push(ruleset(":root :where($selector)", one.properties(own, false)))
-    let states: Vec<(str, Vec<(str, str)>)> = []
-    for s in block_states(block) {
-        let part = own.copy_at([s.clone()])
-        if part.is_null() { continue }
-        for f in one.feature_rules(m.selectors, block, mut part) { add_decls(mut states, append_to_selector(variation_selector(f.0, class), s), move f.1.clone()) }
-        add_decls(mut states, append_to_selector(selector, s), one.properties(part, false))
-    }
-    for r in states { out.push(ruleset(":root :where(${r.0})", r.1)) }
-    if own.at(["spacing", "blockGap"]) is .Some(_) { out.push(one.layout_css("$selector${m.selector}", block, own)) }
-    if own.get("css") is .Some(c) { if c.kind == .Str { out.push(custom_css(c.text, selector)) } }
-    out
-}
-
-priv fn scope_selectors(scope: str, s: bp.core.J) -> bp.core.J {
-    if s.kind == .Str { return bp.core.J.str(scope_selector(scope, s.text)) }
-    let out = bp.core.J.obj()
-    for i in 0..s.keys.len() { out.set(s.keys[i], scope_selectors(scope, s.items[i])) }
-    out
-}
-
-/// Adds the variations a theme keeps in files of their own, under `styles/`, to its theme.json.
-priv fn add_variation_files(mut theme: bp.core.J, files: [str]) {
-    for f in files {
-        let .Some(v) = bp.core.J.parse(f) else { continue }
-        let types = strings(v, "blockTypes")
-        let styles = v.copy_at(["styles"])
-        if types.len() == 0 || !styles.is_arr() { continue }
-        let name = v.str_at(["slug"])
-        if name.len() == 0 { name = kebab(v.str_at(["title"])) }
-        for b in types {
-            let path: Vec<str> = ["styles", "blocks", b.clone(), "variations", name.clone()]
-            let all = styles.clone()
-            let shared = theme.copy_at(["styles", "variations", name.clone()])
-            if shared.is_arr() { all.merge(shared) }
-            let own = theme.copy_at(path)
-            if own.is_arr() { all.merge(own) }
-            theme.set_at(path, all)
-        }
-    }
-}
-
-/// The texts of the JSON files below a directory, in the order of their names.
-priv fn json_files(dir: str, depth: u64) -> Vec<str> needs { std.sys.Fs } {
-    let out: Vec<str> = []
-    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return out }
-    let names: Vec<str> = []
-    for e in entries { names.push(e.name.clone()) }
-    names.sort()
-    for n in names {
-        if n.ends_with(".json") { out.push(read_or_empty("$dir/$n")) } else if !n.contains(".") && depth < 3 { for x in move json_files("$dir/$n", depth + 1) { out.push(move x) } }
-    }
-    out
-}

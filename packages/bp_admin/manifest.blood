@@ -86,7 +86,7 @@ pub struct AssetRegistry {
 // PHP literal reader
 
 @derive(Copy, Eq)
-priv enum TokKind {
+enum TokKind {
     Text
     Template
     Word
@@ -95,29 +95,29 @@ priv enum TokKind {
     Access
 }
 
-priv struct Tok {
+struct Tok {
     kind: TokKind
     text: str
 }
 
-priv enum PhpVal {
+enum PhpVal {
     Str(str)
     Word(str)
     List(Vec<PhpEntry>)
     Unknown
 }
 
-priv struct PhpEntry {
+struct PhpEntry {
     key: str
     value: PhpVal
 }
 
-priv fn is_word_byte(c: u8) -> bool {
+fn is_word_byte(c: u8) -> bool {
     std.text.is_ascii_alnum(c) || c == '_'
 }
 
 /// Reads a quoted string whose opening quote is just before `at`; leaves `at` after the closing one.
-priv fn lex_string(src: str, mut at: u64, quote: u8) -> str {
+fn lex_string(src: str, mut at: u64, quote: u8) -> str {
     let out = std.bytes.Bytes.new()
     let n = src.len()
     while at < n {
@@ -145,7 +145,7 @@ priv fn lex_string(src: str, mut at: u64, quote: u8) -> str {
 }
 
 /// The end of a comment starting at `at`, or `at` when there is none.
-priv fn skip_comment(src: str, at: u64) -> u64 {
+fn skip_comment(src: str, at: u64) -> u64 {
     let n = src.len()
     let c = src.byte(at)
     let next: u8 = if at + 1 < n { src.byte(at + 1) } else { 0 }
@@ -159,7 +159,7 @@ priv fn skip_comment(src: str, at: u64) -> u64 {
     at
 }
 
-priv fn php_lex(src: str) -> Vec<Tok> {
+fn php_lex(src: str) -> Vec<Tok> {
     let out: Vec<Tok> = []
     let n = src.len()
     let at: u64 = 0
@@ -198,7 +198,7 @@ priv fn php_lex(src: str) -> Vec<Tok> {
 
 /// Tokens of one top-level function, or none when the file does not define it.
 /// WordPress closes top-level functions with a brace in the first column.
-priv fn lex_function(src: str, name: str) -> Vec<Tok> {
+fn lex_function(src: str, name: str) -> Vec<Tok> {
     let n = src.len()
     let start = src.find("\nfunction $name(") ?? n
     if start >= n { return [] }
@@ -207,20 +207,20 @@ priv fn lex_function(src: str, name: str) -> Vec<Tok> {
     php_lex(body)
 }
 
-priv fn tok_is(toks: [Tok], at: u64, kind: TokKind, text: str) -> bool {
+fn tok_is(toks: [Tok], at: u64, kind: TokKind, text: str) -> bool {
     at < toks.len() && toks[at].kind == kind && toks[at].text == text
 }
 
-priv fn is_punct(toks: [Tok], at: u64, text: str) -> bool {
+fn is_punct(toks: [Tok], at: u64, text: str) -> bool {
     tok_is(toks, at, TokKind.Punct, text)
 }
 
-priv fn is_word(toks: [Tok], at: u64, text: str) -> bool {
+fn is_word(toks: [Tok], at: u64, text: str) -> bool {
     tok_is(toks, at, TokKind.Word, text)
 }
 
 /// Whether an expression ends before the token at `at`.
-priv fn ends_expr(toks: [Tok], at: u64) -> bool {
+fn ends_expr(toks: [Tok], at: u64) -> bool {
     if at >= toks.len() { return true }
     match toks[at].kind {
         .Arrow => true
@@ -233,7 +233,7 @@ priv fn ends_expr(toks: [Tok], at: u64) -> bool {
 }
 
 /// Steps over the rest of an expression the reader does not understand.
-priv fn skip_expr(toks: [Tok], mut at: u64) {
+fn skip_expr(toks: [Tok], mut at: u64) {
     let depth: u64 = 0
     while at < toks.len() {
         if depth == 0 && ends_expr(toks, at) { return }
@@ -250,7 +250,7 @@ priv fn skip_expr(toks: [Tok], mut at: u64) {
 }
 
 /// Fills `$name` and `{$name}` from `env`; `.None` when a variable has no known text.
-priv fn fill_template(text: str, env: Map<str, PhpVal>) -> Option<str> {
+fn fill_template(text: str, env: Map<str, PhpVal>) -> Option<str> {
     if !text.contains("$$") { return .Some(text.clone()) }
     let out = std.bytes.Bytes.new()
     let n = text.len()
@@ -277,7 +277,7 @@ priv fn fill_template(text: str, env: Map<str, PhpVal>) -> Option<str> {
 }
 
 /// Reads list entries up to and including the closing bracket.
-priv fn parse_list(toks: [Tok], mut at: u64, env: Map<str, PhpVal>) -> Vec<PhpEntry> {
+fn parse_list(toks: [Tok], mut at: u64, env: Map<str, PhpVal>) -> Vec<PhpEntry> {
     let out: Vec<PhpEntry> = []
     while at < toks.len() {
         if is_punct(toks, at, ")") || is_punct(toks, at, "]") {
@@ -307,7 +307,7 @@ priv fn parse_list(toks: [Tok], mut at: u64, env: Map<str, PhpVal>) -> Vec<PhpEn
     out
 }
 
-priv fn parse_primary(toks: [Tok], mut at: u64, env: Map<str, PhpVal>) -> PhpVal {
+fn parse_primary(toks: [Tok], mut at: u64, env: Map<str, PhpVal>) -> PhpVal {
     if at >= toks.len() || ends_expr(toks, at) { return PhpVal.Unknown }
     let kind = toks[at].kind
     let text = toks[at].text.clone()
@@ -344,7 +344,7 @@ priv fn parse_primary(toks: [Tok], mut at: u64, env: Map<str, PhpVal>) -> PhpVal
 }
 
 /// Reads one expression, stopping before the `,`, `;`, `=>` or bracket that ends it.
-priv fn parse_expr(toks: [Tok], mut at: u64, env: Map<str, PhpVal>) -> PhpVal {
+fn parse_expr(toks: [Tok], mut at: u64, env: Map<str, PhpVal>) -> PhpVal {
     let value = parse_primary(toks, mut at, env)
     while is_punct(toks, at, ".") {
         at += 1
@@ -364,13 +364,13 @@ priv fn parse_expr(toks: [Tok], mut at: u64, env: Map<str, PhpVal>) -> PhpVal {
 }
 
 /// Call arguments, with `at` just after the opening parenthesis.
-priv fn parse_args(toks: [Tok], at: u64, env: Map<str, PhpVal>) -> Vec<PhpVal> {
+fn parse_args(toks: [Tok], at: u64, env: Map<str, PhpVal>) -> Vec<PhpVal> {
     let pos = at
     [e.value.clone() for e in parse_list(toks, mut pos, env)]
 }
 
 /// The literal strings of a list; anything else in it is dropped.
-priv fn strings_of(v: PhpVal) -> Vec<str> {
+fn strings_of(v: PhpVal) -> Vec<str> {
     let out: Vec<str> = []
     if v is .List(entries) {
         for e in entries {
@@ -380,14 +380,14 @@ priv fn strings_of(v: PhpVal) -> Vec<str> {
     out
 }
 
-priv fn string_of(v: PhpVal) -> str {
+fn string_of(v: PhpVal) -> str {
     match v {
         .Str(s) => s.clone()
         _ => ""
     }
 }
 
-priv fn entry_of(v: PhpVal, key: str) -> PhpVal {
+fn entry_of(v: PhpVal, key: str) -> PhpVal {
     if v is .List(entries) {
         for e in entries {
             if e.key == key { return e.value.clone() }
@@ -396,7 +396,7 @@ priv fn entry_of(v: PhpVal, key: str) -> PhpVal {
     PhpVal.Unknown
 }
 
-priv fn arg_at(args: Vec<PhpVal>, i: u64) -> PhpVal {
+fn arg_at(args: Vec<PhpVal>, i: u64) -> PhpVal {
     args.get_cloned(i) ?? PhpVal.Unknown
 }
 
@@ -405,7 +405,7 @@ priv fn arg_at(args: Vec<PhpVal>, i: u64) -> PhpVal {
 
 /// Runs the assignments and `add(...)` calls of one function body, ignoring control flow.
 /// `last_wins` picks the final branch when a handle is registered on both sides of an `if`.
-priv fn run_registrations(mut reg: AssetRegistry, toks: [Tok], mut env: Map<str, PhpVal>, last_wins: bool) {
+fn run_registrations(mut reg: AssetRegistry, toks: [Tok], mut env: Map<str, PhpVal>, last_wins: bool) {
     let loop_var = ""
     let loop_vals: Vec<str> = []
     let at: u64 = 0
@@ -464,7 +464,7 @@ priv fn run_registrations(mut reg: AssetRegistry, toks: [Tok], mut env: Map<str,
     }
 }
 
-priv fn register_call(mut reg: AssetRegistry, is_style: bool, args: Vec<PhpVal>, last_wins: bool) {
+fn register_call(mut reg: AssetRegistry, is_style: bool, args: Vec<PhpVal>, last_wins: bool) {
     let .Str(handle) = arg_at(args, 0) else { return }
     let src = string_of(arg_at(args, 1))
     let deps = strings_of(arg_at(args, 2))
@@ -496,7 +496,7 @@ priv fn register_call(mut reg: AssetRegistry, is_style: bool, args: Vec<PhpVal>,
 }
 
 /// Keeps core inline scripts whose text is a literal; the rest depend on site data.
-priv fn register_inline(mut reg: AssetRegistry, args: Vec<PhpVal>) {
+fn register_inline(mut reg: AssetRegistry, args: Vec<PhpVal>) {
     let .Str(handle) = arg_at(args, 0) else { return }
     let .Str(code) = arg_at(args, 1) else { return }
     let before = string_of(arg_at(args, 2)) == "before"
@@ -508,7 +508,7 @@ priv fn register_inline(mut reg: AssetRegistry, args: Vec<PhpVal>) {
 }
 
 /// React, lodash, moment and the polyfills, declared as two parallel arrays.
-priv fn register_vendor(mut reg: AssetRegistry, src: str, move seed: Map<str, PhpVal>) {
+fn register_vendor(mut reg: AssetRegistry, src: str, move seed: Map<str, PhpVal>) {
     let env = seed
     let toks = lex_function(src, "wp_default_packages_vendor")
     run_registrations(mut reg, toks, mut env, false)
@@ -530,7 +530,7 @@ priv fn register_vendor(mut reg: AssetRegistry, src: str, move seed: Map<str, Ph
 
 /// Dependencies `wp_default_packages_scripts()` and `wp_default_packages_inline_scripts()` add to
 /// what the build tools detected, by handle.
-priv fn extra_package_deps(src: str) -> Map<str, Vec<str>> {
+fn extra_package_deps(src: str) -> Map<str, Vec<str>> {
     let out: Map<str, Vec<str>> = Map.new()
     let none: Map<str, PhpVal> = Map.new()
     let toks = lex_function(src, "wp_default_packages_scripts")
@@ -562,13 +562,13 @@ priv fn extra_package_deps(src: str) -> Map<str, Vec<str>> {
 }
 
 /// `path/to/name.min.js` without its extension.
-priv fn strip_js(file: str) -> str {
+fn strip_js(file: str) -> str {
     let base = std.text.strip_suffix(file, ".js") ?? file.clone()
     std.text.strip_suffix(base, ".min") ?? base.clone()
 }
 
 /// The entries of a `<?php return array(...);` file.
-priv fn manifest_entries(text: str) -> Vec<PhpEntry> {
+fn manifest_entries(text: str) -> Vec<PhpEntry> {
     let toks = php_lex(text)
     let none: Map<str, PhpVal> = Map.new()
     for i in 0..toks.len() {
@@ -582,7 +582,7 @@ priv fn manifest_entries(text: str) -> Vec<PhpEntry> {
 }
 
 /// Module ids in a dependency list, given as plain ids or as `array( 'id' => ..., 'import' => ... )`.
-priv fn module_ids(v: PhpVal) -> Vec<str> {
+fn module_ids(v: PhpVal) -> Vec<str> {
     let out: Vec<str> = []
     if v is .List(entries) {
         for e in entries {
@@ -597,7 +597,7 @@ priv fn module_ids(v: PhpVal) -> Vec<str> {
     out
 }
 
-priv fn register_packages(mut reg: AssetRegistry, manifest: str, loader: str) {
+fn register_packages(mut reg: AssetRegistry, manifest: str, loader: str) {
     let extra = extra_package_deps(loader)
     for e in manifest_entries(manifest) {
         let path = strip_js(e.key)
@@ -623,7 +623,7 @@ priv fn register_packages(mut reg: AssetRegistry, manifest: str, loader: str) {
     }
 }
 
-priv fn register_modules(mut reg: AssetRegistry, manifest: str) {
+fn register_modules(mut reg: AssetRegistry, manifest: str) {
     for e in manifest_entries(manifest) {
         let path = strip_js(e.key)
         if path.is_empty() { continue }
@@ -651,7 +651,7 @@ priv fn register_modules(mut reg: AssetRegistry, manifest: str) {
     }
 }
 
-priv fn register_styles(mut reg: AssetRegistry, loader: str, move seed: Map<str, PhpVal>) {
+fn register_styles(mut reg: AssetRegistry, loader: str, move seed: Map<str, PhpVal>) {
     let env = seed
     let toks = lex_function(loader, "wp_default_styles")
     run_registrations(mut reg, toks, mut env, false)
@@ -687,478 +687,3 @@ priv fn register_styles(mut reg: AssetRegistry, loader: str, move seed: Map<str,
     })
 }
 
-// ---------------------------------------------------------------------------------------------
-// Loading
-
-priv fn read_file(path: str) -> str needs { std.sys.Fs } fails { bp.core.BpError } {
-    let bytes = std.sys.Fs.read(path) catch {
-        std.sys.IoError { kind, .. } => fail bp.core.BpError.Io("cannot read $path: ${kind.message()}")
-    }
-    std.text.from_utf8_lossy(bytes)
-}
-
-/// Reads an assets manifest. Releases that ship a separate `.min.php` list the hashes of the
-/// minified files there, and those are the files this package links.
-priv fn read_manifest(dir: str, name: str) -> str needs { std.sys.Fs } fails { bp.core.BpError } {
-    let min = "$dir/wp-includes/assets/$name.min.php"
-    if std.sys.Fs.exists(min) ?? false { return read_file(min)? }
-    read_file("$dir/wp-includes/assets/$name.php")?
-}
-
-priv fn leading_u32(s: str) -> u32 {
-    let n: u32 = 0
-    for i in 0..s.len() {
-        let c = s.byte(i)
-        if !std.text.is_ascii_digit(c) || n > 100_000 { break }
-        n = n * 10 + (c - '0').to_u32()
-    }
-    n
-}
-
-/// Splits a version such as `7.1.5` or `7.2-beta1`.
-pub fn WpVersionInfo.parse(version: str) -> WpVersionInfo {
-    let parts = version.split(".")
-    let major = leading_u32(parts.get_cloned(0) ?? "")
-    let minor = leading_u32(parts.get_cloned(1) ?? "")
-    let newer = major > 7 || (major == 7 && minor >= 2)
-    WpVersionInfo {
-        version: version.clone()
-        major
-        minor
-        is_7_2_or_newer: newer
-        has_load_scripts: !newer
-    }
-}
-
-/// Assignments of `version.php`, such as `$wp_version` and `$tinymce_version`.
-priv fn version_vars(dir: str) -> Map<str, PhpVal> needs { std.sys.Fs } fails { bp.core.BpError } {
-    let toks = php_lex(read_file("$dir/wp-includes/version.php")?)
-    let env: Map<str, PhpVal> = Map.new()
-    for i in 0..toks.len() {
-        if toks[i].kind != TokKind.Word || !is_punct(toks, i + 1, "=") { continue }
-        let at = i + 2
-        let value = parse_primary(toks, mut at, env)
-        if value is .Str(s) { env.insert(toks[i].text.clone(), PhpVal.Str(s.clone())) }
-    }
-    env
-}
-
-/// Reads the release from `<wp_assets_dir>/wp-includes/version.php`.
-pub fn detect_wp_version(wp_assets_dir: str) -> WpVersionInfo needs { std.sys.Fs } fails { bp.core.BpError } {
-    let vars = version_vars(wp_assets_dir)?
-    let version = string_of(vars.get_cloned_str("$$wp_version") ?? PhpVal.Unknown)
-    if version.is_empty() {
-        fail bp.core.BpError.Io("no $$wp_version in $wp_assets_dir/wp-includes/version.php")
-    }
-    WpVersionInfo.parse(version)
-}
-
-/// Reads every core script, stylesheet and script module of the WordPress tree at `wp_assets_dir`.
-/// Parses about 200 KB of PHP, so load once at startup and share the result.
-pub fn AssetRegistry.load(wp_assets_dir: str) -> AssetRegistry needs { std.sys.Fs } fails { bp.core.BpError } {
-    let version = detect_wp_version(wp_assets_dir)?
-    let env = version_vars(wp_assets_dir)?
-    env.insert("$$suffix", PhpVal.Str(".min"))
-    env.insert("$$dev_suffix", PhpVal.Str(".min"))
-    let loader = read_file("$wp_assets_dir/wp-includes/script-loader.php")?
-    let packages = read_manifest(wp_assets_dir, "script-loader-packages")?
-    let modules = read_manifest(wp_assets_dir, "script-modules-packages")?
-
-    let reg = AssetRegistry {
-        version
-        script_index: Map.new()
-        style_index: Map.new()
-        module_index: Map.new()
-    }
-    let scripts_env = env.clone()
-    run_registrations(mut reg, lex_function(loader, "wp_default_scripts"), mut scripts_env, false)
-    register_vendor(mut reg, loader, env.clone())
-    // 7.1 registers either the TinyMCE bundle or, uncompressed, its separate files; 7.2 only the latter.
-    let tinymce_env = env.clone()
-    run_registrations(mut reg, lex_function(loader, "wp_register_tinymce_scripts"), mut tinymce_env, true)
-    register_packages(mut reg, packages, loader)
-    let inline_env = env.clone()
-    run_registrations(mut reg, lex_function(loader, "wp_default_packages_inline_scripts"), mut inline_env, false)
-    register_modules(mut reg, modules)
-    register_styles(mut reg, loader, move env)
-    if reg.scripts.is_empty() || reg.styles.is_empty() {
-        fail bp.core.BpError.Io("no script registrations found in $wp_assets_dir/wp-includes/script-loader.php")
-    }
-    reg
-}
-
-// ---------------------------------------------------------------------------------------------
-// Registry
-
-/// Registers a script. Like `wp_register_script()`, does nothing and returns false for a taken handle.
-pub fn AssetRegistry.add_script(mut reg: AssetRegistry, move def: ScriptDef) -> bool {
-    if reg.script_index.contains_str(def.handle) { return false }
-    reg.script_index.insert(def.handle.clone(), reg.scripts.len())
-    reg.scripts.push(def)
-    true
-}
-
-/// Registers a stylesheet. Like `wp_register_style()`, does nothing and returns false for a taken handle.
-pub fn AssetRegistry.add_style(mut reg: AssetRegistry, move def: StyleDef) -> bool {
-    if reg.style_index.contains_str(def.handle) { return false }
-    reg.style_index.insert(def.handle.clone(), reg.styles.len())
-    reg.styles.push(def)
-    true
-}
-
-/// Adds dependencies to a registered script. Returns false for an unknown handle.
-pub fn AssetRegistry.add_script_deps(mut reg: AssetRegistry, handle: str, deps: [str]) -> bool {
-    let .Some(i) = reg.script_index.lookup_str(handle) else { return false }
-    for d in deps {
-        if !reg.scripts[i].deps.contains(d) { reg.scripts[i].deps.push(d.clone()) }
-    }
-    true
-}
-
-/// Adds dependencies to a registered stylesheet, such as `wp-block-library-theme` to
-/// `wp-edit-blocks` when the theme supports `wp-block-styles`. Returns false for an unknown handle.
-pub fn AssetRegistry.add_style_deps(mut reg: AssetRegistry, handle: str, deps: [str]) -> bool {
-    let .Some(i) = reg.style_index.lookup_str(handle) else { return false }
-    for d in deps {
-        if !reg.styles[i].deps.contains(d) { reg.styles[i].deps.push(d.clone()) }
-    }
-    true
-}
-
-pub fn AssetRegistry.script(reg: AssetRegistry, handle: str) -> Option<ScriptDef> {
-    let .Some(i) = reg.script_index.lookup_str(handle) else { return .None }
-    reg.scripts.get_cloned(i)
-}
-
-pub fn AssetRegistry.style(reg: AssetRegistry, handle: str) -> Option<StyleDef> {
-    let .Some(i) = reg.style_index.lookup_str(handle) else { return .None }
-    reg.styles.get_cloned(i)
-}
-
-pub fn AssetRegistry.module(reg: AssetRegistry, id: str) -> Option<ModuleDef> {
-    let .Some(i) = reg.module_index.lookup_str(id) else { return .None }
-    reg.modules.get_cloned(i)
-}
-
-/// The stylesheet of an admin colour scheme. `fresh` has none, and unknown names get `modern`.
-pub fn admin_color_src(scheme: str) -> str {
-    match scheme {
-        "fresh" => ""
-        "light" | "blue" | "midnight" | "sunrise" | "ectoplasm" | "ocean" | "coffee" => "/wp-admin/css/colors/$scheme/colors.min.css"
-        _ => "/wp-admin/css/colors/modern/colors.min.css"
-    }
-}
-
-/// Points the `colors` stylesheet in a resolved list at the user's admin colour scheme.
-pub fn set_admin_color(mut styles: Vec<StyleDef>, scheme: str) {
-    for s in mut styles {
-        if s.handle == "colors" { s.src = admin_color_src(scheme) }
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
-// Dependency resolution
-
-@derive(Copy, Eq)
-priv enum AssetKind {
-    Script
-    Style
-}
-
-@derive(Copy, Eq)
-priv enum Mark {
-    New
-    Visiting
-    Done
-    Failed
-}
-
-priv struct Walk {
-    marks: Vec<Mark>
-    // 0 prints in the head, 1 in the footer.
-    groups: Vec<u8>
-    order: Vec<u64> = []
-    report: DepReport
-}
-
-priv fn index_of(reg: AssetRegistry, kind: AssetKind, handle: str) -> Option<u64> {
-    match kind {
-        .Script => reg.script_index.lookup_str(handle)
-        .Style => reg.style_index.lookup_str(handle)
-    }
-}
-
-/// The equivalent of `WP_Dependencies::all_deps()` for one handle: depth first, dependencies in
-/// declaration order. A script needed by a head script moves to the head. A handle with an
-/// unregistered dependency is dropped along with everything that needs it.
-/// WordPress recurses forever on a cycle; here the edge that closes it is reported and ignored.
-priv fn visit(reg: AssetRegistry, kind: AssetKind, i: u64, parent_group: u8, mut w: Walk) -> bool {
-    let own: u8 = if kind == AssetKind.Script && reg.scripts[i].in_footer { 1 } else { 0 }
-    let group = std.num.min(own, parent_group)
-    let seen = w.marks[i]
-    if seen == Mark.Failed { return false }
-    if seen == Mark.Visiting { return true }
-    if seen == Mark.Done && w.groups[i] <= group { return true }
-    w.groups[i] = group
-
-    let handle: view str = if kind == AssetKind.Script { reg.scripts[i].handle } else { reg.styles[i].handle }
-    let deps: [str] = if kind == AssetKind.Script { reg.scripts[i].deps.view_of() } else { reg.styles[i].deps.view_of() }
-    let complete = true
-    for d in deps {
-        if index_of(reg, kind, d).is_none() {
-            w.report.missing.push("$handle -> $d")
-            complete = false
-        }
-    }
-    if !complete {
-        w.marks[i] = Mark.Failed
-        return false
-    }
-    w.marks[i] = Mark.Visiting
-    for d in deps {
-        let .Some(j) = index_of(reg, kind, d) else { continue }
-        if w.marks[j] == Mark.Visiting {
-            w.report.cycles.push("$handle -> $d")
-            continue
-        }
-        if !visit(reg, kind, j, group, mut w) {
-            w.marks[i] = Mark.Failed
-            return false
-        }
-    }
-    w.marks[i] = Mark.Done
-    if seen == Mark.New { w.order.push(i) }
-    true
-}
-
-priv fn walk_all(reg: AssetRegistry, kind: AssetKind, handles: [str]) -> Walk {
-    let n = if kind == AssetKind.Script { reg.scripts.len() } else { reg.styles.len() }
-    let w = Walk {
-        marks: Vec.filled(n, Mark.New)
-        groups: Vec.filled(n, 1)
-        report: DepReport {}
-    }
-    for h in handles {
-        match index_of(reg, kind, h) {
-            .Some(i) => {
-                let _ = visit(reg, kind, i, 1, mut w)
-            }
-            .None => w.report.missing.push(h.clone())
-        }
-    }
-    w
-}
-
-/// Every script needed for `handles`, in the order WordPress prints them.
-/// `in_footer` is false on a footer script that a head script depends on.
-pub fn AssetRegistry.resolve_scripts(reg: AssetRegistry, handles: [str]) -> Vec<ScriptDef> {
-    let w = walk_all(reg, AssetKind.Script, handles)
-    let out: Vec<ScriptDef> = Vec.with_capacity(w.order.len())
-    for i in w.order {
-        out.push(ScriptDef { in_footer: w.groups[i] == 1, ..reg.scripts[i].clone() })
-    }
-    out
-}
-
-/// Every stylesheet needed for `handles`, in the order WordPress prints them.
-pub fn AssetRegistry.resolve_styles(reg: AssetRegistry, handles: [str]) -> Vec<StyleDef> {
-    let w = walk_all(reg, AssetKind.Style, handles)
-    [reg.styles[i].clone() for i in w.order]
-}
-
-/// Unregistered dependencies and cycles met while resolving `handles`.
-pub fn AssetRegistry.audit_scripts(reg: AssetRegistry, handles: [str]) -> DepReport {
-    walk_all(reg, AssetKind.Script, handles).report
-}
-
-/// Unregistered dependencies and cycles met while resolving `handles`.
-pub fn AssetRegistry.audit_styles(reg: AssetRegistry, handles: [str]) -> DepReport {
-    walk_all(reg, AssetKind.Style, handles).report
-}
-
-/// The modules a page's import map must list: those imported by the page's classic scripts, and
-/// everything imported by them or by the enqueued `module_ids`. Enqueued modules are printed as
-/// script tags, so like WordPress this leaves them out unless something else imports them.
-pub fn AssetRegistry.resolve_import_map(reg: AssetRegistry, script_handles: [str], module_ids: [str]) -> Vec<ModuleDef> {
-    let listed: Vec<bool> = Vec.filled(reg.modules.len(), false)
-    let out: Vec<ModuleDef> = []
-    let queue: Vec<str> = []
-    for s in reg.resolve_scripts(script_handles) {
-        for id in s.module_deps { queue.push(id.clone()) }
-    }
-    for id in module_ids {
-        if reg.module(id) is .Some(m) {
-            for d in m.deps { queue.push(d.clone()) }
-        }
-    }
-    let at: u64 = 0
-    while at < queue.len() {
-        let id = queue[at].clone()
-        at += 1
-        let .Some(i) = reg.module_index.lookup_str(id) else { continue }
-        if listed[i] { continue }
-        listed[i] = true
-        for d in reg.modules[i].deps { queue.push(d.clone()) }
-        out.push(reg.modules[i].clone())
-    }
-    out
-}
-
-// ---------------------------------------------------------------------------------------------
-// HTML
-
-/// A full asset URL with its `ver` argument.
-priv fn asset_url(base_url: str, src: str, ver: str) -> str {
-    let absolute = src.starts_with("http://") || src.starts_with("https://") || src.starts_with("//")
-    let url = if absolute { src.clone() } else { "$base_url$src" }
-    if ver.is_empty() { return url }
-    url.push(if url.contains("?") { "&ver=" } else { "?ver=" })
-    std.url.encode_component(mut url, ver)
-    url
-}
-
-/// Whether `<tag` or `</tag` starts at the `<` at `at`; answers where the tag name starts.
-priv fn tag_name_at(code: str, at: u64, tag: str) -> Option<u64> {
-    let n = code.len()
-    let name = if at + 1 < n && code.byte(at + 1) == '/' { at + 2 } else { at + 1 }
-    if name + tag.len() > n { return .None }
-    for k in 0..tag.len() {
-        if std.text.ascii_lower(code.byte(name + k)) != tag.byte(k) { return .None }
-    }
-    .Some(name)
-}
-
-/// Prints JavaScript so it cannot end its script element: the first letter of a `script` tag name
-/// becomes a Unicode escape, as `WP_HTML_Tag_Processor` does.
-priv fn push_js(mut out: std.bytes.Bytes, code: str) {
-    let from: u64 = 0
-    for i in 0..code.len() {
-        if code.byte(i) != '<' { continue }
-        let .Some(name) = tag_name_at(code, i, "script") else { continue }
-        out.push_str(code[from..name])
-        out.push_str(if code.byte(name) == 's' { "\\u0073" } else { "\\u0053" })
-        from = name + 1
-    }
-    out.push_str(code[from..])
-}
-
-/// Prints CSS so it cannot end its style element.
-priv fn push_css(mut out: std.bytes.Bytes, code: str) {
-    let from: u64 = 0
-    for i in 0..code.len() {
-        if code.byte(i) != '<' || i + 1 >= code.len() || code.byte(i + 1) != '/' { continue }
-        let .Some(name) = tag_name_at(code, i, "style") else { continue }
-        out.push_str(code[from..i])
-        out.push_str("\\3c\\2f")
-        from = name
-    }
-    out.push_str(code[from..])
-}
-
-@derive(Copy, Eq)
-priv enum InlineSlot {
-    Before
-    After
-}
-
-/// All inline code for one handle and position, joined in the order it was attached.
-priv fn inline_code(inlines: [InlineScript], handle: str, slot: InlineSlot) -> str {
-    let parts: Vec<str> = []
-    for item in inlines {
-        if item.handle != handle { continue }
-        for p in (if slot == InlineSlot.Before { item.before.view_of() } else { item.after.view_of() }) {
-            parts.push(p.clone())
-        }
-    }
-    std.text.join(parts, "\n").trim()
-}
-
-priv fn push_inline_script(mut h: bp.core.HtmlBuf, reg: AssetRegistry, inlines: [InlineScript], handle: str, slot: InlineSlot) {
-    let core = inline_code(reg.inline_scripts, handle, slot)
-    let added = inline_code(inlines, handle, slot)
-    if core.is_empty() && added.is_empty() { return }
-    let id = if slot == InlineSlot.Before { "$handle-js-before" } else { "$handle-js-after" }
-    h.raw("<script id=\"")
-    h.attr(id)
-    h.raw("\">\n")
-    for code in [core, added] {
-        if code.is_empty() { continue }
-        push_js(mut h.buf, code)
-        h.raw("\n")
-    }
-    let source = ""
-    std.url.encode_component(mut source, id)
-    h.raw("//# sourceURL=$source\n</script>\n")
-}
-
-/// `<link>` tags for resolved stylesheets, each followed by its `after` CSS.
-pub fn render_styles_html(styles: [StyleDef], inlines: [InlineScript], base_url: str) -> str {
-    let h = bp.core.HtmlBuf.new()
-    for s in styles {
-        if !s.src.is_empty() {
-            h.raw("<link rel='stylesheet' id='")
-            h.attr(s.handle)
-            h.raw("-css' href='")
-            h.attr(asset_url(base_url, s.src, s.ver))
-            h.raw("' media='")
-            h.attr(s.media)
-            h.raw("' />\n")
-        }
-        let css = inline_code(inlines, s.handle, InlineSlot.After)
-        if css.is_empty() { continue }
-        let source = ""
-        std.url.encode_component(mut source, "${s.handle}-inline-css")
-        h.raw("<style id=\"")
-        h.attr(s.handle)
-        h.raw("-inline-css\">\n")
-        push_css(mut h.buf, css)
-        h.raw("\n/*# sourceURL=$source */\n</style>\n")
-    }
-    h.into_str()
-}
-
-/// `<script>` tags for resolved scripts with core's fixed inline scripts and then `inlines` around
-/// each. Print the head and the footer separately with `scripts_in_group`.
-pub fn render_scripts_html(reg: AssetRegistry, scripts: [ScriptDef], inlines: [InlineScript], base_url: str) -> str {
-    let h = bp.core.HtmlBuf.new()
-    for s in scripts {
-        push_inline_script(mut h, reg, inlines, s.handle, InlineSlot.Before)
-        if !s.src.is_empty() {
-            h.raw("<script id=\"")
-            h.attr(s.handle)
-            h.raw("-js\" src=\"")
-            h.attr(asset_url(base_url, s.src, s.ver))
-            h.raw("\"></script>\n")
-        }
-        push_inline_script(mut h, reg, inlines, s.handle, InlineSlot.After)
-    }
-    h.into_str()
-}
-
-/// The resolved scripts printed in the head, or in the footer.
-pub fn scripts_in_group(scripts: [ScriptDef], in_footer: bool) -> Vec<ScriptDef> {
-    let out: Vec<ScriptDef> = []
-    for s in scripts {
-        if s.in_footer == in_footer { out.push(s.clone()) }
-    }
-    out
-}
-
-/// The page's `<script type="importmap">`, or nothing for no modules.
-pub fn render_import_map_html(modules: [ModuleDef], base_url: str) -> str {
-    if modules.is_empty() { return "" }
-    let json = std.bytes.Bytes.new()
-    json.push_str("{\"imports\":{")
-    let first = true
-    for m in modules {
-        if !first { json.push_byte(',') }
-        first = false
-        std.json.push_str(mut json, m.id)
-        json.push_byte(':')
-        std.json.push_str(mut json, asset_url(base_url, m.src, m.ver))
-    }
-    json.push_str("}}")
-    // `<` and `>` only occur inside JSON strings, where the escapes mean the same.
-    let safe = std.text.from_utf8_lossy(json.view_of()).replace("<", "\\u003C").replace(">", "\\u003E")
-    "<script id=\"wp-importmap\" type=\"importmap\">\n$safe\n</script>\n"
-}

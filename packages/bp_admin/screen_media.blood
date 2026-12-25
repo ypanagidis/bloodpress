@@ -22,8 +22,6 @@ fn handle_upload(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.Re
 }
 
 priv fn media_grid(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
-    let v: Map<str, str> = Map.new()
-    v.insert("s", get_arg(c, "s"))
     let vars = bp.core.J.obj()
     for g in c.req.get {
         if g.0 != "mode" { vars.set(g.0, bp.core.J.str(g.1)) }
@@ -43,7 +41,7 @@ priv fn media_grid(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.
             ("media-grid", "var _wpMediaGridSettings = {\"adminUrl\":${js_str("${site_path(env)}wp-admin/")},\"queryVars\":$query};"),
             ("media-views", media_views_extra(env, c, "{\"id\":0}", bp.db.get_month_counts("attachment")?)),
         ]
-        content: fill(env, c, UPLOAD_GRID, v)
+        content: upload_grid_html(env, get_arg(c, "s"))
         footer: media_footer(env, c)
     })
 }
@@ -150,7 +148,7 @@ priv fn media_list(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.
     h.raw("\n<div class=\"wrap\">\n<h1 class=\"wp-heading-inline\">Media Library</h1>\n\n\t<a href=\"${admin_url(env, "media-new.php")}\" class=\"page-title-action\">Add Media File</a>\n\t\t\t\t\t\t\n<hr class=\"wp-header-end\">\n$done\n\n<form id=\"posts-filter\" method=\"get\">\n\n<h2 class='screen-reader-text'>Filter media items list</h2>\t\t<div class=\"wp-filter\">\n\t\t\t<div class=\"filter-items\">\n\t\t\t\t\t\t<input type=\"hidden\" name=\"mode\" value=\"list\" />\n\t\t<div class=\"view-switch\">\n\t\t<a href='$path?mode=list' class='view-list current' id='view-switch-list' aria-current=\"page\"><span class='screen-reader-text'>List view</span></a>\n<a href='$path?mode=grid' class='view-grid' id='view-switch-grid'><span class='screen-reader-text'>Grid view</span></a>\n\t\t</div>\n\t\t\n\t\t\t\t<label for=\"attachment-filter\" class=\"screen-reader-text\">\n\t\t\t\t\tFilter by type\t\t\t\t</label>\n\t\t\t\t<select class=\"attachment-filters\" name=\"attachment-filter\" id=\"attachment-filter\">\n\t\t\t\t\t${media_filter_options(kind)}\t\t\t\t</select>\n\n\t\t\t\t\t\t<div class=\"actions\">\n$month_box\t\t\t<input type=\"submit\" name=\"filter_action\" id=\"post-query-submit\" class=\"button button-compact\" value=\"Filter\"  />\t\t</div>\n\t\t\t\t\t</div>\n\n\t\t\t<div class=\"search-form\">\n\t\t\t\t<p class=\"search-box\">\n\t\t\t\t\t<label class=\"screen-reader-text\" for=\"media-search-input\">\n\t\t\t\t\tSearch Media\t\t\t\t\t</label>\n\t\t\t\t\t<input type=\"search\" id=\"media-search-input\" class=\"search\" name=\"s\" value=\"${esc(search)}\">\n\t\t\t\t\t<input id=\"search-submit\" type=\"submit\" class=\"button button-compact\" value=\"Search Media\">\n\t\t\t\t</p>\n\t\t\t</div>\n\t\t</div>\n\t\t\n")
     h.raw(nonce_field(env, c, "bulk-media", "_wpnonce"))
     h.raw(list_table(table))
-    h.raw("\n<div id=\"ajax-response\"></div>\n${fill(env, c, FIND_POSTS, Map.new())}</form>\n</div>\n")
+    h.raw("\n<div id=\"ajax-response\"></div>\n${find_posts_dialog(env, c)}</form>\n</div>\n")
     render_admin_page(env, c, AdminPage {
         title: "Media Library"
         screen_id: "upload"
@@ -199,10 +197,6 @@ fn handle_media_new(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest
         let _ = store_upload(env, c, 0)?
         return redirect(admin_url(env, "upload.php"))
     }
-    let v = max_upload_vals()
-    v.insert("max_upload_label", size_text(MAX_UPLOAD_BYTES))
-    v.insert("large_w", "${option_int(c, "large_size_w", 1024)}")
-    v.insert("large_h", "${option_int(c, "large_size_h", 1024)}")
     render_admin_page(env, c, AdminPage {
         title: "Upload Media"
         screen_id: "media"
@@ -210,7 +204,7 @@ fn handle_media_new(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest
         parent_file: "upload.php"
         submenu_file: "media-new.php"
         scripts: ["plupload-handlers"]
-        content: fill(env, c, MEDIA_NEW, v)
+        content: media_new_html(env, c)
     })
 }
 
@@ -247,90 +241,105 @@ fn allowed_html(c: AdminCtx, html: str) -> str {
 }
 
 
-// ---- Media screen templates ----
+// ---- Media screen components ----
 
-priv const MEDIA_NEW: str = r##"<div class="wrap">
-	<h1>Upload Media</h1>
+priv fn upload_grid_html(env: AdminEnv, search: str) -> str {
+    let b = bp.core.HtmlBuf.new()
+    b.open("div", [("class", "wrap"), ("id", "wp-media-grid"), ("data-search", search.clone())])
+    b.el_text("h1", [("class", "wp-heading-inline")], "Media Library")
+    b.link(admin_url(env, "media-new.php"), [("class", "page-title-action aria-button-if-js")], "Add Media File")
+    b.void_el("hr", [("class", "wp-header-end")])
+    b.open("div", [("class", "notice error hide-if-js")])
+    b.open("p", [])
+    b.text("The grid view for the Media Library requires JavaScript. ")
+    b.link("upload.php?mode=list", [], "Switch to the list view")
+    b.text(".")
+    b.close("p")
+    b.close("div")
+    b.close("div")
+    b.into_str()
+}
 
-	<form enctype="multipart/form-data" method="post" action="[[site]]/wp-admin/media-new.php" class="wp-upload-form media-upload-form type-form validate" id="file-form">
+priv fn find_posts_dialog(env: AdminEnv, c: AdminCtx) -> str needs { bp.core.Secrets } {
+    let b = bp.core.HtmlBuf.new()
+    b.open("div", [("id", "find-posts"), ("class", "find-box"), ("style", "display: none;")])
+    b.open("div", [("id", "find-posts-head"), ("class", "find-box-head")])
+    b.text("Attach to existing content")
+    b.open("button", [("type", "button"), ("id", "find-posts-close")])
+    b.el_text("span", [("class", "screen-reader-text")], "Close media attachment panel")
+    b.close("button")
+    b.close("div")
+    b.open("div", [("class", "find-box-inside")])
+    b.open("div", [("class", "find-box-search")])
+    b.hidden_id("affected", "affected", "")
+    b.hidden_id("_ajax_nonce", "_ajax_nonce", nonce(env, c, "find-posts"))
+    b.el_text("label", [("class", "screen-reader-text"), ("for", "find-posts-input")], "Search")
+    b.void_el("input", [("type", "text"), ("id", "find-posts-input"), ("name", "ps"), ("value", "")])
+    b.el_empty("span", [("class", "spinner")])
+    b.void_el("input", [("type", "button"), ("id", "find-posts-search"), ("value", "Search"), ("class", "button")])
+    b.el_empty("div", [("class", "clear")])
+    b.close("div")
+    b.el_empty("div", [("id", "find-posts-response")])
+    b.close("div")
+    b.open("div", [("class", "find-box-buttons")])
+    b.void_el("input", [("type", "submit"), ("name", "find-posts-submit"), ("id", "find-posts-submit"), ("class", "button button-primary alignright"), ("value", "Select")])
+    b.el_empty("div", [("class", "clear")])
+    b.close("div")
+    b.close("div")
+    b.into_str()
+}
 
-		<div id="media-upload-notice">
-		</div>
-	<div id="media-upload-error">
-		</div>
-	<script>
-Object.assign( window, {"resize_height":[[raw:large_h]],"resize_width":[[raw:large_w]],"wpUploaderInit":{"browse_button":"plupload-browse-button","container":"plupload-upload-ui","drop_element":"drag-drop-area","file_data_name":"async-upload","url":"[[site]]/wp-admin/async-upload.php","filters":{"max_file_size":"[[raw:max_upload]]b"},"multipart_params":{"post_id":0,"_wpnonce":"[[nonce:media-form]]","type":"","tab":"","short":"1"}}} );
-</script>
-
-	<div id="plupload-upload-ui" class="hide-if-no-js">
-		<div id="drag-drop-area">
-		<div class="drag-drop-inside">
-		<p class="drag-drop-info">Drop files to upload</p>
-		<p>or</p>
-		<p class="drag-drop-buttons"><input id="plupload-browse-button" type="button" value="Select Files" class="button" /></p>
-		</div>
-	</div>
-		<p class="upload-flash-bypass">
-	You are using the multi-file uploader. Problems? Try the <button type="button" class="button-link">browser uploader</button> instead.	</p>
-		</div>
-
-	<div id="html-upload-ui" class="hide-if-js">
-		<p id="async-upload-wrap">
-		<label class="screen-reader-text" for="async-upload">
-			Upload		</label>
-		<input type="file" name="async-upload" id="async-upload" />
-		<input type="submit" name="html-upload" id="html-upload" class="button button-primary" value="Upload"  />		<a href="#" onclick="try{top.tb_remove();}catch(e){}; return false;">Cancel</a>
-	</p>
-	<div class="clear"></div>
-		<p class="upload-html-bypass hide-if-no-js">
-	You are using the browser&#8217;s built-in file uploader. The WordPress uploader includes multiple file selection and drag and drop capability. <button type="button" class="button-link">Switch to the multi-file uploader</button>.	</p>
-		</div>
-
-<p class="max-upload-size">
-	Maximum upload file size: [[raw:max_upload_label]].</p>
-	
-	<script>
-	var post_id = 0, shortform = 3;
-	</script>
-	<input type="hidden" name="post_id" id="post_id" value="0" />
-	<input type="hidden" id="_wpnonce" name="_wpnonce" value="[[nonce:media-form]]" /><input type="hidden" name="_wp_http_referer" value="[[attr:_referer]]" />	<div id="media-items" class="hide-if-no-js"></div>
-	</form>
-</div>
-"##
-
-
-priv const UPLOAD_GRID: str = r#"<div class="wrap" id="wp-media-grid" data-search="[[attr:s]]">
-		<h1 class="wp-heading-inline">Media Library</h1>
-
-					<a href="[[site]]/wp-admin/media-new.php" class="page-title-action aria-button-if-js">Add Media File</a>
-			
-		<hr class="wp-header-end">
-
-		<div class="notice error hide-if-js"><p>The grid view for the Media Library requires JavaScript. <a href="upload.php?mode=list">Switch to the list view</a>.</p></div>	</div>
-"#
-
-
-priv const FIND_POSTS: str = r#"	<div id="find-posts" class="find-box" style="display: none;">
-		<div id="find-posts-head" class="find-box-head">
-			Attach to existing content			<button type="button" id="find-posts-close"><span class="screen-reader-text">
-				Close media attachment panel			</span></button>
-		</div>
-		<div class="find-box-inside">
-			<div class="find-box-search">
-								<input type="hidden" name="affected" id="affected" value="" />
-				<input type="hidden" id="_ajax_nonce" name="_ajax_nonce" value="[[nonce:find-posts]]" />				<label class="screen-reader-text" for="find-posts-input">
-					Search				</label>
-				<input type="text" id="find-posts-input" name="ps" value="" />
-				<span class="spinner"></span>
-				<input type="button" id="find-posts-search" value="Search" class="button" />
-				<div class="clear"></div>
-			</div>
-			<div id="find-posts-response"></div>
-		</div>
-		<div class="find-box-buttons">
-			<input type="submit" name="find-posts-submit" id="find-posts-submit" class="button button-primary alignright" value="Select"  />			<div class="clear"></div>
-		</div>
-	</div>
-	"#
+priv fn media_new_html(env: AdminEnv, c: AdminCtx) -> str needs { bp.core.Secrets } {
+    let media_nonce = nonce(env, c, "media-form")
+    let large_w = option_int(c, "large_size_w", 1024)
+    let large_h = option_int(c, "large_size_h", 1024)
+    let init_json = "{\"resize_height\":$large_h,\"resize_width\":$large_w,\"wpUploaderInit\":{\"browse_button\":\"plupload-browse-button\",\"container\":\"plupload-upload-ui\",\"drop_element\":\"drag-drop-area\",\"file_data_name\":\"async-upload\",\"url\":${js_str(admin_url(env, "async-upload.php"))},\"filters\":{\"max_file_size\":\"${MAX_UPLOAD_BYTES}b\"},\"multipart_params\":{\"post_id\":0,\"_wpnonce\":${js_str(media_nonce)},\"type\":\"\",\"tab\":\"\",\"short\":\"1\"}}}"
+    let b = bp.core.HtmlBuf.new()
+    b.open("div", [("class", "wrap")])
+    b.el_text("h1", [], "Upload Media")
+    b.open("form", [("enctype", "multipart/form-data"), ("method", "post"), ("action", admin_url(env, "media-new.php")), ("class", "wp-upload-form media-upload-form type-form validate"), ("id", "file-form")])
+    b.el_empty("div", [("id", "media-upload-notice")])
+    b.el_empty("div", [("id", "media-upload-error")])
+    b.raw("\n<script>\nObject.assign( window, $init_json );\n</script>\n")
+    b.open("div", [("id", "plupload-upload-ui"), ("class", "hide-if-no-js")])
+    b.open("div", [("id", "drag-drop-area")])
+    b.open("div", [("class", "drag-drop-inside")])
+    b.el_text("p", [("class", "drag-drop-info")], "Drop files to upload")
+    b.el_text("p", [], "or")
+    b.open("p", [("class", "drag-drop-buttons")])
+    b.void_el("input", [("id", "plupload-browse-button"), ("type", "button"), ("value", "Select Files"), ("class", "button")])
+    b.close("p")
+    b.close("div")
+    b.close("div")
+    b.open("p", [("class", "upload-flash-bypass")])
+    b.text("You are using the multi-file uploader. Problems? Try the ")
+    b.el_text("button", [("type", "button"), ("class", "button-link")], "browser uploader")
+    b.text(" instead.")
+    b.close("p")
+    b.close("div")
+    b.open("div", [("id", "html-upload-ui"), ("class", "hide-if-js")])
+    b.open("p", [("id", "async-upload-wrap")])
+    b.el_text("label", [("class", "screen-reader-text"), ("for", "async-upload")], "Upload")
+    b.void_el("input", [("type", "file"), ("name", "async-upload"), ("id", "async-upload")])
+    b.void_el("input", [("type", "submit"), ("name", "html-upload"), ("id", "html-upload"), ("class", "button button-primary"), ("value", "Upload")])
+    b.link("#", [("onclick", "try{top.tb_remove();}catch(e){}; return false;")], "Cancel")
+    b.close("p")
+    b.el_empty("div", [("class", "clear")])
+    b.open("p", [("class", "upload-html-bypass hide-if-no-js")])
+    b.raw("You are using the browser&#8217;s built-in file uploader. The WordPress uploader includes multiple file selection and drag and drop capability. ")
+    b.el_text("button", [("type", "button"), ("class", "button-link")], "Switch to the multi-file uploader")
+    b.text(".")
+    b.close("p")
+    b.close("div")
+    b.el_text("p", [("class", "max-upload-size")], "Maximum upload file size: ${size_text(MAX_UPLOAD_BYTES)}.")
+    b.raw("\n<script>\nvar post_id = 0, shortform = 3;\n</script>\n")
+    b.hidden_id("post_id", "post_id", "0")
+    b.hidden_id("_wpnonce", "_wpnonce", media_nonce)
+    b.hidden("_wp_http_referer", request_uri(c))
+    b.el_empty("div", [("id", "media-items"), ("class", "hide-if-no-js")])
+    b.close("form")
+    b.close("div")
+    b.into_str()
+}
 
 

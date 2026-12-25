@@ -50,7 +50,7 @@ fn editor_parts(env: AdminEnv, c: AdminCtx) -> EditorParts needs { bp.rest.RestS
         if x.len() == 6 { return EditorParts { head: x[0].clone(), block_css: x[1].clone(), block_js: x[2].clone(), classic: x[3].clone(), media: x[4].clone(), blocks: x[5].clone() } }
     }
     let styles = block_styles(env)
-    let made = EditorParts { head: preset_styles(env), block_css: block_styles_css(styles), block_js: block_styles_js(styles), classic: fill(env, c, CLASSIC_L10N, Map.new()), media: media_footer(env, c), blocks: blocks_js(env) }
+    let made = EditorParts { head: preset_styles(env), block_css: block_styles_css(styles), block_js: block_styles_js(styles), classic: CLASSIC_L10N.replace("[[site]]", site_url(env)), media: media_footer(env, c), blocks: blocks_js(env) }
     bp.db.ObjectCache.set("editor_static", key, std.text.join([made.head.clone(), made.block_css.clone(), made.block_js.clone(), made.classic.clone(), made.media.clone(), made.blocks.clone()], "\0"), STATIC_LIFE, now)
     made
 }

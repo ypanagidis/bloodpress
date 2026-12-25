@@ -169,7 +169,7 @@ priv fn media_scripts() -> Vec<str> {
 }
 
 /// The media library, for pages that open it.
-fn media_footer(env: AdminEnv, c: AdminCtx) -> str needs { bp.core.Secrets } { fill(env, c, MEDIA_TEMPLATES, Map.new()) }
+fn media_footer(env: AdminEnv, _c: AdminCtx) -> str { MEDIA_TEMPLATES.replace("[[site]]", site_url(env)) }
 
 priv fn editor_page(env: AdminEnv, ctx: AdminCtx, t: bp.core.PostTypeDef, post: bp.core.Post, is_new: bool) -> http.Response needs { bp.rest.RestServices, AdminPlugins } fails { bp.core.BpError } {
     let c = ctx.clone()
@@ -217,7 +217,7 @@ priv fn editor_page(env: AdminEnv, ctx: AdminCtx, t: bp.core.PostTypeDef, post: 
         inline_styles: [InlineScript { handle: "wp-block-library", after: [parts.block_css] }]
         content: editor_dom(env, c, t, post, heading, boxes)
         footer: parts.media
-        after_scripts: "${parts.block_js}${editor_defaults(env, c, if more.language.is_empty() { "en-US" } else { more.language.clone() })}${fill(env, c, LINK_DIALOG, Map.new())}"
+        after_scripts: "${parts.block_js}${editor_defaults(env, c, if more.language.is_empty() { "en-US" } else { more.language.clone() })}${link_dialog_html(env, c)}"
     }
     for s in media_scripts() { page.scripts.push(s.clone()) }
     for s in more.scripts { page.scripts.push(s.handle.clone()) }
@@ -242,8 +242,8 @@ fn preset_styles(env: AdminEnv) -> str {
 
 /// `_WP_Editors::print_default_editor_scripts()`. A Classic block needs TinyMCE on the page; its "Edit"
 /// button does nothing without it.
-priv fn editor_defaults(env: AdminEnv, c: AdminCtx, language: str) -> str needs { bp.core.Secrets } {
-    let plain = fill(env, c, EDITOR_DEFAULTS, Map.new())
+priv fn editor_defaults(env: AdminEnv, c: AdminCtx, language: str) -> str {
+    let plain = EDITOR_DEFAULTS.clone()
     if !c.user.rich_editing { return plain }
     let settings = TINYMCE_DEFAULTS.replace("[[site]]", site_url(env)).replace("[[version]]", bp.core.url_encode(env.assets.version.version)).replace("[[js:lang]]", js_str(language))
     let before = "var tinyMCEPreInit = {\n\t\t\t\tbaseURL: ${js_str("${site_url(env)}/wp-includes/js/tinymce")},\n\t\t\t\tsuffix: \".min\",\n\t\t\t\tmceInit: {},\n\t\t\t\tqtInit: {},\n\t\t\t\tload_ext: function(url,lang){var sl=tinymce.ScriptLoader;sl.markDone(url+'/langs/'+lang+'.js');sl.markDone(url+'/langs/'+lang+'_dlg.js');}\n\t\t\t};\n"

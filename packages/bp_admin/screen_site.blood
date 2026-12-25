@@ -263,9 +263,9 @@ fn handle_themes(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.Re
         data.push(theme_json(env, c, t, t.slug == active))
     }
     let done = if get_arg(c, "activated").is_empty() { "" } else { notice("success", "New theme activated. Restart the server to serve it. <a href=\"${home_url(env)}/\">Visit site</a>") }
-    let rest = fill(env, c, THEME_SETTINGS, Map.new())
+    let rest = theme_settings_json(env)
     let add = if can(c, "install_themes") { "\t\t\t<a href=\"${admin_url(env, "theme-install.php")}\" class=\"hide-if-no-js page-title-action\">Add Theme</a>\n" } else { "" }
-    let html = "\n<div class=\"wrap\">\n\t<h1 class=\"wp-heading-inline\">Themes\t\t<span class=\"title-count theme-count\">${themes.len()}</span>\n\t</h1>\n$add\t\t<hr class=\"wp-header-end\">\n$done\t<form class=\"search-form search-themes\"><p class=\"search-box\"></p></form>\n\n<div class=\"theme-browser\">\n\t<div class=\"themes wp-clearfix\">\n\n$cards\t</div>\n</div>\n<div class=\"theme-overlay theme-overlay-initial\" tabindex=\"0\" role=\"dialog\" aria-label=\"Theme Details\"></div>\n\n<p class=\"no-themes\">No themes found. Try a different search.</p>\n\n</div><!-- .wrap -->\n\n${fill(env, c, THEME_TEMPLATES, Map.new())}"
+    let html = "\n<div class=\"wrap\">\n\t<h1 class=\"wp-heading-inline\">Themes\t\t<span class=\"title-count theme-count\">${themes.len()}</span>\n\t</h1>\n$add\t\t<hr class=\"wp-header-end\">\n$done\t<form class=\"search-form search-themes\"><p class=\"search-box\"></p></form>\n\n<div class=\"theme-browser\">\n\t<div class=\"themes wp-clearfix\">\n\n$cards\t</div>\n</div>\n<div class=\"theme-overlay theme-overlay-initial\" tabindex=\"0\" role=\"dialog\" aria-label=\"Theme Details\"></div>\n\n<p class=\"no-themes\">No themes found. Try a different search.</p>\n\n</div><!-- .wrap -->\n\n${THEME_TEMPLATES.replace("[[site]]", site_url(env))}"
     render_admin_page(env, c, AdminPage {
         title: "Themes"
         screen_id: "themes"
@@ -699,7 +699,9 @@ priv const EXPORT_JS: str = r#"<script>
 "#
 
 
-priv const THEME_SETTINGS: str = r#"{"settings":{"canInstall":true,"installURI":"[[site]]/wp-admin/theme-install.php","confirmDelete":"Are you sure you want to delete this theme?\n\nClick 'Cancel' to go back, 'OK' to confirm the delete.","adminUrl":"/wp-admin/"},"l10n":{"addNew":"Add Theme","search":"Search installed themes","themesFound":"Number of Themes found: %d","noThemesFound":"No themes found. Try a different search.","themeViewed":"Theme details: %s"}}"#
+priv fn theme_settings_json(env: AdminEnv) -> str {
+    "{\"settings\":{\"canInstall\":true,\"installURI\":${js_str(admin_url(env, "theme-install.php"))},\"confirmDelete\":\"Are you sure you want to delete this theme?\\n\\nClick 'Cancel' to go back, 'OK' to confirm the delete.\",\"adminUrl\":\"/wp-admin/\"},\"l10n\":{\"addNew\":\"Add Theme\",\"search\":\"Search installed themes\",\"themesFound\":\"Number of Themes found: %d\",\"noThemesFound\":\"No themes found. Try a different search.\",\"themeViewed\":\"Theme details: %s\"}}"
+}
 
 
 priv const THEME_TEMPLATES: str = r#"<script id="tmpl-theme" type="text/template">

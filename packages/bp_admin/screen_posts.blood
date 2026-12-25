@@ -733,310 +733,269 @@ priv fn term_checklist(env: AdminEnv, x: bp.core.TaxonomyDef) -> str needs { bp.
 
 /// The hidden rows that become the Quick Edit and Bulk Edit forms.
 priv fn quick_edit_rows(env: AdminEnv, c: AdminCtx, t: bp.core.PostTypeDef, colspan: u64) -> str needs { bp.rest.RestServices } fails { bp.core.BpError } {
-    let v: Map<str, str> = Map.new()
-    v.insert("colspan", "$colspan")
-    v.insert("post_type", t.slug.clone())
-    v.insert("post_type_row", if t.hierarchical { "page" } else { "post" })
-    v.insert("timestamp", timestamp_fields(local_now(c)))
+    let row_kind = if t.hierarchical { "page" } else { "post" }
     let authors = if can(c, bp.core.post_type_caps(t.slug).edit_others) { author_options(env, 0)? } else { "\t<option value='${c.user.id}'>${esc(c.user.display_name)} (${esc(c.user.user_login)})</option>\n" }
-    v.insert("authors", "\n$authors")
     let templates = ""
     for (slug, title) in page_templates(env, t.slug) { templates.push("\n\t<option value='${esc(slug)}' >${esc(title)}</option>") }
-    v.insert("templates", templates)
     let hier = ""
     let flat = ""
     for x in type_taxonomies(env, t) {
         if x.hierarchical {
             hier.push(term_checklist(env, x)?)
         } else {
-            flat.push("<div class=\"inline-edit-tags-wrap\">\n\t\t\t\t\t\t\t<label class=\"inline-edit-tags\">\n\t\t\t\t\t\t\t\t<span class=\"title\">${esc(x.name)}</span>\n\t\t\t\t\t\t\t\t<textarea data-wp-taxonomy=\"${x.slug}\" cols=\"22\" rows=\"1\" name=\"tax_input[${x.slug}]\" class=\"tax_input_${x.slug}\" aria-describedby=\"inline-edit-${x.slug}-desc\"></textarea>\n\t\t\t\t\t\t\t</label>\n\t\t\t\t\t\t\t<p class=\"howto\" id=\"inline-edit-${x.slug}-desc\">Separate ${esc(std.text.ascii_lower_str(x.name))} with commas</p>\n\t\t\t\t\t\t\t</div>")
+            let tb = bp.core.HtmlBuf.new()
+            tb.open("div", [("class", "inline-edit-tags-wrap")])
+            tb.open("label", [("class", "inline-edit-tags")])
+            tb.el_text("span", [("class", "title")], x.name)
+            tb.el_empty("textarea", [("data-wp-taxonomy", x.slug.clone()), ("cols", "22"), ("rows", "1"), ("name", "tax_input[${x.slug}]"), ("class", "tax_input_${x.slug}"), ("aria-describedby", "inline-edit-${x.slug}-desc")])
+            tb.close("label")
+            tb.el_text("p", [("class", "howto"), ("id", "inline-edit-${x.slug}-desc")], "Separate ${std.text.ascii_lower_str(x.name)} with commas")
+            tb.close("div")
+            flat.push(tb.into_str())
         }
     }
-    v.insert("hier_tax", if hier.is_empty() { "" } else { "<fieldset class=\"inline-edit-col-center inline-edit-categories\">\n\t\t\t\t\t<div class=\"inline-edit-col\">\n\n\t\t\t\t\t$hier\n\t\t\t\t\t</div>\n\t\t\t\t</fieldset>" })
-    v.insert("flat_tax", flat)
     let parents = if t.hierarchical { page_options(env, t.slug, 0, shown_statuses())? } else { "" }
-    let order = "<label>\n\t\t\t\t\t\t\t<span class=\"title\">Order</span>\n\t\t\t\t\t\t\t<span class=\"input-text-wrap\"><input type=\"text\" name=\"menu_order\" class=\"inline-edit-menu-order-input\" value=\"0\" /></span>\n\t\t\t\t\t\t</label>\n\n\t\t\t\t\t"
-    let parent_field = "<label>\n\t\t\t\t\t\t\t<span class=\"title\">Parent</span>\n\t\t\t\t\t\t\t<select name='post_parent' id='post_parent'>\n\t<option value=\"0\">Main Page (no parent)</option>\n$parents</select>\n\t\t\t\t\t\t</label>\n\n\t\t\t\t\t"
-    v.insert("page_attributes", if t.hierarchical { "$parent_field$order" } else { "" })
     let may_stick = t.slug == "post" && can(c, "edit_others_posts")
-    v.insert("sticky", if may_stick { "$QE_STICKY" } else { "" })
-    let out = "\t\t<form method=\"get\">\n\t\t"
-    out.push(fill(env, c, QUICK_EDIT, v))
-    v.insert("authors", "\n\t<option value='-1'>&mdash; No Change &mdash;</option>\n$authors")
-    v.insert("page_attributes", if t.hierarchical { parent_field.replace("id='post_parent'>\n", "id='bulk_edit_post_parent'>\n\t<option value=\"-1\">&mdash; No Change &mdash;</option>\n") } else { "" })
-    v.insert("sticky", if may_stick { "$BE_STICKY" } else { "" })
-    out.push(fill(env, c, BULK_EDIT, v))
-    out.push("\n\t\t</form>\n\t\t")
-    out
+    let b = bp.core.HtmlBuf.new()
+    b.open("form", [("method", "get")])
+    b.open("table", [("style", "display: none")])
+    b.open("tbody", [("id", "inlineedit")])
+    push_quick_edit_row(mut b, env, c, t, row_kind, colspan, authors, templates, hier, flat, parents, may_stick)
+    push_bulk_edit_row(mut b, t, row_kind, colspan, authors, templates, parents, may_stick)
+    b.close("tbody")
+    b.close("table")
+    b.close("form")
+    b.into_str()
 }
 
+priv fn push_quick_edit_row(
+    mut b: bp.core.HtmlBuf,
+    env: AdminEnv,
+    c: AdminCtx,
+    t: bp.core.PostTypeDef,
+    row_kind: str,
+    colspan: u64,
+    authors: str,
+    templates: str,
+    hier: str,
+    flat: str,
+    parents: str,
+    may_stick: bool,
+) needs { bp.core.Secrets } {
+    b.open("tr", [("id", "inline-edit"), ("class", "inline-edit-row inline-edit-row-$row_kind quick-edit-row quick-edit-row-$row_kind inline-edit-${t.slug}"), ("style", "display: none")])
+    b.open("td", [("colspan", "$colspan"), ("class", "colspanchange")])
+    b.open("div", [("class", "inline-edit-wrapper"), ("role", "region"), ("aria-labelledby", "quick-edit-legend")])
+    b.open("fieldset", [("class", "inline-edit-col-left")])
+    b.el_text("legend", [("class", "inline-edit-legend"), ("id", "quick-edit-legend")], "Quick Edit")
+    b.open("div", [("class", "inline-edit-col")])
+    b.open("label", [])
+    b.el_text("span", [("class", "title")], "Title")
+    b.open("span", [("class", "input-text-wrap")])
+    b.void_el("input", [("type", "text"), ("name", "post_title"), ("class", "ptitle"), ("value", "")])
+    b.close("span")
+    b.close("label")
+    b.open("label", [])
+    b.el_text("span", [("class", "title")], "Slug")
+    b.open("span", [("class", "input-text-wrap")])
+    b.void_el("input", [("type", "text"), ("name", "post_name"), ("value", ""), ("autocomplete", "off"), ("spellcheck", "false")])
+    b.close("span")
+    b.close("label")
+    b.open("fieldset", [("class", "inline-edit-date")])
+    b.open("legend", [])
+    b.el_text("span", [("class", "title")], "Date")
+    b.close("legend")
+    b.raw(timestamp_fields(local_now(c)))
+    b.close("fieldset")
+    b.void_el("br", [("class", "clear")])
+    b.open("label", [("class", "inline-edit-author")])
+    b.el_text("span", [("class", "title")], "Author")
+    b.open("select", [("name", "post_author"), ("class", "authors")])
+    b.raw("\n$authors")
+    b.close("select")
+    b.close("label")
+    b.open("div", [("class", "inline-edit-group wp-clearfix")])
+    b.open("label", [("class", "alignleft")])
+    b.el_text("span", [("class", "title")], "Password")
+    b.open("span", [("class", "input-text-wrap")])
+    b.void_el("input", [("type", "text"), ("name", "post_password"), ("class", "inline-edit-password-input ltr"), ("value", "")])
+    b.close("span")
+    b.close("label")
+    b.el_raw("span", [("class", "alignleft inline-edit-or")], "&ndash;OR&ndash;")
+    b.open("label", [("class", "alignleft inline-edit-private")])
+    b.void_el("input", [("type", "checkbox"), ("name", "keep_private"), ("value", "private")])
+    b.el_text("span", [("class", "checkbox-title")], "Private")
+    b.close("label")
+    b.close("div")
+    b.close("div")
+    b.close("fieldset")
+    if !hier.is_empty() {
+        b.open("fieldset", [("class", "inline-edit-col-center inline-edit-categories")])
+        b.open("div", [("class", "inline-edit-col")])
+        b.raw(hier)
+        b.close("div")
+        b.close("fieldset")
+    }
+    b.open("fieldset", [("class", "inline-edit-col-right")])
+    b.open("div", [("class", "inline-edit-col")])
+    if t.hierarchical {
+        b.open("label", [])
+        b.el_text("span", [("class", "title")], "Parent")
+        b.open("select", [("name", "post_parent"), ("id", "post_parent")])
+        b.option("0", "Main Page (no parent)", false)
+        b.raw(parents)
+        b.close("select")
+        b.close("label")
+        b.open("label", [])
+        b.el_text("span", [("class", "title")], "Order")
+        b.open("span", [("class", "input-text-wrap")])
+        b.void_el("input", [("type", "text"), ("name", "menu_order"), ("class", "inline-edit-menu-order-input"), ("value", "0")])
+        b.close("span")
+        b.close("label")
+    }
+    b.open("label", [])
+    b.el_text("span", [("class", "title")], "Template")
+    b.open("select", [("name", "page_template")])
+    b.option("default", "Default template", false)
+    b.raw(templates)
+    b.close("select")
+    b.close("label")
+    b.raw(flat)
+    b.open("div", [("class", "inline-edit-group wp-clearfix")])
+    for (name, label) in [("comment_status", "Allow Comments"), ("ping_status", "Allow Pings")] {
+        b.open("label", [("class", "alignleft")])
+        b.void_el("input", [("type", "checkbox"), ("name", name.clone()), ("value", "open")])
+        b.el_text("span", [("class", "checkbox-title")], label)
+        b.close("label")
+    }
+    b.close("div")
+    b.open("div", [("class", "inline-edit-group wp-clearfix")])
+    b.open("label", [("class", "inline-edit-status alignleft")])
+    b.el_text("span", [("class", "title")], "Status")
+    b.open("select", [("name", "_status")])
+    for (val, label) in [("publish", "Published"), ("future", "Scheduled"), ("pending", "Pending Review"), ("draft", "Draft")] {
+        b.option(val, label, false)
+    }
+    b.close("select")
+    b.close("label")
+    if may_stick {
+        b.open("label", [("class", "alignleft")])
+        b.void_el("input", [("type", "checkbox"), ("name", "sticky"), ("value", "sticky")])
+        b.el_text("span", [("class", "checkbox-title")], "Make this post sticky")
+        b.close("label")
+    }
+    b.close("div")
+    b.close("div")
+    b.close("fieldset")
+    b.open("div", [("class", "submit inline-edit-save")])
+    b.hidden_id("_inline_edit", "_inline_edit", nonce(env, c, "inlineeditnonce"))
+    b.el_text("button", [("type", "button"), ("class", "button button-primary save")], "Update")
+    b.el_text("button", [("type", "button"), ("class", "button cancel")], "Cancel")
+    b.el_empty("span", [("class", "spinner")])
+    b.hidden("post_view", "list")
+    b.hidden("screen", "edit-${t.slug}")
+    b.open("div", [("class", "notice notice-error notice-alt inline hidden")])
+    b.el_empty("p", [("class", "error")])
+    b.close("div")
+    b.close("div")
+    b.close("div")
+    b.close("td")
+    b.close("tr")
+}
 
-// ---- Quick/Bulk Edit templates ----
-
-priv const QE_STICKY: str = r#"<label class="alignleft">
-									<input type="checkbox" name="sticky" value="sticky" />
-									<span class="checkbox-title">Make this post sticky</span>
-								</label>"#
-
-
-priv const BE_STICKY: str = r#"<label class="alignright">
-									<span class="title">Sticky</span>
-									<select name="sticky">
-										<option value="-1">&mdash; No Change &mdash;</option>
-										<option value="sticky">Sticky</option>
-										<option value="unsticky">Not Sticky</option>
-									</select>
-								</label>"#
-
-
-priv const QUICK_EDIT: str = r#"<table style="display: none"><tbody id="inlineedit">
-					<tr id="inline-edit" class="inline-edit-row inline-edit-row-[[attr:post_type_row]] quick-edit-row quick-edit-row-[[attr:post_type_row]] inline-edit-[[attr:post_type]]" style="display: none">
-			<td colspan="[[raw:colspan]]" class="colspanchange">
-			<div class="inline-edit-wrapper" role="region" aria-labelledby="quick-edit-legend">
-			<fieldset class="inline-edit-col-left">
-				<legend class="inline-edit-legend" id="quick-edit-legend">Quick Edit</legend>
-				<div class="inline-edit-col">
-
-				
-					
-						<label>
-							<span class="title">Title</span>
-							<span class="input-text-wrap"><input type="text" name="post_title" class="ptitle" value="" /></span>
-						</label>
-
-						
-							<label>
-								<span class="title">Slug</span>
-								<span class="input-text-wrap"><input type="text" name="post_name" value="" autocomplete="off" spellcheck="false" /></span>
-							</label>
-
-						
-					
-				
-									<fieldset class="inline-edit-date">
-						<legend><span class="title">Date</span></legend>
-						[[raw:timestamp]]					</fieldset>
-					<br class="clear" />
-				
-				<label class="inline-edit-author"><span class="title">Author</span><select name='post_author' class='authors'>[[raw:authors]]</select></label>
-				
-					<div class="inline-edit-group wp-clearfix">
-						<label class="alignleft">
-							<span class="title">Password</span>
-							<span class="input-text-wrap"><input type="text" name="post_password" class="inline-edit-password-input ltr" value="" /></span>
-						</label>
-
-						<span class="alignleft inline-edit-or">
-							&ndash;OR&ndash;						</span>
-						<label class="alignleft inline-edit-private">
-							<input type="checkbox" name="keep_private" value="private" />
-							<span class="checkbox-title">Private</span>
-						</label>
-					</div>
-
-				
-				</div>
-			</fieldset>
-
-			
-				[[raw:hier_tax]]
-
-			
-			<fieldset class="inline-edit-col-right">
-				<div class="inline-edit-col">
-
-				
-				
-				
-					[[raw:page_attributes]]<label>
-						<span class="title">Template</span>
-						<select name="page_template">
-																					<option value="default">Default template</option>
-							
-	[[raw:templates]]</select>
-					</label>
-
-				
-				
-					
-																				[[raw:flat_tax]]
-						
-					
-				
-				
-					
-						<div class="inline-edit-group wp-clearfix">
-
-						
-							<label class="alignleft">
-								<input type="checkbox" name="comment_status" value="open" />
-								<span class="checkbox-title">Allow Comments</span>
-							</label>
-
-						
-						
-							<label class="alignleft">
-								<input type="checkbox" name="ping_status" value="open" />
-								<span class="checkbox-title">Allow Pings</span>
-							</label>
-
-						
-						</div>
-
-					
-				
-					<div class="inline-edit-group wp-clearfix">
-
-						<label class="inline-edit-status alignleft">
-							<span class="title">Status</span>
-							<select name="_status">
-																	<option value="publish">Published</option>
-																		<option value="future">Scheduled</option>
-																		<option value="pending">Pending Review</option>
-																		<option value="draft">Draft</option>
-																</select>
-						</label>
-
-						
-							
-								[[raw:sticky]]
-
-							
-						
-					</div>
-
-				
-				</div>
-			</fieldset>
-
-			
-			<div class="submit inline-edit-save">
-									<input type="hidden" id="_inline_edit" name="_inline_edit" value="[[nonce:inlineeditnonce]]" />					<button type="button" class="button button-primary save">Update</button>
-				
-				<button type="button" class="button cancel">Cancel</button>
-
-									<span class="spinner"></span>
-				
-				<input type="hidden" name="post_view" value="list" />
-				<input type="hidden" name="screen" value="edit-[[attr:post_type]]" />
-				
-				<div class="notice notice-error notice-alt inline hidden"><p class="error"></p></div>			</div>
-		</div> <!-- end of .inline-edit-wrapper -->
-
-			</td></tr>
-
-						"#
-
-
-priv const BULK_EDIT: str = r#"<tr id="bulk-edit" class="inline-edit-row inline-edit-row-[[attr:post_type_row]] bulk-edit-row bulk-edit-row-[[attr:post_type_row]] bulk-edit-[[attr:post_type]]" style="display: none">
-			<td colspan="[[raw:colspan]]" class="colspanchange">
-			<div class="inline-edit-wrapper" role="region" aria-labelledby="bulk-edit-legend">
-			<fieldset class="inline-edit-col-left">
-				<legend class="inline-edit-legend" id="bulk-edit-legend">Bulk Edit</legend>
-				<div class="inline-edit-col">
-
-				
-					
-						<div id="bulk-title-div">
-							<div id="bulk-titles"></div>
-						</div>
-
-					
-				
-				
-				
-				
-				</div>
-			</fieldset>
-
-			
-			<fieldset class="inline-edit-col-right">
-				<div class="inline-edit-col">
-
-				<label class="inline-edit-author"><span class="title">Author</span><select name='post_author' class='authors'>[[raw:authors]]</select></label>
-				
-				
-					[[raw:page_attributes]]<label>
-						<span class="title">Template</span>
-						<select name="page_template">
-														<option value="-1">&mdash; No Change &mdash;</option>
-																					<option value="default">Default template</option>
-							
-	[[raw:templates]]</select>
-					</label>
-
-				
-				
-				
-					
-						<div class="inline-edit-group wp-clearfix">
-
-						
-							<label class="alignleft">
-								<span class="title">Comments</span>
-								<select name="comment_status">
-									<option value="">&mdash; No Change &mdash;</option>
-									<option value="open">Allow</option>
-									<option value="closed">Do not allow</option>
-								</select>
-							</label>
-
-						
-						
-							<label class="alignright">
-								<span class="title">Pings</span>
-								<select name="ping_status">
-									<option value="">&mdash; No Change &mdash;</option>
-									<option value="open">Allow</option>
-									<option value="closed">Do not allow</option>
-								</select>
-							</label>
-
-						
-						</div>
-
-					
-				
-					<div class="inline-edit-group wp-clearfix">
-
-						<label class="inline-edit-status alignleft">
-							<span class="title">Status</span>
-							<select name="_status">
-																	<option value="-1">&mdash; No Change &mdash;</option>
-																		<option value="publish">Published</option>
-																		<option value="future">Scheduled</option>
-																		<option value="private">Private</option>
-																		<option value="pending">Pending Review</option>
-																		<option value="draft">Draft</option>
-																</select>
-						</label>
-
-						
-							
-								[[raw:sticky]]
-
-							
-						
-					</div>
-
-				
-				</div>
-			</fieldset>
-
-			
-			<div class="submit inline-edit-save">
-									<input type="submit" name="bulk_edit" id="bulk_edit" class="button button-primary" value="Update"  />				
-				<button type="button" class="button cancel">Cancel</button>
-
-				
-				<input type="hidden" name="post_view" value="list" />
-				<input type="hidden" name="screen" value="edit-[[attr:post_type]]" />
-				
-				<div class="notice notice-error notice-alt inline hidden"><p class="error"></p></div>			</div>
-		</div> <!-- end of .inline-edit-wrapper -->
-
-			</td></tr>
-
-					</tbody></table>"#
+priv fn push_bulk_edit_row(
+    mut b: bp.core.HtmlBuf,
+    t: bp.core.PostTypeDef,
+    row_kind: str,
+    colspan: u64,
+    authors: str,
+    templates: str,
+    parents: str,
+    may_stick: bool,
+) {
+    b.open("tr", [("id", "bulk-edit"), ("class", "inline-edit-row inline-edit-row-$row_kind bulk-edit-row bulk-edit-row-$row_kind bulk-edit-${t.slug}"), ("style", "display: none")])
+    b.open("td", [("colspan", "$colspan"), ("class", "colspanchange")])
+    b.open("div", [("class", "inline-edit-wrapper"), ("role", "region"), ("aria-labelledby", "bulk-edit-legend")])
+    b.open("fieldset", [("class", "inline-edit-col-left")])
+    b.el_text("legend", [("class", "inline-edit-legend"), ("id", "bulk-edit-legend")], "Bulk Edit")
+    b.open("div", [("class", "inline-edit-col")])
+    b.open("div", [("id", "bulk-title-div")])
+    b.el_empty("div", [("id", "bulk-titles")])
+    b.close("div")
+    b.close("div")
+    b.close("fieldset")
+    b.open("fieldset", [("class", "inline-edit-col-right")])
+    b.open("div", [("class", "inline-edit-col")])
+    b.open("label", [("class", "inline-edit-author")])
+    b.el_text("span", [("class", "title")], "Author")
+    b.open("select", [("name", "post_author"), ("class", "authors")])
+    b.raw("\n\t<option value='-1'>&mdash; No Change &mdash;</option>\n$authors")
+    b.close("select")
+    b.close("label")
+    if t.hierarchical {
+        b.open("label", [])
+        b.el_text("span", [("class", "title")], "Parent")
+        b.open("select", [("name", "post_parent"), ("id", "bulk_edit_post_parent")])
+        b.raw("<option value=\"-1\">&mdash; No Change &mdash;</option>")
+        b.option("0", "Main Page (no parent)", false)
+        b.raw(parents)
+        b.close("select")
+        b.close("label")
+    }
+    b.open("label", [])
+    b.el_text("span", [("class", "title")], "Template")
+    b.open("select", [("name", "page_template")])
+    b.raw("<option value=\"-1\">&mdash; No Change &mdash;</option>")
+    b.option("default", "Default template", false)
+    b.raw(templates)
+    b.close("select")
+    b.close("label")
+    b.open("div", [("class", "inline-edit-group wp-clearfix")])
+    for (cls, title, name) in [("alignleft", "Comments", "comment_status"), ("alignright", "Pings", "ping_status")] {
+        b.open("label", [("class", cls.clone())])
+        b.el_text("span", [("class", "title")], title)
+        b.open("select", [("name", name.clone())])
+        b.raw("<option value=\"\">&mdash; No Change &mdash;</option>")
+        b.option("open", "Allow", false)
+        b.option("closed", "Do not allow", false)
+        b.close("select")
+        b.close("label")
+    }
+    b.close("div")
+    b.open("div", [("class", "inline-edit-group wp-clearfix")])
+    b.open("label", [("class", "inline-edit-status alignleft")])
+    b.el_text("span", [("class", "title")], "Status")
+    b.open("select", [("name", "_status")])
+    b.raw("<option value=\"-1\">&mdash; No Change &mdash;</option>")
+    for (val, label) in [("publish", "Published"), ("future", "Scheduled"), ("private", "Private"), ("pending", "Pending Review"), ("draft", "Draft")] {
+        b.option(val, label, false)
+    }
+    b.close("select")
+    b.close("label")
+    if may_stick {
+        b.open("label", [("class", "alignright")])
+        b.el_text("span", [("class", "title")], "Sticky")
+        b.open("select", [("name", "sticky")])
+        b.raw("<option value=\"-1\">&mdash; No Change &mdash;</option>")
+        b.option("sticky", "Sticky", false)
+        b.option("unsticky", "Not Sticky", false)
+        b.close("select")
+        b.close("label")
+    }
+    b.close("div")
+    b.close("div")
+    b.close("fieldset")
+    b.open("div", [("class", "submit inline-edit-save")])
+    b.void_el("input", [("type", "submit"), ("name", "bulk_edit"), ("id", "bulk_edit"), ("class", "button button-primary"), ("value", "Update")])
+    b.el_text("button", [("type", "button"), ("class", "button cancel")], "Cancel")
+    b.hidden("post_view", "list")
+    b.hidden("screen", "edit-${t.slug}")
+    b.open("div", [("class", "notice notice-error notice-alt inline hidden")])
+    b.el_empty("p", [("class", "error")])
+    b.close("div")
+    b.close("div")
+    b.close("div")
+    b.close("td")
+    b.close("tr")
+}
 
 

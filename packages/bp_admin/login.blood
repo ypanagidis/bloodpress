@@ -96,27 +96,76 @@ priv fn login_response(env: AdminEnv, c: AdminCtx, v: LoginView, form: str, cook
 
 /// The login form with the links under it.
 priv fn login_form(env: AdminEnv, c: AdminCtx, v: LoginView, login_name: str) -> http.Response needs { bp.core.Secrets } {
-    let vals: Map<str, str> = Map.new()
-    let described = ""
-    if !v.errors.is_empty() { described = " aria-describedby=\"login_error\"" } else if !v.message.is_empty() { described = " aria-describedby=\"login-message\"" }
-    vals.insert("described", described)
-    vals.insert("log", login_name.clone())
-    vals.insert("rememberme", any_arg(c, "rememberme"))
+    let described = if !v.errors.is_empty() { "login_error" } else if !v.message.is_empty() { "login-message" } else { "" }
     let target = any_arg(c, "redirect_to")
-    vals.insert("redirect_to", if target.is_empty() { admin_url(env, "") } else { target })
-    let form = fill(env, c, LOGIN_FORM, vals)
-    if !v.interim.is_empty() {
-        form = form.replace("<input type=\"hidden\" name=\"testcookie\" value=\"1\" />", "<input type=\"hidden\" name=\"interim-login\" value=\"1\" />\n\t\t\t\t\t\t\t\t\t<input type=\"hidden\" name=\"testcookie\" value=\"1\" />")
-    } else {
-        form.push("\n\t\t\t\t\t<p id=\"nav\">\n\t\t\t\t<a class=\"wp-login-lost-password\" href=\"${site_url(env)}/wp-login.php?action=lostpassword\">Lost your password?</a>\t\t\t</p>\n\t\t\t")
+    let redirect_to = if target.is_empty() { admin_url(env, "") } else { target }
+    let remember = any_arg(c, "rememberme") == "forever"
+    let b = bp.core.HtmlBuf.new()
+    b.open("form", [("name", "loginform"), ("id", "loginform"), ("action", "${site_url(env)}/wp-login.php"), ("method", "post")])
+    b.open("p", [])
+    b.el_text("label", [("for", "user_login")], "Username or Email Address")
+    let u_attrs: Vec<(str, str)> = [("type", "text"), ("name", "log"), ("id", "user_login")]
+    if !described.is_empty() { u_attrs.push(("aria-describedby", described.clone())) }
+    for kv in [("class", "input ltr"), ("value", login_name.clone()), ("size", "20"), ("autocapitalize", "off"), ("autocomplete", "username"), ("required", "required")] { u_attrs.push(kv.clone()) }
+    b.void_el("input", u_attrs)
+    b.close("p")
+    b.open("div", [("class", "user-pass-wrap")])
+    b.el_text("label", [("for", "user_pass")], "Password")
+    b.open("div", [("class", "wp-pwd")])
+    let p_attrs: Vec<(str, str)> = [("type", "password"), ("name", "pwd"), ("id", "user_pass")]
+    if !described.is_empty() { p_attrs.push(("aria-describedby", described)) }
+    for kv in [("class", "input password-input ltr"), ("value", ""), ("size", "20"), ("autocomplete", "current-password"), ("spellcheck", "false"), ("required", "required")] { p_attrs.push(kv.clone()) }
+    b.void_el("input", p_attrs)
+    b.open("button", [("type", "button"), ("class", "button button-secondary wp-hide-pw hide-if-no-js"), ("data-toggle", "0"), ("aria-label", "Show password")])
+    b.el_empty("span", [("class", "dashicons dashicons-visibility"), ("aria-hidden", "true")])
+    b.close("button")
+    b.close("div")
+    b.close("div")
+    b.open("p", [("class", "forgetmenot")])
+    b.start_tag("input")
+    b.kv("name", "rememberme")
+    b.kv("type", "checkbox")
+    b.kv("id", "rememberme")
+    b.kv("value", "forever")
+    b.flag(remember, "checked")
+    b.raw(" />")
+    b.el_text("label", [("for", "rememberme")], "Remember Me")
+    b.open("span", [("class", "wp-tooltip wp-is-toggletip")])
+    b.open("button", [("aria-haspopup", "dialog"), ("aria-label", "Help"), ("class", "wp-tooltip__toggle"), ("popovertarget", "rememberme-help-toggletip"), ("type", "button")])
+    b.el_empty("span", [("aria-hidden", "true"), ("class", "dashicons dashicons-editor-help")])
+    b.close("button")
+    b.open("span", [("popover", "hint"), ("id", "rememberme-help-toggletip-hint"), ("class", "wp-tooltip__bubble wp-tooltip__hint"), ("aria-hidden", "true")])
+    b.el_text("span", [("class", "wp-tooltip__text")], "Help")
+    b.close("span")
+    b.start_tag("span")
+    for (k, val) in [("popover", "auto"), ("id", "rememberme-help-toggletip"), ("class", "wp-tooltip__bubble"), ("role", "dialog"), ("aria-label", "Help"), ("tabindex", "-1")] { b.kv(k, val) }
+    b.raw(" autofocus>")
+    b.el_raw("span", [("id", "rememberme-help-toggletip-text"), ("class", "wp-tooltip__text")], "Selecting &quot;Remember Me&quot; increases the length of time until you&#8217;re asked to log in again on this device. To keep your account secure, use this option only on your personal devices.")
+    b.open("button", [("type", "button"), ("class", "wp-tooltip__close"), ("popovertarget", "rememberme-help-toggletip"), ("popovertargetaction", "hide"), ("aria-label", "Close")])
+    b.el_empty("span", [("class", "dashicons dashicons-no-alt"), ("aria-hidden", "true")])
+    b.close("button")
+    b.close("span")
+    b.close("span")
+    b.close("p")
+    b.open("p", [("class", "submit")])
+    b.void_el("input", [("type", "submit"), ("name", "wp-submit"), ("id", "wp-submit"), ("class", "button button-primary button-large"), ("value", "Log In")])
+    b.hidden("redirect_to", redirect_to)
+    if !v.interim.is_empty() { b.hidden("interim-login", "1") }
+    b.hidden("testcookie", "1")
+    b.close("p")
+    b.close("form")
+    if v.interim.is_empty() {
+        b.open("p", [("id", "nav")])
+        b.link("${site_url(env)}/wp-login.php?action=lostpassword", [("class", "wp-login-lost-password")], "Lost your password?")
+        b.close("p")
     }
     let focus = if login_name.is_empty() { "user_login" } else { "user_pass" }
-    form.push("<script>\nfunction wp_attempt_focus() {setTimeout( function() {try {d = document.getElementById( \"$focus\" );d.focus(); d.select();} catch( er ) {}}, 200);}\nwp_attempt_focus();\nif ( typeof wpOnload === 'function' ) { wpOnload() }\n</script>\n")
+    b.raw("\n<script>\nfunction wp_attempt_focus() {setTimeout( function() {try {d = document.getElementById( \"$focus\" );d.focus(); d.select();} catch( er ) {}}, 200);}\nwp_attempt_focus();\nif ( typeof wpOnload === 'function' ) { wpOnload() }\n</script>\n")
     let page = v.clone()
     page.scripts = ["user-profile"]
     if has_icons(env) { page.scripts.push("wp-tooltip") }
     let cookies = if any_arg(c, "reauth").is_empty() { "" } else { cleared_cookies(env, c) }
-    login_response(env, c, page, form, cookies)
+    login_response(env, c, page, b.into_str(), cookies)
 }
 
 // ---------------------------------------------------------------------------
@@ -327,12 +376,24 @@ priv fn lost_password(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.re
         _ => {}
     }
     v.message = "<div class=\"notice notice-info message\"><p>Please enter your username or email address. You will receive an email message with instructions on how to reset your password.</p></div>"
-    let vals: Map<str, str> = Map.new()
-    vals.insert("described", if v.errors.is_empty() { "" } else { " aria-describedby=\"login_error\"" })
-    vals.insert("user_login", name)
-    vals.insert("redirect_to", any_arg(c, "redirect_to"))
-    let form = "${fill(env, c, LOST_FORM, vals)}\n\t\t<p id=\"nav\">\n\t\t\t<a class=\"wp-login-log-in\" href=\"${site_url(env)}/wp-login.php\">Log in</a>\n\t\t\t\t\t</p>\n\t\t"
-    login_response(env, c, v, form, "")
+    let b = bp.core.HtmlBuf.new()
+    b.open("form", [("name", "lostpasswordform"), ("id", "lostpasswordform"), ("action", "${site_url(env)}/wp-login.php?action=lostpassword"), ("method", "post")])
+    b.open("p", [])
+    b.el_text("label", [("for", "user_login")], "Username or Email Address")
+    let attrs: Vec<(str, str)> = [("type", "text"), ("name", "user_login"), ("id", "user_login")]
+    if !v.errors.is_empty() { attrs.push(("aria-describedby", "login_error")) }
+    for kv in [("class", "input ltr"), ("value", name), ("size", "20"), ("autocapitalize", "off"), ("autocomplete", "username"), ("required", "required")] { attrs.push(kv.clone()) }
+    b.void_el("input", attrs)
+    b.close("p")
+    b.hidden("redirect_to", any_arg(c, "redirect_to"))
+    b.open("p", [("class", "submit")])
+    b.void_el("input", [("type", "submit"), ("name", "wp-submit"), ("id", "wp-submit"), ("class", "button button-primary button-large"), ("value", "Get New Password")])
+    b.close("p")
+    b.close("form")
+    b.open("p", [("id", "nav")])
+    b.link("${site_url(env)}/wp-login.php", [("class", "wp-login-log-in")], "Log in")
+    b.close("p")
+    login_response(env, c, v, b.into_str(), "")
 }
 
 /// The user whose stored key matches: `Ok(None)` for a wrong key, `Err` for one older than a day.
@@ -411,45 +472,4 @@ priv fn post_password(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.re
     redirect_with(target, set_cookie(c, name, hash_password(given)?, c.now + 10 * DAY_SEC, site_path(env)))
 }
 
-// ---- Markup of WordPress 7.2 (GPL-2.0-or-later) ----
 
-priv const LOGIN_FORM: str = r#"		<form name="loginform" id="loginform" action="[[site]]/wp-login.php" method="post">
-			<p>
-				<label for="user_login">Username or Email Address</label>
-				<input type="text" name="log" id="user_login"[[raw:described]] class="input ltr" value="[[attr:log]]" size="20" autocapitalize="off" autocomplete="username" required="required" />
-			</p>
-
-			<div class="user-pass-wrap">
-				<label for="user_pass">Password</label>
-				<div class="wp-pwd">
-					<input type="password" name="pwd" id="user_pass"[[raw:described]] class="input password-input ltr" value="" size="20" autocomplete="current-password" spellcheck="false" required="required" />
-					<button type="button" class="button button-secondary wp-hide-pw hide-if-no-js" data-toggle="0" aria-label="Show password">
-						<span class="dashicons dashicons-visibility" aria-hidden="true"></span>
-					</button>
-				</div>
-			</div>
-									<p class="forgetmenot">
-				<input name="rememberme" type="checkbox" id="rememberme" value="forever"[[checked:rememberme=forever]]  />
-				<label for="rememberme">Remember Me</label>
-				<span class="wp-tooltip wp-is-toggletip">
-				<button aria-haspopup="dialog" aria-label="Help" class="wp-tooltip__toggle" popovertarget="rememberme-help-toggletip" type="button"><span aria-hidden="true" class="dashicons dashicons-editor-help"></span></button>
-				<span popover="hint" id="rememberme-help-toggletip-hint" class="wp-tooltip__bubble wp-tooltip__hint" aria-hidden="true"><span class="wp-tooltip__text">Help</span></span><span popover="auto" id="rememberme-help-toggletip" class="wp-tooltip__bubble" role="dialog" aria-label="Help" tabindex="-1" autofocus><span id="rememberme-help-toggletip-text" class="wp-tooltip__text">Selecting &quot;Remember Me&quot; increases the length of time until you&#8217;re asked to log in again on this device. To keep your account secure, use this option only on your personal devices.</span><button type="button" class="wp-tooltip__close" popovertarget="rememberme-help-toggletip" popovertargetaction="hide" aria-label="Close"><span class="dashicons dashicons-no-alt" aria-hidden="true"></span></button></span></span>			</p>
-			<p class="submit">
-				<input type="submit" name="wp-submit" id="wp-submit" class="button button-primary button-large" value="Log In" />
-									<input type="hidden" name="redirect_to" value="[[attr:redirect_to]]" />
-									<input type="hidden" name="testcookie" value="1" />
-			</p>
-		</form>
-"#
-
-priv const LOST_FORM: str = r#"		<form name="lostpasswordform" id="lostpasswordform" action="[[site]]/wp-login.php?action=lostpassword" method="post">
-			<p>
-				<label for="user_login">Username or Email Address</label>
-				<input type="text" name="user_login" id="user_login"[[raw:described]] class="input ltr" value="[[attr:user_login]]" size="20" autocapitalize="off" autocomplete="username" required="required" />
-			</p>
-						<input type="hidden" name="redirect_to" value="[[attr:redirect_to]]" />
-			<p class="submit">
-				<input type="submit" name="wp-submit" id="wp-submit" class="button button-primary button-large" value="Get New Password" />
-			</p>
-		</form>
-"#

@@ -249,7 +249,7 @@ fn handle_edit_comments(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.
     h.raw(nonce_field(env, c, "fetch-list-WP_Comments_List_Table", "_ajax_fetch_list_nonce"))
     h.raw(nonce_field(env, c, "bulk-comments", "_wpnonce"))
     h.raw(list_table(table))
-    h.raw("</form>\n</div>\n\n<div id=\"ajax-response\"></div>\n\n${fill(env, c, COMMENT_REPLY, Map.new())}")
+    h.raw("</form>\n</div>\n\n<div id=\"ajax-response\"></div>\n\n${comment_reply_form(env, c, true)}")
     render_admin_page(env, c, AdminPage {
         title: "Comments"
         screen_id: "edit-comments"
@@ -260,7 +260,7 @@ fn handle_edit_comments(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.
         screen_options: list_options(cols, hidden, "comment", "edit_comments_per_page", count, list_mode(env, c))
         content: h.into_str()
         footer: "<script>\nvar list_args = {\"class\":\"WP_Comments_List_Table\",\"screen\":{\"id\":\"edit-comments\",\"base\":\"edit-comments\"}};\n</script>\n"
-        after_scripts: "${fill(env, c, QUICKTAGS_INIT, Map.new())}${fill(env, c, LINK_DIALOG, Map.new())}"
+        after_scripts: "${quicktags_init_js(env)}${link_dialog_html(env, c)}"
     })
 }
 
@@ -383,148 +383,143 @@ priv fn comment_form(env: AdminEnv, c: AdminCtx, cm: bp.core.Comment, post: Opti
 }
 
 
-// ---- Comment reply templates ----
+// ---- Comment reply and quicktags components ----
 
-const COMMENT_REPLY: str = r##"<form method="get">
-	<table style="display:none;"><tbody id="com-reply"><tr id="replyrow" class="inline-edit-row" style="display:none;"><td colspan="5" class="colspanchange">
-	<fieldset class="comment-reply">
-	<legend>
-		<span class="hidden" id="editlegend">Edit Comment</span>
-		<span class="hidden" id="replyhead">Reply to Comment</span>
-		<span class="hidden" id="addhead">Add Comment</span>
-	</legend>
+fn comment_reply_form(env: AdminEnv, c: AdminCtx, in_table: bool) -> str needs { bp.core.Secrets } {
+    let b = bp.core.HtmlBuf.new()
+    b.open("form", [("method", "get")])
+    if in_table {
+        b.open("table", [("style", "display:none;")])
+        b.open("tbody", [("id", "com-reply")])
+        b.open("tr", [("id", "replyrow"), ("class", "inline-edit-row"), ("style", "display:none;")])
+        b.open("td", [("colspan", "5"), ("class", "colspanchange")])
+    } else {
+        b.open("div", [("id", "com-reply"), ("style", "display:none;")])
+        b.open("div", [("id", "replyrow"), ("style", "display:none;")])
+    }
+    b.open("fieldset", [("class", "comment-reply")])
+    b.open("legend", [])
+    b.el_text("span", [("class", "hidden"), ("id", "editlegend")], "Edit Comment")
+    b.el_text("span", [("class", "hidden"), ("id", "replyhead")], "Reply to Comment")
+    b.el_text("span", [("class", "hidden"), ("id", "addhead")], "Add Comment")
+    b.close("legend")
+    b.open("div", [("id", "replycontainer")])
+    b.el_text("label", [("for", "replycontent"), ("class", "screen-reader-text")], "Comment")
+    b.open("div", [("id", "wp-replycontent-wrap"), ("class", "wp-core-ui wp-editor-wrap html-active")])
+    b.void_el("link", [("rel", "stylesheet"), ("id", "editor-buttons-css"), ("href", "${site_url(env)}/wp-includes/css/editor.min.css?ver=${env.assets.version.version}"), ("media", "all")])
+    b.open("div", [("id", "wp-replycontent-editor-container"), ("class", "wp-editor-container")])
+    b.el_empty("div", [("id", "qt_replycontent_toolbar"), ("class", "quicktags-toolbar hide-if-no-js")])
+    b.el_empty("textarea", [("class", "wp-editor-area"), ("rows", "20"), ("cols", "40"), ("name", "replycontent"), ("id", "replycontent")])
+    b.close("div")
+    b.close("div")
+    b.close("div")
+    b.open("div", [("id", "edithead"), ("style", "display:none;")])
+    for (label, id, name, cls, size) in [
+        ("Name", "author-name", "newcomment_author", "", "50"),
+        ("Email", "author-email", "newcomment_author_email", "code", "50"),
+        ("URL", "author-url", "newcomment_author_url", "code", "103"),
+    ] {
+        b.open("div", [("class", "inside")])
+        b.el_text("label", [("for", id.clone())], label)
+        let attrs: Vec<(str, str)> = [("type", "text"), ("name", name.clone()), ("id", id.clone()), ("size", size.clone()), ("value", "")]
+        if !cls.is_empty() { attrs.push(("class", cls.clone())) }
+        b.void_el("input", attrs)
+        b.close("div")
+    }
+    b.close("div")
+    b.open("div", [("id", "replysubmit"), ("class", "submit")])
+    b.open("p", [("class", "reply-submit-buttons")])
+    b.open("button", [("type", "button"), ("class", "save button button-primary")])
+    b.el_text("span", [("id", "addbtn"), ("style", "display: none;")], "Add Comment")
+    b.el_text("span", [("id", "savebtn"), ("style", "display: none;")], "Update Comment")
+    b.el_text("span", [("id", "replybtn"), ("style", "display: none;")], "Submit Reply")
+    b.close("button")
+    b.el_text("button", [("type", "button"), ("class", "cancel button")], "Cancel")
+    b.el_empty("span", [("class", "waiting spinner")])
+    b.close("p")
+    b.open("div", [("class", "notice notice-error notice-alt inline hidden")])
+    b.el_empty("p", [("class", "error")])
+    b.close("div")
+    b.close("div")
+    for (id, val) in [
+        ("action", ""), ("comment_ID", ""), ("comment_post_ID", ""), ("status", ""),
+        ("position", "-1"), ("checkbox", if in_table { "1" } else { "0" }),
+        ("mode", if in_table { "detail" } else { "dashboard" }),
+    ] {
+        b.hidden_id(id.clone(), id, val)
+    }
+    b.hidden_id("_ajax_nonce-replyto-comment", "_ajax_nonce-replyto-comment", nonce(env, c, "replyto-comment"))
+    b.hidden_id("_wp_unfiltered_html_comment", "_wp_unfiltered_html_comment", nonce(env, c, "unfiltered-html-comment"))
+    b.close("fieldset")
+    if in_table {
+        b.close("td")
+        b.close("tr")
+        b.close("tbody")
+        b.close("table")
+    } else {
+        b.close("div")
+        b.close("div")
+    }
+    b.close("form")
+    for (id, cls, msg, undo_cls) in [
+        ("trash-undo-holder", "trash-undo-inside", " moved to the Trash. ", "undo untrash"),
+        ("spam-undo-holder", "spam-undo-inside", " marked as spam. ", "undo unspam"),
+    ] {
+        b.open("div", [("class", "hidden"), ("id", id.clone())])
+        b.open("div", [("class", cls.clone())])
+        b.text("Comment by ")
+        b.el_empty("strong", [])
+        b.text(msg)
+        b.open("span", [("class", undo_cls.clone())])
+        b.link("#", [], "Undo")
+        b.close("span")
+        b.close("div")
+        b.close("div")
+    }
+    b.into_str()
+}
 
-	<div id="replycontainer">
-	<label for="replycontent" class="screen-reader-text">
-		Comment	</label>
-	<div id="wp-replycontent-wrap" class="wp-core-ui wp-editor-wrap html-active"><link rel='stylesheet' id='editor-buttons-css' href='[[site]]/wp-includes/css/editor.min.css?ver=[[ver]]' media='all' />
-<div id="wp-replycontent-editor-container" class="wp-editor-container"><div id="qt_replycontent_toolbar" class="quicktags-toolbar hide-if-no-js"></div><textarea class="wp-editor-area" rows="20" cols="40" name="replycontent" id="replycontent"></textarea></div>
-</div>
+fn quicktags_init_js(env: AdminEnv) -> str {
+    let base = js_str("${site_url(env)}/wp-includes/js/tinymce")
+    "\n<script>\ntinyMCEPreInit = {\n\tbaseURL: $base,\n\tsuffix: \".min\",\n\tmceInit: {},\n\tqtInit: {'replycontent':{id:\"replycontent\",buttons:\"strong,em,link,block,del,ins,img,ul,ol,li,code,close\"}},\n\tref: {plugins:\"\",theme:\"modern\",language:\"\"},\n\tload_ext: function(url,lang){var sl=tinymce.ScriptLoader;sl.markDone(url+'/langs/'+lang+'.js');sl.markDone(url+'/langs/'+lang+'_dlg.js');}\n};\n</script>\n$QUICKTAGS_BOOT_JS"
+}
 
-	</div>
-
-	<div id="edithead" style="display:none;">
-		<div class="inside">
-		<label for="author-name">Name</label>
-		<input type="text" name="newcomment_author" size="50" value="" id="author-name" />
-		</div>
-
-		<div class="inside">
-		<label for="author-email">Email</label>
-		<input type="text" name="newcomment_author_email" size="50" class="code" value="" id="author-email" />
-		</div>
-
-		<div class="inside">
-		<label for="author-url">URL</label>
-		<input type="text" id="author-url" name="newcomment_author_url" class="code" size="103" value="" />
-		</div>
-	</div>
-
-	<div id="replysubmit" class="submit">
-		<p class="reply-submit-buttons">
-			<button type="button" class="save button button-primary">
-				<span id="addbtn" style="display: none;">Add Comment</span>
-				<span id="savebtn" style="display: none;">Update Comment</span>
-				<span id="replybtn" style="display: none;">Submit Reply</span>
-			</button>
-			<button type="button" class="cancel button">Cancel</button>
-			<span class="waiting spinner"></span>
-		</p>
-		<div class="notice notice-error notice-alt inline hidden"><p class="error"></p></div>	</div>
-
-	<input type="hidden" name="action" id="action" value="" />
-	<input type="hidden" name="comment_ID" id="comment_ID" value="" />
-	<input type="hidden" name="comment_post_ID" id="comment_post_ID" value="" />
-	<input type="hidden" name="status" id="status" value="" />
-	<input type="hidden" name="position" id="position" value="-1" />
-	<input type="hidden" name="checkbox" id="checkbox" value="1" />
-	<input type="hidden" name="mode" id="mode" value="detail" />
-	<input type="hidden" id="_ajax_nonce-replyto-comment" name="_ajax_nonce-replyto-comment" value="[[nonce:replyto-comment]]" /><input type="hidden" id="_wp_unfiltered_html_comment" name="_wp_unfiltered_html_comment" value="[[nonce:unfiltered-html-comment]]" />	</fieldset>
-	</td></tr></tbody></table>
-	</form>
-	<div class="hidden" id="trash-undo-holder">
-	<div class="trash-undo-inside">
-		Comment by <strong></strong> moved to the Trash.		<span class="undo untrash"><a href="#">Undo</a></span>
-	</div>
-</div>
-<div class="hidden" id="spam-undo-holder">
-	<div class="spam-undo-inside">
-		Comment by <strong></strong> marked as spam.		<span class="undo unspam"><a href="#">Undo</a></span>
-	</div>
-</div>
-"##
-
-
-const QUICKTAGS_INIT: str = r#"
-		<script>
-		tinyMCEPreInit = {
-			baseURL: "[[site]]/wp-includes/js/tinymce",
-			suffix: ".min",
-						mceInit: {},
-			qtInit: {'replycontent':{id:"replycontent",buttons:"strong,em,link,block,del,ins,img,ul,ol,li,code,close"}},
-			ref: {plugins:"",theme:"modern",language:""},
-			load_ext: function(url,lang){var sl=tinymce.ScriptLoader;sl.markDone(url+'/langs/'+lang+'.js');sl.markDone(url+'/langs/'+lang+'_dlg.js');}
-		};
-		</script>
-				<script>
-		
-		( function() {
-			var initialized = [];
-			var initialize  = function() {
-				var init, id, inPostbox, $wrap;
-				var readyState = document.readyState;
-
-				if ( readyState !== 'complete' && readyState !== 'interactive' ) {
-					return;
-				}
-
-				for ( id in tinyMCEPreInit.mceInit ) {
-					if ( initialized.indexOf( id ) > -1 ) {
-						continue;
-					}
-
-					init      = tinyMCEPreInit.mceInit[id];
-					$wrap     = tinymce.$( '#wp-' + id + '-wrap' );
-					inPostbox = $wrap.parents( '.postbox' ).length > 0;
-
-					if (
-						! init.wp_skip_init &&
-						( $wrap.hasClass( 'tmce-active' ) || ! tinyMCEPreInit.qtInit.hasOwnProperty( id ) ) &&
-						( readyState === 'complete' || ( ! inPostbox && readyState === 'interactive' ) )
-					) {
-						tinymce.init( init );
-						initialized.push( id );
-
-						if ( ! window.wpActiveEditor ) {
-							window.wpActiveEditor = id;
-						}
-					}
-				}
+priv const QUICKTAGS_BOOT_JS: str = r#"<script>
+( function() {
+	var initialized = [];
+	var initialize  = function() {
+		var init, id, inPostbox, $wrap;
+		var readyState = document.readyState;
+		if ( readyState !== 'complete' && readyState !== 'interactive' ) { return; }
+		for ( id in tinyMCEPreInit.mceInit ) {
+			if ( initialized.indexOf( id ) > -1 ) { continue; }
+			init      = tinyMCEPreInit.mceInit[id];
+			$wrap     = tinymce.$( '#wp-' + id + '-wrap' );
+			inPostbox = $wrap.parents( '.postbox' ).length > 0;
+			if ( ! init.wp_skip_init && ( $wrap.hasClass( 'tmce-active' ) || ! tinyMCEPreInit.qtInit.hasOwnProperty( id ) ) && ( readyState === 'complete' || ( ! inPostbox && readyState === 'interactive' ) ) ) {
+				tinymce.init( init );
+				initialized.push( id );
+				if ( ! window.wpActiveEditor ) { window.wpActiveEditor = id; }
 			}
-
-			if ( typeof tinymce !== 'undefined' ) {
-				if ( tinymce.Env.ie && tinymce.Env.ie < 11 ) {
-					tinymce.$( '.wp-editor-wrap ' ).removeClass( 'tmce-active' ).addClass( 'html-active' );
-				} else {
-					if ( document.readyState === 'complete' ) {
-						initialize();
-					} else {
-						document.addEventListener( 'readystatechange', initialize );
-					}
-				}
-			}
-
-			if ( typeof quicktags !== 'undefined' ) {
-				for ( id in tinyMCEPreInit.qtInit ) {
-					quicktags( tinyMCEPreInit.qtInit[id] );
-
-					if ( ! window.wpActiveEditor ) {
-						window.wpActiveEditor = id;
-					}
-				}
-			}
-		}());
-		</script>
+		}
+	};
+	if ( typeof tinymce !== 'undefined' ) {
+		if ( tinymce.Env.ie && tinymce.Env.ie < 11 ) {
+			tinymce.$( '.wp-editor-wrap ' ).removeClass( 'tmce-active' ).addClass( 'html-active' );
+		} else if ( document.readyState === 'complete' ) {
+			initialize();
+		} else {
+			document.addEventListener( 'readystatechange', initialize );
+		}
+	}
+	if ( typeof quicktags !== 'undefined' ) {
+		for ( id in tinyMCEPreInit.qtInit ) {
+			quicktags( tinyMCEPreInit.qtInit[id] );
+			if ( ! window.wpActiveEditor ) { window.wpActiveEditor = id; }
+		}
+	}
+}());
+</script>
 "#
 
 

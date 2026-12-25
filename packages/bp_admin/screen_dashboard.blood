@@ -112,8 +112,7 @@ priv fn activity_box(env: AdminEnv, c: AdminCtx) -> str needs { bp.rest.RestServ
             h.raw(comment_views(env, bp.db.get_comment_counts(0)?, comments_of(env, c.user.id)?, c.user.id, "", 0).replace("<h2 class='screen-reader-text'>Filter comments list</h2>", ""))
         }
         // The list's reply form, as a block instead of a table.
-        let reply = fill(env, c, COMMENT_REPLY, Map.new()).replace("<table style=\"display:none;\"><tbody id=\"com-reply\"><tr id=\"replyrow\" class=\"inline-edit-row\" style=\"display:none;\"><td colspan=\"5\" class=\"colspanchange\">", "<div id=\"com-reply\" style=\"display:none;\"><div id=\"replyrow\" style=\"display:none;\">").replace("</td></tr></tbody></table>", "</div></div>")
-        h.raw(reply.replace("id=\"checkbox\" value=\"1\"", "id=\"checkbox\" value=\"0\"").replace("id=\"mode\" value=\"detail\"", "id=\"mode\" value=\"dashboard\""))
+        h.raw(comment_reply_form(env, c, false))
         h.raw("</div>")
     }
     if soon.is_empty() && recent.is_empty() && found.is_empty() { h.raw("<div class=\"no-activity\"><p>No activity yet!</p></div>") }
@@ -302,7 +301,7 @@ fn handle_index(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.Res
         screen_options: dashboard_options(c, hidden, welcome, movable)
         content: h.into_str()
         footer: "<script>\nvar list_args = {\"class\":\"WP_Comments_List_Table\",\"screen\":{\"id\":\"dashboard\",\"base\":\"dashboard\"}};\n</script>\n"
-        after_scripts: "${fill(env, c, QUICKTAGS_INIT, Map.new())}${fill(env, c, LINK_DIALOG, Map.new())}"
+        after_scripts: "${quicktags_init_js(env)}${link_dialog_html(env, c)}"
     })
 }
 

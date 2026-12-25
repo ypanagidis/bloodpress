@@ -553,7 +553,7 @@ test "pages: children under their parents, page fields in Quick Edit" {
         let up = bp.db.create_post(bp.core.Post { post_type: "page", post_title: "Zebra", menu_order: 0 })?
         let down = bp.db.create_post(bp.core.Post { post_type: "page", post_title: "Ant", post_parent: up.id })?
         let html = body_of(send(f, "GET", "/wp-admin/edit.php?post_type=page", cookie, ""))
-        assert misplaced(html, ["Sample Page</a>", "id=\"post-${up.id}\" class=\"iedit author-self level-0", "id=\"post-${down.id}\" class=\"iedit author-self level-1", "<strong>&#8212; <a class=\"row-title\"", "<div class=\"post_parent\">${up.id}</div>", "<div class=\"menu_order\">0</div>", "<select name='post_parent' id='post_parent'>", "id='bulk_edit_post_parent'"]) == ""
+        assert misplaced(html, ["Sample Page</a>", "id=\"post-${up.id}\" class=\"iedit author-self level-0", "id=\"post-${down.id}\" class=\"iedit author-self level-1", "<strong>&#8212; <a class=\"row-title\"", "<div class=\"post_parent\">${up.id}</div>", "<div class=\"menu_order\">0</div>", "<select name=\"post_parent\" id=\"post_parent\">", "id=\"bulk_edit_post_parent\""]) == ""
         }
     } }
 }

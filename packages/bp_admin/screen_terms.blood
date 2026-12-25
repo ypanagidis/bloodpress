@@ -208,10 +208,6 @@ priv fn term_list(env: AdminEnv, c: AdminCtx, x: bp.core.TaxonomyDef, kind: str)
     add_form.close("p")
     add_form.close("form")
 
-    let v: Map<str, str> = Map.new()
-    v.insert("taxonomy", x.slug.clone())
-    v.insert("post_type", kind.clone())
-    v.insert("update_label", "Update ${esc(x.singular_name)}")
     let types = "<input type=\"hidden\" name=\"taxonomy\" value=\"${x.slug}\" />\n<input type=\"hidden\" name=\"post_type\" value=\"$kind\" />\n"
     let h = bp.core.HtmlBuf.new()
     h.raw("\n<div class=\"wrap nosubsub\">\n<h1 class=\"wp-heading-inline\">${esc(x.name)}</h1>\n\n\n<hr class=\"wp-header-end\">\n${term_message(x, get_arg(c, "message"))}\n<div id=\"ajax-response\"></div>\n\n<form class=\"search-form wp-clearfix\" method=\"get\">\n$types\n${search_box("tag", "Search ${esc(x.name)}", search, found.total)}\n</form>\n\n<div id=\"col-container\" class=\"wp-clearfix\">\n\n<div id=\"col-left\">\n<div class=\"col-wrap\">\n\n\t\n<div class=\"form-wrap\">\n<h2>Add ${esc(x.singular_name)}</h2>\n")
@@ -219,7 +215,7 @@ priv fn term_list(env: AdminEnv, c: AdminCtx, x: bp.core.TaxonomyDef, kind: str)
     h.raw("</div>\n</div>\n</div><!-- /col-left -->\n\n<div id=\"col-right\">\n<div class=\"col-wrap\">\n\n\n<form id=\"posts-filter\" method=\"post\">\n$types\n${nonce_field(env, c, "bulk-tags", "_wpnonce")}")
     h.raw(list_table(table))
     h.raw("\n</form>\n\n${term_notes(env, c, x)?}</div>\n</div><!-- /col-right -->\n\n</div><!-- /col-container -->\n\n</div><!-- /wrap -->\n\n<script>\ntry{document.forms.addtag['tag-name'].focus();}catch(e){}\n</script>\n\t\n\t\t<form method=\"get\">\n\t\t")
-    h.raw(fill(env, c, TAX_INLINE, v))
+    h.raw(tax_inline_edit(env, c, x, kind))
     h.raw("\n\t\t</form>\n\t\t")
     let list = "edit-tags.php?taxonomy=${x.slug}${if kind == "post" { "" } else { "&amp;post_type=$kind" }}"
     render_admin_page(env, c, AdminPage {
@@ -306,43 +302,45 @@ fn handle_term(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.Rest
 }
 
 
-// ---- Term inline-edit template ----
+// ---- Term inline-edit component ----
 
-priv const TAX_INLINE: str = r#"<table style="display: none"><tbody id="inlineedit">
-
-			<tr id="inline-edit" class="inline-edit-row" style="display: none">
-			<td colspan="5" class="colspanchange">
-			<div class="inline-edit-wrapper">
-
-			<fieldset>
-				<legend class="inline-edit-legend">Quick Edit</legend>
-				<div class="inline-edit-col">
-				<label>
-					<span class="title">Name</span>
-					<span class="input-text-wrap"><input type="text" name="name" class="ptitle" value="" /></span>
-				</label>
-
-				<label>
-					<span class="title">Slug</span>
-					<span class="input-text-wrap"><input type="text" name="slug" class="ptitle" value="" /></span>
-				</label>
-				</div>
-			</fieldset>
-
-			
-			<div class="inline-edit-save submit">
-				<button type="button" class="save button button-primary">[[raw:update_label]]</button>
-				<button type="button" class="cancel button">Cancel</button>
-				<span class="spinner"></span>
-
-				<input type="hidden" id="_inline_edit" name="_inline_edit" value="[[nonce:taxinlineeditnonce]]" />				<input type="hidden" name="taxonomy" value="[[attr:taxonomy]]" />
-				<input type="hidden" name="post_type" value="[[attr:post_type]]" />
-
-				<div class="notice notice-error notice-alt inline hidden"><p class="error"></p></div>			</div>
-			</div>
-
-			</td></tr>
-
-		</tbody></table>"#
+priv fn tax_inline_edit(env: AdminEnv, c: AdminCtx, x: bp.core.TaxonomyDef, kind: str) -> str needs { bp.core.Secrets } {
+    let b = bp.core.HtmlBuf.new()
+    b.open("table", [("style", "display: none")])
+    b.open("tbody", [("id", "inlineedit")])
+    b.open("tr", [("id", "inline-edit"), ("class", "inline-edit-row"), ("style", "display: none")])
+    b.open("td", [("colspan", "5"), ("class", "colspanchange")])
+    b.open("div", [("class", "inline-edit-wrapper")])
+    b.open("fieldset", [])
+    b.el_text("legend", [("class", "inline-edit-legend")], "Quick Edit")
+    b.open("div", [("class", "inline-edit-col")])
+    for (label, name) in [("Name", "name"), ("Slug", "slug")] {
+        b.open("label", [])
+        b.el_text("span", [("class", "title")], label)
+        b.open("span", [("class", "input-text-wrap")])
+        b.void_el("input", [("type", "text"), ("name", name.clone()), ("class", "ptitle"), ("value", "")])
+        b.close("span")
+        b.close("label")
+    }
+    b.close("div")
+    b.close("fieldset")
+    b.open("div", [("class", "inline-edit-save submit")])
+    b.el_text("button", [("type", "button"), ("class", "save button button-primary")], "Update ${x.singular_name}")
+    b.el_text("button", [("type", "button"), ("class", "cancel button")], "Cancel")
+    b.el_empty("span", [("class", "spinner")])
+    b.hidden_id("_inline_edit", "_inline_edit", nonce(env, c, "taxinlineeditnonce"))
+    b.hidden("taxonomy", x.slug)
+    b.hidden("post_type", kind)
+    b.open("div", [("class", "notice notice-error notice-alt inline hidden")])
+    b.el_empty("p", [("class", "error")])
+    b.close("div")
+    b.close("div")
+    b.close("div")
+    b.close("td")
+    b.close("tr")
+    b.close("tbody")
+    b.close("table")
+    b.into_str()
+}
 
 

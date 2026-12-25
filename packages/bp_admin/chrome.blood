@@ -1,10 +1,7 @@
 namespace bp.admin
 
-// The frame around every admin screen: the request, who is asking, nonces, templates, the page
+// The frame around every admin screen: the request, who is asking, nonces, the page
 // head, the menu, the toolbar, the footer and the scripts.
-//
-// Markup that never changes is kept as WordPress prints it, at the end of each file, with
-// `[[...]]` where a value goes (see `fill`). Everything else is built here.
 
 /// What the admin screens need, loaded once when the server starts.
 pub struct AdminEnv {
@@ -507,64 +504,8 @@ fn request_uri(c: AdminCtx) -> str {
 }
 
 // ---------------------------------------------------------------------------
-// Templates
+// Option selection helper
 // ---------------------------------------------------------------------------
-
-/// Puts values into a template:
-///  - `[[raw:x]]`, `[[attr:x]]`: the value `x` as it is, or escaped; options are values too
-///  - `[[nonce:action]]`, `[[site]]`, `[[host]]`, `[[ver]]`, `[[date:F j, Y]]`
-///  - `[[date_opt:x]]`: now, in the format the option `x` holds
-///  - `[[checked:x=v]]`, `[[sel:x=v]]`: `checked='checked'` or `selected` when `x` is `v`
-///  - `[[options:x]]...[[end]]`: marks the `<option>` whose value is `x`
-fn fill(env: AdminEnv, c: AdminCtx, tpl: str, vals: Map<str, str>) -> str needs { bp.core.Secrets } {
-    let out = std.bytes.Bytes.with_capacity(tpl.len() + 1024)
-    let at: u64 = 0
-    while true {
-        let open = tpl.find_from("[[", at) ?? break
-        let close = tpl.find_from("]]", open) ?? break
-        out.push_str(tpl[at..open])
-        let tag = tpl[open + 2..close].clone()
-        at = close + 2
-        if tag.starts_with("options:") {
-            let end = tpl.find_from("[[end]]", at) ?? tpl.len()
-            let inner = fill(env, c, tpl[at..end].clone(), vals)
-            out.push_str(mark_option(inner, value_of(c, vals, tag[8..].clone())))
-            at = std.num.min(end + 7, tpl.len())
-            continue
-        }
-        out.push_str(template_value(env, c, tag, vals))
-    }
-    out.push_str(tpl[at..])
-    std.text.from_utf8_lossy(out.view_of())
-}
-
-priv fn value_of(c: AdminCtx, vals: Map<str, str>, key: str) -> str {
-    vals.lookup_str(key) ?? option(c, key)
-}
-
-priv fn template_value(env: AdminEnv, c: AdminCtx, tag: str, vals: Map<str, str>) -> str needs { bp.core.Secrets } {
-    let colon = tag.find(":") ?? tag.len()
-    let kind = tag[..colon].clone()
-    let key = if colon < tag.len() { tag[colon + 1..].clone() } else { "" }
-    match kind {
-        "raw" => value_of(c, vals, key)
-        "attr" => if key == "_referer" { esc_url(request_uri(c)) } else { esc(value_of(c, vals, key)) }
-        "nonce" => nonce(env, c, key)
-        "site" => site_url(env)
-        "host" => site_host(env)
-        "ver" => env.assets.version.version.clone()
-        "date" => esc(php_date(key, local_now(c)))
-        "date_opt" => esc(php_date(value_of(c, vals, key), local_now(c)))
-        "checked" => if is_value(c, vals, key) { " checked='checked' " } else { " " }
-        "sel" => if is_value(c, vals, key) { "selected" } else { "" }
-        _ => ""
-    }
-}
-
-priv fn is_value(c: AdminCtx, vals: Map<str, str>, key: str) -> bool {
-    let eq = key.find("=") ?? return false
-    value_of(c, vals, key[..eq].clone()) == key[eq + 1..].clone()
-}
 
 /// Selects the `<option>` with this value. An option without a `value` is worth its text.
 fn mark_option(html: str, value: str) -> str {
@@ -1202,7 +1143,7 @@ priv fn push_screen_meta(mut h: bp.core.HtmlBuf, env: AdminEnv, c: AdminCtx, pag
     if help.is_empty() {
         h.raw("<div id=\"contextual-help-back\"></div>\n\t\t\t\t<div id=\"contextual-help-columns\">\n\t\t\t\t\t<div class=\"contextual-help-tabs\">\n\t\t\t\t\t\t<ul>\n\t\t\t\t\t\t\t\t\t\t\t\t</ul>\n\t\t\t\t\t</div>\n\n\t\t\t\t\t\n\t\t\t\t\t<div class=\"contextual-help-tabs-wrap\">\n\t\t\t\t\t\t\t\t\t\t\t</div>\n\t\t\t\t</div>\n")
     } else {
-        h.raw(fill(env, c, help, Map.new()))
+        h.raw(help)
     }
     h.raw("\t\t\t</div>\n\t\t")
     if !page.screen_options.is_empty() {
