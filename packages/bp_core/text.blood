@@ -40,3 +40,24 @@ pub fn cut_bytes(s: str, max_bytes: u64) -> str {
 pub fn parse_int_or(s: str, fallback: i64) -> i64 {
     std.num.parse_i64(s.trim()) ?? fallback
 }
+
+/// Resolves a data file relative to `data_dir` (e.g. `"specs/rest_routes.json"`), falling back
+/// to `"data/<rel>"`, `"bloodpress/data/<rel>"` (for submodule consumers), and `"/app/data/<rel>"`.
+pub fn resolve_data_file(data_dir: str, rel: str) -> str needs { std.sys.Fs } {
+    if !data_dir.is_empty() {
+        let p = "$data_dir/$rel"
+        if std.sys.Fs.exists(p) ?? false { return p }
+    }
+    for root in ["data", "bloodpress/data", "/app/data"] {
+        let p = "$root/$rel"
+        if std.sys.Fs.exists(p) ?? false { return p }
+    }
+    if !data_dir.is_empty() { "$data_dir/$rel" } else { "data/$rel" }
+}
+
+/// Reads a data file as UTF-8 text, returning `""` when missing or unreadable.
+pub fn read_data_text(data_dir: str, rel: str) -> str needs { std.sys.Fs } {
+    let path = resolve_data_file(data_dir, rel)
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return "" }
+    std.text.from_utf8_lossy(bytes)
+}

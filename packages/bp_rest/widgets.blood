@@ -16,7 +16,7 @@ priv struct Bars {
 
 priv fn permit_widgets(x: Cx, r: Req) needs { RestServices } fails { RestErr, bp.core.BpError } {
     if !can(x, "edit_theme_options") { fail refuse(x, "rest_cannot_manage_widgets", "Sorry, you are not allowed to manage widgets on this site.") }
-    if r.route.kind is .WidgetType | .WidgetEncode | .WidgetRender { if from_table(WIDGET_TYPES, p_text(r, "id")) is .None { fail err("rest_widget_type_invalid", "Invalid widget type.", 404) } }
+    if r.route.kind is .WidgetType | .WidgetEncode | .WidgetRender { if from_table(x.env.specs.widget_types, p_text(r, "id")) is .None { fail err("rest_widget_type_invalid", "Invalid widget type.", 404) } }
 }
 
 /// `text-2` as `text` and 2; the number is 0 when there is none.
@@ -64,7 +64,7 @@ priv fn load_bars(x: Cx) -> Bars needs { RestServices } fails { bp.core.BpError 
             b.lists[at].push(id.clone())
         }
     }
-    for t in WIDGET_TYPES {
+    for t in x.env.specs.widget_types {
         let all = b.settings.lookup(t.0) ?? continue
         for i in 0..all.items.len() {
             let number = if all.kind == .List { "$i" } else { all.keys[i].clone() }
@@ -139,7 +139,7 @@ priv fn widget_types_out(x: Cx, r: Req) -> Out needs { RestServices } fails { Re
     let list = bp.core.J.list()
     let base = "${x.root}/wp/v2/widget-types"
     let only = r.route.kind is .WidgetType
-    for t in WIDGET_TYPES {
+    for t in x.env.specs.widget_types {
         if only && t.0 != p_text(r, "id") { continue }
         let j = bp.core.J.parse(t.1) ?? continue
         if r.f.links { j = with_links(j, [link("collection", base), Link { allow: ["GET"], ..link("self", "$base/${t.0}") }]) }
@@ -288,7 +288,7 @@ priv fn classic_menu(x: Cx, menu: i64) -> str needs { RestServices } fails { bp.
 priv fn widget_html(x: Cx, base: str, id: str, s: bp.core.J, d: bp.core.J) -> str needs { RestServices } fails { bp.core.BpError } {
     let title = s.str_at(["title"])
     if title.len() == 0 { for f in WIDGET_FIELDS { if f.0 == base && f.1 == "title" { title = f.4.clone() } } }
-    let class = (from_table(WIDGET_TYPES, base) ?? bp.core.J.obj()).str_at(["classname"])
+    let class = (from_table(x.env.specs.widget_types, base) ?? bp.core.J.obj()).str_at(["classname"])
     let open = d.str_at(["before_widget"]).replace("%1$$s", id).replace("%2$$s", class)
     let head = if title.len() > 0 && base != "block" { "${d.str_at(["before_title"])}${esc_html(title)}${d.str_at(["after_title"])}" } else { "" }
     "$open$head${widget_body(x, base, s)?}${d.str_at(["after_widget"])}".trim()
@@ -444,7 +444,7 @@ priv fn shown_widget(x: Cx, r: Req, b: Bars, id: str) -> bp.core.J needs { RestS
 priv fn save_widget(x: Cx, r: Req, mut b: Bars, old_id: str) -> str needs { RestServices } fails { RestErr, bp.core.BpError } {
     let base = if old_id.len() > 0 { widget_parts(old_id).0 } else { p_text(r, "id_base") }
     if base.len() == 0 { fail err("rest_invalid_widget", "Widget type (id_base) is required.", 400) }
-    if from_table(WIDGET_TYPES, base) is .None { fail err("rest_invalid_widget", "The provided widget type (id_base) cannot be updated.", 400) }
+    if from_table(x.env.specs.widget_types, base) is .None { fail err("rest_invalid_widget", "The provided widget type (id_base) cannot be updated.", 400) }
     let all = bp.core.J.obj()
     let highest: i64 = 1
     if b.settings.lookup(base) is .Some(had) {

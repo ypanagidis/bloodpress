@@ -71,6 +71,10 @@ pub fn detect_wp_version(wp_assets_dir: str) -> WpVersionInfo needs { std.sys.Fs
 /// Reads every core script, stylesheet and script module of the WordPress tree at `wp_assets_dir`.
 /// Parses about 200 KB of PHP, so load once at startup and share the result.
 pub fn AssetRegistry.load(wp_assets_dir: str) -> AssetRegistry needs { std.sys.Fs } fails { bp.core.BpError } {
+    AssetRegistry.load_with_data(wp_assets_dir, "")?
+}
+
+pub fn AssetRegistry.load_with_data(wp_assets_dir: str, data_dir: str) -> AssetRegistry needs { std.sys.Fs } fails { bp.core.BpError } {
     let version = detect_wp_version(wp_assets_dir)?
     let env = version_vars(wp_assets_dir)?
     env.insert("$$suffix", PhpVal.Str(".min"))
@@ -81,6 +85,9 @@ pub fn AssetRegistry.load(wp_assets_dir: str) -> AssetRegistry needs { std.sys.F
 
     let reg = AssetRegistry {
         version
+        media_templates: bp.core.read_data_text(data_dir, "templates/media-templates.html")
+        revision_templates: bp.core.read_data_text(data_dir, "templates/revision-templates.html")
+        theme_templates: bp.core.read_data_text(data_dir, "templates/theme-templates.html")
         script_index: Map.new()
         style_index: Map.new()
         module_index: Map.new()

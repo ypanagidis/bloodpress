@@ -259,8 +259,8 @@ priv fn theme_json_out(x: Cx, name: str) -> Option<bp.core.J> needs { RestServic
     j.set("stylesheet_uri", bp.core.J.str(theme_uri(x, name)))
     j.set("template_uri", bp.core.J.str(theme_uri(x, if template.len() > 0 { template } else { name })))
     if active {
-        j.set("default_template_types", bp.core.J.parse(DEFAULT_TEMPLATE_TYPES) ?? bp.core.J.list())
-        j.set("default_template_part_areas", bp.core.J.parse(TEMPLATE_PART_AREAS) ?? bp.core.J.list())
+        j.set("default_template_types", bp.core.J.parse(x.env.specs.default_template_types) ?? bp.core.J.list())
+        j.set("default_template_part_areas", bp.core.J.parse(x.env.specs.template_part_areas) ?? bp.core.J.list())
     }
     let links = [Link { allow: ["GET"], ..link("self", "${x.root}/wp/v2/themes/$name") }, link("collection", "${x.root}/wp/v2/themes")]
     let all: Vec<Link> = []

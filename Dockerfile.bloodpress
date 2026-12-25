@@ -92,12 +92,15 @@ RUN apt-get update \
 
 COPY --from=wp-assets /opt/wp-assets /opt/wp-assets
 COPY schema/ /app/schema/
+COPY data/specs/ /app/data/specs/
+COPY data/templates/ /app/data/templates/
 COPY --chmod=0755 deploy/entrypoint-bloodpress.sh /usr/local/bin/entrypoint.sh
 COPY --from=builder /out/bloodpress /usr/local/bin/bloodpress
 
 ENV HOST=0.0.0.0 \
     PORT=8080 \
     SCHEMA_DIR=/app/schema \
+    DATA_DIR=/app/data \
     WP_ASSETS_DIR=/opt/wp-assets \
     UPLOADS_DIR=/data/uploads
 

@@ -29,8 +29,8 @@ priv fn caps_json(pt: bp.core.PostTypeDef) -> bp.core.J {
 }
 
 /// Labels of a site's own type: those of posts, as `_get_custom_object_labels()` fills them in.
-priv fn type_labels(pt: bp.core.PostTypeDef) -> bp.core.J {
-    let base = (from_table(CORE_TYPES, if pt.hierarchical { "page" } else { "post" }) ?? bp.core.J.obj()).copy_at(["labels"])
+priv fn type_labels(env: RestEnv, pt: bp.core.PostTypeDef) -> bp.core.J {
+    let base = (from_table(env.specs.core_types, if pt.hierarchical { "page" } else { "post" }) ?? bp.core.J.obj()).copy_at(["labels"])
     for k in ["name", "menu_name", "all_items", "archives"] { base.set(k, bp.core.J.str(pt.name)) }
     for k in ["singular_name", "name_admin_bar"] { base.set(k, bp.core.J.str(pt.singular_name)) }
     base
@@ -38,7 +38,7 @@ priv fn type_labels(pt: bp.core.PostTypeDef) -> bp.core.J {
 
 priv fn type_json(x: Cx, pt: bp.core.PostTypeDef) -> bp.core.J {
     let taxes = [t.slug.clone() for t in rest_taxonomies(x.env, pt)]
-    if from_table(CORE_TYPES, pt.slug) is .Some(core) {
+    if from_table(x.env.specs.core_types, pt.slug) is .Some(core) {
         let j = core
         j.set("taxonomies", str_list(taxes))
         return j
@@ -53,7 +53,7 @@ priv fn type_json(x: Cx, pt: bp.core.PostTypeDef) -> bp.core.J {
     seen.set("show_ui", bp.core.J.bool(pt.show_ui))
     j.set("visibility", seen)
     j.set("viewable", bp.core.J.bool(pt.viewable))
-    j.set("labels", type_labels(pt))
+    j.set("labels", type_labels(x.env, pt))
     j.set("name", bp.core.J.str(pt.name))
     j.set("slug", bp.core.J.str(pt.slug))
     j.set("icon", if pt.menu_icon.len() > 0 { bp.core.J.str(pt.menu_icon) } else { bp.core.J.null() })
@@ -99,7 +99,7 @@ priv fn permit_types(x: Cx, r: Req) fails { RestErr } {
 // Taxonomies.
 
 priv fn taxonomy_json(x: Cx, t: bp.core.TaxonomyDef) -> bp.core.J {
-    if from_table(CORE_TAXONOMIES, t.slug) is .Some(core) {
+    if from_table(x.env.specs.core_taxonomies, t.slug) is .Some(core) {
         let j = core
         j.set("types", str_list(t.object_types))
         return j
@@ -111,7 +111,7 @@ priv fn taxonomy_json(x: Cx, t: bp.core.TaxonomyDef) -> bp.core.J {
     for e in [("manage_terms", "manage_categories"), ("edit_terms", "manage_categories"), ("delete_terms", "manage_categories"), ("assign_terms", "edit_posts")] { caps.set(e.0, bp.core.J.str(e.1)) }
     j.set("capabilities", caps)
     j.set("description", bp.core.J.str(t.description))
-    let labels = (from_table(CORE_TAXONOMIES, if t.hierarchical { "category" } else { "post_tag" }) ?? bp.core.J.obj()).copy_at(["labels"])
+    let labels = (from_table(x.env.specs.core_taxonomies, if t.hierarchical { "category" } else { "post_tag" }) ?? bp.core.J.obj()).copy_at(["labels"])
     for k in ["name", "menu_name", "all_items", "archives"] { labels.set(k, bp.core.J.str(t.name)) }
     for k in ["singular_name", "name_admin_bar"] { labels.set(k, bp.core.J.str(t.singular_name)) }
     labels.set("template_name", bp.core.J.str("${t.singular_name} Archives"))
@@ -200,13 +200,13 @@ priv const SETTINGS: [(str, str); 21] = [
     ("default_ping_status", "default_ping_status"), ("default_comment_status", "default_comment_status"), ("site_logo", "site_logo"), ("site_icon", "site_icon"),
 ]
 
-priv fn settings_schema() -> bp.core.J {
-    let .Some(i) = spec_index("/wp/v2/settings") else { return bp.core.J.obj() }
-    (bp.core.J.parse(SCHEMAS[std.num.max(ROUTES[i].2, 0).to_u64()].0) ?? bp.core.J.obj()).copy_at(["properties"])
+priv fn settings_schema(env: RestEnv) -> bp.core.J {
+    let .Some(i) = spec_index(env, "/wp/v2/settings") else { return bp.core.J.obj() }
+    (bp.core.J.parse(env.specs.schemas[std.num.max(env.specs.routes[i].schema, 0).to_u64()].json) ?? bp.core.J.obj()).copy_at(["properties"])
 }
 
 priv fn settings_out(x: Cx, r: Req) -> Out needs { RestServices } fails { bp.core.BpError } {
-    let schema = settings_schema()
+    let schema = settings_schema(x.env)
     let names: Vec<str> = []
     for s in SETTINGS { names.push(s.1.clone()) }
     let res = bp.db.Database.query("SELECT option_name, option_value FROM bp_options WHERE option_name = ANY($1::text[])", [bp.db.p_strs(names)], 0)?
@@ -598,14 +598,14 @@ priv fn abilities_out(x: Cx, r: Req) -> Out needs { RestServices } fails { RestE
     match r.route.kind {
         .Abilities => {
             let category = p_text(r, "category")
-            for a in ABILITIES { if bp.core.J.parse(a.1) is .Some(j) { if category.len() == 0 || j.str_at(["category"]) == category { list.items.push(ability_json(x, r, j)) } } }
+            for a in x.env.specs.abilities { if bp.core.J.parse(a.1) is .Some(j) { if category.len() == 0 || j.str_at(["category"]) == category { list.items.push(ability_json(x, r, j)) } } }
         }
         .Ability => {
-            let .Some(j) = from_table(ABILITIES, p_text(r, "name")) else { fail err("rest_ability_not_found", "Ability not found.", 404) }
+            let .Some(j) = from_table(x.env.specs.abilities, p_text(r, "name")) else { fail err("rest_ability_not_found", "Ability not found.", 404) }
             return answer(x, r, ability_json(x, r, j))
         }
         _ => {
-            for c in (bp.core.J.parse(ABILITY_CATEGORIES) ?? bp.core.J.list()).items {
+            for c in (bp.core.J.parse(x.env.specs.ability_categories) ?? bp.core.J.list()).items {
                 let slug = c.str_at(["slug"])
                 let at = "${x.root}$base/categories"
                 let one = if r.f.links { with_links(c.clone(), [Link { allow: ["GET"], ..link("self", "$at/$slug") }, link("collection", at), link("abilities", "${x.root}$base/abilities?category=$slug")]) } else { c.clone() }
@@ -626,7 +626,7 @@ priv fn abilities_out(x: Cx, r: Req) -> Out needs { RestServices } fails { RestE
 /// Runs one of WordPress's own abilities that only read.
 priv fn run_ability(x: Cx, r: Req) -> Out needs { RestServices } fails { RestErr, bp.core.BpError } {
     let name = p_text(r, "name")
-    let .Some(a) = from_table(ABILITIES, name) else { fail err("rest_ability_not_found", "Ability not found.", 404) }
+    let .Some(a) = from_table(x.env.specs.abilities, name) else { fail err("rest_ability_not_found", "Ability not found.", 404) }
     if a.at(["meta", "annotations", "readonly"]) is .Some(ro) {
         if ro.is_true() && r.method != "GET" { fail err("rest_ability_invalid_method", "Read-only abilities require GET method.", 405) }
         if !ro.is_true() && r.method != "POST" { fail err("rest_ability_invalid_method", "Abilities that perform updates require POST method.", 405) }

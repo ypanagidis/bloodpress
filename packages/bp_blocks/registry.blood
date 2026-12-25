@@ -59,11 +59,19 @@ priv fn default_categories() -> Vec<BlockCategory> {
 
 pub fn BlockRegistry.new() -> BlockRegistry { BlockRegistry { categories: default_categories() } }
 
-/// The core blocks of WordPress 7.2 that are compiled in, for when its files are not there.
-pub fn BlockRegistry.builtin() -> BlockRegistry {
+/// The core blocks of WordPress 7.2 loaded from `data/specs/builtin_blocks.json`, for when
+/// WordPress's own `wp-includes/blocks/` files are not present.
+pub fn BlockRegistry.builtin() -> BlockRegistry needs { std.sys.Fs } {
+    BlockRegistry.builtin_from("")
+}
+
+pub fn BlockRegistry.builtin_from(data_dir: str) -> BlockRegistry needs { std.sys.Fs } {
     let reg = BlockRegistry.new()
-    for b in BUILTIN_BLOCKS {
-        if def_from_block_json(b.0, b.1) is .Some(def) { reg.register(def) }
+    let raw = bp.core.read_data_text(data_dir, "specs/builtin_blocks.json")
+    if bp.core.J.parse(raw) is .Some(arr) {
+        for item in arr.items {
+            if def_from_block_json(item.str_at(["json"]), item.truthy("dynamic")) is .Some(def) { reg.register(def) }
+        }
     }
     register_legacy(mut reg)
     reg

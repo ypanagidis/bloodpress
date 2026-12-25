@@ -169,7 +169,7 @@ priv fn media_scripts() -> Vec<str> {
 }
 
 /// The media library, for pages that open it.
-fn media_footer(env: AdminEnv, _c: AdminCtx) -> str { MEDIA_TEMPLATES.replace("[[site]]", site_url(env)) }
+fn media_footer(env: AdminEnv, _c: AdminCtx) -> str { env.assets.media_templates.replace("[[site]]", site_url(env)) }
 
 priv fn editor_page(env: AdminEnv, ctx: AdminCtx, t: bp.core.PostTypeDef, post: bp.core.Post, is_new: bool) -> http.Response needs { bp.rest.RestServices, AdminPlugins } fails { bp.core.BpError } {
     let c = ctx.clone()

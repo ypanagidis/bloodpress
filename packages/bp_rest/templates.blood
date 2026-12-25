@@ -26,8 +26,8 @@ priv struct Tmpl {
 priv fn tmpl_id(t: Tmpl) -> str { "${t.theme}//${t.slug}" }
 
 /// Title and description WordPress gives a template by its name.
-priv fn default_type(slug: str) -> Option<(str, str)> {
-    for t in (bp.core.J.parse(DEFAULT_TEMPLATE_TYPES) ?? bp.core.J.list()).items { if t.str_at(["slug"]) == slug { return .Some((t.str_at(["title"]), t.str_at(["description"]))) } }
+priv fn default_type(env: RestEnv, slug: str) -> Option<(str, str)> {
+    for t in (bp.core.J.parse(env.specs.default_template_types) ?? bp.core.J.list()).items { if t.str_at(["slug"]) == slug { return .Some((t.str_at(["title"]), t.str_at(["description"]))) } }
     .None
 }
 
@@ -58,18 +58,18 @@ priv fn file_template(x: Cx, kind: str, slug: str, theme: bp.core.J) -> Option<T
     let blocks = bp.blocks.parse_blocks(text)
     inject_theme(mut blocks, name, 0)
     let t = Tmpl { slug: slug.clone(), theme: name.clone(), kind: kind.clone(), content: bp.blocks.serialize_blocks(blocks), title: slug.clone(), has_file: true }
-    describe_file(mut t, theme)
+    describe_file(x.env, mut t, theme)
     .Some(t)
 }
 
-priv fn describe_file(mut t: Tmpl, theme: bp.core.J) {
+priv fn describe_file(env: RestEnv, mut t: Tmpl, theme: bp.core.J) {
     if t.kind == "wp_template" {
         for c in theme.copy_at(["customTemplates"]).items {
             if c.str_at(["name"]) != t.slug { continue }
             if c.str_at(["title"]).len() > 0 { t.title = c.str_at(["title"]) }
             t.post_types = as_strs(c.copy_at(["postTypes"]))
         }
-        if default_type(t.slug) is .Some(d) {
+        if default_type(env, t.slug) is .Some(d) {
             t.title = d.0.clone()
             t.description = d.1.clone()
             t.is_custom = false
@@ -79,13 +79,13 @@ priv fn describe_file(mut t: Tmpl, theme: bp.core.J) {
     for c in theme.copy_at(["templateParts"]).items {
         if c.str_at(["name"]) != t.slug { continue }
         if c.str_at(["title"]).len() > 0 { t.title = c.str_at(["title"]) }
-        t.area = known_area(c.str_at(["area"]))
+        t.area = known_area(env, c.str_at(["area"]))
     }
 }
 
 /// `_filter_block_template_part_area()`
-priv fn known_area(area: str) -> str {
-    for a in (bp.core.J.parse(TEMPLATE_PART_AREAS) ?? bp.core.J.list()).items { if a.str_at(["area"]) == area { return area.clone() } }
+priv fn known_area(env: RestEnv, area: str) -> str {
+    for a in (bp.core.J.parse(env.specs.template_part_areas) ?? bp.core.J.list()).items { if a.str_at(["area"]) == area { return area.clone() } }
     "uncategorized"
 }
 
@@ -96,10 +96,10 @@ priv fn post_template(x: Cx, p: bp.core.Post, theme: str) -> Tmpl needs { RestSe
     t.origin = meta.str_at(["origin"])
     for dir in template_dirs(t.kind) { if is_safe_name(t.slug) && file_exists("${theme_path(x, theme)}/$dir/${t.slug}.html") { t.has_file = true } }
     if t.kind == "wp_template" {
-        t.is_custom = default_type(t.slug).is_none() && !meta.truthy("is_wp_suggestion")
+        t.is_custom = default_type(x.env, t.slug).is_none() && !meta.truthy("is_wp_suggestion")
     } else {
         let areas = bp.db.get_post_terms(p.id, "wp_template_part_area")?
-        if areas.len() > 0 { t.area = known_area(areas[0].slug) }
+        if areas.len() > 0 { t.area = known_area(x.env, areas[0].slug) }
     }
     t
 }
@@ -345,7 +345,7 @@ priv fn save_template(x: Cx, mut r: Req, old: Option<Tmpl>) -> Out needs { RestS
     if raw_param(r, "title") is .Some(t) { if t.len() > 0 { p.post_title = clean_line(x, t) } }
     if given(r, "description") { p.post_excerpt = clean_line(x, p_text(r, "description")) }
     if p_flag(r, "is_wp_suggestion") && kind == "wp_template" { set_flag(mut p, "is_wp_suggestion", true) }
-    if given(r, "area") { area = known_area(p_text(r, "area")) }
+    if given(r, "area") { area = known_area(x.env, p_text(r, "area")) }
     apply_author(x, r, post_type(r.route), p.clone(), mut p)?
     let saved = match stored {
         .Some(o) => bp.db.update_post(o, p, needs_revision(x, post_type(r.route), p)?, uid(x))?

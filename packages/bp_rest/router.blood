@@ -59,7 +59,7 @@ priv fn find_route(env: RestEnv, path: str) -> Option<Route> {
         }
         "wp-site-health/v1" => {
             if clean == "/wp-site-health/v1/directory-sizes" { return plain_route(.DirectorySizes, clean) }
-            if rest.len() == 2 && rest[0] == "tests" && spec_index(clean).is_some() { return var_route(.HealthTest, clean, [pair("test", rest[1])]) }
+            if rest.len() == 2 && rest[0] == "tests" && spec_index(env, clean).is_some() { return var_route(.HealthTest, clean, [pair("test", rest[1])]) }
             .None
         }
         "wp-abilities/v1" => ability_route(clean, rest)
@@ -322,8 +322,8 @@ priv fn new_req(env: RestEnv, rt: Route, method: str, path: str, query: str, mov
 }
 
 /// The endpoint for a method, `.None` when the route does not take it.
-priv fn endpoint_for(rt: Route, method: str) -> Option<Endpoint> {
-    for e in spec_endpoints(rt.spec) { if e.methods.contains(method) { return .Some(e.clone()) } }
+priv fn endpoint_for(env: RestEnv, rt: Route, method: str) -> Option<Endpoint> {
+    for e in spec_endpoints(env, rt.spec) { if e.methods.contains(method) { return .Some(e.clone()) } }
     .None
 }
 
@@ -402,7 +402,7 @@ priv fn respond(x: Cx, mut r: Req) -> Out needs { RestServices } {
 
 priv fn allowed_methods(x: Cx, r: Req, t: Target, rt: Route) -> Vec<str> needs { RestServices } {
     let out: Vec<str> = []
-    for e in spec_endpoints(rt.spec) {
+    for e in spec_endpoints(x.env, rt.spec) {
         let ok = try {
             permit(x, r, t, verb(e.methods[0]))?
             true
@@ -417,7 +417,7 @@ priv fn dispatch(x: Cx, method: str, path: str, query: str, move body: bp.core.J
     let .Some(rt) = find_route(x.env, path) else { return error_out(no_route()) }
     if method == "OPTIONS" { return options_out(x, rt, path, query) }
     let real = if method == "HEAD" { "GET" } else { method.clone() }
-    let .Some(e) = endpoint_for(rt, real) else { return error_out(no_route()) }
+    let .Some(e) = endpoint_for(x.env, rt, real) else { return error_out(no_route()) }
     let r = new_req(x.env, rt, real, path, query, move body)
     if embed { r.embed = parse_embed(r.p) }
     run_req(x, mut r, e)
@@ -595,7 +595,7 @@ priv fn outer(x: Cx, req: RestRequest, method: str, move body: bp.core.J, move f
     let .Some(rt) = find_route(x.env, req.path) else { return error_out(no_route()) }
     if method == "OPTIONS" { return options_out(x, rt, req.path, req.query) }
     let real = if method == "HEAD" { "GET" } else { method.clone() }
-    let .Some(e) = endpoint_for(rt, real) else { return error_out(no_route()) }
+    let .Some(e) = endpoint_for(x.env, rt, real) else { return error_out(no_route()) }
     let r = new_req(x.env, rt, real, req.path, req.query, move body)
     r.embed = parse_embed(r.q)
     r.files = files
@@ -762,7 +762,7 @@ priv fn batch_step(x: Cx, one: bp.core.J) -> Step {
     let method = std.text.upper(p_or(one, "method", "POST"))
     let path = before(target, "?")
     let .Some(rt) = find_route(x.env, path) else { return Step { r: .None, error: .Some(no_route()), matched: false } }
-    let .Some(e) = endpoint_for(rt, method) else { return Step { r: .None, error: .Some(no_route()), matched: false } }
+    let .Some(e) = endpoint_for(x.env, rt, method) else { return Step { r: .None, error: .Some(no_route()), matched: false } }
     if !(e.batch ?? false) { return Step { r: .None, error: .Some(err("rest_batch_not_allowed", "The requested route does not support batch requests.", 400)), matched: true } }
     let r = new_req(x.env, rt, method, path, before(after(target, "?"), "#"), one.copy_at(["body"]))
     match try prepare(x, mut r, e) {

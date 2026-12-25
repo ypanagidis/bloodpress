@@ -29,6 +29,13 @@ pub struct RestEnv {
     pub config: bp.core.SiteConfig
     pub registry: bp.core.SiteRegistry
     pub render_env: bp.blocks.RenderEnv
+    pub specs: RestSpecs = RestSpecs {}
+}
+
+/// Loads WordPress REST route specs and core metadata from `data/specs/` once at boot.
+pub fn RestEnv.load(config: bp.core.SiteConfig, registry: bp.core.SiteRegistry, render_env: bp.blocks.RenderEnv) -> RestEnv needs { std.sys.Fs } {
+    let specs = RestSpecs.load(config.data_dir)
+    RestEnv { config: config.clone(), registry: registry.clone(), render_env: render_env.clone(), specs }
 }
 
 /// Incoming HTTP request snapshot decoupled from http.Request so preload & batch calls reuse the exact same pipeline.

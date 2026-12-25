@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Writes builtin_blocks.blood: the core block definitions that are used when WordPress's files are not there.
-usage: python3 -I packages/bp_blocks/testdata/builtin.py WORDPRESS_DIR > packages/bp_blocks/builtin_blocks.blood"""
+"""Writes data/specs/builtin_blocks.json: the core block definitions used when WordPress's files are absent.
+usage: python3 -I packages/bp_blocks/testdata/builtin.py WORDPRESS_DIR > data/specs/builtin_blocks.json"""
 import json, pathlib, sys
 
 root = pathlib.Path(sys.argv[1]) / "wp-includes" / "blocks"
@@ -12,10 +12,5 @@ for f in sorted(root.glob("*/block.json"), key=lambda f: f.parent.name):
     php = root / f"{f.parent.name}.php"
     dynamic = php.exists() and "'render_callback'" in php.read_text()
     text = json.dumps(d, separators=(",", ":"), ensure_ascii=False)
-    rows[php.exists()].append(f'    (r###"{text}"###, {"true" if dynamic else "false"}),')
-lines = rows[True] + rows[False]
-print("namespace bp.blocks\n\n// Written by testdata/builtin.py from WordPress's block.json files. Do not edit.\n")
-print("/// Each block's block.json, and whether it is rendered on the server.")
-print(f"const BUILTIN_BLOCKS: [(str, bool); {len(lines)}] = [")
-print("\n".join(lines))
-print("]")
+    rows[php.exists()].append({"json": text, "dynamic": dynamic})
+print(json.dumps(rows[True] + rows[False], separators=(",", ":"), ensure_ascii=False))

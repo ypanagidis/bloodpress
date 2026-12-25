@@ -23,7 +23,7 @@ priv fn open_site() -> Fixture needs { bp.rest.HostIo } fails { bp.core.BpError,
     let db = bp.db.Db.open(db_config(schema))?
     errdefer db.close()
     provide { bp.db.Database.Using(db) } { fill_site(uploads)? }
-    let rest = bp.rest.RestEnv { config, registry: bp.core.SiteRegistry.wp_default("7.2"), render_env }
+    let rest = bp.rest.RestEnv.load(config, bp.core.SiteRegistry.wp_default("7.2"), render_env)
     Fixture { env: AdminEnv { rest: move rest, assets }, db: move db, schema, uploads }
 }
 

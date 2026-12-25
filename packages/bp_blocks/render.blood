@@ -16,16 +16,16 @@ struct Scope {
 /// Deeper nesting than this renders as nothing, through template parts and patterns as well.
 const MAX_RENDER_DEPTH: u64 = 120
 
-/// Renders blocks with the compiled-in block definitions and no theme. A server that renders many
-/// pages should load a `RenderEnv` once and call `render_blocks_with()`.
-pub fn render_blocks(blocks: [Block], ctx: RenderContext) -> str {
+/// Renders blocks with the bundled block definitions (`data/specs/builtin_blocks.json`) and no
+/// theme. A server that renders many pages should load a `RenderEnv` once and call `render_blocks_with()`.
+pub fn render_blocks(blocks: [Block], ctx: RenderContext) -> str needs { std.sys.Fs } {
     let st = RenderState {}
-    render_blocks_with(blocks, ctx, RenderEnv {}, mut st)
+    render_blocks_with(blocks, ctx, RenderEnv { registry: BlockRegistry.builtin() }, mut st)
 }
 
-pub fn render_block(b: Block, ctx: RenderContext) -> str {
+pub fn render_block(b: Block, ctx: RenderContext) -> str needs { std.sys.Fs } {
     let st = RenderState {}
-    render_one(b, Scope { post: current_post(ctx) }, ctx, RenderEnv {}, mut st)
+    render_one(b, Scope { post: current_post(ctx) }, ctx, RenderEnv { registry: BlockRegistry.builtin() }, mut st)
 }
 
 /// Renders blocks with a site's own definitions and theme. `st` collects the CSS they need.
@@ -117,12 +117,6 @@ priv fn render_any(b: Block, sc: Scope, ctx: RenderContext, env: RenderEnv, mut 
         if ctx.custom_rendered.lookup(b.name) is .Some(html) { return html }
     }
     if env.registry.find(b.name) is .Some(d) { return render_known(b, d, sc, ctx, env, mut st) }
-    if env.registry.len() == 0 {
-        for i in 0..BUILTIN_BLOCKS.len() {
-            if !BUILTIN_BLOCKS[i].0.contains("\"name\":\"${b.name}\"") { continue }
-            if def_from_block_json(BUILTIN_BLOCKS[i].0, BUILTIN_BLOCKS[i].1) is .Some(d) { return render_known(b, d, sc, ctx, env, mut st) }
-        }
-    }
     let inner = Scope { post: sc.post, context: sc.context.clone(), parent_layout: bp.core.J {} }
     inner_html(b, inner, ctx, env, mut st)
 }

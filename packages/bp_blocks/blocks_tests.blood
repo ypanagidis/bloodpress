@@ -428,6 +428,7 @@ test "without an environment, blocks still render from the compiled-in definitio
 }
 
 test "embeds, images, logos and blocks that other packages render" {
+    provide { std.sys.Host } {
     let ctx = RenderContext {}
     ctx.media = [Media { id: 9, url: "https://e.org/a.jpg", width: 1200, height: 800, alt: "Alt \"x\"", sizes: [MediaSize { name: "post-thumbnail", url: "https://e.org/a-600.jpg", width: 600, height: 400 }, MediaSize { name: "thumbnail", url: "https://e.org/a-150.jpg", width: 150, height: 150 }] }]
     ctx.site_logo = 9
@@ -440,23 +441,28 @@ test "embeds, images, logos and blocks that other packages render" {
     ctx.custom_rendered.insert("acme-notes/timeline", "<ol>all</ol>")
     ctx.custom_rendered.insert("<!-- wp:acme-notes/timeline {\"id\":2} /-->", "<ol>two</ol>")
     assert render_blocks(parse_blocks("<!-- wp:acme-notes/timeline {\"id\":2} /--><!-- wp:acme-notes/timeline /-->"), ctx) == "<ol>two</ol><ol>all</ol>"
+    }
 }
 
 test "a post, part or pattern that contains itself is cut short" {
+    provide { std.sys.Host } {
     let ctx = RenderContext {}
     ctx.post = .Some(bp.core.Post { id: 1, post_title: "a", post_name: "a", post_content: "<!-- wp:post-content /--><!-- wp:paragraph --><p>once</p><!-- /wp:paragraph -->" })
     ctx.template_parts.insert("loop", "<!-- wp:template-part {\"slug\":\"loop\"} /-->x")
     ctx.patterns.insert("p", "<!-- wp:pattern {\"slug\":\"p\"} /-->y")
     let html = render_blocks(parse_blocks("<!-- wp:post-content /--><!-- wp:template-part {\"slug\":\"loop\"} /--><!-- wp:pattern {\"slug\":\"p\"} /-->"), ctx)
     assert std.text.count(html, "once") == 1 && html.contains("x</div>y")
+    }
 }
 
 test "protected posts do not leak their content" {
+    provide { std.sys.Host } {
     let ctx = RenderContext {}
     ctx.post = .Some(bp.core.Post { id: 1, post_title: "a", post_name: "a", post_password: "pw", post_content: "secret", post_excerpt: "secret" })
     ctx.latest_posts = [ctx.post.clone() ?? bp.core.Post {}]
     let html = render_blocks(parse_blocks("<!-- wp:post-title /--><!-- wp:post-content /--><!-- wp:post-excerpt /--><!-- wp:latest-posts {\"displayPostContent\":true} /--><!-- wp:latest-posts {\"displayPostContent\":true,\"displayPostContentRadio\":\"full_post\"} /-->"), ctx)
     assert !html.contains("secret") && html.contains("Protected: a")
+    }
 }
 
 /// Whether a tag has an attribute, or a script a text, that came from a block's attributes.
@@ -471,6 +477,7 @@ priv fn is_injected(html: str) -> bool {
 }
 
 test "attributes cannot break out of the markup, and extreme numbers do not trap" {
+    provide { std.sys.Host } {
     let ctx = RenderContext { author_name: "<b>n</b>" }
     ctx.post = .Some(bp.core.Post { id: 1, post_title: "t", post_name: "t", post_date: "2026-01-02T03:04:05", primary_category_id: 3 })
     ctx.latest_posts = [bp.core.Post { id: 1, post_title: "t", post_name: "t", post_date: "bad" }, bp.core.Post { id: 2, post_date: "9999-99-99T99:99:99", post_date_gmt: "x" }]
@@ -481,7 +488,7 @@ test "attributes cannot break out of the markup, and extreme numbers do not trap
     let numbers = "\"level\":$big,\"postsToShow\":$big,\"excerptLength\":-$big,\"width\":$big,\"dimRatio\":$big,\"ref\":$big,\"columns\":-$big,\"query\":{\"offset\":$big,\"perPage\":$big,\"postType\":\"post\"},\"layout\":{\"type\":\"grid\",\"columnCount\":$big,\"rowCount\":$big,\"minimumColumnWidth\":\"1px}</style>\"}"
     assert is_injected("<a b=''></a><i onx=''>") && is_injected("<script>alert(1)</script>") && !is_injected("<p>' onx='</p>")
     let blocks = ["post-title", "post-content", "post-excerpt", "post-date", "post-author", "post-author-name", "post-terms", "post-featured-image", "site-title", "site-tagline", "site-logo", "navigation", "query", "template-part", "shortcode", "categories", "search", "read-more", "breadcrumbs", "comments", "embed", "latest-posts", "group", "paragraph", "columns", "button", "image"]
-    let env = RenderEnv {}
+    let env = RenderEnv { registry: BlockRegistry.builtin() }
     for name in blocks {
         for attrs in [bad.clone(), numbers.clone(), "$bad,$numbers", "\"displayAsDropdown\":true,\"displayAuthor\":true,\"displayPostDate\":true,$bad"] {
             let st = RenderState.new()
@@ -491,16 +498,19 @@ test "attributes cannot break out of the markup, and extreme numbers do not trap
             assert !st.stylesheet().contains("</") && !st.stylesheet().contains("}<")
         }
     }
+    }
 }
 
 test "deep and broken documents render without a trap" {
+    provide { std.sys.Host } {
     let ctx = RenderContext {}
     let deep = "${std.text.repeat("<!-- wp:group {\"layout\":{\"type\":\"flex\"}} --><div class=\"wp-block-group\">", 5000)}x${std.text.repeat("</div><!-- /wp:group -->", 5000)}"
     assert render_blocks(parse_blocks(deep), ctx).contains("x")
     let st = RenderState.new()
-    let comments = render_content(std.text.repeat("a <!-- c --> \"b\" ", 20000), ctx, RenderEnv {}, mut st)
+    let comments = render_content(std.text.repeat("a <!-- c --> \"b\" ", 20000), ctx, RenderEnv { registry: BlockRegistry.builtin() }, mut st)
     assert comments.contains("&#8220;b&#8221;")
     for s in ["<", "<a", "<a b", "<a b=", "<a b='", "<!--", "<!---", "[", "[[", "[gallery", "[caption", "[/caption]", "[[gallery]", "[caption width=9223372036854775807]<img src='x'>c[/caption]", "[video src='https://e.org/a.mp4' width=-9223372036854775808 height=99999999999999999999]", "[embed width=9223372036854775807]https://youtu.be/abc[/embed]", "\u{3b1}\u{301}'\"\u{3b1}(\u{1f600}", "&#", "&#x", "-- --- ...", "<p", "</", "<script", "<style>a{}", "[gallery ids=',,' columns=0]"] {
         for form in [s.clone(), "$s$s", "<!-- wp:paragraph --><p>$s</p><!-- /wp:paragraph -->", "<!-- wp:shortcode -->$s<!-- /wp:shortcode -->", "x$s y"] { let _ = render_content(form, ctx, RenderEnv {}, mut st) }
+    }
     }
 }

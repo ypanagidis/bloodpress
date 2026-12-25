@@ -37,7 +37,7 @@ priv fn open_site() -> TestSite needs { std.sys.Host } fails { bp.core.BpError, 
     let config = bp.core.SiteConfig { site_url: SITE.clone(), home_url: SITE.clone(), blog_name: "Test Site", theme_dir: "$dir/theme", uploads_dir: "$dir/uploads", active_theme: "test" }
     let render_env = bp.blocks.RenderEnv.load("", "$dir/theme")
     let db = open_database(schema, core)?
-    TestSite { env: RestEnv { config, registry: bp.core.SiteRegistry.wp_default("7.2"), render_env }, db, schema, dir }
+    TestSite { env: RestEnv.load(config, bp.core.SiteRegistry.wp_default("7.2"), render_env), db, schema, dir }
 }
 
 priv fn open_database(schema: str, core: str) -> bp.db.Db needs { std.sys.Host } fails { bp.core.BpError } {
@@ -526,10 +526,10 @@ priv fn try_hostile(env: RestEnv) needs { std.sys.Host, bp.core.Secrets, bp.core
     let deep = "{\"title\":${"[".repeat(3000)}${"]".repeat(3000)}}"
     let bodies = ["", "null", "[]", "{\"id\":{},\"title\":[1],\"content\":{\"raw\":{}},\"meta\":7,\"status\":[],\"slug\":{},\"categories\":\"x\",\"date\":[],\"instance\":[],\"widgets\":{},\"modifiers\":3,\"src\":[],\"sub_sizes\":\"x\",\"requests\":{}}", deep]
     let queries = ["", "?context=edit&page=-1&per_page=99999999999999999999", "?_fields[]=..&_embed[]=x&search=%25%27%22%00&include=1e999&orderby[]=x", "?slug='; DROP TABLE bp_posts; --&parent=-9223372036854775808&offset=9223372036854775807&page=9223372036854775807"]
-    for r in ROUTES {
-        if goes_out(r.0) { continue }
+    for r in env.specs.routes {
+        if goes_out(r.pattern) { continue }
         for value in ["1", "0", "99999999999999999999", "x%27%22--"] {
-            let path = filled(r.0, value)
+            let path = filled(r.pattern, value)
             for who in [ADMIN, 0] {
                 for q in queries { still_well(send(env, "GET", "$path$q", bearer(who), []), "GET $path$q as $who")? }
                 still_well(send(env, "OPTIONS", path, bearer(who), []), "OPTIONS $path")?
@@ -538,7 +538,7 @@ priv fn try_hostile(env: RestEnv) needs { std.sys.Host, bp.core.Secrets, bp.core
             for body in bodies { for m in ["POST", "PUT", "DELETE"] { still_well(send(env, m, path, [("Content-Type", "application/json")], std.bytes.of_str(body)), "$m $path ${cut(body, 0, 60)}")? } }
         }
         // An admin's strange bodies, without deleting what the next route needs.
-        for body in bodies { still_well(send(env, "POST", filled(r.0, "77777"), bearer(ADMIN), std.bytes.of_str(body)), "POST ${r.0} ${cut(body, 0, 60)}")? }
+        for body in bodies { still_well(send(env, "POST", filled(r.pattern, "77777"), bearer(ADMIN), std.bytes.of_str(body)), "POST ${r.pattern} ${cut(body, 0, 60)}")? }
     }
     same("the site is still there", get(env, 0, "/wp/v2/posts/1")?.str_at(["slug"]), "hello-world")?
 }

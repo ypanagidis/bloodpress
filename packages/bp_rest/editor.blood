@@ -65,7 +65,7 @@ priv fn part_variations(x: Cx, areas: bp.core.J) -> bp.core.J needs { RestServic
         if used { one.set("scope", bp.core.J.list()) }
         out.items.push(one)
     }
-    let icons = bp.core.J.parse(TEMPLATE_PART_AREAS) ?? bp.core.J.list()
+    let icons = bp.core.J.parse(x.env.specs.template_part_areas) ?? bp.core.J.list()
     for t in parts {
         let attrs = bp.core.J.obj()
         for e in [("slug", t.slug.clone()), ("theme", t.theme.clone()), ("area", t.area.clone())] { attrs.set(e.0, bp.core.J.str(e.1)) }
@@ -243,7 +243,7 @@ priv fn patterns_out(x: Cx, r: Req) -> Out needs { RestServices } {
     answer(x, r, list)
 }
 
-priv fn pattern_categories_out(x: Cx, r: Req) -> Out needs { RestServices } { answer(x, r, bp.core.J.parse(PATTERN_CATEGORIES) ?? bp.core.J.list()) }
+priv fn pattern_categories_out(x: Cx, r: Req) -> Out needs { RestServices } { answer(x, r, bp.core.J.parse(x.env.specs.pattern_categories) ?? bp.core.J.list()) }
 
 // Icons.
 
@@ -326,11 +326,11 @@ priv fn permit_entity(x: Cx, r: Req) fails { RestErr } {
     if !can(x, cap) { fail refuse(x, "rest_cannot_read", words.1) }
 }
 
-priv fn entity_entry(kind: Kind, key: str) -> Option<bp.core.J> {
+priv fn entity_entry(env: RestEnv, kind: Kind, key: str) -> Option<bp.core.J> {
     match kind {
-        .ViewConfig => from_table(VIEW_CONFIGS, key)
-        .EntityActions => from_table(ENTITY_ACTIONS, key)
-        _ => from_table(ENTITY_FIELDS, key)
+        .ViewConfig => from_table(env.specs.view_configs, key)
+        .EntityActions => from_table(env.specs.entity_actions, key)
+        _ => from_table(env.specs.entity_fields, key)
     }
 }
 
@@ -339,13 +339,13 @@ priv fn entity_out(x: Cx, r: Req) -> Out needs { RestServices } {
     let name = p_text(r, "name")
     let what = r.route.kind
     let pt = if kind == "postType" { x.env.registry.get_post_type(name) } else { Option<bp.core.PostTypeDef>.None }
-    let known = entity_entry(what, "$kind/$name").is_some()
+    let known = entity_entry(x.env, what, "$kind/$name").is_some()
     // A site's own type is shown like posts, with the fields and actions of pages when it has a
     // hierarchy; other data like the comments and terms that have nothing special.
     let model = if known { "$kind/$name" } else if pt is .Some(p) {
         if p.hierarchical && !(what is .ViewConfig) { "postType/page" } else { "postType/post" }
     } else if kind == "taxonomy" { "taxonomy/category" } else { "root/comment" }
-    let j = entity_entry(what, model) ?? bp.core.J.obj()
+    let j = entity_entry(x.env, what, model) ?? bp.core.J.obj()
     j.set("kind", bp.core.J.str(kind))
     j.set("name", bp.core.J.str(name))
     if !known { if pt is .Some(p) { fit_entity(mut j, p) } }

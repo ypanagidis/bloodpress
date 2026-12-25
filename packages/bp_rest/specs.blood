@@ -16,15 +16,14 @@ priv fn endpoints_of(text: str) -> Vec<Endpoint> {
     out
 }
 
-priv fn spec_index(pattern: str) -> Option<u64> {
-    for i in 0..ROUTES.len() { if ROUTES[i].0 == pattern { return .Some(i) } }
-    .None
+priv fn spec_index(env: RestEnv, pattern: str) -> Option<u64> {
+    env.specs.route_index_of(pattern)
 }
 
 /// Routes WordPress does not have itself: JWT authentication.
-priv fn spec_endpoints(pattern: str) -> Vec<Endpoint> {
-    match spec_index(pattern) {
-        .Some(i) => endpoints_of(ROUTES[i].3)
+priv fn spec_endpoints(env: RestEnv, pattern: str) -> Vec<Endpoint> {
+    match spec_index(env, pattern) {
+        .Some(i) => endpoints_of(env.specs.routes[i].endpoints)
         .None => [Endpoint { methods: ["POST"], batch: .None, args: std.u64.MAX }]
     }
 }
@@ -33,7 +32,7 @@ priv const JWT_ARGS: str = r#"{"username":{"type":"string","!":"skip"},"password
 
 /// The arguments of one endpoint, with the rules marked "!" still in them.
 priv fn args_of(env: RestEnv, rt: Route, e: Endpoint) -> bp.core.J {
-    let text = if e.args < ARGS.len() { ARGS[e.args].clone() } else if rt.kind is .JwtToken { JWT_ARGS } else { "{}" }
+    let text = if e.args < env.specs.args.len() { env.specs.args[e.args].clone() } else if rt.kind is .JwtToken { JWT_ARGS } else { "{}" }
     let args = bp.core.J.parse(text) ?? bp.core.J.obj()
     if is_captured(rt) {
         if rt.kind is .Search { allow_subtypes(mut args, env) }
@@ -154,9 +153,9 @@ priv fn context_table(env: RestEnv, rt: Route) -> str {
         .MediaPostProcess | .MediaEdit | .MediaSideload | .MediaFinalize => "/wp/v2/media"
         _ => rt.spec.clone()
     }
-    let .Some(i) = spec_index(spec) else { return "" }
-    if ROUTES[i].2 < 0 { return "" }
-    let table = SCHEMAS[ROUTES[i].2.to_u64()].1.clone()
+    let .Some(i) = spec_index(env, spec) else { return "" }
+    if env.specs.routes[i].schema < 0 { return "" }
+    let table = env.specs.schemas[env.specs.routes[i].schema.to_u64()].contexts.clone()
     if is_captured(rt) { return table }
     if !(rt.kind is .Posts | .Post) { return table }
     let .Some(pt) = rt.pt else { return table }
@@ -174,9 +173,9 @@ priv fn context_table(env: RestEnv, rt: Route) -> str {
 }
 
 priv fn schema_of(env: RestEnv, rt: Route, root: str) -> Option<bp.core.J> {
-    let .Some(i) = spec_index(rt.spec) else { return .None }
-    if ROUTES[i].2 < 0 { return .None }
-    let text = SCHEMAS[ROUTES[i].2.to_u64()].0.replace("{root}", root)
+    let .Some(i) = spec_index(env, rt.spec) else { return .None }
+    if env.specs.routes[i].schema < 0 { return .None }
+    let text = env.specs.schemas[env.specs.routes[i].schema.to_u64()].json.replace("{root}", root)
     if is_captured(rt) { return bp.core.J.parse(text) }
     let j = bp.core.J.parse(text.replace("$root${rt.family}/", "$root${rt.base}/")) ?? bp.core.J.obj()
     if j.index_of("properties") is .Some(k) {
@@ -219,13 +218,13 @@ priv fn schema_links(env: RestEnv, rt: Route, root: str, all: bp.core.J) -> bp.c
 priv fn describe_route(env: RestEnv, rt: Route, root: str, help: bool) -> bp.core.J {
     let j = bp.core.J.obj()
     let pattern = real_pattern(rt)
-    let ns = if spec_index(rt.spec) is .Some(i) { ROUTES[i].1.clone() } else { "jwt-auth/v1" }
+    let ns = if spec_index(env, rt.spec) is .Some(i) { env.specs.routes[i].namespace_name.clone() } else { "jwt-auth/v1" }
     if rt.pt is .Some(pt) { ns = pt.rest_namespace.clone() }
     if rt.tax is .Some(t) { ns = t.rest_namespace.clone() }
     j.set("namespace", bp.core.J.str(ns))
     let methods = bp.core.J.list()
     let list = bp.core.J.list()
-    for e in spec_endpoints(rt.spec) {
+    for e in spec_endpoints(env, rt.spec) {
         for m in e.methods { methods.items.push(bp.core.J.str(m)) }
         let one = bp.core.J.obj()
         one.set("methods", str_list(e.methods))
@@ -302,26 +301,26 @@ priv fn kind_of_suffix(suffix: str) -> Option<Kind> {
 /// taxonomies after the others.
 priv fn all_routes(env: RestEnv) -> Vec<Route> {
     let out: Vec<Route> = []
-    for r in ROUTES {
-        if owner_of(r.0, TYPE_ROUTES) is .Some(_) || owner_of(r.0, TERM_ROUTES) is .Some(_) { continue }
-        out.push(Route { kind: if r.0 == "/wp/v2/search" { .Search } else { .Index }, spec: r.0.clone() })
+    for r in env.specs.routes {
+        if owner_of(r.pattern, TYPE_ROUTES) is .Some(_) || owner_of(r.pattern, TERM_ROUTES) is .Some(_) { continue }
+        out.push(Route { kind: if r.pattern == "/wp/v2/search" { .Search } else { .Index }, spec: r.pattern.clone() })
     }
     for pt in env.registry.post_types {
         if !pt.show_in_rest || has_own_routes(pt.slug) { continue }
         let family = type_family(pt)
-        for r in ROUTES {
-            if r.0 != family && !r.0.starts_with("$family/") { continue }
-            let suffix = cut(r.0, family.len(), r.0.len())
+        for r in env.specs.routes {
+            if r.pattern != family && !r.pattern.starts_with("$family/") { continue }
+            let suffix = cut(r.pattern, family.len(), r.pattern.len())
             if suffix.ends_with("/revisions") || suffix.contains("/revisions/") { if !pt.supports.contains("revisions") { continue } }
-            out.push(Route { kind: kind_of_suffix(suffix) ?? .MediaEdit, spec: r.0.clone(), family: family.clone(), base: type_base(pt), pt: .Some(pt.clone()) })
+            out.push(Route { kind: kind_of_suffix(suffix) ?? .MediaEdit, spec: r.pattern.clone(), family: family.clone(), base: type_base(pt), pt: .Some(pt.clone()) })
         }
     }
     for t in env.registry.taxonomies {
         if !t.show_in_rest { continue }
         let family = term_family(t)
-        for r in ROUTES {
-            if r.0 != family && !r.0.starts_with("$family/") { continue }
-            out.push(Route { kind: if r.0 == family { .Terms } else { .Term }, spec: r.0.clone(), family: family.clone(), base: term_base(t), tax: .Some(t.clone()) })
+        for r in env.specs.routes {
+            if r.pattern != family && !r.pattern.starts_with("$family/") { continue }
+            out.push(Route { kind: if r.pattern == family { .Terms } else { .Term }, spec: r.pattern.clone(), family: family.clone(), base: term_base(t), tax: .Some(t.clone()) })
         }
     }
     out.push(Route { kind: .JwtToken, spec: "/jwt-auth/v1/token" })

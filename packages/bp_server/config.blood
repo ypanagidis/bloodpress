@@ -13,6 +13,8 @@ pub struct ServerConfig {
     pub es: bp.search.EsConfig = bp.search.EsConfig {}
     /// A WordPress directory, for its scripts, styles, blocks and themes.
     pub wp_assets_dir: str = ""
+    /// Directory containing BloodPress runtime data (`specs/` and `templates/`). Empty auto-discovers.
+    pub data_dir: str = ""
     pub uploads_dir: str = ""
     /// The folder of all themes and the one of all plugins, when they are not below `wp_assets_dir`.
     pub themes_dir: str = ""
@@ -86,6 +88,7 @@ pub fn ServerConfig.from_env(env: std.sys.EnvMap) -> ServerConfig fails { Config
         es: es_from_env(env)?,
         uploads_dir: bare(text(env, "UPLOADS_DIR", if assets.is_empty() { "" } else { "$assets/wp-content/uploads" })),
         wp_assets_dir: assets,
+        data_dir: bare(text(env, "DATA_DIR", "")),
         themes_dir: bare(text(env, "THEME_DIR", "")),
         plugins_dir: bare(text(env, "PLUGINS_DIR", "")),
         placeholders: switched_on(env, "PLACEHOLDER_IMAGES"),
@@ -293,6 +296,7 @@ pub fn site_config(c: ServerConfig, wp_version: str, options: Map<str, str>) -> 
         blog_description: options.lookup_str("blogdescription") ?? "",
         wp_version: wp_version.clone(),
         wp_assets_dir: c.wp_assets_dir.clone(),
+        data_dir: c.data_dir.clone(),
         uploads_dir: c.uploads_dir.clone(),
         theme_dir: "${if c.content.on { c.content.themes.clone() } else { "${c.wp_assets_dir}/wp-content/themes" }}/$theme",
         active_theme: theme,

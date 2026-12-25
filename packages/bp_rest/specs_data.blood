@@ -1,0 +1,90 @@
+namespace bp.rest
+
+// Boot-loaded WordPress REST API route specifications and core metadata
+// (externalized in data/specs/rest_routes.json and data/specs/core_data.json).
+
+pub struct RouteSpec {
+    pub pattern: str = ""
+    pub namespace_name: str = ""
+    pub schema: i64 = -1
+    pub endpoints: str = ""
+}
+
+pub struct SchemaSpec {
+    pub json: str = ""
+    pub contexts: str = ""
+}
+
+/// Captured WordPress 7.2 route tables, JSON schemas, argument rules, and core
+/// entity metadata, loaded once at server boot.
+pub struct RestSpecs {
+    pub routes: Vec<RouteSpec> = []
+    pub route_index: Map<str, u64> = Map.new()
+    pub schemas: Vec<SchemaSpec> = []
+    pub args: Vec<str> = []
+    pub core_types: Vec<(str, str)> = []
+    pub core_taxonomies: Vec<(str, str)> = []
+    pub widget_types: Vec<(str, str)> = []
+    pub default_template_types: str = "[]"
+    pub template_part_areas: str = "[]"
+    pub pattern_categories: str = "[]"
+    pub abilities: Vec<(str, str)> = []
+    pub ability_categories: str = "[]"
+    pub view_configs: Vec<(str, str)> = []
+    pub entity_actions: Vec<(str, str)> = []
+    pub entity_fields: Vec<(str, str)> = []
+}
+
+priv fn parse_pairs(j: bp.core.J) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for row in j.items {
+        if row.items.len() >= 2 {
+            out.push((row.items[0].text.clone(), row.items[1].text.clone()))
+        }
+    }
+    out
+}
+
+pub fn RestSpecs.load(data_dir: str) -> RestSpecs needs { std.sys.Fs } {
+    let specs = RestSpecs {}
+    let rr_raw = bp.core.read_data_text(data_dir, "specs/rest_routes.json")
+    if bp.core.J.parse(rr_raw) is .Some(rr) {
+        for r in rr.copy_at(["routes"]).items {
+            let pat = r.str_at(["pattern"])
+            let idx = specs.routes.len()
+            specs.route_index.insert(pat.clone(), idx)
+            let schema_idx = if r.at(["schema"]) is .Some(s) { bp.core.parse_int_or(s.text, -1) } else { -1 }
+            specs.routes.push(RouteSpec {
+                pattern: pat
+                namespace_name: r.str_at(["namespace"])
+                schema: schema_idx
+                endpoints: r.str_at(["endpoints"])
+            })
+        }
+        for s in rr.copy_at(["schemas"]).items {
+            specs.schemas.push(SchemaSpec { json: s.str_at(["json"]), contexts: s.str_at(["contexts"]) })
+        }
+        for a in rr.copy_at(["args"]).items {
+            specs.args.push(a.text.clone())
+        }
+    }
+    let cd_raw = bp.core.read_data_text(data_dir, "specs/core_data.json")
+    if bp.core.J.parse(cd_raw) is .Some(cd) {
+        specs.core_types = parse_pairs(cd.copy_at(["core_types"]))
+        specs.core_taxonomies = parse_pairs(cd.copy_at(["core_taxonomies"]))
+        specs.widget_types = parse_pairs(cd.copy_at(["widget_types"]))
+        specs.default_template_types = cd.str_at(["default_template_types"])
+        specs.template_part_areas = cd.str_at(["template_part_areas"])
+        specs.pattern_categories = cd.str_at(["pattern_categories"])
+        specs.abilities = parse_pairs(cd.copy_at(["abilities"]))
+        specs.ability_categories = cd.str_at(["ability_categories"])
+        specs.view_configs = parse_pairs(cd.copy_at(["view_configs"]))
+        specs.entity_actions = parse_pairs(cd.copy_at(["entity_actions"]))
+        specs.entity_fields = parse_pairs(cd.copy_at(["entity_fields"]))
+    }
+    specs
+}
+
+pub fn RestSpecs.route_index_of(specs: RestSpecs, pattern: str) -> Option<u64> {
+    specs.route_index.lookup_str(pattern)
+}

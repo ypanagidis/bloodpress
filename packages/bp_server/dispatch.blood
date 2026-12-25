@@ -40,7 +40,7 @@ pub fn AppState.site(s: AppState) -> view bp.core.SiteConfig from { s } { s.admi
 
 /// Reads the options and loads the WordPress and theme files using the active `Database` service.
 pub fn AppState.load(c: ServerConfig) -> AppState needs { SiteIo, bp.db.Database, bp.front.PageStore, SitePlugins } fails { bp.core.BpError } {
-    let assets = bp.admin.AssetRegistry.load(c.wp_assets_dir)?
+    let assets = bp.admin.AssetRegistry.load_with_data(c.wp_assets_dir, c.data_dir)?
     let version = assets.version.version.clone()
     need_schema(c.db.schema)?
     let own = c.clone()
@@ -55,7 +55,7 @@ pub fn AppState.load(c: ServerConfig) -> AppState needs { SiteIo, bp.db.Database
     let render = bp.blocks.RenderEnv.load(c.wp_assets_dir, site.theme_dir)
     let front = bp.front.FrontEnv.load(site, registry, render.clone())
     bp.front.start_route_epoch()
-    let rest = bp.rest.RestEnv { config: site, registry, render_env: render }
+    let rest = bp.rest.RestEnv.load(site, registry, render)
     AppState { config: own, admin: bp.admin.AdminEnv { rest: move rest, assets }, front }
 }
 
