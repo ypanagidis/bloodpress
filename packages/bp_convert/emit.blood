@@ -102,7 +102,7 @@ priv fn has_block_hooks(spec: PluginSpec) -> bool {
 }
 
 pub fn emit_package_blood(ns: str, bp_root: str) -> str {
-    "Package {\n    name: ${q(ns)}\n    caps: [.Clock, .Fs, .Net, .Random]\n    deps: [\n        Dep { name: \"bp.core\", source: .Path { path: ${q("$bp_root/packages/bp_core")} }, caps: [.Clock, .Fs, .Random] }\n        Dep { name: \"bp.db\", source: .Path { path: ${q("$bp_root/packages/bp_db")} }, caps: [.Clock, .Fs, .Net, .Random] }\n        Dep { name: \"bp.blocks\", source: .Path { path: ${q("$bp_root/packages/bp_blocks")} }, caps: [.Clock, .Fs, .Random] }\n        Dep { name: \"bp.rest\", source: .Path { path: ${q("$bp_root/packages/bp_rest")} }, caps: [.Clock, .Fs, .Net, .Random] }\n        Dep { name: \"bp.admin\", source: .Path { path: ${q("$bp_root/packages/bp_admin")} }, caps: [.Clock, .Fs, .Net, .Random] }\n        Dep { name: \"bp.front\", source: .Path { path: ${q("$bp_root/packages/bp_front")} }, caps: [.Clock, .Fs, .Net, .Random] }\n        Dep { name: \"bp.server\", source: .Path { path: ${q("$bp_root/packages/bp_server")} }, caps: [.Clock, .Fs, .Net, .Random] }\n        Dep { name: \"http\", source: .Blood }\n    ]\n}\n"
+    "Package {\n    name: ${q(ns)}\n    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]\n    deps: [\n        Dep { name: \"bp.core\", source: .Path { path: ${q("$bp_root/packages/bp_core")} }, caps: [.Clock, .Fs, .Random] }\n        Dep { name: \"bp.db\", source: .Path { path: ${q("$bp_root/packages/bp_db")} }, caps: [.Clock, .Fs, .Net, .Random] }\n        Dep { name: \"bp.blocks\", source: .Path { path: ${q("$bp_root/packages/bp_blocks")} }, caps: [.Clock, .Fs, .Random] }\n        Dep { name: \"bp.rest\", source: .Path { path: ${q("$bp_root/packages/bp_rest")} }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }\n        Dep { name: \"bp.admin\", source: .Path { path: ${q("$bp_root/packages/bp_admin")} }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }\n        Dep { name: \"bp.front\", source: .Path { path: ${q("$bp_root/packages/bp_front")} }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }\n        Dep { name: \"bp.server\", source: .Path { path: ${q("$bp_root/packages/bp_server")} }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }\n        Dep { name: \"http\", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }\n    ]\n}\n"
 }
 
 pub fn emit_plugin_blood(spec: PluginSpec, ns: str) -> str {
@@ -146,7 +146,7 @@ pub fn emit_plugin_blood(spec: PluginSpec, ns: str) -> str {
 }
 
 priv fn emit_site_layer(mut out: std.bytes.Bytes, spec: PluginSpec, prefix: str) {
-    out.push_str("pub layer ${prefix}Site: bp.server.SitePlugins {\n")
+    out.push_str("pub layer ${prefix}Site: bp.server.SitePlugins needs { bp.server.SiteServices } {\n")
     out.push_str("    fn extra_schemas() -> Vec<str> { plugin_schemas() }\n")
 
     if !spec.post_types.is_empty() || !spec.taxonomies.is_empty() {
@@ -222,7 +222,7 @@ priv fn emit_site_layer(mut out: std.bytes.Bytes, spec: PluginSpec, prefix: str)
 }
 
 priv fn emit_admin_layer(mut out: std.bytes.Bytes, spec: PluginSpec, prefix: str) {
-    out.push_str("pub layer ${prefix}Admin: bp.admin.AdminPlugins {\n")
+    out.push_str("pub layer ${prefix}Admin: bp.admin.AdminPlugins needs { bp.server.SiteServices } {\n")
     out.push_str("    fn plugins_list() -> Vec<bp.admin.PluginDescriptor> {\n")
     out.push_str("        [\n")
     out.push_str("            bp.admin.PluginDescriptor {\n")
@@ -343,7 +343,7 @@ priv fn emit_admin_layer(mut out: std.bytes.Bytes, spec: PluginSpec, prefix: str
 }
 
 priv fn emit_front_layer(mut out: std.bytes.Bytes, spec: PluginSpec, prefix: str) {
-    out.push_str("pub layer ${prefix}Front: bp.front.FrontPlugins {\n")
+    out.push_str("pub layer ${prefix}Front: bp.front.FrontPlugins needs { bp.server.SiteServices } {\n")
     if has_hook(spec, "template_redirect") {
         out.push_str("    fn handle_front(_env: bp.front.FrontEnv, _req: bp.front.FrontReq) -> Option<bp.front.FrontAnswer> fails { bp.core.BpError } {\n")
         for h in spec.hooks {
@@ -368,7 +368,7 @@ priv fn emit_front_layer(mut out: std.bytes.Bytes, spec: PluginSpec, prefix: str
 }
 
 priv fn emit_block_layer(mut out: std.bytes.Bytes, spec: PluginSpec, prefix: str) {
-    out.push_str("pub layer ${prefix}Blocks: bp.front.BlockPlugins {\n")
+    out.push_str("pub layer ${prefix}Blocks: bp.front.BlockPlugins needs { bp.server.SiteServices } {\n")
     out.push_str("    fn render_block(_env: bp.front.FrontEnv, _info: bp.front.PageInfo, block: bp.blocks.Block) -> Option<str> fails { bp.core.BpError } {\n")
     out.push_str("        match block.name {\n")
     for b in spec.blocks {
