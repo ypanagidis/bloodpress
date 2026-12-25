@@ -4,19 +4,21 @@ namespace bp.core
 //
 // Text nodes and attribute values are always HTML-escaped; inserting trusted
 // markup requires an explicit `.raw(...)` or `.el_raw(...)` call.
+// Designed for zero-overhead straight-line Blood (works seamlessly with `?`,
+// services, and local variables without closure capture restrictions).
 
-/// Allocates an `HtmlBuf`, runs `build`, and returns the rendered HTML string.
-pub fn html(build: fn(mut HtmlBuf)) -> str {
-    let b = HtmlBuf.new()
-    build(mut b)
-    b.into_str()
+/// Opens `<tag ...>` without closing it.
+pub fn HtmlBuf.open(mut b: HtmlBuf, tag: str, attrs: [(str, str)]) {
+    b.start_tag(tag)
+    b.write_attrs(attrs)
+    b.end_open()
 }
 
-/// Opens `<tag ...>`, runs `body`, and emits `</tag>`.
-pub fn HtmlBuf.el(mut b: HtmlBuf, tag: str, attrs: [(str, str)], body: fn(mut HtmlBuf)) {
-    b.open(tag, attrs)
-    body(mut b)
-    b.close(tag)
+/// Closes `</tag>`.
+pub fn HtmlBuf.close(mut b: HtmlBuf, tag: str) {
+    b.raw("</")
+    b.raw(tag)
+    b.raw(">")
 }
 
 /// Emits `<tag ...>escaped text</tag>`.
@@ -33,25 +35,17 @@ pub fn HtmlBuf.el_raw(mut b: HtmlBuf, tag: str, attrs: [(str, str)], content: st
     b.close(tag)
 }
 
+/// Emits an empty element `<tag ...></tag>`.
+pub fn HtmlBuf.el_empty(mut b: HtmlBuf, tag: str, attrs: [(str, str)]) {
+    b.open(tag, attrs)
+    b.close(tag)
+}
+
 /// Emits a void element `<tag ... />` (such as `input`, `br`, `hr`, `img`, `meta`, `link`).
 pub fn HtmlBuf.void_el(mut b: HtmlBuf, tag: str, attrs: [(str, str)]) {
     b.start_tag(tag)
     b.write_attrs(attrs)
     b.end_void()
-}
-
-/// Opens `<tag ...>` without closing it.
-pub fn HtmlBuf.open(mut b: HtmlBuf, tag: str, attrs: [(str, str)]) {
-    b.start_tag(tag)
-    b.write_attrs(attrs)
-    b.end_open()
-}
-
-/// Closes `</tag>`.
-pub fn HtmlBuf.close(mut b: HtmlBuf, tag: str) {
-    b.raw("</")
-    b.raw(tag)
-    b.raw(">")
 }
 
 /// Begins `<tag` so conditional or boolean attributes can be appended before `end_open()` / `end_void()`.

@@ -1,0 +1,230 @@
+namespace bp.admin
+
+// Reusable, auto-escaping admin UI components built on `bp.core.HtmlBuf`.
+//
+// Keeps WordPress admin CSS classes, DOM IDs, and JS hooks intact without
+// embedding giant verbatim HTML templates or placeholder-substituted blobs.
+
+/// A dismissible admin notice whose `body_html` is already trusted markup.
+pub fn notice(kind: str, body_html: str) -> str {
+    let b = bp.core.HtmlBuf.new()
+    b.open("div", [("id", "message"), ("class", "notice notice-$kind is-dismissible")])
+    b.el_raw("p", [], body_html)
+    b.close("div")
+    b.raw("\n")
+    b.into_str()
+}
+
+/// A dismissible admin notice whose `text` body is automatically HTML-escaped.
+pub fn notice_text(kind: str, text: str) -> str {
+    let b = bp.core.HtmlBuf.new()
+    b.open("div", [("id", "message"), ("class", "notice notice-$kind is-dismissible")])
+    b.el_text("p", [], text)
+    b.close("div")
+    b.raw("\n")
+    b.into_str()
+}
+
+/// Renders the expired-session interim-login modal expected by `wp-auth-check.js`.
+fn push_auth_check(mut b: bp.core.HtmlBuf, env: AdminEnv) {
+    let login = "${site_url(env)}/wp-login.php"
+    b.raw("\t")
+    b.open("div", [("id", "wp-auth-check-wrap"), ("class", "hidden")])
+    b.el_empty("div", [("id", "wp-auth-check-bg")])
+    b.open("div", [("id", "wp-auth-check")])
+    b.open("button", [("type", "button"), ("class", "wp-auth-check-close button-link")])
+    b.el_text("span", [("class", "screen-reader-text")], "Close dialog")
+    b.close("button")
+    b.el_empty("div", [("id", "wp-auth-check-form"), ("class", "loading"), ("data-src", "$login?interim-login=1&wp_lang=en_US")])
+    b.open("div", [("class", "wp-auth-fallback")])
+    b.open("p", [])
+    b.el_text("b", [("class", "wp-auth-fallback-expired"), ("tabindex", "0")], "Session expired")
+    b.close("p")
+    b.open("p", [])
+    b.link(login, [("target", "_blank")], "Please log in again.")
+    b.text(" The login page will open in a new tab. After logging in you can close it and return to this page.")
+    b.close("p")
+    b.close("div")
+    b.close("div")
+    b.close("div")
+    b.raw("\n")
+}
+
+/// Concise contextual help panel rendered with typed HTML for screens that declare one.
+fn help_markup(screen: str) -> str {
+    let summary = match screen {
+        "dashboard" => "Overview of recent site activity, content counts, and quick drafts."
+        "edit-post" | "edit-page" => "Manage, filter, quick-edit, or bulk-edit published and draft content."
+        "upload-grid" | "upload" | "media" => "Browse, search, upload, and edit media attachments."
+        "edit-comments" => "Approve, reply to, edit, spam, or trash visitor comments."
+        "users" | "user" | "profile" => "Manage user accounts, roles, passwords, and profile preferences."
+        "themes" => "Inspect and switch the active theme for this site."
+        "plugins" => "Toggle active site plugins compiled into this BloodPress server."
+        "tools" | "import" | "export" => "Import or export site content in WordPress WXR format."
+        "site-health" => "Review runtime diagnostics, PostgreSQL status, and environment info."
+        "options-general" => "Configure site title, tagline, URLs, timezone, and date/time formats."
+        "options-writing" => "Configure default post category, format, and update services."
+        "options-reading" => "Configure homepage display, feed limits, and search engine visibility."
+        "options-discussion" => "Configure comments, moderation rules, and avatars."
+        "options-media" => "Configure generated image sizes and upload folder organization."
+        "options-permalink" => "Configure URL structures for posts, categories, and tags."
+        "options-privacy" => "Choose or create the site's Privacy Policy page."
+        "edit-category" | "edit-post_tag" => "Create, edit, search, and organize taxonomy terms."
+        _ => ""
+    }
+    if summary.is_empty() { return "" }
+    let b = bp.core.HtmlBuf.new()
+    b.el_empty("div", [("id", "contextual-help-back")])
+    b.open("div", [("id", "contextual-help-columns")])
+    b.open("div", [("class", "contextual-help-tabs")])
+    b.open("ul", [])
+    b.open("li", [("id", "tab-link-overview"), ("class", "active")])
+    b.link("#tab-panel-overview", [("aria-controls", "tab-panel-overview")], "Overview")
+    b.close("li")
+    b.close("ul")
+    b.close("div")
+    b.open("div", [("class", "contextual-help-tabs-wrap")])
+    b.open("div", [("id", "tab-panel-overview"), ("class", "help-tab-content active")])
+    b.el_text("p", [], summary)
+    b.close("div")
+    b.close("div")
+    b.close("div")
+    b.into_str()
+}
+
+// ---------------------------------------------------------------------------
+// Form table & input components
+// ---------------------------------------------------------------------------
+
+/// Opens `<tr><th scope="row"><label for="...">label</label></th><td>`.
+fn open_form_row(mut b: bp.core.HtmlBuf, label_for: str, label: str) {
+    open_form_row_attrs(mut b, "", "", label_for, label)
+}
+
+/// Opens `<tr id="..." class="..."><th scope="row">...</th><td>`.
+fn open_form_row_attrs(mut b: bp.core.HtmlBuf, row_id: str, row_class: str, label_for: str, label: str) {
+    b.start_tag("tr")
+    b.kv_if(!row_id.is_empty(), "id", row_id)
+    b.kv_if(!row_class.is_empty(), "class", row_class)
+    b.end_open()
+    b.open("th", [("scope", "row")])
+    if label_for.is_empty() {
+        b.text(label)
+    } else {
+        b.start_tag("label")
+        b.kv("for", label_for)
+        b.end_open()
+        b.text(label)
+        b.close("label")
+    }
+    b.close("th")
+    b.open("td", [])
+}
+
+/// Closes `</td></tr>\n`.
+fn close_form_row(mut b: bp.core.HtmlBuf) {
+    b.close("td")
+    b.close("tr")
+    b.raw("\n")
+}
+
+/// Opens a `<tr>` whose control group is wrapped in `<fieldset>` with a screen-reader `<legend>`.
+fn open_form_fieldset(mut b: bp.core.HtmlBuf, row_id: str, row_class: str, label: str) {
+    open_form_row_attrs(mut b, row_id, row_class, "", label)
+    b.open("fieldset", [])
+    b.open("legend", [("class", "screen-reader-text")])
+    b.el_text("span", [], label)
+    b.close("legend")
+}
+
+/// Closes `</fieldset></td></tr>\n`.
+fn close_form_fieldset(mut b: bp.core.HtmlBuf) {
+    b.close("fieldset")
+    close_form_row(mut b)
+}
+
+/// Emits `<input type="text|email|url|number|password" ... />` with optional `<p class="description">`.
+fn push_input(mut b: bp.core.HtmlBuf, kind: str, id: str, name: str, value: str, class: str, desc: str) {
+    b.start_tag("input")
+    b.kv("name", name)
+    b.kv("type", kind)
+    b.kv_if(!id.is_empty(), "id", id)
+    b.kv("value", value)
+    b.kv_if(!class.is_empty(), "class", class)
+    b.end_void()
+    if !desc.is_empty() { b.el_text("p", [("class", "description")], desc) }
+}
+
+/// Emits a `<textarea>` with optional `<p class="description">`.
+fn push_textarea(mut b: bp.core.HtmlBuf, id: str, name: str, value: str, rows: str, cols: str, class: str, desc: str) {
+    b.start_tag("textarea")
+    b.kv("name", name)
+    b.kv_if(!id.is_empty(), "id", id)
+    b.kv_if(!rows.is_empty(), "rows", rows)
+    b.kv_if(!cols.is_empty(), "cols", cols)
+    b.kv_if(!class.is_empty(), "class", class)
+    b.end_open()
+    b.text(value)
+    b.close("textarea")
+    if !desc.is_empty() { b.el_text("p", [("class", "description")], desc) }
+}
+
+/// Emits `<label for="id"><input type="checkbox" ... /> text</label>`.
+fn push_checkbox(mut b: bp.core.HtmlBuf, id: str, name: str, value: str, checked: bool, label: str) {
+    b.start_tag("label")
+    b.kv("for", id)
+    b.end_open()
+    b.start_tag("input")
+    b.kv("name", name)
+    b.kv("type", "checkbox")
+    b.kv("id", id)
+    b.kv("value", value)
+    b.flag(checked, "checked")
+    b.end_void()
+    b.text(" $label")
+    b.close("label")
+}
+
+/// Emits `<label><input type="radio" ... /> text</label>`.
+fn push_radio(mut b: bp.core.HtmlBuf, id: str, name: str, value: str, checked: bool, label: str) {
+    b.open("label", [])
+    b.start_tag("input")
+    b.kv("type", "radio")
+    b.kv("name", name)
+    b.kv_if(!id.is_empty(), "id", id)
+    b.kv("value", value)
+    b.flag(checked, "checked")
+    b.end_void()
+    b.text(" $label")
+    b.close("label")
+}
+
+/// Emits `<select name="..." id="...">` with `(value, label)` options.
+fn push_select(mut b: bp.core.HtmlBuf, id: str, name: str, options: [(str, str)], selected: str) {
+    b.start_tag("select")
+    b.kv("name", name)
+    b.kv_if(!id.is_empty(), "id", id)
+    b.end_open()
+    for opt in options { b.option(opt.0, opt.1, opt.0 == selected) }
+    b.close("select")
+}
+
+/// Emits `<p class="submit"><input type="submit" ... class="button button-primary" /></p>`.
+fn push_submit(mut b: bp.core.HtmlBuf, label: str, name: str, id: str) {
+    b.open("p", [("class", "submit")])
+    b.start_tag("input")
+    b.kv("type", "submit")
+    b.kv("name", name)
+    b.kv("id", id)
+    b.kv("class", "button button-primary")
+    b.kv("value", label)
+    b.end_void()
+    b.close("p")
+    b.raw("\n")
+}
+
+/// Emits the standard `<input type="hidden" name="_wpnonce" ... />` + `_wp_http_referer` pair.
+fn push_nonce_fields(mut b: bp.core.HtmlBuf, env: AdminEnv, c: AdminCtx, action: str, name: str) needs { bp.core.Secrets } {
+    b.hidden_id(name, name, nonce(env, c, action))
+    b.hidden("_wp_http_referer", request_uri(c))
+}
