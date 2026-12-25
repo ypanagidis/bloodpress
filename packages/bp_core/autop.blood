@@ -1,0 +1,625 @@
+namespace bp.core
+
+// WordPress-compatible paragraph formatting (`wpautop`) and excerpt generation.
+
+// ---- wpautop ----
+
+/// Elements that end a paragraph. WordPress matches them as prefixes in most rules, so
+/// `<picture>` counts as `p`; the output depends on it.
+const BLOCK_TAGS: [str; 44] = [
+    "table", "thead", "tfoot", "caption", "col", "colgroup", "tbody", "tr", "td", "th", "div", "dl", "dd", "dt", "ul", "ol", "li", "pre", "form", "map", "area", "blockquote",
+    "address", "style", "p", "h1", "h2", "h3", "h4", "h5", "h6", "hr", "fieldset", "legend", "section", "article", "aside", "hgroup", "header", "footer", "nav", "figure", "figcaption", "details"
+]
+const MORE_BLOCK_TAGS: [str; 2] = ["menu", "summary"]
+const BREAK_FREE_TAGS: [str; 11] = ["p", "li", "div", "dl", "dd", "dt", "th", "pre", "td", "ul", "ol"]
+const NEWLINE_MARK: str = " <!-- wpnl --> "
+const KEEP_NEWLINE: str = "<WPPreserveNewline />"
+
+priv fn starts_with_any(d: [u8], at: u64, names: [str]) -> bool {
+    for name in names {
+        if lit_at(d, at, name) { return true }
+    }
+    false
+}
+
+/// True when a block name stands at `at` and ends in whitespace, `>` or, if `slash`, `/`.
+priv fn is_block_word(d: [u8], at: u64, only_gt: bool) -> bool {
+    let end = at
+    while end < d.len() && std.text.is_ascii_alnum(d[end]) { end += 1 }
+    if end >= d.len() { return false }
+    let stop = d[end] == '>' || (!only_gt && (d[end] == '/' || is_ws(d[end])))
+    stop && (name_in(d[at..end], BLOCK_TAGS) || name_in(d[at..end], MORE_BLOCK_TAGS))
+}
+
+/// What a pass over the text already knows ahead of it: the next `>`, the end of one run of
+/// whitespace, and the end of a line known to hold no more `</p>`. Without it, thousands of unclosed tags would each search to the same place.
+struct TagScan {
+    gt: u64 = 0
+    ws_from: u64 = 0
+    ws_end: u64 = 0
+    no_close_to: u64 = 0
+}
+
+/// The first `>` at or after `at`. Passes only move forward, so the last answer holds until
+/// `at` is past it.
+priv fn next_gt(d: [u8], at: u64, mut scan: TagScan) -> u64 {
+    if scan.gt < at || scan.gt == 0 { scan.gt = std.bytes.find_byte(d, at, d.len(), '>') }
+    scan.gt
+}
+
+/// `skip_ws`, remembering the last run.
+priv fn scan_ws(d: [u8], from: u64, mut scan: TagScan) -> u64 {
+    if scan.ws_end == 0 || scan.ws_from != from {
+        scan.ws_from = from
+        scan.ws_end = skip_ws(d, from)
+    }
+    scan.ws_end
+}
+
+/// One past `</?name[^>]*>` at `at` for a name in `names` (as a prefix), or `at`.
+priv fn tag_with_prefix(d: [u8], at: u64, names: [str], mut scan: TagScan) -> u64 {
+    if at >= d.len() || d[at] != '<' { return at }
+    let name = if at + 1 < d.len() && d[at + 1] == '/' { at + 2 } else { at + 1 }
+    if !starts_with_any(d, name, names) { return at }
+    let end = next_gt(d, name, mut scan)
+    if end < d.len() { end + 1 } else { at }
+}
+
+priv fn block_tag_end(d: [u8], at: u64, mut scan: TagScan) -> u64 {
+    let end = tag_with_prefix(d, at, BLOCK_TAGS, mut scan)
+    if end > at { end } else { tag_with_prefix(d, at, MORE_BLOCK_TAGS, mut scan) }
+}
+
+/// One past `<br\s*/?>` at `at`, or `at`.
+priv fn br_end(d: [u8], at: u64) -> u64 {
+    if !lit_at(d, at, "<br") { return at }
+    let i = skip_ws(d, at + 3)
+    if i < d.len() && d[i] == '/' { i += 1 }
+    if i < d.len() && d[i] == '>' { i + 1 } else { at }
+}
+
+/// Puts blank lines around block elements and in place of double `<br>`s.
+priv fn autop_space_blocks(d: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(d.len() + d.len() / 4)
+    let i: u64 = 0
+    while i < d.len() {
+        let lt = std.bytes.find_byte(d, i, d.len(), '<')
+        out.push_bytes(d[i..lt])
+        i = lt
+        if i >= d.len() { break }
+        let br = br_end(d, i)
+        if br > i {
+            let second = skip_ws(d, br)
+            let end = br_end(d, second)
+            if end > second {
+                out.push_str("\n\n")
+                i = end
+                continue
+            }
+        }
+        if i + 1 < d.len() && d[i + 1] == '/' {
+            if is_block_word(d, i + 2, true) {
+                let end = std.bytes.find_byte(d, i, d.len(), '>') + 1
+                out.push_bytes(d[i..end])
+                out.push_str("\n\n")
+                i = end
+                continue
+            }
+        } else if is_block_word(d, i + 1, false) {
+            out.push_str("\n\n")
+            if lit_at(d, i, "<hr") {
+                let end = skip_ws(d, i + 3)
+                if end < d.len() && d[end] == '/' { end += 1 }
+                if end < d.len() && d[end] == '>' {
+                    out.push_bytes(d[i..end + 1])
+                    out.push_str("\n\n")
+                    i = end + 1
+                    continue
+                }
+            }
+        }
+        out.push_byte('<')
+        i += 1
+    }
+    out
+}
+
+/// Hides the newlines inside tags and comments from the paragraph rules.
+priv fn autop_mark_tag_newlines(d: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(d.len() + 64)
+    let i: u64 = 0
+    while i < d.len() {
+        let lt = std.bytes.find_byte(d, i, d.len(), '<')
+        out.push_bytes(d[i..lt])
+        if lt >= d.len() { break }
+        let end = html_token_end(d, lt, true)
+        let token = replace_byte(d[lt..end], '\n', NEWLINE_MARK)
+        out.push_bytes(token.view_of())
+        i = end
+    }
+    out
+}
+
+priv fn trim_ws_end(mut out: std.bytes.Bytes) {
+    let n = out.len()
+    while n > 0 && is_ws(out.byte(n - 1)) { n -= 1 }
+    out.truncate(n)
+}
+
+/// Which side of a tag loses its whitespace, and which tags: `open`, `close` or both.
+@derive(Copy)
+struct Squeeze {
+    open: bool
+    close: bool
+    before: bool
+    after: bool
+    brackets: bool
+}
+
+/// Removes whitespace next to the given tags. With `brackets`, `[name ...]` counts as a tag.
+priv fn squeeze_tags(d: [u8], names: [str], how: Squeeze) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(d.len())
+    let i: u64 = 0
+    while i < d.len() {
+        let c = d[i]
+        let end = i
+        if c == '<' || (how.brackets && c == '[') {
+            let closing = i + 1 < d.len() && d[i + 1] == '/'
+            let name = if closing { i + 2 } else { i + 1 }
+            if (if closing { how.close } else { how.open }) && starts_with_any(d, name, names) {
+                let j = name
+                while j < d.len() && d[j] != '>' && !(how.brackets && d[j] == ']') { j += 1 }
+                if j < d.len() { end = j + 1 }
+            }
+        }
+        if end > i {
+            if how.before { trim_ws_end(mut out) }
+            out.push_bytes(d[i..end])
+            i = if how.after { skip_ws(d, end) } else { end }
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    out
+}
+
+/// Keeps `<option>`, media and caption children from becoming paragraphs of their own.
+priv fn autop_squeeze(move text: std.bytes.Bytes) -> std.bytes.Bytes {
+    let t = text
+    let n = t.len()
+    if find_lit(t.view_of(), 0, "<option") < n {
+        t = squeeze_literal(t.view_of(), "<option", true)
+        t = squeeze_literal(t.view_of(), "</option>", false)
+    }
+    if find_lit(t.view_of(), 0, "</object>") < t.len() {
+        t = squeeze_tags(t.view_of(), ["object"], Squeeze { open: true, close: false, before: false, after: true, brackets: false })
+        t = squeeze_literal(t.view_of(), "</object>", true)
+        t = squeeze_tags(t.view_of(), ["param", "embed"], Squeeze { open: true, close: true, before: true, after: true, brackets: false })
+    }
+    if find_lit(t.view_of(), 0, "<source") < t.len() || find_lit(t.view_of(), 0, "<track") < t.len() {
+        t = squeeze_tags(t.view_of(), ["audio", "video"], Squeeze { open: true, close: false, before: false, after: true, brackets: true })
+        t = squeeze_media_close(t.view_of())
+        t = squeeze_tags(t.view_of(), ["source", "track"], Squeeze { open: true, close: false, before: true, after: true, brackets: false })
+    }
+    if find_lit(t.view_of(), 0, "<figcaption") < t.len() {
+        t = squeeze_tags(t.view_of(), ["figcaption"], Squeeze { open: true, close: false, before: true, after: false, brackets: false })
+        t = squeeze_literal(t.view_of(), "</figcaption>", false)
+    }
+    t
+}
+
+/// Removes the whitespace before (or after) every `lit`.
+priv fn squeeze_literal(d: [u8], lit: str, before: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(d.len())
+    let i: u64 = 0
+    while i < d.len() {
+        let hit = find_lit(d, i, lit)
+        out.push_bytes(d[i..hit])
+        if hit >= d.len() { break }
+        if before { trim_ws_end(mut out) }
+        out.push_str(lit)
+        i = hit + lit.len()
+        if !before { i = skip_ws(d, i) }
+    }
+    out
+}
+
+/// Removes the whitespace before `</audio>`, `</video>` and their shortcode forms.
+priv fn squeeze_media_close(d: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(d.len())
+    for i in 0..d.len() {
+        if (d[i] == '<' || d[i] == '[') && (lit_at(d, i + 1, "/audio") || lit_at(d, i + 1, "/video")) && i + 7 < d.len() && (d[i + 7] == '>' || d[i + 7] == ']') {
+            trim_ws_end(mut out)
+        }
+        out.push_byte(d[i])
+    }
+    out
+}
+
+/// Wraps every stretch between blank lines in `<p>`.
+priv fn autop_paragraphs(d: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(d.len() + 64)
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= d.len() {
+        let end = i
+        let next = i
+        if i < d.len() {
+            if d[i] != '\n' {
+                i = std.bytes.find_byte(d, i, d.len(), '\n')
+                continue
+            }
+            // A break runs from the first to the last newline of a whitespace run.
+            let stop = skip_ws(d, i)
+            while stop > i && d[stop - 1] != '\n' { stop -= 1 }
+            next = stop
+            if stop == i + 1 {
+                i += 1
+                continue
+            }
+        }
+        if end > start {
+            let from = start
+            let to = end
+            while from < to && d[from] == '\n' { from += 1 }
+            while to > from && d[to - 1] == '\n' { to -= 1 }
+            out.push_str("<p>")
+            out.push_bytes(d[from..to])
+            out.push_str("</p>\n")
+        }
+        if i >= d.len() { break }
+        start = next
+        i = next
+    }
+    out
+}
+
+/// The rules that move or drop `<p>` and `</p>` around block tags, in WordPress's order.
+priv fn autop_rule(d: [u8], rule: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(d.len() + 32)
+    let scan = TagScan {}
+    let i: u64 = 0
+    while i < d.len() {
+        let lt = std.bytes.find_byte(d, i, d.len(), '<')
+        out.push_bytes(d[i..lt])
+        i = lt
+        if i >= d.len() { break }
+        let end = match rule {
+            0 => autop_empty_end(d, i)
+            1 => autop_close_inner(d, i, mut out)
+            2 => autop_unwrap(d, i, true, mut scan, mut out)
+            3 => autop_unwrap_li(d, i, mut scan, mut out)
+            4 => autop_quote(d, i, mut out)
+            5 => autop_unwrap(d, i, false, mut scan, mut out)
+            6 => autop_drop_after(d, i, "</p>", mut scan, mut out)
+            7 => autop_drop_after(d, i, "<br />", mut scan, mut out)
+            _ => autop_drop_before(d, i, mut scan, mut out)
+        }
+        if end == i {
+            out.push_byte('<')
+            end = i + 1
+        }
+        i = end
+    }
+    out
+}
+
+/// One past a paragraph of nothing but whitespace, which is dropped, or `at`.
+priv fn autop_empty_end(d: [u8], at: u64) -> u64 {
+    if !lit_at(d, at, "<p>") { return at }
+    let close = skip_ws(d, at + 3)
+    if lit_at(d, close, "</p>") { close + 4 } else { at }
+}
+
+/// `<p>text</div>` gets its missing `</p>`, also before `</address>` and `</form>`.
+priv fn autop_close_inner(d: [u8], at: u64, mut out: std.bytes.Bytes) -> u64 {
+    if !lit_at(d, at, "<p>") { return at }
+    let lt = std.bytes.find_byte(d, at + 3, d.len(), '<')
+    if lt == at + 3 { return at }
+    let close = if lit_at(d, lt, "</div>") { "</div>" } else if lit_at(d, lt, "</address>") { "</address>" } else if lit_at(d, lt, "</form>") { "</form>" } else { return at }
+    out.push_bytes(d[at..lt])
+    out.push_str("</p>")
+    out.push_str(close)
+    lt + close.len()
+}
+
+/// Drops `<p>` before a block tag; when `both`, only together with a `</p>` right after it.
+priv fn autop_unwrap(d: [u8], at: u64, both: bool, mut scan: TagScan, mut out: std.bytes.Bytes) -> u64 {
+    if !lit_at(d, at, "<p>") { return at }
+    let tag = skip_ws(d, at + 3)
+    let end = block_tag_end(d, tag, mut scan)
+    if end == tag { return at }
+    if both {
+        let close = scan_ws(d, end, mut scan)
+        if !lit_at(d, close, "</p>") { return at }
+        out.push_bytes(d[tag..end])
+        return close + 4
+    }
+    out.push_bytes(d[tag..end])
+    end
+}
+
+/// `<p><li ...</p>` on one line loses its paragraph.
+priv fn autop_unwrap_li(d: [u8], at: u64, mut scan: TagScan, mut out: std.bytes.Bytes) -> u64 {
+    if at < scan.no_close_to || !lit_at(d, at, "<p><li") { return at }
+    let line = std.bytes.find_byte(d, at, d.len(), '\n')
+    let close = find_lit(d[0..line], at + 7, "</p>")
+    if close >= line {
+        scan.no_close_to = line
+        return at
+    }
+    out.push_bytes(d[at + 3..close])
+    close + 4
+}
+
+/// `<p><blockquote ...>` becomes `<blockquote ...><p>`.
+priv fn autop_quote(d: [u8], at: u64, mut out: std.bytes.Bytes) -> u64 {
+    if !ci_lit_at(d, at, "<p><blockquote") { return at }
+    let i = at + 14
+    while i < d.len() && d[i] != '>' {
+        if d[i] == '"' || d[i] == '\'' {
+            i = std.bytes.find_byte(d, i + 1, d.len(), d[i])
+            if i >= d.len() { return at }
+        }
+        i += 1
+    }
+    if i >= d.len() { return at }
+    out.push_str("<blockquote")
+    out.push_bytes(d[at + 14..i])
+    out.push_str("><p>")
+    i + 1
+}
+
+/// Drops `lit` when it follows a block tag.
+priv fn autop_drop_after(d: [u8], at: u64, lit: str, mut scan: TagScan, mut out: std.bytes.Bytes) -> u64 {
+    let end = block_tag_end(d, at, mut scan)
+    if end == at { return at }
+    let next = scan_ws(d, end, mut scan)
+    if !lit_at(d, next, lit) { return at }
+    out.push_bytes(d[at..end])
+    next + lit.len()
+}
+
+/// Drops `<br />` before the tags that break the line themselves.
+priv fn autop_drop_before(d: [u8], at: u64, mut scan: TagScan, mut out: std.bytes.Bytes) -> u64 {
+    if !lit_at(d, at, "<br />") { return at }
+    let tag = skip_ws(d, at + 6)
+    let end = tag_with_prefix(d, tag, BREAK_FREE_TAGS, mut scan)
+    if end == tag { return at }
+    out.push_bytes(d[at + 6..end])
+    end
+}
+
+/// Keeps the newlines of scripts, styles, SVG and MathML from becoming `<br />`.
+priv fn autop_protect_raw(d: [u8]) -> std.bytes.Bytes {
+    let names: [str; 4] = ["script", "style", "svg", "math"]
+    let closes: [str; 4] = ["</script>", "</style>", "</svg>", "</math>"]
+    // Once a kind has no closing tag left there is no use looking again.
+    let closed: [bool; 4] = [true; 4]
+    let out = std.bytes.Bytes.with_capacity(d.len() + 64)
+    let i: u64 = 0
+    while i < d.len() {
+        let lt = std.bytes.find_byte(d, i, d.len(), '<')
+        out.push_bytes(d[i..lt])
+        i = lt
+        if i >= d.len() { break }
+        let end = i
+        for k in 0..4 {
+            if closed[k] && lit_at(d, i + 1, names[k]) {
+                let close = find_lit(d, i, closes[k])
+                closed[k] = close < d.len()
+                if closed[k] { end = close + closes[k].len() }
+            }
+        }
+        if end > i {
+            let kept = replace_byte(d[i..end], '\n', KEEP_NEWLINE)
+            out.push_bytes(kept.view_of())
+            i = end
+        } else {
+            out.push_byte('<')
+            i += 1
+        }
+    }
+    out
+}
+
+/// Every newline not already after `<br />` becomes `<br />` and a newline.
+priv fn autop_break_lines(d: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(d.len() + 64)
+    let i: u64 = 0
+    while i < d.len() {
+        if !is_ws(d[i]) {
+            out.push_byte(d[i])
+            i += 1
+            continue
+        }
+        let end = skip_ws(d, i)
+        let stop = end
+        while stop > i && d[stop - 1] != '\n' { stop -= 1 }
+        let from = i
+        if i >= 6 && lit_at(d, i - 6, "<br />") {
+            from = i + 1
+            out.push_byte(d[i])
+        }
+        if stop > from {
+            out.push_str("<br />\n")
+            out.push_bytes(d[stop..end])
+        } else {
+            out.push_bytes(d[from..end])
+        }
+        i = end
+    }
+    out
+}
+
+/// Takes `<pre>` blocks out of `text`, leaving numbered placeholders.
+priv fn autop_take_pre(d: [u8], mut blocks: Vec<Vec<u8>>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(d.len())
+    let at: u64 = 0
+    while at < d.len() {
+        let close = find_lit(d, at, "</pre>")
+        if close >= d.len() { break }
+        let open = find_lit(d[0..close], at, "<pre")
+        out.push_bytes(d[at..open])
+        if open < close {
+            out.push_str("<pre wp-pre-tag-")
+            out.push_u64(blocks.len())
+            out.push_str("></pre>")
+            blocks.push(d[open..close + 6].to_vec())
+        }
+        at = close + 6
+    }
+    if at < d.len() { out.push_bytes(d[at..d.len()]) }
+    out
+}
+
+priv fn autop_put_pre(d: [u8], blocks: Vec<Vec<u8>>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(d.len())
+    let at: u64 = 0
+    while at < d.len() {
+        let hit = find_lit(d, at, "<pre wp-pre-tag-")
+        out.push_bytes(d[at..hit])
+        if hit >= d.len() { break }
+        let i = hit + 16
+        let index: u64 = 0
+        while i < d.len() && is_digit(d[i]) && index < blocks.len() {
+            index = index * 10 + (d[i] - '0').to_u64()
+            i += 1
+        }
+        if i > hit + 16 && index < blocks.len() && lit_at(d, i, "></pre>") {
+            out.push_bytes(blocks[index])
+            at = i + 7
+        } else {
+            out.push_byte('<')
+            at = hit + 1
+        }
+    }
+    out
+}
+
+/// Turns blank lines into paragraphs and single newlines into `<br />`, leaving block HTML,
+/// `<pre>` and scripts as they are.
+pub fn wpautop(text: str) -> str {
+    wpautop_with(text, true)
+}
+
+/// `wpautop()`; with `br` false, single newlines stay newlines.
+pub fn wpautop_with(text: str, br: bool) -> str {
+    let source = std.bytes.of_str(text)
+    if php_trim(source).is_empty() { return "" }
+    source.push('\n')
+    let blocks: Vec<Vec<u8>> = []
+    let t = if find_lit(source, 0, "<pre") < source.len() { autop_take_pre(source, mut blocks) } else { std.bytes.Bytes.from_vec(move source) }
+
+    t = autop_space_blocks(t.view_of())
+    if std.bytes.find_byte_opt(t.view_of(), '\r') is .Some(_) {
+        t = replace_lit(t.view_of(), "\r\n", "\n")
+        t = replace_byte(t.view_of(), '\r', "\n")
+    }
+    t = autop_mark_tag_newlines(t.view_of())
+    t = autop_squeeze(move t)
+    t = autop_paragraphs(t.view_of())
+    for rule in 0..5 { t = autop_rule(t.view_of(), rule) }
+    t = replace_lit(t.view_of(), "</blockquote></p>", "</p></blockquote>")
+    t = autop_rule(t.view_of(), 5)
+    t = autop_rule(t.view_of(), 6)
+    if br {
+        t = autop_protect_raw(t.view_of())
+        t = replace_lit(t.view_of(), "<br>", "<br />")
+        t = replace_lit(t.view_of(), "<br/>", "<br />")
+        t = autop_break_lines(t.view_of())
+        t = replace_lit(t.view_of(), KEEP_NEWLINE, "\n")
+    }
+    t = autop_rule(t.view_of(), 7)
+    t = autop_rule(t.view_of(), 8)
+
+    // The last paragraph ends without a line break before its closing tag.
+    let n = t.len()
+    let tail: u64 = if n > 0 && t.byte(n - 1) == '\n' { 1 } else { 0 }
+    if n >= 5 + tail && lit_at(t.view_of(), n - 5 - tail, "\n</p>") {
+        t.truncate(n - 5 - tail)
+        t.push_str(if tail == 1 { "</p>\n" } else { "</p>" })
+    }
+    if blocks.len() > 0 { t = autop_put_pre(t.view_of(), blocks) }
+    if find_lit(t.view_of(), 0, "<!-- wpnl -->") < t.len() {
+        t = replace_lit(t.view_of(), NEWLINE_MARK, "\n")
+        t = replace_lit(t.view_of(), "<!-- wpnl -->", "\n")
+    }
+    finish_text(move t)
+}
+
+// ---- Excerpts ----
+
+/// Removes the core shortcodes with what they enclose; `[[gallery]]` becomes `[gallery]`.
+priv fn strip_core_shortcodes(text: str) -> str {
+    let d = std.bytes.of_str(text)
+    if std.bytes.find_byte_opt(d, '[') is .None { return text.clone() }
+    let out = std.bytes.Bytes.with_capacity(d.len())
+    // Closing tags already looked for in vain.
+    let unclosed: Vec<str> = []
+    let i: u64 = 0
+    while i < d.len() {
+        let next = std.bytes.find_byte(d, i, d.len(), '[')
+        out.push_bytes(d.view_of()[i..next])
+        i = next
+        if i >= d.len() { break }
+        let end = shortcode_end(d, i, CORE_SHORTCODES)
+        if end == i || lit_at(d, i, "[/") {
+            out.push_byte('[')
+            i += 1
+        } else if lit_at(d, i, "[[") {
+            out.push_bytes(d.view_of()[i + 1..end - 1])
+            i = end
+        } else {
+            let name = i + 1
+            while !is_ws(d[name]) && d[name] != ']' && d[name] != '/' { name += 1 }
+            // An opening tag may end in "]]" when it stands inside brackets.
+            if end >= 2 && d[end - 2] == ']' { end -= 1 }
+            i = end
+            if d[end - 2] != '/' {
+                let close = "[/${std.text.from_utf8_lossy(d.view_of()[next + 1..name])}]"
+                if !unclosed.contains(close) {
+                    let at = find_lit(d, end, close)
+                    if at < d.len() { i = at + close.len() } else { unclosed.push(close) }
+                }
+            }
+        }
+    }
+    finish_text(move out)
+}
+
+/// `wp_trim_words()`: the text without tags, cut to `max_words`, then `more` if it was cut.
+pub fn wp_trim_words(text: str, max_words: u64, more: str) -> str {
+    let plain = strip_all_tags(text)
+    let out = std.bytes.Bytes.with_capacity(plain.len())
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < plain.len() {
+        let c = plain.byte(i)
+        if c == ' ' || (c >= 9 && c <= 10) || c == 13 {
+            i += 1
+            continue
+        }
+        if count == max_words {
+            out.push_str(more)
+            break
+        }
+        let end = i
+        while end < plain.len() && !(plain.byte(end) == ' ' || (plain.byte(end) >= 9 && plain.byte(end) <= 10) || plain.byte(end) == 13) { end += 1 }
+        if count > 0 { out.push_byte(' ') }
+        out.push_str(plain[i..end])
+        count += 1
+        i = end
+    }
+    finish_text(move out)
+}
+
+/// The excerpt WordPress makes from post content: shortcodes, block comments and tags
+/// removed, quotes curled, cut to `max_words` (55 by default there) with ` [&hellip;]`.
+/// Blocks are not rendered here, so dynamic blocks add nothing.
+pub fn wp_trim_excerpt(content: str, max_words: u64) -> str {
+    let html = wpautop(wptexturize(strip_core_shortcodes(content)))
+    wp_trim_words(html.replace("]]>", "]]&gt;"), max_words, " [&hellip;]")
+}
+

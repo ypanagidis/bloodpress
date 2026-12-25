@@ -884,3 +884,18 @@ const EXCERPT_CASES: [(str, str); 5] = [
     ("<!-- wp:paragraph --><p>Η κυβέρνηση ανακοίνωσε νέα μέτρα για την ακρίβεια</p><!-- /wp:paragraph -->", "Η κυβέρνηση ανακοίνωσε νέα μέτρα [&hellip;]"),
     ("", "")
 ]
+
+test "typed HTML builder escapes text and attributes by default" {
+    let out = html({ mut b =>
+        b.el("div", [("class", "wrap"), ("data-x", "\"quoted\" & <tag>")], { mut b =>
+            b.el_text("h1", [], "Hello <script> & 'friends'")
+            b.hidden("nonce", "a&b\"c")
+            b.el("select", [("id", "s"), ("name", "s")], { mut b =>
+                b.option("1", "One <1>", false)
+                b.option("2", "Two & More", true)
+            })
+            b.link("/go?a=1&b=2", [("class", "btn")], "Go >")
+        })
+    })
+    assert out == "<div class=\"wrap\" data-x=\"&quot;quoted&quot; &amp; &lt;tag&gt;\"><h1>Hello &lt;script&gt; &amp; 'friends'</h1><input type=\"hidden\" name=\"nonce\" value=\"a&amp;b&quot;c\" /><select id=\"s\" name=\"s\"><option value=\"1\">One &lt;1&gt;</option><option value=\"2\" selected=\"selected\">Two &amp; More</option></select><a href=\"/go?a=1&amp;b=2\" class=\"btn\">Go &gt;</a></div>"
+}

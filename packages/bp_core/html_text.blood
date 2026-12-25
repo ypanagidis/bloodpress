@@ -1,0 +1,396 @@
+namespace bp.core
+
+// HTML entity encoding/decoding and tag stripping.
+
+// ---- Entities ----
+
+/// What HTML puts in place of the C1 control numbers 128..159 (Windows-1252).
+const C1_REMAP: [u32; 32] = [
+    0x20ac, 0x81, 0x201a, 0x192, 0x201e, 0x2026, 0x2020, 0x2021, 0x2c6, 0x2030, 0x160, 0x2039, 0x152, 0x8d, 0x17d, 0x8f,
+    0x90, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x2dc, 0x2122, 0x161, 0x203a, 0x153, 0x9d, 0x17e, 0x178
+]
+
+/// `entity_code()` with the five XML entities, which its table leaves out.
+fn named_entity(name: str) -> u32 {
+    match name {
+        "amp" => '&'
+        "lt" => '<'
+        "gt" => '>'
+        "quot" => '"'
+        "apos" => '\''
+        _ => entity_code(name)
+    }
+}
+
+/// Decodes the entity at `d[at] == '&'` into its code point and length; length 0 when there
+/// is no complete entity.
+priv fn entity_at(d: [u8], at: u64) -> (u32, u64) {
+    let n = d.len()
+    let i = at + 1
+    if i < n && d[i] == '#' {
+        i += 1
+        let hex = i < n && (d[i] == 'x' || d[i] == 'X')
+        if hex { i += 1 }
+        let start = i
+        let value: u32 = 0
+        while i < n && (is_digit(d[i]) || (hex && std.text.is_ascii_hexdigit(d[i]))) {
+            let digit = if is_digit(d[i]) { d[i] - '0' } else { std.text.ascii_lower(d[i]) - 'a' + 10 }
+            // Past the last code point the value only has to stay out of range.
+            if value <= 0x10ffff { value = value * (if hex { 16 } else { 10 }) + digit.to_u32() }
+            i += 1
+        }
+        if i == start || i >= n || d[i] != ';' { return (0, 0) }
+        if value >= 128 && value < 160 { value = C1_REMAP[(value - 128).to_u64()] }
+        if value == 0 || value > 0x10ffff || (value >= 0xd800 && value < 0xe000) { value = 0xfffd }
+        return (value, i + 1 - at)
+    }
+    let start = i
+    while i < n && i - start <= 10 && std.text.is_ascii_alnum(d[i]) { i += 1 }
+    if i == start || i >= n || d[i] != ';' { return (0, 0) }
+    let code = named_entity(std.text.from_utf8_lossy(d[start..i]))
+    if code == 0 { (0, 0) } else { (code, i + 1 - at) }
+}
+
+/// Turns named, decimal and hexadecimal entities into characters, once. Unknown or unfinished
+/// entities stay as they are.
+pub fn decode_entities(s: str) -> str {
+    if !s.contains("&") { return s.clone() }
+    let d = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(d.len())
+    let at: u64 = 0
+    while at < d.len() {
+        let amp = std.bytes.find_byte(d, at, d.len(), '&')
+        out.push_bytes(d.view_of()[at..amp])
+        if amp >= d.len() { break }
+        let (code, len) = entity_at(d, amp)
+        if len == 0 {
+            out.push_byte('&')
+            at = amp + 1
+        } else {
+            out.push_scalar(code)
+            at = amp + len
+        }
+    }
+    finish_text(move out)
+}
+/// `remove_accents()` for U+00C0..U+017F; an empty entry keeps the character.
+const LATIN_FOLD: [str; 192] = [
+    "A", "A", "A", "A", "A", "A", "AE", "C", "E", "E", "E", "E", "I", "I", "I", "I",
+    "D", "N", "O", "O", "O", "O", "O", "", "O", "U", "U", "U", "U", "Y", "TH", "s",
+    "a", "a", "a", "a", "a", "a", "ae", "c", "e", "e", "e", "e", "i", "i", "i", "i",
+    "d", "n", "o", "o", "o", "o", "o", "", "o", "u", "u", "u", "u", "y", "th", "y",
+    "A", "a", "A", "a", "A", "a", "C", "c", "C", "c", "C", "c", "C", "c", "D", "d",
+    "D", "d", "E", "e", "E", "e", "E", "e", "E", "e", "E", "e", "G", "g", "G", "g",
+    "G", "g", "G", "g", "H", "h", "H", "h", "I", "i", "I", "i", "I", "i", "I", "i",
+    "I", "i", "IJ", "ij", "J", "j", "K", "k", "k", "L", "l", "L", "l", "L", "l", "L",
+    "l", "L", "l", "N", "n", "N", "n", "N", "n", "n", "N", "n", "O", "o", "O", "o",
+    "O", "o", "OE", "oe", "R", "r", "R", "r", "R", "r", "S", "s", "S", "s", "S", "s",
+    "S", "s", "T", "t", "T", "t", "T", "t", "U", "u", "U", "u", "U", "u", "U", "u",
+    "U", "u", "U", "u", "W", "w", "Y", "y", "Y", "Z", "z", "Z", "z", "Z", "z", "s"
+]
+
+/// `remove_accents()` for the Vietnamese pairs of U+1EA0..U+1EF9: one letter per pair.
+const VIETNAMESE_FOLD: str = "aaaaaaaaaaaaeeeeeeeeiioooooooooooouuuuuuuyyyy"
+
+/// Attributes every allowed element takes; `data-*` is handled in code.
+const KSES_GLOBAL_ATTRS: str = " aria-controls aria-current aria-describedby aria-details aria-expanded aria-hidden aria-label aria-labelledby aria-live class dir hidden id lang style tabindex title role xml:lang "
+
+/// Properties `safecss_filter_attr()` keeps; `--*` custom properties are handled in code.
+const KSES_CSS: str = " background background-color background-image background-position background-repeat background-size background-attachment background-blend-mode background-clip -webkit-background-clip -webkit-text-fill-color border border-radius border-width border-color border-style border-right border-right-color border-right-style border-right-width border-bottom border-bottom-color border-bottom-left-radius border-bottom-right-radius border-bottom-style border-bottom-width border-left border-left-color border-left-style border-left-width border-top border-top-color border-top-left-radius border-top-right-radius border-top-style border-top-width border-spacing border-collapse caption-side columns column-count column-fill column-gap column-rule column-span column-width display color filter font font-family font-size font-style font-variant font-weight letter-spacing line-height text-align text-decoration text-indent text-shadow text-transform white-space height min-height max-height width min-width max-width margin margin-right margin-bottom margin-left margin-top margin-block-start margin-block-end margin-inline-start margin-inline-end padding padding-right padding-bottom padding-left padding-top padding-block-start padding-block-end padding-inline-start padding-inline-end flex flex-basis flex-direction flex-flow flex-grow flex-shrink flex-wrap gap row-gap grid-template-columns grid-auto-columns grid-column-start grid-column-end grid-column grid-column-gap grid-template-rows grid-auto-rows grid-row-start grid-row-end grid-row grid-row-gap grid-gap justify-content justify-items justify-self align-content align-items align-self clear cursor direction float list-style-type object-fit object-position opacity overflow vertical-align writing-mode position top right bottom left z-index box-shadow aspect-ratio container-type fill fill-opacity fill-rule stroke stroke-dasharray stroke-dashoffset stroke-linecap stroke-linejoin stroke-miterlimit stroke-opacity stroke-width color-interpolation color-interpolation-filters paint-order stop-color stop-opacity flood-color flood-opacity lighting-color marker marker-end marker-mid marker-start clip-path clip-rule mask mask-type cx cy r rx ry x y d alignment-baseline baseline-shift dominant-baseline glyph-orientation-horizontal glyph-orientation-vertical text-anchor unicode-bidi word-spacing font-size-adjust font-stretch color-rendering image-rendering shape-rendering text-rendering vector-effect transform transform-origin pointer-events visibility anchor-name anchor-scope position-anchor position-area position-try position-try-fallbacks position-try-order position-visibility "
+
+/// `wp_kses_allowed_html( 'post' )` of WordPress 7.2: element and its own attributes. `object`
+/// is left out: WordPress keeps it only for PDFs on the site's own upload host.
+const KSES_POST_TAGS: [(str, str); 123] = [
+    ("address", ""),
+    ("a", " href rel rev name target download "),
+    ("abbr", ""),
+    ("acronym", ""),
+    ("area", " alt coords href nohref shape target "),
+    ("article", " align "),
+    ("aside", " align "),
+    ("audio", " autoplay controls loop muted preload src "),
+    ("b", ""),
+    ("bdo", ""),
+    ("big", ""),
+    ("blockquote", " cite "),
+    ("br", ""),
+    ("button", " command commandfor disabled name type value popovertarget popovertargetaction aria-haspopup "),
+    ("caption", " align "),
+    ("cite", ""),
+    ("code", ""),
+    ("col", " align char charoff span valign width "),
+    ("colgroup", " align char charoff span valign width "),
+    ("data", " value "),
+    ("del", " datetime "),
+    ("dd", ""),
+    ("dfn", ""),
+    ("details", " align open name "),
+    ("div", " align popover "),
+    ("dialog", " closedby open popover autofocus "),
+    ("dl", ""),
+    ("dt", ""),
+    ("em", ""),
+    ("fieldset", ""),
+    ("figure", " align "),
+    ("figcaption", " align "),
+    ("font", " color face size "),
+    ("footer", " align "),
+    ("h1", " align "),
+    ("h2", " align "),
+    ("h3", " align "),
+    ("h4", " align "),
+    ("h5", " align "),
+    ("h6", " align "),
+    ("header", " align "),
+    ("hgroup", " align "),
+    ("hr", " align noshade size width "),
+    ("i", ""),
+    ("img", " alt align border height hspace loading longdesc vspace src usemap width "),
+    ("ins", " datetime cite "),
+    ("kbd", ""),
+    ("label", " for "),
+    ("legend", " align "),
+    ("li", " align value "),
+    ("main", " align "),
+    ("map", " name "),
+    ("mark", ""),
+    ("menu", " type "),
+    ("meter", " high low max min optimum value "),
+    ("nav", " align "),
+    ("p", " align "),
+    ("pre", " width "),
+    ("progress", " max value "),
+    ("q", " cite "),
+    ("rb", ""),
+    ("rp", ""),
+    ("rt", ""),
+    ("rtc", ""),
+    ("ruby", ""),
+    ("s", ""),
+    ("samp", ""),
+    ("search", ""),
+    ("span", " align "),
+    ("section", " align "),
+    ("small", ""),
+    ("strike", ""),
+    ("strong", ""),
+    ("sub", ""),
+    ("summary", " align "),
+    ("sup", ""),
+    ("table", " align bgcolor border cellpadding cellspacing rules summary width "),
+    ("tbody", " align char charoff valign "),
+    ("td", " abbr align axis bgcolor char charoff colspan headers height nowrap rowspan scope valign width "),
+    ("textarea", " cols rows disabled name readonly "),
+    ("tfoot", " align char charoff valign "),
+    ("th", " abbr align axis bgcolor char charoff colspan headers height nowrap rowspan scope valign width "),
+    ("thead", " align char charoff valign "),
+    ("time", " datetime "),
+    ("title", ""),
+    ("tr", " align bgcolor char charoff valign "),
+    ("track", " default kind label src srclang "),
+    ("tt", ""),
+    ("u", ""),
+    ("ul", " type popover "),
+    ("ol", " start type reversed "),
+    ("var", ""),
+    ("video", " autoplay controls height loop muted playsinline poster preload src width "),
+    ("wbr", ""),
+    ("math", " displaystyle scriptlevel mathbackground mathcolor mathsize display "),
+    ("mtext", " displaystyle scriptlevel mathbackground mathcolor mathsize "),
+    ("mi", " displaystyle scriptlevel mathbackground mathcolor mathsize mathvariant "),
+    ("mn", " displaystyle scriptlevel mathbackground mathcolor mathsize "),
+    ("mo", " displaystyle scriptlevel mathbackground mathcolor mathsize form fence separator lspace rspace stretchy symmetric maxsize minsize largeop movablelimits "),
+    ("mspace", " displaystyle scriptlevel mathbackground mathcolor mathsize width height depth "),
+    ("ms", " displaystyle scriptlevel mathbackground mathcolor mathsize "),
+    ("mrow", " displaystyle scriptlevel mathbackground mathcolor mathsize "),
+    ("mfrac", " displaystyle scriptlevel mathbackground mathcolor mathsize linethickness "),
+    ("msqrt", " displaystyle scriptlevel mathbackground mathcolor mathsize "),
+    ("mroot", " displaystyle scriptlevel mathbackground mathcolor mathsize "),
+    ("mstyle", " displaystyle scriptlevel mathbackground mathcolor mathsize "),
+    ("merror", " displaystyle scriptlevel mathbackground mathcolor mathsize "),
+    ("mpadded", " displaystyle scriptlevel mathbackground mathcolor mathsize width height depth lspace voffset "),
+    ("mphantom", " displaystyle scriptlevel mathbackground mathcolor mathsize "),
+    ("msub", " displaystyle scriptlevel mathbackground mathcolor mathsize "),
+    ("msup", " displaystyle scriptlevel mathbackground mathcolor mathsize "),
+    ("msubsup", " displaystyle scriptlevel mathbackground mathcolor mathsize "),
+    ("munder", " displaystyle scriptlevel mathbackground mathcolor mathsize accentunder accent "),
+    ("mover", " displaystyle scriptlevel mathbackground mathcolor mathsize accentunder accent "),
+    ("munderover", " displaystyle scriptlevel mathbackground mathcolor mathsize accentunder accent "),
+    ("mmultiscripts", " displaystyle scriptlevel mathbackground mathcolor mathsize "),
+    ("mprescripts", " displaystyle scriptlevel mathbackground mathcolor mathsize "),
+    ("mtable", " displaystyle scriptlevel mathbackground mathcolor mathsize columnalign rowspacing columnspacing align rowalign columnlines rowlines frame framespacing width "),
+    ("mtr", " displaystyle scriptlevel mathbackground mathcolor mathsize columnalign rowalign "),
+    ("mtd", " displaystyle scriptlevel mathbackground mathcolor mathsize columnspan rowspan columnalign rowalign "),
+    ("semantics", " displaystyle scriptlevel mathbackground mathcolor mathsize "),
+    ("annotation", " displaystyle scriptlevel mathbackground mathcolor mathsize encoding "),
+    ("menclose", " displaystyle scriptlevel mathbackground mathcolor mathsize notation ")
+]
+
+// ---- Tag stripping ----
+
+/// PHP's `strip_tags()`: removes tags, comments and `<?...?>`, keeping the text between them,
+/// including the text of scripts and styles. A `<` before a space is text.
+pub fn strip_tags(html: str) -> str {
+    let d = std.bytes.of_str(html)
+    if std.bytes.find_byte_opt(d, '<') is .None && std.bytes.find_byte_opt(d, '>') is .None { return html.clone() }
+    finish_text(strip_tags_bytes(d))
+}
+
+@derive(Copy)
+priv enum StripState {
+    Text
+    Tag
+    Php
+    Declaration
+    Comment
+}
+
+/// The state machine of `php_strip_tags_ex()` without allowed tags.
+priv fn strip_tags_bytes(d: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(d.len())
+    let state: StripState = .Text
+    let depth: u64 = 0
+    let quote: u8 = 0
+    let parens: i64 = 0
+    // The last structural byte, which decides whether parentheses and `>` count inside `<?`.
+    let last: u8 = 0
+    let is_xml = false
+    for i in 0..d.len() {
+        let c = d[i]
+        if c == 0 { continue }
+        let prev: u8 = if i > 0 { d[i - 1] } else { 0 }
+        match state {
+            .Text => {
+                if c == '<' {
+                    if i + 1 < d.len() && is_ws(d[i + 1]) {
+                        out.push_byte(c)
+                    } else {
+                        last = '<'
+                        state = .Tag
+                    }
+                } else if c == '>' && depth > 0 {
+                    depth -= 1
+                } else {
+                    out.push_byte(c)
+                }
+            }
+            .Tag => match c {
+                '<' => if quote == 0 && !(i + 1 < d.len() && is_ws(d[i + 1])) { depth += 1 }
+                '>' => {
+                    if depth > 0 {
+                        depth -= 1
+                    } else if quote == 0 {
+                        last = '>'
+                        if !(is_xml && prev == '-') {
+                            quote = 0
+                            is_xml = false
+                            state = .Text
+                        }
+                    }
+                }
+                '"' | '\'' => {
+                    if quote == 0 { quote = c } else if quote == c { quote = 0 }
+                }
+                '!' => if prev == '<' {
+                    state = .Declaration
+                    last = c
+                }
+                '?' => if prev == '<' {
+                    state = .Php
+                    parens = 0
+                }
+                _ => {}
+            }
+            .Php => match c {
+                '(' => if last != '"' && last != '\'' {
+                    last = '('
+                    parens += 1
+                }
+                ')' => if last != '"' && last != '\'' {
+                    last = ')'
+                    parens -= 1
+                }
+                '>' => {
+                    if depth > 0 {
+                        depth -= 1
+                    } else if quote == 0 && parens == 0 && last != '"' && prev == '?' {
+                        state = .Text
+                    }
+                }
+                '"' | '\'' => if prev != '\\' {
+                    if last == c { last = 0 } else if last != '\\' { last = c }
+                    if quote == 0 { quote = c } else if quote == c { quote = 0 }
+                }
+                'l' | 'L' => if i > 4 && std.bytes.eq_ignore_ascii_case(d, i - 4, i, "<?xm") {
+                    state = .Tag
+                    is_xml = true
+                }
+                _ => {}
+            }
+            .Declaration => match c {
+                '>' => {
+                    if depth > 0 {
+                        depth -= 1
+                    } else if quote == 0 {
+                        state = .Text
+                    }
+                }
+                '"' | '\'' => if prev != '\\' {
+                    if quote == 0 { quote = c } else if quote == c { quote = 0 }
+                }
+                '-' => if i >= 2 && prev == '-' && d[i - 2] == '!' { state = .Comment }
+                'E' | 'e' => if i > 6 && std.bytes.eq_ignore_ascii_case(d, i - 6, i, "doctyp") { state = .Tag }
+                _ => {}
+            }
+            .Comment => if c == '>' && quote == 0 && i >= 2 && prev == '-' && d[i - 2] == '-' { state = .Text }
+        }
+    }
+    out
+}
+
+/// `wp_strip_all_tags()`: `strip_tags` that also drops the contents of `<script>` and
+/// `<style>`, then trims.
+pub fn strip_all_tags(html: str) -> str {
+    let d = std.bytes.of_str(html)
+    let kept = std.bytes.Bytes.with_capacity(d.len())
+    let at: u64 = 0
+    // Once a kind has no closing tag left there is no use looking again.
+    let scripts = true
+    let styles = true
+    while at < d.len() {
+        let open = std.bytes.find_byte(d, at, d.len(), '<')
+        kept.push_bytes(d.view_of()[at..open])
+        if open >= d.len() { break }
+        let end = open
+        if scripts && ci_lit_at(d, open, "<script") {
+            end = raw_element_end(d, open, "</script>")
+            scripts = end > open
+        } else if styles && ci_lit_at(d, open, "<style") {
+            end = raw_element_end(d, open, "</style>")
+            styles = end > open
+        }
+        if end == open {
+            kept.push_byte('<')
+            end = open + 1
+        }
+        at = end
+    }
+    let text = strip_tags_bytes(kept.view_of())
+    std.text.from_utf8_lossy(php_trim(text.view_of()))
+}
+
+fn ci_lit_at(d: [u8], at: u64, lit: str) -> bool {
+    at + lit.len() <= d.len() && std.bytes.eq_ignore_ascii_case(d, at, at + lit.len(), lit)
+}
+
+/// One past `close` after the tag that starts at `open`; `open` when it is never closed.
+priv fn raw_element_end(d: [u8], open: u64, close: str) -> u64 {
+    let i = std.bytes.find_byte(d, open, d.len(), '>')
+    while i < d.len() {
+        i = std.bytes.find_byte(d, i, d.len(), '<')
+        if ci_lit_at(d, i, close) { return i + close.len() }
+        i += 1
+    }
+    open
+}
+

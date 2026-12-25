@@ -1,0 +1,136 @@
+namespace bp.core
+
+// Typed, auto-escaping HTML builder over `HtmlBuf`.
+//
+// Text nodes and attribute values are always HTML-escaped; inserting trusted
+// markup requires an explicit `.raw(...)` or `.el_raw(...)` call.
+
+/// Allocates an `HtmlBuf`, runs `build`, and returns the rendered HTML string.
+pub fn html(build: fn(mut HtmlBuf)) -> str {
+    let b = HtmlBuf.new()
+    build(mut b)
+    b.into_str()
+}
+
+/// Opens `<tag ...>`, runs `body`, and emits `</tag>`.
+pub fn HtmlBuf.el(mut b: HtmlBuf, tag: str, attrs: [(str, str)], body: fn(mut HtmlBuf)) {
+    b.open(tag, attrs)
+    body(mut b)
+    b.close(tag)
+}
+
+/// Emits `<tag ...>escaped text</tag>`.
+pub fn HtmlBuf.el_text(mut b: HtmlBuf, tag: str, attrs: [(str, str)], content: str) {
+    b.open(tag, attrs)
+    b.text(content)
+    b.close(tag)
+}
+
+/// Emits `<tag ...>raw</tag>` when `content` is already trusted HTML.
+pub fn HtmlBuf.el_raw(mut b: HtmlBuf, tag: str, attrs: [(str, str)], content: str) {
+    b.open(tag, attrs)
+    b.raw(content)
+    b.close(tag)
+}
+
+/// Emits a void element `<tag ... />` (such as `input`, `br`, `hr`, `img`, `meta`, `link`).
+pub fn HtmlBuf.void_el(mut b: HtmlBuf, tag: str, attrs: [(str, str)]) {
+    b.start_tag(tag)
+    b.write_attrs(attrs)
+    b.end_void()
+}
+
+/// Opens `<tag ...>` without closing it.
+pub fn HtmlBuf.open(mut b: HtmlBuf, tag: str, attrs: [(str, str)]) {
+    b.start_tag(tag)
+    b.write_attrs(attrs)
+    b.end_open()
+}
+
+/// Closes `</tag>`.
+pub fn HtmlBuf.close(mut b: HtmlBuf, tag: str) {
+    b.raw("</")
+    b.raw(tag)
+    b.raw(">")
+}
+
+/// Begins `<tag` so conditional or boolean attributes can be appended before `end_open()` / `end_void()`.
+pub fn HtmlBuf.start_tag(mut b: HtmlBuf, tag: str) {
+    b.raw("<")
+    b.raw(tag)
+}
+
+/// Appends ` name="escaped_value"`.
+pub fn HtmlBuf.kv(mut b: HtmlBuf, name: str, value: str) {
+    b.raw(" ")
+    b.raw(name)
+    b.raw("=\"")
+    b.attr(value)
+    b.raw("\"")
+}
+
+/// Appends ` name="escaped_value"` only when `cond` is true.
+pub fn HtmlBuf.kv_if(mut b: HtmlBuf, cond: bool, name: str, value: str) {
+    if cond { b.kv(name, value) }
+}
+
+/// Appends an HTML/XHTML boolean attribute (` checked="checked"`) when `cond` is true.
+pub fn HtmlBuf.flag(mut b: HtmlBuf, cond: bool, name: str) {
+    if cond {
+        b.raw(" ")
+        b.raw(name)
+        b.raw("=\"")
+        b.raw(name)
+        b.raw("\"")
+    }
+}
+
+/// Appends all `(name, value)` attributes (skipping entries with an empty name).
+pub fn HtmlBuf.write_attrs(mut b: HtmlBuf, attrs: [(str, str)]) {
+    for a in attrs {
+        if a.0.is_empty() { continue }
+        b.kv(a.0, a.1)
+    }
+}
+
+pub fn HtmlBuf.end_open(mut b: HtmlBuf) { b.raw(">") }
+pub fn HtmlBuf.end_void(mut b: HtmlBuf) { b.raw(" />") }
+
+/// Emits `<input type="hidden" name="..." value="..." />`.
+pub fn HtmlBuf.hidden(mut b: HtmlBuf, name: str, value: str) {
+    b.start_tag("input")
+    b.kv("type", "hidden")
+    b.kv("name", name)
+    b.kv("value", value)
+    b.end_void()
+}
+
+/// Emits `<input type="hidden" id="..." name="..." value="..." />`.
+pub fn HtmlBuf.hidden_id(mut b: HtmlBuf, id: str, name: str, value: str) {
+    b.start_tag("input")
+    b.kv("type", "hidden")
+    b.kv("id", id)
+    b.kv("name", name)
+    b.kv("value", value)
+    b.end_void()
+}
+
+/// Emits `<option value="...">label</option>` with `selected="selected"` when `is_selected`.
+pub fn HtmlBuf.option(mut b: HtmlBuf, value: str, label: str, is_selected: bool) {
+    b.start_tag("option")
+    b.kv("value", value)
+    b.flag(is_selected, "selected")
+    b.end_open()
+    b.text(label)
+    b.close("option")
+}
+
+/// Emits `<a href="..." ...>label</a>` with an escaped URL and escaped label.
+pub fn HtmlBuf.link(mut b: HtmlBuf, href: str, attrs: [(str, str)], label: str) {
+    b.start_tag("a")
+    b.kv("href", href)
+    b.write_attrs(attrs)
+    b.end_open()
+    b.text(label)
+    b.close("a")
+}

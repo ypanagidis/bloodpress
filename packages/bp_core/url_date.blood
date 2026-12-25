@@ -1,0 +1,251 @@
+namespace bp.core
+
+// Date formatting/parsing, permalink expansion, and URL/query encoding.
+
+// ---- Dates ----
+
+/// 0001-01-01 and 9999-12-31, the range the text formats can write.
+const MIN_UNIX: i64 = -62135596800
+const MAX_UNIX: i64 = 253402300799
+
+priv fn push_digits(mut out: std.bytes.Bytes, value: u64, width: u64) {
+    let limit: u64 = 10
+    for _ in 1..width {
+        if value < limit { out.push_byte('0') }
+        limit *= 10
+    }
+    out.push_u64(value)
+}
+
+/// `ts` held inside the writable range, split into its civil date and second of the day.
+priv fn civil(ts: i64) -> (std.time.Date, u64) {
+    let t = if ts < MIN_UNIX { MIN_UNIX } else if ts > MAX_UNIX { MAX_UNIX } else { ts }
+    let second = ((t % 86400) + 86400) % 86400
+    (std.time.civil_from_days((t - second) / 86400), second.to_u64())
+}
+
+priv fn push_clock(mut out: std.bytes.Bytes, second: u64) {
+    push_digits(mut out, second / 3600, 2)
+    out.push_byte(':')
+    push_digits(mut out, second / 60 % 60, 2)
+    out.push_byte(':')
+    push_digits(mut out, second % 60, 2)
+}
+
+priv fn unix_to_text(ts: i64, sep: u8) -> str {
+    let (date, second) = civil(ts)
+    let out = std.bytes.Bytes.with_capacity(19)
+    push_digits(mut out, date.year.to_u64(), 4)
+    out.push_byte('-')
+    push_digits(mut out, date.month.to_u64(), 2)
+    out.push_byte('-')
+    push_digits(mut out, date.day.to_u64(), 2)
+    out.push_byte(sep)
+    push_clock(mut out, second)
+    finish_text(move out)
+}
+
+/// `YYYY-MM-DDTHH:MM:SS` in UTC.
+pub fn unix_to_iso(ts: i64) -> str { unix_to_text(ts, 'T') }
+
+/// `YYYY-MM-DD HH:MM:SS` in UTC.
+pub fn unix_to_sql(ts: i64) -> str { unix_to_text(ts, ' ') }
+
+const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/// `Thu, 24 Dec 2026 22:00:00 +0000`, the date of RSS feeds.
+pub fn unix_to_rfc2822(ts: i64) -> str {
+    let (date, second) = civil(ts)
+    let out = std.bytes.Bytes.with_capacity(31)
+    out.push_str(std.time.weekday_short(std.time.weekday(date)))
+    out.push_str(", ")
+    push_digits(mut out, date.day.to_u64(), 2)
+    out.push_byte(' ')
+    out.push_str(MONTHS[date.month.to_u64() - 1])
+    out.push_byte(' ')
+    push_digits(mut out, date.year.to_u64(), 4)
+    out.push_byte(' ')
+    push_clock(mut out, second)
+    out.push_str(" +0000")
+    finish_text(move out)
+}
+
+/// Reads `YYYY-MM-DD`, then `T` or a space, then `HH:MM:SS`, as UTC. Anything after the
+/// seconds is ignored; a date that does not exist gives `.None`.
+pub fn iso_to_unix(s: str) -> Option<i64> {
+    let d = std.bytes.of_str(s)
+    if !has_date_shape(d) { return .None }
+    let date = try { std.time.parse_date(s[0..10])? } catch { std.Malformed { .. } => return .None }
+    let hour = two_digits(d, 11)
+    let minute = two_digits(d, 14)
+    let second = two_digits(d, 17)
+    if hour > 23 || minute > 59 || second > 59 { return .None }
+    .Some(std.time.days_from_civil(date) * 86400 + hour * 3600 + minute * 60 + second)
+}
+
+priv fn two_digits(d: [u8], at: u64) -> i64 {
+    (d[at] - '0').to_i64() * 10 + (d[at + 1] - '0').to_i64()
+}
+
+/// Checks the punctuation and digits of the first 19 bytes, not the values.
+priv fn has_date_shape(d: [u8]) -> bool {
+    if d.len() < 19 { return false }
+    for i in 0..19 {
+        let ok = match i {
+            4 | 7 => d[i] == '-'
+            10 => d[i] == 'T' || d[i] == ' '
+            13 | 16 => d[i] == ':'
+            _ => is_digit(d[i])
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+// ---- Permalinks ----
+
+/// `get_permalink()` for a post whose author slug is not needed. A structure that uses
+/// `%author%` gives the plain `?p=` link, which always resolves; `format_permalink_with`
+/// takes the slug.
+pub fn format_permalink(cfg: SiteConfig, post: Post, category_slug: str) -> str {
+    format_permalink_with(cfg, post, category_slug, "")
+}
+
+/// `get_permalink()`. `category_slug` is the full path, `parent/child`, and an empty one gives
+/// "uncategorized". `author_slug` is the author's `user_nicename`. Child pages and attachments
+/// of a post need their parent's path, which a `Post` does not hold: give it in `post_name`.
+pub fn format_permalink_with(cfg: SiteConfig, post: Post, category_slug: str, author_slug: str) -> str {
+    let home = cfg.home_url.trim_matches("/")
+    let pretty = cfg.permalink_structure.len() > 0 && post.post_name.len() > 0 && has_public_link(post)
+    let slash = if cfg.permalink_structure.ends_with("/") { "/" } else { "" }
+    match post.post_type {
+        "post" => {
+            let path = if pretty { post_path(cfg.permalink_structure, post, category_slug, author_slug) } else { "" }
+            if path.is_empty() { "$home/?p=${post.id}" } else { "$home/$path$slash" }
+        }
+        "page" => {
+            if cfg.show_on_front == "page" && cfg.page_on_front == post.id { return "$home/" }
+            if pretty { "$home/${post.post_name}$slash" } else { "$home/?page_id=${post.id}" }
+        }
+        "attachment" => if pretty { "$home/${post.post_name}$slash" } else { "$home/?attachment_id=${post.id}" }
+        _ => if pretty { "$home/${post.post_type}/${post.post_name}$slash" } else { "$home/?post_type=${post.post_type}&p=${post.id}" }
+    }
+}
+
+/// Drafts, scheduled and trashed posts have only a plain link.
+priv fn has_public_link(post: Post) -> bool {
+    post.post_status == "publish" || post.post_status == "private" || (post.post_type == "attachment" && post.post_status == "inherit")
+}
+
+/// The structure with its tags filled in and no outer slashes; "" when a tag has no value.
+priv fn post_path(structure: str, post: Post, category_slug: str, author_slug: str) -> str {
+    let date = post.post_date
+    if !has_date_shape(std.bytes.of_str(date)) { return "" }
+    if structure.contains("%author%") && author_slug.is_empty() { return "" }
+    let d = std.bytes.of_str(structure)
+    let out = std.bytes.Bytes.with_capacity(d.len() + post.post_name.len())
+    let i: u64 = 0
+    while i < d.len() {
+        let end = if d[i] == '%' && i + 1 < d.len() { std.bytes.find_byte(d, i + 1, d.len(), '%') } else { d.len() }
+        if end >= d.len() {
+            out.push_byte(d[i])
+            i += 1
+            continue
+        }
+        let tag: view str = structure[i + 1..end]
+        let known = true
+        match tag {
+            "year" => out.push_str(date[0..4])
+            "monthnum" => out.push_str(date[5..7])
+            "day" => out.push_str(date[8..10])
+            "hour" => out.push_str(date[11..13])
+            "minute" => out.push_str(date[14..16])
+            "second" => out.push_str(date[17..19])
+            "postname" | "pagename" => out.push_str(post.post_name)
+            "post_id" => out.push_i64(post.id)
+            "category" => out.push_str(if category_slug.is_empty() { "uncategorized" } else { category_slug })
+            "author" => out.push_str(author_slug)
+            _ => {
+                known = false
+            }
+        }
+        if known {
+            i = end + 1
+        } else {
+            out.push_byte('%')
+            i += 1
+        }
+    }
+    finish_text(move out).trim_matches("/")
+}
+
+// ---- URLs ----
+
+/// Most query parameters a request may carry, PHP's `max_input_vars`.
+const MAX_QUERY_PAIRS: u64 = 1000
+
+/// Decodes a query or form value: `+` is a space, bad `%` sequences stay, bytes that are not
+/// UTF-8 become U+FFFD. Never fails.
+pub fn url_decode(s: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_form_lossy(mut out, s)
+    out
+}
+
+/// Decodes a path or cookie value: like `url_decode`, but `+` stays.
+pub fn url_decode_path(s: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, s)
+    out
+}
+
+/// PHP's `rawurlencode()`: everything but letters, digits and `-_.~` becomes `%XX`.
+pub fn url_encode(s: str) -> str {
+    let d = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(d.len() + 8)
+    for c in d {
+        if std.text.is_ascii_alnum(c) || c == '-' || c == '_' || c == '.' || c == '~' {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_hex(c.to_u64(), 2, .Upper)
+        }
+    }
+    finish_text(move out)
+}
+
+/// The decoded pairs of a query string or form body, in order, a leading `?` skipped. A name
+/// without `=` has an empty value. Pairs after the first 1000 are dropped.
+pub fn parse_query(query: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let from: u64 = if query.starts_with("?") { 1 } else { 0 }
+    let at = from
+    while at < query.len() && out.len() < MAX_QUERY_PAIRS {
+        let end = std.text.find_byte_in(query, at, query.len(), '&')
+        if end > at {
+            let eq = std.text.find_byte_in(query, at, end, '=')
+            let name = url_decode(query[at..eq])
+            let value = if eq < end { url_decode(query[eq + 1..end]) } else { "" }
+            if name.len() > 0 { out.push((name, value)) }
+        }
+        at = end + 1
+    }
+    out
+}
+
+/// The value of `name`; the last one wins when it is repeated, as in PHP.
+pub fn query_get(query: str, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for pair in parse_query(query) {
+        if pair.0 == name { found = .Some(pair.1.clone()) }
+    }
+    found
+}
+
+/// Adds `name=value` to a URL, before its `#fragment`. An existing `name` is not replaced.
+pub fn add_query_arg(url: str, name: str, value: str) -> str {
+    let hash = std.text.find_byte_in(url, 0, url.len(), '#')
+    let base = url[0..hash]
+    let sep = if !base.contains("?") { "?" } else if base.ends_with("?") || base.ends_with("&") { "" } else { "&" }
+    "$base$sep${url_encode(name)}=${url_encode(value)}${url[hash..url.len()]}"
+}

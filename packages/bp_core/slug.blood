@@ -1,0 +1,464 @@
+namespace bp.core
+
+// Shared byte helpers, Greek-to-Latin transliteration, and URL slug sanitization.
+
+// ---- Byte helpers ----
+
+fn finish_text(move b: std.bytes.Bytes) -> str {
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+/// PCRE's `\s`.
+fn is_ws(c: u8) -> bool {
+    c == ' ' || (c >= 9 && c <= 13)
+}
+
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// True when `lit` stands at byte `at`.
+fn lit_at(d: [u8], at: u64, lit: str) -> bool {
+    let n = lit.len()
+    if at > d.len() || d.len() - at < n { return false }
+    for i in 0..n {
+        if d[at + i] != lit.byte(i) { return false }
+    }
+    true
+}
+
+fn skip_ws(d: [u8], from: u64) -> u64 {
+    let i = from
+    while i < d.len() && is_ws(d[i]) { i += 1 }
+    i
+}
+
+/// Where `lit` next stands at or after `from`; `d.len()` when nowhere.
+fn find_lit(d: [u8], from: u64, lit: str) -> u64 {
+    if from >= d.len() { return d.len() }
+    let needle = std.bytes.of_str(lit)
+    std.bytes.find(d, from, d.len(), needle)
+}
+
+fn replace_lit(d: [u8], from: str, to: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(d.len() + 16)
+    let needle = std.bytes.of_str(from)
+    let at: u64 = 0
+    while at < d.len() {
+        let hit = std.bytes.find(d, at, d.len(), needle)
+        out.push_bytes(d[at..hit])
+        if hit >= d.len() { break }
+        out.push_str(to)
+        at = hit + needle.len()
+    }
+    out
+}
+
+/// One past the end of the HTML token at `d[at] == '<'`: a comment, optionally a CDATA
+/// section, or a tag. An unclosed token runs to the end.
+fn html_token_end(d: [u8], at: u64, cdata: bool) -> u64 {
+    let n = d.len()
+    if lit_at(d, at, "<!--") {
+        let end = find_lit(d, at + 2, "-->")
+        return if end < n { end + 3 } else { n }
+    }
+    if cdata && lit_at(d, at, "<![CDATA[") {
+        let end = find_lit(d, at + 9, "]]>")
+        return if end < n { end + 3 } else { n }
+    }
+    let end = std.bytes.find_byte(d, at, n, '>')
+    if end < n { end + 1 } else { n }
+}
+
+// ---- Greek to Latin ----
+
+/// One character with its Greek diacritics taken apart. `base` is the plain lowercase letter
+/// (final sigma as sigma), or 0 when the character is not Greek.
+@derive(Copy)
+struct GreekChar {
+    raw: u32
+    base: u32
+    upper: bool
+    accent: bool
+    dialytika: bool
+}
+
+/// The polytonic block U+1F00..U+1FFF, by its fixed layout: eight lowercase then eight
+/// uppercase forms per row.
+priv fn polytonic_base(c: u32) -> u32 {
+    let low = c & 0xf
+    match (c >> 4) & 0xf {
+        0 | 8 => 0x3b1
+        1 => 0x3b5
+        2 | 9 => 0x3b7
+        3 => 0x3b9
+        4 => 0x3bf
+        5 => 0x3c5
+        6 | 10 => 0x3c9
+        7 => if low < 2 { 0x3b1 } else if low < 4 { 0x3b5 } else if low < 6 { 0x3b7 } else if low < 8 { 0x3b9 } else if low < 10 { 0x3bf } else if low < 12 { 0x3c5 } else { 0x3c9 }
+        11 => if low < 13 { 0x3b1 } else { 0 }
+        12 => if low < 2 { 0 } else if low == 8 || low == 9 { 0x3b5 } else if low < 13 { 0x3b7 } else { 0 }
+        13 => if low < 12 { 0x3b9 } else { 0 }
+        14 => if low == 4 || low == 5 || low == 12 { 0x3c1 } else if low < 13 { 0x3c5 } else { 0 }
+        _ => if low < 2 { 0 } else if low == 8 || low == 9 { 0x3bf } else if low < 13 { 0x3c9 } else { 0 }
+    }
+}
+
+priv fn greek_char(c: u32) -> GreekChar {
+    let base: u32 = 0
+    let upper = false
+    let accent = false
+    let dialytika = false
+    if c >= 0x3b1 && c <= 0x3c9 {
+        base = if c == 0x3c2 { 0x3c3 } else { c }
+    } else if c >= 0x391 && c <= 0x3a9 && c != 0x3a2 {
+        base = c + 0x20
+        upper = true
+    } else if c >= 0x1f00 && c <= 0x1fff {
+        base = polytonic_base(c)
+        let row = (c >> 4) & 0xf
+        let low = c & 0xf
+        upper = low >= 8 && row != 7
+        // Rows B..F put vrachy, macron and dialytika forms, not capitals, in low positions.
+        accent = !(low < 2 && row >= 11)
+        dialytika = (row == 13 || row == 14) && (low == 2 || low == 3 || low == 7)
+    } else {
+        let (b, u, a, y) = greek_tonos_char(c)
+        base = b
+        upper = u
+        accent = a
+        dialytika = y
+    }
+    GreekChar { raw: c, base, upper, accent, dialytika }
+}
+
+/// The monotonic letters with tonos or dialytika, and symbol forms of plain letters.
+priv fn greek_tonos_char(c: u32) -> (u32, bool, bool, bool) {
+    match c {
+        0x386 => (0x3b1, true, true, false)
+        0x388 => (0x3b5, true, true, false)
+        0x389 => (0x3b7, true, true, false)
+        0x38a => (0x3b9, true, true, false)
+        0x38c => (0x3bf, true, true, false)
+        0x38e => (0x3c5, true, true, false)
+        0x38f => (0x3c9, true, true, false)
+        0x3ac => (0x3b1, false, true, false)
+        0x3ad => (0x3b5, false, true, false)
+        0x3ae => (0x3b7, false, true, false)
+        0x3af => (0x3b9, false, true, false)
+        0x3cc => (0x3bf, false, true, false)
+        0x3cd => (0x3c5, false, true, false)
+        0x3ce => (0x3c9, false, true, false)
+        0x3aa => (0x3b9, true, false, true)
+        0x3ab => (0x3c5, true, false, true)
+        0x3ca => (0x3b9, false, false, true)
+        0x3cb => (0x3c5, false, false, true)
+        0x390 => (0x3b9, false, true, true)
+        0x3b0 => (0x3c5, false, true, true)
+        0x3d0 => (0x3b2, false, false, false)
+        0x3d1 => (0x3b8, false, false, false)
+        0x3d5 => (0x3c6, false, false, false)
+        0x3d6 => (0x3c0, false, false, false)
+        0x3f0 => (0x3ba, false, false, false)
+        0x3f1 => (0x3c1, false, false, false)
+        0x3f2 => (0x3c3, false, false, false)
+        0x2126 => (0x3c9, true, false, false)
+        0xb5 => (0x3bc, false, false, false)
+        _ => (0, false, false, false)
+    }
+}
+
+/// The text as Greek-aware characters, with combining accents folded into their letter.
+priv fn greek_chars(s: str) -> Vec<GreekChar> {
+    let out: Vec<GreekChar> = Vec.with_capacity(s.len())
+    for c in s.chars() {
+        let n = out.len()
+        let mark = c == 0x300 || c == 0x301 || c == 0x308 || c == 0x313 || c == 0x314 || c == 0x342 || c == 0x345
+        if mark && n > 0 && out[n - 1].base != 0 {
+            let last = out[n - 1]
+            if c == 0x308 { last.dialytika = true } else if c != 0x345 { last.accent = true }
+            out[n - 1] = last
+            continue
+        }
+        out.push(greek_char(c))
+    }
+    out
+}
+
+/// The Latin spelling of one lowercase Greek letter.
+priv fn greek_letter_latin(base: u32) -> str {
+    match base {
+        0x3b1 => "a"
+        0x3b2 => "v"
+        0x3b3 => "g"
+        0x3b4 => "d"
+        0x3b5 => "e"
+        0x3b6 => "z"
+        0x3b7 | 0x3b9 => "i"
+        0x3b8 => "th"
+        0x3ba => "k"
+        0x3bb => "l"
+        0x3bc => "m"
+        0x3bd => "n"
+        0x3be => "ks"
+        0x3bf | 0x3c9 => "o"
+        0x3c0 => "p"
+        0x3c1 => "r"
+        0x3c3 => "s"
+        0x3c4 => "t"
+        0x3c5 => "y"
+        0x3c6 => "f"
+        0x3c7 => "x"
+        0x3c8 => "ps"
+        _ => ""
+    }
+}
+
+/// θ κ ξ π σ τ φ χ ψ: before these, αυ ευ ηυ end in "f".
+priv fn is_voiceless(base: u32) -> bool {
+    match base {
+        0x3b8 | 0x3ba | 0x3be | 0x3c0 | 0x3c3 | 0x3c4 | 0x3c6 | 0x3c7 | 0x3c8 => true
+        _ => false
+    }
+}
+
+priv fn is_latin_letter(c: u32) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= 0xc0 && c < 0x250)
+}
+
+/// The Latin for the pair at `i`, or "" when the two letters are spelled one by one.
+priv fn greek_pair(cs: Vec<GreekChar>, i: u64, word_start: bool) -> str {
+    if i + 1 >= cs.len() { return "" }
+    let a = cs[i]
+    let b = cs[i + 1]
+    match a.base {
+        0x3bc => if b.base == 0x3c0 && word_start { "b" } else { "" }
+        0x3bd => if b.base == 0x3c4 && word_start { "d" } else { "" }
+        0x3b3 => if b.base == 0x3b3 || b.base == 0x3ba { "g" } else { "" }
+        0x3b1 | 0x3b5 | 0x3b7 | 0x3bf => {
+            // An accent on the first vowel or a dialytika on the second keeps them apart.
+            if b.base != 0x3c5 || a.accent || b.dialytika { return "" }
+            if a.base == 0x3bf { return "ou" }
+            let next: u32 = if i + 2 < cs.len() { cs[i + 2].base } else { 0 }
+            let voiced = next != 0 && !is_voiceless(next)
+            match a.base {
+                0x3b1 => if voiced { "av" } else { "af" }
+                0x3b5 => if voiced { "ev" } else { "ef" }
+                _ => if voiced { "iv" } else { "if" }
+            }
+        }
+        _ => ""
+    }
+}
+
+/// Appends `latin`, capitalised when the Greek was: all of it inside a capitalised word,
+/// else only its first letter.
+priv fn push_cased(mut out: std.bytes.Bytes, latin: str, first_upper: bool, rest_upper: bool) {
+    for i in 0..latin.len() {
+        let c = latin.byte(i)
+        let up = if i == 0 { first_upper } else { rest_upper }
+        out.push_byte(if up { std.text.ascii_upper(c) } else { c })
+    }
+}
+
+/// Greeklish, keeping case: "Η Αυγή της Θεσσαλονίκης" gives "I Avgi tis Thessalonikis".
+/// μπ and ντ are "b" and "d" at the start of a word, "mp" and "nt" inside one. Text that is
+/// not Greek passes through unchanged. Takes monotonic, polytonic and decomposed Greek.
+pub fn greek_to_latin(s: str) -> str {
+    if s.is_ascii() { return s.clone() }
+    let cs = greek_chars(s)
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < cs.len() {
+        let c = cs[i]
+        if c.base == 0 {
+            out.push_scalar(c.raw)
+            i += 1
+            continue
+        }
+        let word_start = i == 0 || (cs[i - 1].base == 0 && !is_latin_letter(cs[i - 1].raw))
+        let pair = greek_pair(cs, i, word_start)
+        if pair.len() > 0 {
+            push_cased(mut out, pair, c.upper, cs[i + 1].upper)
+            i += 2
+            continue
+        }
+        let next_upper = i + 1 < cs.len() && cs[i + 1].base != 0 && cs[i + 1].upper
+        let next_lower = i + 1 < cs.len() && cs[i + 1].base != 0 && !cs[i + 1].upper
+        let prev_upper = i > 0 && cs[i - 1].base != 0 && cs[i - 1].upper
+        push_cased(mut out, greek_letter_latin(c.base), c.upper, c.upper && (next_upper || (prev_upper && !next_lower)))
+        i += 1
+    }
+    finish_text(move out)
+}
+
+/// A letter-by-letter spelling for slugs: always lowercase, αυ/ευ as "ay"/"ey", ηυ as "if"/"iu",
+/// γγ as "gg", γκ as "gk", μπ as "mp" and ντ as "nt". Common Greeklish slug tools spell this way, so
+/// use it where new slugs must look like those a site has already published.
+pub fn greek_to_latin_strict(s: str) -> str {
+    if s.is_ascii() { return s.clone() }
+    let cs = greek_chars(s)
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < cs.len() {
+        let c = cs[i]
+        let next_ypsilon = i + 1 < cs.len() && cs[i + 1].base == 0x3c5 && !cs[i + 1].dialytika
+        if c.base == 0 {
+            // The euro sign is a word break.
+            if c.raw == 0x20ac { out.push_byte(' ') } else { out.push_scalar(c.raw) }
+        } else if c.base == 0x3bf && !c.accent && next_ypsilon {
+            out.push_str("ou")
+            i += 1
+        } else if c.base == 0x3b7 && !c.accent && next_ypsilon && !cs[i + 1].accent {
+            let ends = i + 2 >= cs.len() || hard_after_ypsilon(cs[i + 2].raw)
+            out.push_str(if ends { "if" } else { "iu" })
+            i += 1
+        } else {
+            out.push_str(greek_letter_latin(c.base))
+        }
+        i += 1
+    }
+    finish_text(move out)
+}
+
+/// What makes ηυ an "if": a voiceless consonant after it, or the end of the word. Tools that spell
+/// slugs this way count a Latin T and a capital rho too, in place of Τ and Φ, and so does this.
+priv fn hard_after_ypsilon(c: u32) -> bool {
+    match c {
+        0x3b8 | 0x398 | 0x3ba | 0x39a | 0x3be | 0x39e | 0x3c0 | 0x3a0 | 0x3c3 | 0x3c2 | 0x3a3 | 0x3c4 | 'T' | 0x3c6 | 0x3a1 | 0x3c7 | 0x3a7 | 0x3c8 | 0x3a8 => true
+        _ => c == ' ' || (c >= 9 && c <= 13)
+    }
+}
+
+// ---- Slugs ----
+
+/// `remove_accents()` for Latin letters; other characters stay.
+priv fn fold_latin(s: str) -> str {
+    if s.is_ascii() { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for c in s.chars() {
+        let folded = latin_fold_char(c)
+        // A combining accent after a Latin letter belongs to it.
+        if c >= 0x300 && c <= 0x36f { continue }
+        if folded.len() > 0 { out.push_str(folded) } else { out.push_scalar(c) }
+    }
+    finish_text(move out)
+}
+
+priv fn latin_fold_char(c: u32) -> str {
+    if c >= 0xc0 && c < 0x180 { return LATIN_FOLD[(c - 0xc0).to_u64()] }
+    if c >= 0x1ea0 && c < 0x1efa {
+        let at = ((c - 0x1ea0) / 2).to_u64()
+        return VIETNAMESE_FOLD[at..at + 1]
+    }
+    match c {
+        0xaa => "a"
+        0xba => "o"
+        0x1a0 | 0x1a1 => "o"
+        0x1af | 0x1b0 => "u"
+        0x218 | 0x219 => "s"
+        0x21a | 0x21b => "t"
+        0x20ac => "E"
+        _ => ""
+    }
+}
+
+/// Punctuation and spaces that `sanitize_title_with_dashes()` turns into hyphens, removes or
+/// keeps percent-encoded: 1 for a hyphen, 2 for nothing, 0 to encode.
+priv fn slug_char_kind(c: u32) -> u8 {
+    match c {
+        0xa0 | 0x2011 | 0x2013 | 0x2014 | 0x2028 | 0x2029 | 0x202f => 1
+        0xad | 0xa1 | 0xbf | 0xab | 0xbb | 0x2039 | 0x203a | 0x2022 | 0xa9 | 0xae | 0xb0 | 0x2026 | 0x2122 | 0xb4 | 0x2ca | 0xfeff | 0xfffc => 2
+        _ => if c >= 0x2000 && c <= 0x200a { 1 } else if (c >= 0x200b && c <= 0x200f) || (c >= 0x2018 && c <= 0x201f) || (c >= 0x202a && c <= 0x202e) { 2 } else { 0 }
+    }
+}
+
+/// A URL slug: Greek in Greeklish, other Latin letters without accents, lowercase, hyphens
+/// between words. Letters of other scripts stay percent-encoded, as in WordPress, and the
+/// slug is at most 200 bytes.
+pub fn sanitize_title(s: str) -> str {
+    slug_from_latin(fold_latin(greek_to_latin(strip_tags(s))))
+}
+
+priv fn slug_from_latin(text: str) -> str {
+    let lower = std.text.lower(drop_stray_percent(text))
+    // Characters become bytes of the slug, "%xx" for what is not ASCII. The limit counts what
+    // WordPress encodes, including characters that are dropped afterwards.
+    let raw = std.bytes.Bytes.with_capacity(lower.len())
+    let used: u64 = 0
+    for c in lower.chars() {
+        let char = std.bytes.Bytes.with_capacity(4)
+        char.push_scalar(c)
+        used += if c < 128 { 1 } else { char.len() * 3 }
+        if used > 200 { break }
+        if c < 128 {
+            raw.push_byte(c.to_u8())
+            continue
+        }
+        match slug_char_kind(c) {
+            1 => raw.push_byte('-')
+            2 => {}
+            _ => {
+                if c == 0xd7 {
+                    raw.push_byte('x')
+                    continue
+                }
+                for i in 0..char.len() {
+                    raw.push_byte('%')
+                    raw.push_hex(char.byte(i).to_u64(), 2, .Lower)
+                }
+            }
+        }
+    }
+    slug_clean(raw.view_of())
+}
+
+/// Removes every `%` that does not start a `%xx` octet.
+priv fn drop_stray_percent(s: str) -> str {
+    let d = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(d.len())
+    for i in 0..d.len() {
+        let octet = i + 2 < d.len() && std.text.is_ascii_hexdigit(d[i + 1]) && std.text.is_ascii_hexdigit(d[i + 2])
+        if d[i] != '%' || octet { out.push_byte(d[i]) }
+    }
+    finish_text(move out)
+}
+
+/// Drops entities, keeps `[a-z0-9_-]` and whole `%xx` octets, and joins words with one hyphen.
+priv fn slug_clean(d: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(d.len())
+    let i: u64 = 0
+    while i < d.len() {
+        let c = d[i]
+        if c == '&' {
+            let hyphen = lit_at(d, i, "&nbsp;") || lit_at(d, i, "&#8209;") || lit_at(d, i, "&#160;") || lit_at(d, i, "&ndash;") || lit_at(d, i, "&#8211;") || lit_at(d, i, "&mdash;") || lit_at(d, i, "&#8212;")
+            let end = std.bytes.find_byte(d, i, d.len(), ';')
+            let line = std.bytes.find_byte(d, i, d.len(), '\n')
+            if end < d.len() && end > i + 1 && line > end {
+                if hyphen { push_hyphen(mut out) }
+                i = end + 1
+                continue
+            }
+        } else if c == '%' {
+            if i + 2 < d.len() && std.text.is_ascii_hexdigit(d[i + 1]) && std.text.is_ascii_hexdigit(d[i + 2]) {
+                out.push_bytes(d[i..i + 3])
+                i += 3
+                continue
+            }
+        } else if (c >= 'a' && c <= 'z') || is_digit(c) || c == '_' {
+            out.push_byte(c)
+        } else if c == '-' || c == '.' || c == '/' || is_ws(c) {
+            // WordPress drops tabs and newlines; joining the words they part reads better.
+            push_hyphen(mut out)
+        }
+        i += 1
+    }
+    let n = out.len()
+    while n > 0 && out.byte(n - 1) == '-' { n -= 1 }
+    out.truncate(n)
+    finish_text(move out)
+}
+
+/// A hyphen, unless the slug is empty or already ends in one.
+priv fn push_hyphen(mut out: std.bytes.Bytes) {
+    if out.len() > 0 && out.byte(out.len() - 1) != '-' { out.push_byte('-') }
+}
+

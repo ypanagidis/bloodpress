@@ -1,0 +1,519 @@
+namespace bp.core
+
+// WordPress-compatible KSES HTML and CSS sanitization.
+
+// ---- KSES ----
+
+const KSES_PROTOCOLS: str = " http https ftp ftps mailto news irc irc6 ircs gopher nntp feed telnet mms rtsp sms svn tel fax xmpp webcal urn "
+const KSES_URI_ATTRS: str = " action archive background cite classid codebase data formaction href icon longdesc manifest poster profile src usemap xmlns "
+const KSES_IFRAME_ATTRS: str = " src width height frameborder allow allowfullscreen loading name referrerpolicy sandbox scrolling "
+const CSS_URL_PROPERTIES: str = " background background-image cursor filter list-style list-style-image clip-path fill marker marker-end marker-mid marker-start mask stroke "
+const CSS_FUNCTIONS: str = " var calc min max minmax clamp repeat matrix matrix3d perspective rotate rotate3d rotateX rotateY rotateZ scale scale3d scaleX scaleY scaleZ skew skewX skewY translate translate3d translateX translateY translateZ circle ellipse inset path polygon rect shape xywh "
+/// How deep comments may nest, and how often one is cleaned again, before it is dropped.
+const KSES_MAX_DEPTH: u64 = 8
+
+/// True when `word` is one of the space-separated words of `list`, which starts and ends
+/// with a space.
+priv fn in_words(list: str, word: str) -> bool {
+    word.len() > 0 && !word.contains(" ") && list.contains(" $word ")
+}
+
+/// `wp_kses_post()`: keeps the HTML an author may publish and removes the rest: scripts,
+/// iframes, forms, `on*` handlers, unsafe CSS, and `javascript:` or other unknown URL schemes.
+/// As in WordPress, the text inside a removed element stays.
+///
+/// This is the sanitizer of WordPress 6.9 to 7.1, which 7.2 still has behind the
+/// `wp_kses_force_legacy_parser` filter. 7.2's new default allows the same elements, attributes,
+/// CSS and URLs, but also drops the text of removed scripts and sorts attributes by name.
+///
+/// Block comments keep their JSON attributes unread. WordPress cleans those too
+/// (`filter_block_content`); that needs the block parser, so callers that store block markup
+/// from users without `unfiltered_html` must also run it through `bp.blocks`.
+pub fn kses_post(html: str) -> str {
+    kses_text(html, false, 0)
+}
+
+/// `kses_post` that also keeps `<iframe>` with an allowed `src`, for embeds from editors the
+/// site trusts with them. `srcdoc` is always removed.
+pub fn kses_post_with_iframes(html: str) -> str {
+    kses_text(html, true, 0)
+}
+
+priv fn kses_text(html: str, iframes: bool, depth: u64) -> str {
+    let clean = kses_escape_lone_lt(kses_normalize_entities(kses_strip_controls(html)))
+    let d = std.bytes.of_str(clean)
+    let out = std.bytes.Bytes.with_capacity(d.len())
+    let i: u64 = 0
+    while i < d.len() {
+        let c = d[i]
+        if c == '>' {
+            out.push_str("&gt;")
+            i += 1
+        } else if c == '<' {
+            let end = kses_token_end(d, i)
+            kses_token(d.view_of()[i..end], iframes, depth, mut out)
+            i = end
+        } else {
+            let next = i
+            while next < d.len() && d[next] != '<' && d[next] != '>' { next += 1 }
+            out.push_bytes(d.view_of()[i..next])
+            i = next
+        }
+    }
+    finish_text(move out)
+}
+
+priv fn kses_strip_controls(s: str) -> str {
+    let d = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(d.len())
+    for c in d {
+        if c >= 32 || c == 9 || c == 10 || c == 13 { out.push_byte(c) }
+    }
+    finish_text(move out)
+}
+
+/// `wp_kses_normalize_entities()`: known entities stay, every other `&` becomes `&amp;`.
+priv fn kses_normalize_entities(s: str) -> str {
+    let d = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(d.len() + 16)
+    let at: u64 = 0
+    while at < d.len() {
+        let amp = std.bytes.find_byte(d, at, d.len(), '&')
+        out.push_bytes(d.view_of()[at..amp])
+        if amp >= d.len() { break }
+        let end = kses_push_entity(d, amp, mut out)
+        if end == amp {
+            out.push_str("&amp;")
+            end = amp + 1
+        }
+        at = end
+    }
+    finish_text(move out)
+}
+
+/// Writes the entity at `amp` in its normal form and returns where it ends, or returns `amp`.
+priv fn kses_push_entity(d: [u8], amp: u64, mut out: std.bytes.Bytes) -> u64 {
+    let end = amp + 1
+    while end < d.len() && end - amp < 24 && (std.text.is_ascii_alnum(d[end]) || d[end] == '#') { end += 1 }
+    if end >= d.len() || d[end] != ';' || end == amp + 1 { return amp }
+    if d[amp + 1] != '#' {
+        let name = std.text.from_utf8_lossy(d[amp + 1..end])
+        if named_entity(name) == 0 { return amp }
+        out.push_bytes(d[amp..end + 1])
+        return end + 1
+    }
+    let hex = d[amp + 2] == 'x' || d[amp + 2] == 'X'
+    let from = if hex { amp + 3 } else { amp + 2 }
+    while from < end && d[from] == '0' { from += 1 }
+    let digits = std.text.from_utf8_lossy(d[from..end])
+    if digits.is_empty() || digits.len() > (if hex { 6 } else { 7 }) { return amp }
+    let value = try { std.num.parse_i64_radix(digits, if hex { 16 } else { 10 })? } catch { std.Malformed { .. } | std.Overflow { .. } => return amp }
+    let valid = value == 9 || value == 10 || value == 13 || (value >= 0x20 && value <= 0xd7ff) || (value >= 0xe000 && value <= 0xfffd) || (value >= 0x10000 && value <= 0x10ffff)
+    if !valid { return amp }
+    out.push_str(if hex { "&#x" } else { "&#" })
+    if !hex {
+        for _ in digits.len()..3 { out.push_byte('0') }
+    }
+    out.push_str(digits)
+    out.push_byte(';')
+    end + 1
+}
+
+/// `esc_html()`/`esc_attr()`: entities that are already there stay.
+priv fn push_escaped(mut out: std.bytes.Bytes, s: str) {
+    let normal = std.bytes.of_str(kses_normalize_entities(s))
+    for c in normal {
+        match c {
+            '<' => out.push_str("&lt;")
+            '>' => out.push_str("&gt;")
+            '"' => out.push_str("&quot;")
+            '\'' => out.push_str("&#039;")
+            _ => out.push_byte(c)
+        }
+    }
+}
+
+/// Escapes a `<` that no `>` follows before the next `<`: it opens no tag.
+priv fn kses_escape_lone_lt(s: str) -> str {
+    let d = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(d.len() + 16)
+    let i: u64 = 0
+    while i < d.len() {
+        let lt = std.bytes.find_byte(d, i, d.len(), '<')
+        out.push_bytes(d.view_of()[i..lt])
+        if lt >= d.len() { break }
+        let end = lt + 1
+        while end < d.len() && d[end] != '<' && d[end] != '>' { end += 1 }
+        if end < d.len() && d[end] == '>' {
+            out.push_bytes(d.view_of()[lt..end + 1])
+            i = end + 1
+        } else {
+            push_escaped(mut out, std.text.from_utf8_lossy(d.view_of()[lt..end]))
+            i = end
+        }
+    }
+    finish_text(move out)
+}
+
+/// The end of the tag or comment at `at`. As in WordPress's pattern, a comment is one token
+/// only when it closes on its own line.
+priv fn kses_token_end(d: [u8], at: u64) -> u64 {
+    if lit_at(d, at, "<!--") {
+        let line = std.bytes.find_byte(d, at, d.len(), '\n')
+        let close = find_lit(d[0..line], at + 4, "-->")
+        if close < line { return close + 3 }
+        if line + 1 >= d.len() { return line }
+    }
+    let gt = std.bytes.find_byte(d, at, d.len(), '>')
+    if gt < d.len() { gt + 1 } else { d.len() }
+}
+
+/// `wp_kses_split2()`: writes one token if it is allowed.
+priv fn kses_token(raw: [u8], iframes: bool, depth: u64, mut out: std.bytes.Bytes) {
+    let unslashed = replace_lit(raw, "\\\"", "\"")
+    let t = unslashed.view_of()
+    let n = t.len()
+    let closed = n > 2 && t[n - 1] == '>'
+    if lit_at(t, 0, "<!--") {
+        kses_comment(t, iframes, depth, mut out)
+        return
+    }
+    // Markup that browsers read as a comment: `</3...>` and `<!x...>`.
+    if closed && ((t[1] == '/' && n > 3 && !std.text.is_ascii_alpha(t[2]) && t[2] != '>') || (t[1] == '!' && n > 3 && std.text.is_ascii_lower(t[2]))) {
+        let .Some(inner) = kses_settle(std.text.from_utf8_lossy(t[2..n - 1]), iframes, depth) else { return }
+        out.push_byte('<')
+        out.push_byte(t[1])
+        out.push_str(inner)
+        out.push_byte('>')
+        return
+    }
+    let i = skip_ws(t, 1)
+    let closing = i < n && t[i] == '/'
+    if closing { i = skip_ws(t, i + 1) }
+    let start = i
+    while i < n && (std.text.is_ascii_alnum(t[i]) || t[i] == '-') { i += 1 }
+    if i == start { return }
+    let name = std.text.from_utf8_lossy(t[start..i])
+    let .Some(attrs) = kses_allowed_attrs(std.text.ascii_lower_str(name), iframes) else { return }
+    out.push_byte('<')
+    if closing {
+        out.push_byte('/')
+        out.push_str(name)
+    } else {
+        let end = if closed { n - 1 } else { n }
+        out.push_str(name)
+        kses_attrs(t[i..end], attrs, mut out)
+    }
+    out.push_byte('>')
+}
+
+/// The attributes `tag` may carry besides the global ones; `.None` when it is not allowed.
+priv fn kses_allowed_attrs(tag: str, iframes: bool) -> Option<str> {
+    if tag == "iframe" { return if iframes { .Some(KSES_IFRAME_ATTRS) } else { .None } }
+    for i in 0..KSES_POST_TAGS.len() {
+        if KSES_POST_TAGS[i].0 == tag { return .Some(KSES_POST_TAGS[i].1) }
+    }
+    .None
+}
+
+/// Cleans the inside of a comment until cleaning changes nothing; `.None` if it never settles.
+priv fn kses_settle(move text: str, iframes: bool, depth: u64) -> Option<str> {
+    if depth >= KSES_MAX_DEPTH { return .None }
+    let current = text
+    for _ in 0..KSES_MAX_DEPTH {
+        let next = kses_text(current, iframes, depth + 1)
+        if next == current { return .Some(next) }
+        current = next
+    }
+    .None
+}
+
+priv fn kses_comment(t: [u8], iframes: bool, depth: u64, mut out: std.bytes.Bytes) {
+    let text = std.text.from_utf8_lossy(t).replace("<!--", "").replace("-->", "")
+    let .Some(inner) = kses_settle(move text, iframes, depth) else { return }
+    if inner.is_empty() { return }
+    out.push_str("<!--")
+    // A run of dashes could close the comment early.
+    let last: u8 = 0
+    let kept = std.bytes.Bytes.with_capacity(inner.len())
+    for c in std.bytes.of_str(inner) {
+        if c != '-' || last != '-' { kept.push_byte(c) }
+        last = c
+    }
+    if last == '-' { kept.truncate(kept.len() - 1) }
+    out.push_bytes(kept.view_of())
+    out.push_str("-->")
+}
+
+/// `wp_kses_attr()`: writes the allowed attributes of a tag, their values decoded, checked
+/// and encoded again.
+priv fn kses_attrs(d: [u8], allowed: str, mut out: std.bytes.Bytes) {
+    let end = d.len()
+    while end > 0 && is_ws(d[end - 1]) { end -= 1 }
+    let xhtml = end > 0 && d[end - 1] == '/'
+    let .Some(attrs) = parse_attrs(d) else {
+        if xhtml { out.push_str(" /") }
+        return
+    }
+    for attr in attrs {
+        let name: view str = attr.name
+        if !in_words(allowed, name) && !in_words(KSES_GLOBAL_ATTRS, name) && !is_data_attr(name) { continue }
+        let .Some(raw) = attr.value else {
+            out.push_byte(' ')
+            out.push_str(name)
+            continue
+        }
+        if name == "download" { continue }
+        let value = if in_words(KSES_URI_ATTRS, name) { kses_url(decode_entities(raw)) } else { decode_entities(raw) }
+        if name == "style" {
+            value = safe_css(value)
+            if value.is_empty() { continue }
+        }
+        out.push_byte(' ')
+        out.push_str(name)
+        out.push_str("=\"")
+        push_attr_value(mut out, value)
+        out.push_byte('"')
+    }
+    if xhtml { out.push_str(" /") }
+}
+
+priv fn push_attr_value(mut out: std.bytes.Bytes, value: str) {
+    for c in std.bytes.of_str(value) {
+        match c {
+            '&' => out.push_str("&amp;")
+            '<' => out.push_str("&lt;")
+            '>' => out.push_str("&gt;")
+            '\'' => out.push_str("&apos;")
+            '"' => out.push_str("&quot;")
+            _ => out.push_byte(c)
+        }
+    }
+}
+
+/// `data-*` with lowercase letters, digits, `_` and `-`.
+priv fn is_data_attr(name: str) -> bool {
+    if name.len() < 6 || !name.starts_with("data-") { return false }
+    for i in 5..name.len() {
+        let c = name.byte(i)
+        if !(std.text.is_ascii_lower(c) || is_digit(c) || c == '-' || c == '_') { return false }
+    }
+    true
+}
+
+struct HtmlAttr {
+    name: str
+    value: Option<str>
+}
+
+/// Reads attributes as an HTML parser does: names lowercase, the first of a repeated name
+/// wins. `.None` when a quote is never closed, since the tag would run on past its end.
+priv fn parse_attrs(d: [u8]) -> Option<Vec<HtmlAttr>> {
+    let out: Vec<HtmlAttr> = []
+    let n = d.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (is_ws(d[i]) || d[i] == '/') { i += 1 }
+        if i >= n { break }
+        let start = i
+        i += 1
+        while i < n && !is_ws(d[i]) && d[i] != '/' && d[i] != '=' { i += 1 }
+        let name = std.text.ascii_lower_str(std.text.from_utf8_lossy(d[start..i]))
+        let value: Option<str> = .None
+        let eq = skip_ws(d, i)
+        if eq < n && d[eq] == '=' {
+            i = skip_ws(d, eq + 1)
+            let from = i
+            if i < n && (d[i] == '"' || d[i] == '\'') {
+                from = i + 1
+                i = std.bytes.find_byte(d, from, n, d[i])
+                if i >= n { return .None }
+                value = .Some(std.text.from_utf8_lossy(d[from..i]))
+                i += 1
+            } else {
+                while i < n && !is_ws(d[i]) { i += 1 }
+                value = .Some(std.text.from_utf8_lossy(d[from..i]))
+            }
+        }
+        let seen = false
+        for a in out {
+            if a.name == name { seen = true }
+        }
+        if !seen { out.push(HtmlAttr { name, value }) }
+    }
+    .Some(out)
+}
+
+/// Where a colon stands in `d` from `from`: `:`, `&#58;`, `&#x3a;` or `&colon;`, any case and
+/// with leading zeros or without the semicolon. Gives its position and length.
+priv fn find_colon(d: [u8]) -> Option<(u64, u64)> {
+    for i in 0..d.len() {
+        if d[i] == ':' { return .Some((i, 1)) }
+        if d[i] != '&' { continue }
+        if ci_lit_at(d, i, "&colon;") { return .Some((i, 7)) }
+        if i + 1 >= d.len() || d[i + 1] != '#' { continue }
+        let j = i + 2
+        let hex = j < d.len() && (d[j] == 'x' || d[j] == 'X')
+        if hex { j += 1 }
+        while j < d.len() && d[j] == '0' { j += 1 }
+        if !ci_lit_at(d, j, if hex { "3a" } else { "58" }) { continue }
+        j += 2
+        if j < d.len() && d[j] == ';' { return .Some((i, j + 1 - i)) }
+        let longer = j < d.len() && (is_digit(d[j]) || (hex && std.text.is_ascii_hexdigit(d[j])))
+        if !longer { return .Some((i, j - i)) }
+    }
+    .None
+}
+
+/// `wp_kses_bad_protocol()`: drops the scheme of a URL unless it is allowed, again and again
+/// so that `javascript:javascript:` hides nothing. A URL that never settles becomes empty.
+priv fn kses_url(url: str) -> str {
+    let text = kses_strip_controls(url)
+    if text.starts_with("https://") || text.starts_with("http://") { return text }
+    for _ in 0..6 {
+        let next = kses_url_once(text, 1)
+        if next == text { return text }
+        text = next
+    }
+    ""
+}
+
+/// One round of `kses_url`. A `feed:` URL holds another URL, whose scheme is checked too.
+priv fn kses_url_once(url: str, count: u64) -> str {
+    let d = std.bytes.of_str(url)
+    let .Some(colon) = find_colon(d) else { return url.clone() }
+    let (at, len) = colon
+    // WordPress looks for this very pair to tell a query's colon from a scheme's.
+    if find_lit(d[0..at], 0, "/?") < at { return url.clone() }
+    let scheme = std.bytes.Bytes.with_capacity(at)
+    for c in std.bytes.of_str(decode_entities(std.text.from_utf8_lossy(d.view_of()[0..at]))) {
+        if c > 32 { scheme.push_byte(std.text.ascii_lower(c)) }
+    }
+    let name = finish_text(move scheme)
+    let rest = std.text.from_utf8_lossy(php_trim(d.view_of()[at + len..d.len()]))
+    if !in_words(KSES_PROTOCOLS, name) { return rest }
+    if name == "feed" {
+        if count > 2 { return "" }
+        rest = kses_url_once(rest, count + 1)
+        if rest.is_empty() { return "" }
+    }
+    "$name:$rest"
+}
+
+// ---- CSS ----
+
+/// `safecss_filter_attr()`: keeps the declarations of a `style` attribute that name a known
+/// property and hold nothing but plain values, allowed functions and safe URLs.
+priv fn safe_css(css: str) -> str {
+    let flat = std.bytes.Bytes.with_capacity(css.len())
+    for c in std.bytes.of_str(kses_strip_controls(css)) {
+        if c != '\n' && c != '\r' && c != '\t' { flat.push_byte(c) }
+    }
+    let out = ""
+    for part in finish_text(move flat).split(";") {
+        let item = std.text.from_utf8_lossy(php_trim(std.bytes.of_str(part)))
+        if item.is_empty() || !is_safe_declaration(item) { continue }
+        if out.len() > 0 { out.push(";") }
+        out.push(item)
+    }
+    out
+}
+
+priv fn is_safe_declaration(item: str) -> bool {
+    let colon = std.text.find_byte_in(item, 0, item.len(), ':')
+    let rest = item.clone()
+    if colon < item.len() {
+        let property = std.text.from_utf8_lossy(php_trim(std.bytes.of_str(item[0..colon])))
+        let value = std.text.from_utf8_lossy(php_trim(std.bytes.of_str(item[colon + 1..item.len()])))
+        let custom = is_custom_property(property)
+        if !custom && !in_words(KSES_CSS, property) { return false }
+        let urls = if custom { value.starts_with("url(") } else { in_words(CSS_URL_PROPERTIES, property) }
+        if urls {
+            let .Some(without) = strip_css_urls(rest) else { return false }
+            rest = without
+        }
+        let gradients = if custom { value.contains("-gradient(") } else { property == "background" || property == "background-image" }
+        if gradients { rest = strip_css_calls(rest, true) }
+    }
+    rest = strip_css_calls(rest, false)
+    for c in std.bytes.of_str(rest) {
+        if c == '\\' || c == '(' || c == '&' || c == '=' || c == '}' { return false }
+    }
+    !rest.contains("/*")
+}
+
+/// `--name` with letters, digits, `-` and `_`.
+priv fn is_custom_property(name: str) -> bool {
+    if name.len() < 3 || !name.starts_with("--") { return false }
+    for i in 2..name.len() {
+        let c = name.byte(i)
+        if !is_word_byte(c) && c != '-' { return false }
+    }
+    true
+}
+
+/// Removes `url(...)` values; `.None` when one is empty or has a scheme that is not allowed.
+priv fn strip_css_urls(css: str) -> Option<str> {
+    let d = std.bytes.of_str(css)
+    let out = std.bytes.Bytes.with_capacity(d.len())
+    let i: u64 = 0
+    while i < d.len() {
+        let hit = find_lit(d, i, "url(")
+        out.push_bytes(d.view_of()[i..hit])
+        if hit >= d.len() { break }
+        let end = std.bytes.find_byte(d, hit, d.len(), ')')
+        if end >= d.len() || end == hit + 4 {
+            out.push_str("url(")
+            i = hit + 4
+            continue
+        }
+        let inner = std.bytes.trim_ascii(d.view_of()[hit + 4..end])
+        let n = inner.len()
+        if n >= 2 && (inner[0] == '"' || inner[0] == '\'') && inner[n - 1] == inner[0] { inner = std.bytes.trim_ascii(inner[1..n - 1]) }
+        let url = std.text.from_utf8_lossy(inner)
+        if url.is_empty() || kses_url(url) != url { return .None }
+        i = end + 1
+    }
+    .Some(finish_text(move out))
+}
+
+/// Removes calls of allowed functions with their nested arguments, or of gradients.
+priv fn strip_css_calls(css: str, gradients: bool) -> str {
+    let d = std.bytes.of_str(css)
+    let out = std.bytes.Bytes.with_capacity(d.len())
+    let i: u64 = 0
+    while i < d.len() {
+        let c = d[i]
+        if !std.text.is_ascii_alpha(c) || (i > 0 && is_word_byte(d[i - 1])) {
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        let end = i
+        while end < d.len() && (is_word_byte(d[end]) || (gradients && d[end] == '-')) { end += 1 }
+        let name = std.text.from_utf8_lossy(d.view_of()[i..end])
+        let known = if gradients { in_words(" linear-gradient radial-gradient conic-gradient repeating-linear-gradient repeating-radial-gradient repeating-conic-gradient ", name) } else { in_words(CSS_FUNCTIONS, name) }
+        let close = if known && end < d.len() && d[end] == '(' { matching_paren(d, end) } else { d.len() }
+        if close < d.len() {
+            i = close + 1
+        } else {
+            out.push_bytes(d.view_of()[i..end])
+            i = end
+        }
+    }
+    finish_text(move out)
+}
+
+/// Where the parenthesis that opens at `at` closes, or `d.len()`.
+priv fn matching_paren(d: [u8], at: u64) -> u64 {
+    let depth: u64 = 0
+    for i in at..d.len() {
+        if d[i] == '(' { depth += 1 }
+        if d[i] == ')' {
+            depth -= 1
+            if depth == 0 { return i }
+        }
+    }
+    d.len()
+}
+
