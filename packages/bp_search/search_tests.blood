@@ -14,7 +14,7 @@ priv fn srt_open() -> (bp.db.Db, str) needs { bp.db.Io, std.sys.Fs } fails { bp.
     let _ = admin.simple_query("CREATE SCHEMA $name")?
     let core = std.sys.Fs.read_text("schema/001_core.sql")?
     let db = bp.db.Db.open(bp.db.DbConfig { schema: name.clone(), ..srt_cfg() })?
-    let applied = try bp.db.apply_schema(db, core, [])
+    let applied = provide { bp.db.Database.Using(db) } { try bp.db.apply_schema(core, []) }
     if applied is .Err(e) {
         srt_drop(move db, name)
         fail e
@@ -27,12 +27,12 @@ priv fn srt_drop(move db: bp.db.Db, name: str) needs { bp.db.Io } {
     db.close()
 }
 
-priv fn srt_post(db: bp.db.Db, title: str, slug: str, date: str) -> bp.core.Post needs { bp.db.Io } fails { bp.core.BpError } {
-    bp.db.create_post(db, bp.core.Post { post_title: title.clone(), post_name: slug.clone(), post_date: date.clone(), post_date_gmt: date.clone(), post_content: "<p>Κείμενο</p>" })?
+priv fn srt_post(title: str, slug: str, date: str) -> bp.core.Post needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
+    bp.db.create_post(bp.core.Post { post_title: title.clone(), post_name: slug.clone(), post_date: date.clone(), post_date_gmt: date.clone(), post_content: "<p>Κείμενο</p>" })?
 }
 
-priv fn srt_term(db: bp.db.Db, taxonomy: str, name: str, slug: str, parent: i64) -> bp.core.Term needs { bp.db.Io } fails { bp.core.BpError } {
-    bp.db.create_term(db, bp.core.Term { taxonomy: taxonomy.clone(), name: name.clone(), slug: slug.clone(), parent })?
+priv fn srt_term(taxonomy: str, name: str, slug: str, parent: i64) -> bp.core.Term needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
+    bp.db.create_term(bp.core.Term { taxonomy: taxonomy.clone(), name: name.clone(), slug: slug.clone(), parent })?
 }
 
 /// A member or element, or `null`, on which every later assertion fails.
@@ -55,8 +55,8 @@ priv fn srt_str(v: std.json.Value, key: str) -> str {
 // Search
 // ---------------------------------------------------------------------------
 
-priv fn srt_find(db: bp.db.Db, text: str) -> SearchResult needs { bp.db.Io } fails { bp.core.BpError } {
-    search_articles(db, SearchQuery { text: text.clone() })?
+priv fn srt_find(text: str) -> SearchResult needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
+    search_articles(SearchQuery { text: text.clone() })?
 }
 
 priv fn srt_slugs(r: SearchResult) -> Vec<str> {
@@ -67,26 +67,28 @@ test "live search: Greek accents, case and final sigma" {
     provide { std.sys.Host } {
         let (db, schema) = srt_open()?
         defer srt_drop(move db, schema)
-        let _ = srt_post(db, "Η Ελλάδα στην κορυφή", "ellada", "2026-12-01T10:00:00")?
-        let _ = srt_post(db, "Το μέλλον της οικονομίας", "oikonomias", "2026-12-02T10:00:00")?
-        let _ = srt_post(db, "Ο ΟΔΥΣΣΕΑΣ και οι μαϊμούδες", "odysseas", "2026-12-03T10:00:00")?
+        provide { bp.db.Database.Using(db) } {
+        let _ = srt_post("Η Ελλάδα στην κορυφή", "ellada", "2026-12-01T10:00:00")?
+        let _ = srt_post("Το μέλλον της οικονομίας", "oikonomias", "2026-12-02T10:00:00")?
+        let _ = srt_post("Ο ΟΔΥΣΣΕΑΣ και οι μαϊμούδες", "odysseas", "2026-12-03T10:00:00")?
         for t in ["Ελλάδα", "ελλαδα", "ΕΛΛΑΔΑ", "ΕΛΛΆΔΑ", "  ελλάδα  "] {
-            let r = srt_find(db, t)?
+            let r = srt_find(t)?
             assert srt_slugs(r) == ["ellada"] && !r.fuzzy && r.total == 1
         }
-        for t in ["οικονομίας", "οικονομιας", "ΟΙΚΟΝΟΜΙΑΣ", "οικονομιασ"] { assert srt_slugs(srt_find(db, t)?) == ["oikonomias"] }
-        for t in ["Οδυσσέας", "οδυσσεασ", "ΟΔΥΣΣΕΑΣ"] { assert srt_slugs(srt_find(db, t)?) == ["odysseas"] }
-        for t in ["μαϊμούδες", "μαιμουδες", "ΜΑΪΜΟΎΔΕΣ"] { assert srt_slugs(srt_find(db, t)?) == ["odysseas"] }
+        for t in ["οικονομίας", "οικονομιας", "ΟΙΚΟΝΟΜΙΑΣ", "οικονομιασ"] { assert srt_slugs(srt_find(t)?) == ["oikonomias"] }
+        for t in ["Οδυσσέας", "οδυσσεασ", "ΟΔΥΣΣΕΑΣ"] { assert srt_slugs(srt_find(t)?) == ["odysseas"] }
+        for t in ["μαϊμούδες", "μαιμουδες", "ΜΑΪΜΟΎΔΕΣ"] { assert srt_slugs(srt_find(t)?) == ["odysseas"] }
         // Typing errors find similar headlines, and say so.
-        let typo = srt_find(db, "οικονομιιας")?
+        let typo = srt_find("οικονομιιας")?
         assert typo.fuzzy && srt_slugs(typo) == ["oikonomias"]
-        assert search_articles(db, SearchQuery { text: "οικονομιιας", fuzzy: false })?.total == 0
-        assert srt_find(db, "ξψζθ")?.total == 0
-        for t in ["", "   ", "\0", "'", "& | ! ( ) :* <->", "%", "\\"] { let _ = srt_find(db, t)? }
-        assert srt_find(db, "")?.total == 0
+        assert search_articles(SearchQuery { text: "οικονομιιας", fuzzy: false })?.total == 0
+        assert srt_find("ξψζθ")?.total == 0
+        for t in ["", "   ", "\0", "'", "& | ! ( ) :* <->", "%", "\\"] { let _ = srt_find(t)? }
+        assert srt_find("")?.total == 0
         let long = ""
         for _ in 0..500 { long.push("λέξη ") }
-        assert srt_find(db, long)?.total == 0
+        assert srt_find(long)?.total == 0
+        }
     }
 }
 
@@ -94,18 +96,19 @@ test "live search: ranking, filters, facets and pages" {
     provide { std.sys.Host } {
         let (db, schema) = srt_open()?
         defer srt_drop(move db, schema)
-        let maria = bp.db.create_user(db, bp.core.User { user_login: "maria", user_nicename: "maria", user_email: "m@x.gr", display_name: "Μαρία" })?
-        let nikos = bp.db.create_user(db, bp.core.User { user_login: "nikos", user_nicename: "nikos", user_email: "n@x.gr", display_name: "Νίκος" })?
-        let news = srt_term(db, "category", "Ειδήσεις", "news", 0)?
-        let greece = srt_term(db, "category", "Ελλάδα", "greece", news.term_id)?
-        let in_title = bp.db.create_post(db, bp.core.Post { post_title: "Εκλογές στην Αθήνα", post_name: "title", post_author: maria.id, post_date: "2025-01-10T10:00:00" })?
-        let in_excerpt = bp.db.create_post(db, bp.core.Post { post_title: "Τι έγινε σήμερα", post_excerpt: "Όλα για τις εκλογές", post_name: "excerpt", post_author: nikos.id, post_date: "2026-12-20T10:00:00" })?
-        let _ = bp.db.create_post(db, bp.core.Post { post_title: "Εκλογές: πρόχειρο", post_name: "draft", post_status: "draft" })?
-        let _ = bp.db.create_post(db, bp.core.Post { post_type: "page", post_title: "Εκλογές", post_name: "page", post_author: maria.id, post_date: "2026-12-10T10:00:00" })?
-        bp.db.set_post_terms(db, in_title, "category", [greece.term_id])?
-        bp.db.set_post_terms(db, in_excerpt, "category", [news.term_id])?
+        provide { bp.db.Database.Using(db) } {
+        let maria = bp.db.create_user(bp.core.User { user_login: "maria", user_nicename: "maria", user_email: "m@x.gr", display_name: "Μαρία" })?
+        let nikos = bp.db.create_user(bp.core.User { user_login: "nikos", user_nicename: "nikos", user_email: "n@x.gr", display_name: "Νίκος" })?
+        let news = srt_term("category", "Ειδήσεις", "news", 0)?
+        let greece = srt_term("category", "Ελλάδα", "greece", news.term_id)?
+        let in_title = bp.db.create_post(bp.core.Post { post_title: "Εκλογές στην Αθήνα", post_name: "title", post_author: maria.id, post_date: "2025-01-10T10:00:00" })?
+        let in_excerpt = bp.db.create_post(bp.core.Post { post_title: "Τι έγινε σήμερα", post_excerpt: "Όλα για τις εκλογές", post_name: "excerpt", post_author: nikos.id, post_date: "2026-12-20T10:00:00" })?
+        let _ = bp.db.create_post(bp.core.Post { post_title: "Εκλογές: πρόχειρο", post_name: "draft", post_status: "draft" })?
+        let _ = bp.db.create_post(bp.core.Post { post_type: "page", post_title: "Εκλογές", post_name: "page", post_author: maria.id, post_date: "2026-12-10T10:00:00" })?
+        bp.db.set_post_terms(in_title, "category", [greece.term_id])?
+        bp.db.set_post_terms(in_excerpt, "category", [news.term_id])?
 
-        let r = srt_find(db, "εκλογες")?
+        let r = srt_find("εκλογες")?
         // A word in the headline beats the same word in a much newer excerpt.
         assert srt_slugs(r) == ["title", "excerpt"] && r.hits[0].score > r.hits[1].score
         assert r.total == 2 && r.total_pages == 1
@@ -113,24 +116,25 @@ test "live search: ranking, filters, facets and pages" {
         assert [f.key.clone() for f in r.facets.months] == ["2026-12", "2025-01"]
         assert r.facets.authors.len() == 2 && r.facets.post_types.len() == 1 && r.facets.post_types[0].count == 2
         let base = SearchQuery { text: "εκλογές" }
-        assert srt_slugs(search_articles(db, SearchQuery { orderby: "date", ..base.clone() })?) == ["excerpt", "title"]
-        assert srt_slugs(search_articles(db, SearchQuery { author: .Some(nikos.id), ..base.clone() })?) == ["excerpt"]
+        assert srt_slugs(search_articles(SearchQuery { orderby: "date", ..base.clone() })?) == ["excerpt", "title"]
+        assert srt_slugs(search_articles(SearchQuery { author: .Some(nikos.id), ..base.clone() })?) == ["excerpt"]
         // A category covers its subcategories.
-        assert search_articles(db, SearchQuery { category: .Some(news.term_id), ..base.clone() })?.total == 2
-        assert srt_slugs(search_articles(db, SearchQuery { category: .Some(greece.term_id), ..base.clone() })?) == ["title"]
-        assert search_articles(db, SearchQuery { category: .Some(987_654), ..base.clone() })?.total == 0
-        assert srt_slugs(search_articles(db, SearchQuery { after: .Some("2026-01-01"), ..base.clone() })?) == ["excerpt"]
-        assert srt_slugs(search_articles(db, SearchQuery { before: .Some("2026-01-01T00:00:00"), ..base.clone() })?) == ["title"]
-        assert srt_slugs(search_articles(db, SearchQuery { post_types: ["page"], ..base.clone() })?) == ["page"]
-        assert search_articles(db, SearchQuery { post_types: [], ..base.clone() })?.total == 3
+        assert search_articles(SearchQuery { category: .Some(news.term_id), ..base.clone() })?.total == 2
+        assert srt_slugs(search_articles(SearchQuery { category: .Some(greece.term_id), ..base.clone() })?) == ["title"]
+        assert search_articles(SearchQuery { category: .Some(987_654), ..base.clone() })?.total == 0
+        assert srt_slugs(search_articles(SearchQuery { after: .Some("2026-01-01"), ..base.clone() })?) == ["excerpt"]
+        assert srt_slugs(search_articles(SearchQuery { before: .Some("2026-01-01T00:00:00"), ..base.clone() })?) == ["title"]
+        assert srt_slugs(search_articles(SearchQuery { post_types: ["page"], ..base.clone() })?) == ["page"]
+        assert search_articles(SearchQuery { post_types: [], ..base.clone() })?.total == 3
         for d in ["tomorrow", "infinity", "2026-13-01", "'; DROP"] {
-            assert (try search_articles(db, SearchQuery { after: .Some(d.clone()), ..base.clone() })) is .Err(.BadRequest(_))
+            assert (try search_articles(SearchQuery { after: .Some(d.clone()), ..base.clone() })) is .Err(.BadRequest(_))
         }
-        let second = search_articles(db, SearchQuery { per_page: 1, page: 2, facets: false, ..base.clone() })?
+        let second = search_articles(SearchQuery { per_page: 1, page: 2, facets: false, ..base.clone() })?
         assert srt_slugs(second) == ["excerpt"] && second.total == 2 && second.total_pages == 2 && second.facets.categories.len() == 0
-        let far = search_articles(db, SearchQuery { page: std.i64.MAX, per_page: std.i64.MAX, ..base.clone() })?
+        let far = search_articles(SearchQuery { page: std.i64.MAX, per_page: std.i64.MAX, ..base.clone() })?
         assert far.hits.len() == 0 && far.total == 2
-        assert search_articles(db, SearchQuery { page: -5, per_page: -1, ..base.clone() })?.hits.len() == 1
+        assert search_articles(SearchQuery { page: -5, per_page: -1, ..base.clone() })?.hits.len() == 1
+        }
     }
 }
 
@@ -368,20 +372,20 @@ priv struct SrtNews {
     locked: i64
 }
 
-priv fn srt_news(db: bp.db.Db) -> SrtNews needs { bp.db.Io } fails { bp.core.BpError } {
-    let maria = bp.db.create_user(db, bp.core.User { user_login: "maria", user_nicename: "maria", user_email: "m@x.gr", display_name: "Μαρία" })?
-    let nikos = bp.db.create_user(db, bp.core.User { user_login: "nikos", user_nicename: "nikos", user_email: "n@x.gr", display_name: "Νίκος" })?
-    let news = srt_term(db, "category", "Ειδήσεις", "news", 0)?
-    let greece = srt_term(db, "category", "Ελλάδα", "greece", news.term_id)?
-    let tag = srt_term(db, "post_tag", "ΔΕΘ", "deth", 0)?
-    let title = bp.db.create_post(db, bp.core.Post { post_title: "Εκλογές στην Αθήνα", post_name: "title", post_author: maria.id, post_date: "2025-01-10T10:00:00", post_date_gmt: "2025-01-10T10:00:00", post_content: "<!-- wp:acme/notes --><p>ΜΥΣΤΙΚΟ</p><!-- /wp:acme/notes --><!-- wp:paragraph --><p>Οι κάλπες</p><p>άνοιξαν νωρίς</p><!-- /wp:paragraph -->" })?
-    let excerpt = bp.db.create_post(db, bp.core.Post { post_title: "Τι έγινε σήμερα", post_excerpt: "Όλα για τις εκλογές", post_name: "excerpt", post_author: nikos.id, post_date: "2026-12-20T10:00:00", post_date_gmt: "2026-12-20T10:00:00" })?
-    let page = bp.db.create_post(db, bp.core.Post { post_type: "page", post_title: "Εκλογές", post_name: "page", post_author: maria.id, post_date: "2026-12-10T10:00:00", post_date_gmt: "2026-12-10T10:00:00" })?
-    let draft = bp.db.create_post(db, bp.core.Post { post_title: "Εκλογές: πρόχειρο", post_name: "draft", post_status: "draft" })?
-    let locked = bp.db.create_post(db, bp.core.Post { post_title: "Μόνο για συνδρομητές", post_excerpt: "κλειδωμένο", post_content: "<p>κλειδωμένο</p>", post_name: "locked", post_password: "x", post_author: nikos.id, post_date: "2026-12-01T10:00:00", post_date_gmt: "2026-12-01T10:00:00" })?
-    bp.db.set_post_terms(db, title, "category", [greece.term_id])?
-    bp.db.set_post_terms(db, title, "post_tag", [tag.term_id])?
-    bp.db.set_post_terms(db, excerpt, "category", [news.term_id])?
+priv fn srt_news() -> SrtNews needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
+    let maria = bp.db.create_user(bp.core.User { user_login: "maria", user_nicename: "maria", user_email: "m@x.gr", display_name: "Μαρία" })?
+    let nikos = bp.db.create_user(bp.core.User { user_login: "nikos", user_nicename: "nikos", user_email: "n@x.gr", display_name: "Νίκος" })?
+    let news = srt_term("category", "Ειδήσεις", "news", 0)?
+    let greece = srt_term("category", "Ελλάδα", "greece", news.term_id)?
+    let tag = srt_term("post_tag", "ΔΕΘ", "deth", 0)?
+    let title = bp.db.create_post(bp.core.Post { post_title: "Εκλογές στην Αθήνα", post_name: "title", post_author: maria.id, post_date: "2025-01-10T10:00:00", post_date_gmt: "2025-01-10T10:00:00", post_content: "<!-- wp:acme/notes --><p>ΜΥΣΤΙΚΟ</p><!-- /wp:acme/notes --><!-- wp:paragraph --><p>Οι κάλπες</p><p>άνοιξαν νωρίς</p><!-- /wp:paragraph -->" })?
+    let excerpt = bp.db.create_post(bp.core.Post { post_title: "Τι έγινε σήμερα", post_excerpt: "Όλα για τις εκλογές", post_name: "excerpt", post_author: nikos.id, post_date: "2026-12-20T10:00:00", post_date_gmt: "2026-12-20T10:00:00" })?
+    let page = bp.db.create_post(bp.core.Post { post_type: "page", post_title: "Εκλογές", post_name: "page", post_author: maria.id, post_date: "2026-12-10T10:00:00", post_date_gmt: "2026-12-10T10:00:00" })?
+    let draft = bp.db.create_post(bp.core.Post { post_title: "Εκλογές: πρόχειρο", post_name: "draft", post_status: "draft" })?
+    let locked = bp.db.create_post(bp.core.Post { post_title: "Μόνο για συνδρομητές", post_excerpt: "κλειδωμένο", post_content: "<p>κλειδωμένο</p>", post_name: "locked", post_password: "x", post_author: nikos.id, post_date: "2026-12-01T10:00:00", post_date_gmt: "2026-12-01T10:00:00" })?
+    bp.db.set_post_terms(title, "category", [greece.term_id])?
+    bp.db.set_post_terms(title, "post_tag", [tag.term_id])?
+    bp.db.set_post_terms(excerpt, "category", [news.term_id])?
     SrtNews { maria: maria.id, nikos: nikos.id, news: news.term_id, greece: greece.term_id, title: title.id, excerpt: excerpt.id, page: page.id, draft: draft.id, locked: locked.id }
 }
 
@@ -392,7 +396,8 @@ test "live es: index, sync, bulk load and search against a scripted server" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let (db, schema) = srt_open()?
         defer srt_drop(move db, schema)
-        let n = srt_news(db)?
+        provide { bp.db.Database.Using(db) } {
+        let n = srt_news()?
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 32 })?
         defer std.sys.Net.close_quiet(move listener)
         let es: Mutex<SrtEs> = Mutex.new(SrtEs {})
@@ -406,14 +411,15 @@ test "live es: index, sync, bulk load and search against a scripted server" {
                 let _ = server.join()
             }
             srt_es_index(es, cfg)?
-            srt_es_sync(db, es, cfg, n)
-            srt_es_bulk(db, es, cfg, n)?
-            srt_es_search(db, es, cfg, n)?
+            srt_es_sync(es, cfg, n)
+            srt_es_bulk(es, cfg, n)?
+            srt_es_search(es, cfg, n)?
+        }
         }
     }
 }
 
-priv fn srt_es_index(es: Mutex<SrtEs>, cfg: EsConfig) needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn srt_es_index(es: Mutex<SrtEs>, cfg: EsConfig) needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     // Missing: created, with the Greek analyzers.
     srt_es_rules(es, [SrtRule { line: "HEAD /bp_test", status: 404 }, SrtRule { line: "PUT /bp_test", reply: "{\"acknowledged\":true}" }])
     assert es_ensure_index(cfg, false)?
@@ -456,9 +462,9 @@ priv fn srt_es_index(es: Mutex<SrtEs>, cfg: EsConfig) needs { bp.db.Io } fails {
     assert !empty.ok && empty.status == "green" && empty.error.contains("index_not_found_exception")
 }
 
-priv fn srt_es_sync(db: bp.db.Db, es: Mutex<SrtEs>, cfg: EsConfig, n: SrtNews) needs { bp.db.Io } {
+priv fn srt_es_sync(es: Mutex<SrtEs>, cfg: EsConfig, n: SrtNews) needs { bp.db.Database, bp.db.Io } {
     srt_es_rules(es, [SRT_EXISTS, SrtRule { line: "PUT /bp_test/_doc/", status: 201 }, SrtRule { line: "DELETE /bp_test/_doc/" }])
-    assert es_index_post(db, cfg, n.title)
+    assert es_index_post(cfg, n.title)
     let call = srt_es_calls(es)[1].clone()
     assert call.line == "PUT /bp_test/_doc/${n.title}"
     let d = srt_json(call.body)
@@ -466,18 +472,18 @@ priv fn srt_es_sync(db: bp.db.Db, es: Mutex<SrtEs>, cfg: EsConfig, n: SrtNews) n
     assert srt_dig(d, "category_labels/0").as_str() == .Some("${n.greece}|Ελλάδα") && srt_dig(d, "category_ids").encode() == "[${n.greece}]"
     assert srt_str(d, "author_label") == "${n.maria}|Μαρία" && srt_dig(d, "tag_names").encode() == "[\"ΔΕΘ\"]" && srt_str(d, "slug") == "title"
     // An article behind a password is found by its headline alone.
-    assert es_index_post(db, cfg, n.locked)
+    assert es_index_post(cfg, n.locked)
     let locked = srt_es_calls(es)[3].body.clone()
     assert locked.contains("Μόνο για συνδρομητές") && !locked.contains("κλειδωμένο")
     // Not published, or not there: taken out.
     srt_es_rules(es, [SRT_EXISTS, SrtRule { line: "DELETE /bp_test/_doc/${n.draft}" }, SrtRule { line: "DELETE", status: 404 }])
-    assert es_index_post(db, cfg, n.draft) && es_index_post(db, cfg, 987_654) && es_delete_post(cfg, 987_655)
+    assert es_index_post(cfg, n.draft) && es_index_post(cfg, 987_654) && es_delete_post(cfg, 987_655)
     assert srt_es_lines(es) == ["DELETE /bp_test/_doc/${n.draft}", "DELETE /bp_test/_doc/987654", "DELETE /bp_test/_doc/987655"]
     srt_es_rules(es, [SrtRule { status: 500 }])
-    assert !es_index_post(db, cfg, n.title) && !es_delete_post(cfg, n.title)
+    assert !es_index_post(cfg, n.title) && !es_delete_post(cfg, n.title)
 }
 
-priv fn srt_es_bulk(db: bp.db.Db, es: Mutex<SrtEs>, cfg: EsConfig, n: SrtNews) needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn srt_es_bulk(es: Mutex<SrtEs>, cfg: EsConfig, n: SrtNews) needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     // Four published articles in batches of three. The first answer asks to wait.
     srt_es_rules(es, [
         SrtRule { line: "DELETE /bp_test" }, SrtRule { line: "PUT /bp_test" }, SrtRule { line: "POST /bp_test/_refresh" },
@@ -485,7 +491,7 @@ priv fn srt_es_bulk(db: bp.db.Db, es: Mutex<SrtEs>, cfg: EsConfig, n: SrtNews) n
         SrtRule { line: "POST /bp_test/_bulk", body: "\"_id\":\"${n.locked}\"", reply: "{\"errors\":true,\"items\":[{\"index\":{\"status\":400}}]}" },
         SrtRule { line: "POST /bp_test/_bulk", reply: "{\"errors\":false}" },
     ])
-    let all = es_reindex_all(db, cfg, 3, 0, true)?
+    let all = es_reindex_all(cfg, 3, 0, true)?
     assert all.indexed == 3 && all.failed == 1 && all.batches == 2
     let calls = srt_es_calls(es)
     assert calls.len() == 6 && calls[5].line == "POST /bp_test/_refresh"
@@ -498,24 +504,24 @@ priv fn srt_es_bulk(db: bp.db.Db, es: Mutex<SrtEs>, cfg: EsConfig, n: SrtNews) n
 
     let ok = SrtRule { line: "POST /bp_test/_bulk", reply: "{\"errors\":false}" }
     srt_es_rules(es, [SRT_EXISTS, ok.clone()])
-    let some = es_reindex_all(db, cfg, 2, 3, false)?
+    let some = es_reindex_all(cfg, 2, 3, false)?
     assert some.indexed == 3 && some.failed == 0 && some.batches == 2
     // A refused batch is counted, and the rest still goes through.
     srt_es_rules(es, [SRT_EXISTS, SrtRule { line: "POST /bp_test/_bulk", status: 413, times: 1 }, ok])
-    let part = es_reindex_all(db, cfg, 2, 0, false)?
+    let part = es_reindex_all(cfg, 2, 0, false)?
     assert part.indexed == 2 && part.failed == 2 && part.batches == 2
     // When nothing gets through it stops.
     srt_es_rules(es, [SRT_EXISTS, SrtRule { line: "POST /bp_test/_bulk", status: 413 }])
-    assert (try es_reindex_all(db, cfg, 1, 0, false)) is .Err(.Io(_))
+    assert (try es_reindex_all(cfg, 1, 0, false)) is .Err(.Io(_))
     assert srt_es_calls(es).len() == 4
 }
 
-priv fn srt_es_search(db: bp.db.Db, es: Mutex<SrtEs>, cfg: EsConfig, n: SrtNews) needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn srt_es_search(es: Mutex<SrtEs>, cfg: EsConfig, n: SrtNews) needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     // The order and the scores are the server's; the draft it still lists is left out.
     let hits = "{\"_id\":\"${n.excerpt}\",\"_score\":7.5},{\"_id\":\"${n.draft}\",\"_score\":5},{\"_id\":\"${n.title}\",\"_score\":3.25}"
     let found = "{\"hits\":{\"total\":{\"value\":23},\"hits\":[$hits]},\"aggregations\":{\"categories\":{\"buckets\":[{\"key\":\"${n.greece}|Ελλάδα\",\"doc_count\":20}]},\"months\":{\"buckets\":[{\"key\":\"2026-12\",\"doc_count\":23}]}}}"
     srt_es_rules(es, [SrtRule { line: "POST /bp_test/_search", reply: found.clone() }])
-    let r = search_articles_with_es(db, cfg, SearchQuery { text: " εκλογές  Αθήνα ", category: .Some(n.news), page: 2, before: .Some("2026-12-31") })?
+    let r = search_articles_with_es(cfg, SearchQuery { text: " εκλογές  Αθήνα ", category: .Some(n.news), page: 2, before: .Some("2026-12-31") })?
     assert srt_slugs(r) == ["excerpt", "title"] && r.hits[0].score == 7.5 && r.hits[1].score == 3.25
     assert r.total == 23 && r.total_pages == 3 && !r.fuzzy
     assert r.facets.categories[0].label == "Ελλάδα" && r.facets.categories[0].key == "${n.greece}" && r.facets.months[0].count == 23
@@ -528,28 +534,28 @@ priv fn srt_es_search(db: bp.db.Db, es: Mutex<SrtEs>, cfg: EsConfig, n: SrtNews)
 
     // Nothing found: similar words, unless they are not wanted.
     srt_es_rules(es, [SrtRule { body: "\"fuzziness\":\"AUTO\"", reply: found.clone() }, SrtRule { reply: SRT_NO_HITS }])
-    let near = es_search_articles(db, cfg, SearchQuery { text: "εκλγές" })?
+    let near = es_search_articles(cfg, SearchQuery { text: "εκλγές" })?
     assert near.fuzzy && near.total == 23 && srt_slugs(near) == ["excerpt", "title"] && srt_es_calls(es).len() == 2
-    assert !es_search_articles(db, cfg, SearchQuery { text: "εκλγές", fuzzy: false })?.fuzzy && srt_es_calls(es).len() == 3
+    assert !es_search_articles(cfg, SearchQuery { text: "εκλγές", fuzzy: false })?.fuzzy && srt_es_calls(es).len() == 3
     srt_es_rules(es, [SrtRule { reply: SRT_NO_HITS }])
-    let none = es_search_articles(db, cfg, SearchQuery { text: "ξψζθ" })?
+    let none = es_search_articles(cfg, SearchQuery { text: "ξψζθ" })?
     assert !none.fuzzy && none.total == 0 && none.hits.len() == 0
 
     // Nothing is asked for an empty query or a bad date, and a bad date does not fall back.
     srt_es_rules(es, [SrtRule { reply: found.clone() }])
-    assert es_search_articles(db, cfg, SearchQuery { text: " \0 " })?.total == 0
-    assert (try search_articles_with_es(db, cfg, SearchQuery { text: "x", after: .Some("tomorrow") })) is .Err(.BadRequest(_))
+    assert es_search_articles(cfg, SearchQuery { text: " \0 " })?.total == 0
+    assert (try search_articles_with_es(cfg, SearchQuery { text: "x", after: .Some("tomorrow") })) is .Err(.BadRequest(_))
     assert srt_es_calls(es).len() == 0
     // Past the window there are totals but no hits.
-    let _ = es_search_articles(db, cfg, SearchQuery { text: "x", page: std.i64.MAX, per_page: std.i64.MAX })?
+    let _ = es_search_articles(cfg, SearchQuery { text: "x", page: std.i64.MAX, per_page: std.i64.MAX })?
     let far = srt_json(srt_es_calls(es)[0].body)
     assert srt_dig(far, "from").as_i64() == .Some(0) && srt_dig(far, "size").as_i64() == .Some(0)
 
     // Refusals and nonsense: PostgreSQL answers.
     for rule in [SrtRule { status: 503 }, SrtRule { status: 404, reply: "{\"error\":{\"type\":\"index_not_found_exception\"}}" }, SrtRule { reply: "<html>" }] {
         srt_es_rules(es, [rule.clone()])
-        assert (try es_search_articles(db, cfg, SearchQuery { text: "εκλογές" })) is .Err(.Io(_))
-        assert srt_slugs(search_articles_with_es(db, cfg, SearchQuery { text: "εκλογές" })?) == ["title", "excerpt"]
+        assert (try es_search_articles(cfg, SearchQuery { text: "εκλογές" })) is .Err(.Io(_))
+        assert srt_slugs(search_articles_with_es(cfg, SearchQuery { text: "εκλογές" })?) == ["title", "excerpt"]
     }
 }
 
@@ -557,17 +563,19 @@ test "live es: PostgreSQL answers when Elasticsearch is off or away" {
     provide { std.sys.Host } {
         let (db, schema) = srt_open()?
         defer srt_drop(move db, schema)
-        let n = srt_news(db)?
+        provide { bp.db.Database.Using(db) } {
+        let n = srt_news()?
         let away = EsConfig { url: "http://127.0.0.1:1", timeout_ms: 1_000 }
         for cfg in [EsConfig {}, away.clone(), EsConfig { url: "not an address" }, EsConfig { index: "*", ..away.clone() }, EsConfig { api_key: "a\r\nX: y", ..away.clone() }] {
-            let r = search_articles_with_es(db, cfg, SearchQuery { text: "ΕΚΛΟΓΕΣ" })?
+            let r = search_articles_with_es(cfg, SearchQuery { text: "ΕΚΛΟΓΕΣ" })?
             assert srt_slugs(r) == ["title", "excerpt"] && r.total == 2 && r.facets.categories.len() == 2
-            assert (try search_articles_with_es(db, cfg, SearchQuery { text: "x", before: .Some("2026-13-01") })) is .Err(.BadRequest(_))
+            assert (try search_articles_with_es(cfg, SearchQuery { text: "x", before: .Some("2026-13-01") })) is .Err(.BadRequest(_))
             let h = es_health(cfg)
             assert !h.ok && !h.error.is_empty() && !h.error.contains("X: y")
-            assert !es_index_post(db, cfg, n.title) && !es_delete_post(cfg, n.title)
+            assert !es_index_post(cfg, n.title) && !es_delete_post(cfg, n.title)
         }
-        assert (try es_reindex_all(db, away, 10, 0, false)) is .Err(.Io(_))
+        assert (try es_reindex_all(away, 10, 0, false)) is .Err(.Io(_))
         assert es_health(EsConfig {}).error == "Elasticsearch is not configured"
+        }
     }
 }

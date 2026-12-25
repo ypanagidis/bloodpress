@@ -235,26 +235,26 @@ priv const PLACEHOLDER: str = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\
 /// A missing one is made at random the first time and kept, so that logins survive a restart and
 /// several servers of one site agree. No default from the source code is ever used: whoever knows
 /// the secrets can log in as anyone.
-pub fn fill_secrets(db: bp.db.Db, s: bp.core.SecretKeys) -> bp.core.SecretKeys needs { bp.db.Io } fails { bp.core.BpError } {
+pub fn fill_secrets(s: bp.core.SecretKeys) -> bp.core.SecretKeys needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     let out = s.clone()
-    fill_secret(db, "auth_key", mut out.auth_key)?
-    fill_secret(db, "secure_auth_key", mut out.secure_auth_key)?
-    fill_secret(db, "logged_in_key", mut out.logged_in_key)?
-    fill_secret(db, "nonce_key", mut out.nonce_key)?
-    fill_secret(db, "auth_salt", mut out.auth_salt)?
-    fill_secret(db, "secure_auth_salt", mut out.secure_auth_salt)?
-    fill_secret(db, "logged_in_salt", mut out.logged_in_salt)?
-    fill_secret(db, "nonce_salt", mut out.nonce_salt)?
-    fill_secret(db, "jwt_secret", mut out.jwt_secret)?
+    fill_secret("auth_key", mut out.auth_key)?
+    fill_secret("secure_auth_key", mut out.secure_auth_key)?
+    fill_secret("logged_in_key", mut out.logged_in_key)?
+    fill_secret("nonce_key", mut out.nonce_key)?
+    fill_secret("auth_salt", mut out.auth_salt)?
+    fill_secret("secure_auth_salt", mut out.secure_auth_salt)?
+    fill_secret("logged_in_salt", mut out.logged_in_salt)?
+    fill_secret("nonce_salt", mut out.nonce_salt)?
+    fill_secret("jwt_secret", mut out.jwt_secret)?
     out
 }
 
-priv fn fill_secret(db: bp.db.Db, name: str, mut value: str) needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn fill_secret(name: str, mut value: str) needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     if !value.is_empty() { return }
     let made = bp.core.random_hex(32) catch { std.os.Errno { .. } => fail .Internal("no random numbers") }
     // Of two servers starting together, the first decides.
-    let _ = db.exec("INSERT INTO bp_options AS o (option_name, option_value, autoload) VALUES ($1, $2, false) ON CONFLICT (option_name) DO UPDATE SET option_value = EXCLUDED.option_value WHERE o.option_value = ''", [bp.db.p_str(name), bp.db.p_str(made)], 0)?
-    value = bp.db.get_option(db, name)? ?? made
+    let _ = bp.db.Database.exec("INSERT INTO bp_options AS o (option_name, option_value, autoload) VALUES ($1, $2, false) ON CONFLICT (option_name) DO UPDATE SET option_value = EXCLUDED.option_value WHERE o.option_value = ''", [bp.db.p_str(name), bp.db.p_str(made)], 0)?
+    value = bp.db.get_option(name)? ?? made
 }
 
 // ---------------------------------------------------------------------------

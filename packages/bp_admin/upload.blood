@@ -358,7 +358,7 @@ priv fn store_upload(env: AdminEnv, c: AdminCtx, parent: i64) -> bp.core.Post ne
     let dot = std.text.rfind(given, ".") ?? given.len()
     let title = clean_text(given[..dot].clone())
     let stem = main[..std.text.rfind(file, ".") ?? file.len()].clone()
-    let made = bp.db.create_post(env.rest.db, bp.core.Post {
+    let made = bp.db.create_post(bp.core.Post {
         post_author: c.user.id
         post_type: "attachment"
         post_status: "inherit"
@@ -370,8 +370,8 @@ priv fn store_upload(env: AdminEnv, c: AdminCtx, parent: i64) -> bp.core.Post ne
         comment_status: if option(c, "default_comment_status") == "open" { "open" } else { "closed" }
         ping_status: "closed"
     })?
-    bp.db.set_postmeta(env.rest.db, made.id, "_wp_attached_file", "$sub_dir$main")?
-    bp.db.set_postmeta(env.rest.db, made.id, "_wp_attachment_metadata", meta.encode())?
+    bp.db.set_postmeta(made.id, "_wp_attached_file", "$sub_dir$main")?
+    bp.db.set_postmeta(made.id, "_wp_attachment_metadata", meta.encode())?
     made
 }
 
@@ -389,7 +389,7 @@ priv fn free_slug(env: AdminEnv, slug: str) -> str needs { bp.rest.RestServices 
     let out = base.clone()
     let n: i64 = 1
     while n < 1000 {
-        let res = env.rest.db.query("SELECT 1 FROM bp_posts WHERE post_name = $1 LIMIT 1", [bp.db.p_str(out)], 0)?
+        let res = bp.db.Database.query("SELECT 1 FROM bp_posts WHERE post_name = $1 LIMIT 1", [bp.db.p_str(out)], 0)?
         if res.rows.len() == 0 { return out }
         n += 1
         out = "$base-$n"
@@ -500,7 +500,7 @@ priv fn load_media(env: AdminEnv, p: bp.core.Post) -> MediaItem needs { bp.rest.
     let file = ""
     let alt = ""
     let meta = bp.blocks.J.obj()
-    for m in bp.db.get_all_postmeta(env.rest.db, p.id)? {
+    for m in bp.db.get_all_postmeta(p.id)? {
         match m.meta_key {
             "_wp_attached_file" => { file = m.meta_value.clone() }
             "_wp_attachment_image_alt" => { alt = m.meta_value.clone() }
@@ -572,13 +572,13 @@ priv fn attachment_json(env: AdminEnv, c: AdminCtx, p: bp.core.Post) -> bp.block
     j.set("nonces", nonces)
     j.set("editLink", if may_edit { bp.blocks.J.str(admin_url(env, "post.php?post=${p.id}&action=edit")) } else { no.clone() })
     j.set("meta", no.clone())
-    if bp.db.get_user(env.rest.db, p.post_author)? is .Some(u) {
+    if bp.db.get_user(p.post_author)? is .Some(u) {
         j.set("authorName", bp.blocks.J.str(u.display_name))
         j.set("authorLink", bp.blocks.J.str(if u.id == c.user.id { admin_url(env, "profile.php") } else { admin_url(env, "user-edit.php?user_id=${u.id}") }))
     } else {
         j.set("authorName", bp.blocks.J.str("(no author)"))
     }
-    if p.post_parent > 0 && bp.db.get_post(env.rest.db, p.post_parent)? is .Some(parent) && bp.core.user_can_read_post(c.user, parent) {
+    if p.post_parent > 0 && bp.db.get_post(p.post_parent)? is .Some(parent) && bp.core.user_can_read_post(c.user, parent) {
         j.set("uploadedToTitle", bp.blocks.J.str(shown_title(parent)))
         j.set("uploadedToLink", bp.blocks.J.str(admin_url(env, "post.php?post=${parent.id}&action=edit")))
     }
@@ -657,7 +657,7 @@ priv fn handle_async_upload(env: AdminEnv, c: AdminCtx) -> http.Response needs {
     let problem = ""
     if !can(c, "upload_files") { problem = "Sorry, you are not allowed to upload files." }
     if problem.is_empty() && parent > 0 {
-        let p = bp.db.get_post(env.rest.db, parent)?
+        let p = bp.db.get_post(parent)?
         let ok = if p is .Some(x) { bp.core.user_can_edit_post(c.user, x) } else { false }
         if !ok { problem = "Sorry, you are not allowed to attach files to this post." }
     }

@@ -80,7 +80,7 @@ priv fn archive_links(x: Cx, kind: str) -> Vec<(str, str, i64)> needs { RestServ
     let home = home_url(x)
     let part = match kind { "yearly" => "year", "daily" => "day", "weekly" => "week", _ => "month" }
     let out: Vec<(str, str, i64)> = []
-    let res = x.env.db.query("SELECT to_char(date_trunc('$part', post_date AT TIME ZONE 'UTC'), 'YYYY-MM-DD'), count(*) FROM bp_posts WHERE post_type = 'post' AND post_status = 'publish' GROUP BY 1 ORDER BY 1 DESC LIMIT 1000", [], 0)?
+    let res = bp.db.Database.query("SELECT to_char(date_trunc('$part', post_date AT TIME ZONE 'UTC'), 'YYYY-MM-DD'), count(*) FROM bp_posts WHERE post_type = 'post' AND post_status = 'publish' GROUP BY 1 ORDER BY 1 DESC LIMIT 1000", [], 0)?
     for row in res.rows {
         let day = bp.db.col_str(row, 0)
         let y = cut(day, 0, 4)
@@ -127,14 +127,14 @@ priv fn calendar_html(x: Cx, a: bp.blocks.J) -> str needs { RestServices } fails
         month = to_int(cut(today, 5, 7))
     }
     let first = "$year-${two(month)}-01"
-    let begins = to_int(bp.db.get_option(x.env.db, "start_of_week")? ?? "1") % 7
+    let begins = to_int(bp.db.get_option("start_of_week")? ?? "1") % 7
     let live = "post_type = 'post' AND post_status = 'publish'"
     let start = bp.core.iso_to_unix("${first}T00:00:00") ?? 0
     let after_month = bp.core.iso_to_unix("${if month == 12 { year + 1 } else { year }}-${two(if month == 12 { 1 } else { month + 1 })}-01T00:00:00") ?? start
     let days = (after_month - start) / 86_400
     let had = [bp.db.p_i64(start), bp.db.p_i64(after_month)]
-    let with_posts: Vec<i64> = [bp.db.col_i64(row, 0) for row in x.env.db.query("SELECT DISTINCT extract(day FROM post_date AT TIME ZONE 'UTC')::bigint FROM bp_posts WHERE $live AND post_date >= to_timestamp($1::bigint) AND post_date < to_timestamp($2::bigint)", had, 0)?.rows]
-    let near = x.env.db.query("SELECT to_char(max(post_date) FILTER (WHERE post_date < to_timestamp($1::bigint)) AT TIME ZONE 'UTC', 'YYYY-MM'), to_char(min(post_date) FILTER (WHERE post_date >= to_timestamp($2::bigint)) AT TIME ZONE 'UTC', 'YYYY-MM') FROM bp_posts WHERE $live", had, 0)?
+    let with_posts: Vec<i64> = [bp.db.col_i64(row, 0) for row in bp.db.Database.query("SELECT DISTINCT extract(day FROM post_date AT TIME ZONE 'UTC')::bigint FROM bp_posts WHERE $live AND post_date >= to_timestamp($1::bigint) AND post_date < to_timestamp($2::bigint)", had, 0)?.rows]
+    let near = bp.db.Database.query("SELECT to_char(max(post_date) FILTER (WHERE post_date < to_timestamp($1::bigint)) AT TIME ZONE 'UTC', 'YYYY-MM'), to_char(min(post_date) FILTER (WHERE post_date >= to_timestamp($2::bigint)) AT TIME ZONE 'UTC', 'YYYY-MM') FROM bp_posts WHERE $live", had, 0)?
     let head = ""
     for i in 0..7 {
         let name = DAY_NAMES[((begins + i.to_i64()) % 7).to_u64()]
@@ -180,7 +180,7 @@ priv fn avatar_img(email: str, size: i64, alt: str, class: str) -> str {
 priv fn avatar_html(x: Cx, ctx: bp.blocks.RenderContext, a: bp.blocks.J) -> str needs { RestServices } fails { bp.core.BpError } {
     let id = a.i64_or("userId", 0)
     if id == 0 { if ctx.post is .Some(p) { id = p.post_author } }
-    let .Some(u) = bp.db.get_user(x.env.db, id)? else { return "" }
+    let .Some(u) = bp.db.get_user(id)? else { return "" }
     let img = avatar_img(u.user_email, std.num.clamp(a.i64_or("size", 96), 1, 1024), "${u.display_name} Avatar", "wp-block-avatar__image")
     let target = a.str_at(["linkTarget"])
     "<div class=\"${wrapper_class("core/avatar", a, "")}\">${if a.truthy("isLink") { "<a href=\"${esc_html(home_url(x))}/author/${u.user_nicename}/\" target=\"${esc_html(if target.len() > 0 { target } else { "_self" })}\" class=\"wp-block-avatar__link\">$img</a>" } else { img }}</div>"
@@ -188,17 +188,17 @@ priv fn avatar_html(x: Cx, ctx: bp.blocks.RenderContext, a: bp.blocks.J) -> str 
 
 priv fn latest_comments_html(x: Cx, a: bp.blocks.J) -> str needs { RestServices } fails { bp.core.BpError } {
     let shown = if a.has("displayExcerpt") { if a.truthy("displayExcerpt") { "excerpt" } else { "none" } } else if a.str_at(["displayContent"]).len() > 0 { a.str_at(["displayContent"]) } else { "excerpt" }
-    let res = x.env.db.query("SELECT c.comment_id, c.comment_post_id, c.comment_author, c.comment_author_email, c.comment_author_url, to_char(c.comment_date AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS'), c.comment_content, c.user_id FROM bp_comments c JOIN bp_posts p ON p.id = c.comment_post_id WHERE c.comment_approved = '1' AND c.comment_type IN ('comment', '', 'pingback', 'trackback') AND p.post_status = 'publish' ORDER BY c.comment_date_gmt DESC, c.comment_id DESC LIMIT ${std.num.clamp(a.i64_or("commentsToShow", 5), 1, 100)}", [], 0)?
+    let res = bp.db.Database.query("SELECT c.comment_id, c.comment_post_id, c.comment_author, c.comment_author_email, c.comment_author_url, to_char(c.comment_date AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS'), c.comment_content, c.user_id FROM bp_comments c JOIN bp_posts p ON p.id = c.comment_post_id WHERE c.comment_approved = '1' AND c.comment_type IN ('comment', '', 'pingback', 'trackback') AND p.post_status = 'publish' ORDER BY c.comment_date_gmt DESC, c.comment_id DESC LIMIT ${std.num.clamp(a.i64_or("commentsToShow", 5), 1, 100)}", [], 0)?
     let class = "${if a.truthy("displayAvatar") { "has-avatars " } else { "" }}${if a.truthy("displayDate") { "has-dates " } else { "" }}${if shown != "none" { "has-excerpts " } else { "" }}"
     if res.rows.len() == 0 { return "<div class=\"${wrapper_class("core/latest-comments", a, "${class}no-comments")}\">No comments to show.</div>" }
     let items = ""
     for row in res.rows {
-        let .Some(p) = bp.db.get_post(x.env.db, bp.db.col_i64(row, 1))? else { continue }
+        let .Some(p) = bp.db.get_post(bp.db.col_i64(row, 1))? else { continue }
         items.push("<li class=\"wp-block-latest-comments__comment\">")
         if a.truthy("displayAvatar") { items.push(avatar_img(bp.db.col_str(row, 3), 48, "", "wp-block-latest-comments__comment-avatar")) }
         let name = if bp.db.col_str(row, 2).len() > 0 { esc_html(bp.db.col_str(row, 2)) } else { "Anonymous" }
         let url = clean_url(bp.db.col_str(row, 4))
-        if url.len() == 0 && bp.db.col_i64(row, 7) > 0 { if bp.db.get_user(x.env.db, bp.db.col_i64(row, 7))? is .Some(u) { url = "${home_url(x)}/author/${u.user_nicename}/" } }
+        if url.len() == 0 && bp.db.col_i64(row, 7) > 0 { if bp.db.get_user(bp.db.col_i64(row, 7))? is .Some(u) { url = "${home_url(x)}/author/${u.user_nicename}/" } }
         let who = if url.len() > 0 { "<a class=\"wp-block-latest-comments__comment-author\" href=\"${esc_html(url)}\">$name</a>" } else { "<span class=\"wp-block-latest-comments__comment-author\">$name</span>" }
         let title = if p.post_title.len() > 0 { shown_title(p) } else { "(no title)" }
         items.push("<article><footer class=\"wp-block-latest-comments__comment-meta\">$who on <a class=\"wp-block-latest-comments__comment-link\" href=\"${esc_html(post_link(x, p)?)}#comment-${bp.db.col_i64(row, 0)}\">$title</a>")

@@ -157,7 +157,7 @@ priv fn apply_author(x: Cx, r: Req, pt: bp.core.PostTypeDef, old: bp.core.Post, 
     let author = p_int(r, "author")
     if author == 0 || !pt.supports.contains("author") { return }
     if author != uid(x) && author != old.post_author {
-        if bp.db.get_user(x.env.db, author)? is .None { fail err("rest_invalid_author", "Invalid author ID.", 400) }
+        if bp.db.get_user(author)? is .None { fail err("rest_invalid_author", "Invalid author ID.", 400) }
     }
     p.post_author = author
 }
@@ -165,10 +165,10 @@ priv fn apply_author(x: Cx, r: Req, pt: bp.core.PostTypeDef, old: bp.core.Post, 
 /// The parent, 0 when it would make the post its own ancestor.
 priv fn checked_parent(x: Cx, old: bp.core.Post, parent: i64) -> i64 needs { RestServices } fails { RestErr, bp.core.BpError } {
     if parent == 0 { return 0 }
-    if bp.db.get_post(x.env.db, parent)? is .None { fail err("rest_post_invalid_id", "Invalid post parent ID.", 400) }
+    if bp.db.get_post(parent)? is .None { fail err("rest_post_invalid_id", "Invalid post parent ID.", 400) }
     if old.id == 0 { return parent }
     let sql = "WITH RECURSIVE up AS (SELECT id, post_parent FROM bp_posts WHERE id = $1 UNION SELECT p.id, p.post_parent FROM bp_posts p JOIN up ON p.id = up.post_parent) SELECT 1 FROM up WHERE id = $2"
-    let loops = x.env.db.query(sql, [bp.db.p_i64(parent), bp.db.p_i64(old.id)], 0)?
+    let loops = bp.db.Database.query(sql, [bp.db.p_i64(parent), bp.db.p_i64(old.id)], 0)?
     if loops.rows.len() > 0 { 0 } else { parent }
 }
 
@@ -182,7 +182,7 @@ priv fn checked_template(x: Cx, pt: bp.core.PostTypeDef, old: bp.core.Post, temp
 /// `set_post_thumbnail()`: an unknown id changes nothing, and a file that is no image removes it.
 priv fn checked_thumbnail(x: Cx, old: bp.core.Post, id: i64) -> i64 needs { RestServices } fails { bp.core.BpError } {
     if id <= 0 { return 0 }
-    let .Some(m) = bp.db.get_post(x.env.db, id)? else { return old.featured_media }
+    let .Some(m) = bp.db.get_post(id)? else { return old.featured_media }
     if m.post_type == "attachment" && m.post_mime_type.starts_with("image/") { id } else { 0 }
 }
 
@@ -217,7 +217,7 @@ priv fn clean_footnotes(x: Cx, s: str) -> str {
 /// `get_default_comment_status()`
 priv fn default_reply_status(x: Cx, pt: bp.core.PostTypeDef, feature: str, option: str) -> str needs { RestServices } fails { bp.core.BpError } {
     if pt.slug == "page" || !pt.supports.contains(feature) { return "closed" }
-    bp.db.get_option(x.env.db, option)? ?? "open"
+    bp.db.get_option(option)? ?? "open"
 }
 
 priv fn is_floating(status: str) -> bool { status == "draft" || status == "pending" || status == "auto-draft" }
@@ -266,7 +266,7 @@ priv fn to_utc(x: Cx, local: str) -> str needs { RestServices } fails { bp.core.
     let zone = x.env.config.timezone_string
     let at = bp.core.iso_to_unix(local) ?? x.now
     if zone.len() == 0 || zone == "UTC" { return bp.core.unix_to_iso(at - ((std.num.parse_f64(x.env.config.gmt_offset) ?? 0.0) * 3600.0).to_i64()) }
-    let res = x.env.db.query("SELECT to_char(($1::text::timestamp AT TIME ZONE $2) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS')", [bp.db.p_str(local), bp.db.p_str(zone)], 0)?
+    let res = bp.db.Database.query("SELECT to_char(($1::text::timestamp AT TIME ZONE $2) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS')", [bp.db.p_str(local), bp.db.p_str(zone)], 0)?
     if res.rows.len() == 0 { local.clone() } else { bp.db.col_str(res.rows[0], 0) }
 }
 
@@ -292,16 +292,16 @@ priv fn posts_changed(x: Cx) needs { RestServices } { for g in ["posts", "terms"
 priv fn save_terms(x: Cx, r: Req, pt: bp.core.PostTypeDef, p: bp.core.Post) needs { RestServices } fails { bp.core.BpError } {
     for t in rest_taxonomies(x.env, pt) {
         let base = rest_base(t.slug, t.rest_base)
-        if given(r, base) { bp.db.set_post_terms(x.env.db, p, t.slug, p_ints(r, base))? }
+        if given(r, base) { bp.db.set_post_terms(p, t.slug, p_ints(r, base))? }
     }
 }
 
 /// Has the scheduler publish the post when its time comes, or forgets about it.
 priv fn schedule_publish(x: Cx, p: bp.core.Post, was: str) needs { RestServices } fails { bp.core.BpError } {
     if p.post_status != "future" && was != "future" { return }
-    let _ = x.env.db.exec("DELETE FROM bp_cron_jobs WHERE hook = 'publish_future_post' AND args = jsonb_build_array($1::bigint)", [bp.db.p_i64(p.id)], 0)?
+    let _ = bp.db.Database.exec("DELETE FROM bp_cron_jobs WHERE hook = 'publish_future_post' AND args = jsonb_build_array($1::bigint)", [bp.db.p_i64(p.id)], 0)?
     if p.post_status == "future" {
-        let _ = x.env.db.exec("INSERT INTO bp_cron_jobs (hook, args, run_at) VALUES ('publish_future_post', jsonb_build_array($1::bigint), $2::text::timestamp AT TIME ZONE 'UTC')", [bp.db.p_i64(p.id), bp.db.p_str(p.post_date_gmt)], 0)?
+        let _ = bp.db.Database.exec("INSERT INTO bp_cron_jobs (hook, args, run_at) VALUES ('publish_future_post', jsonb_build_array($1::bigint), $2::text::timestamp AT TIME ZONE 'UTC')", [bp.db.p_i64(p.id), bp.db.p_str(p.post_date_gmt)], 0)?
     }
 }
 
@@ -315,7 +315,7 @@ priv fn settle_identity(x: Cx, mut p: bp.core.Post) needs { RestServices } fails
             t => "${home_url(x)}/?post_type=$t&#038;p=${p.id}"
         }
     }
-    let _ = x.env.db.exec("UPDATE bp_posts SET post_name = $2, guid = $3 WHERE id = $1", [bp.db.p_i64(p.id), bp.db.p_str(p.post_name), bp.db.p_str(p.guid)], 0)?
+    let _ = bp.db.Database.exec("UPDATE bp_posts SET post_name = $2, guid = $3 WHERE id = $1", [bp.db.p_i64(p.id), bp.db.p_str(p.post_name), bp.db.p_str(p.guid)], 0)?
 }
 
 priv fn created(x: Cx, r: Req, p: bp.core.Post) -> Out needs { RestServices } fails { bp.core.BpError } {
@@ -331,11 +331,11 @@ priv fn create_post(x: Cx, mut r: Req) -> Out needs { RestServices } fails { Res
     if is_blank(pt, p) { fail err("empty_content", "Content, title, and excerpt are empty.", 400) }
     apply_dates(x, r, blank, mut p)?
     apply_slug(x, r, pt, mut p)?
-    let made = bp.db.create_post(x.env.db, p)?
+    let made = bp.db.create_post(p)?
     settle_identity(x, mut made)?
     if pt.slug == "post" && !given(r, "categories") {
-        let fallback = to_int(bp.db.get_option(x.env.db, "default_category")? ?? "0")
-        if fallback > 0 { bp.db.set_post_terms(x.env.db, made, "category", [fallback])? }
+        let fallback = to_int(bp.db.get_option("default_category")? ?? "0")
+        if fallback > 0 { bp.db.set_post_terms(made, "category", [fallback])? }
     }
     save_terms(x, r, pt, made)?
     schedule_publish(x, made, "")?
@@ -347,7 +347,7 @@ priv fn create_post(x: Cx, mut r: Req) -> Out needs { RestServices } fails { Res
 /// `wp_save_post_revision()`: a post gets a revision when it differs from the latest one.
 priv fn needs_revision(x: Cx, pt: bp.core.PostTypeDef, p: bp.core.Post) -> bool needs { RestServices } fails { bp.core.BpError } {
     if !pt.supports.contains("revisions") || p.post_status == "auto-draft" { return false }
-    let res = x.env.db.query("SELECT post_title, post_content, post_excerpt, meta ->> 'footnotes' FROM bp_post_revisions WHERE post_id = $1 AND is_autosave = false ORDER BY created_at DESC, id DESC LIMIT 1", [bp.db.p_i64(p.id)], 0)?
+    let res = bp.db.Database.query("SELECT post_title, post_content, post_excerpt, meta ->> 'footnotes' FROM bp_post_revisions WHERE post_id = $1 AND is_autosave = false ORDER BY created_at DESC, id DESC LIMIT 1", [bp.db.p_i64(p.id)], 0)?
     if res.rows.len() == 0 { return true }
     let last = res.rows[0].view_of()
     let notes = (bp.blocks.J.parse(p.meta_json) ?? bp.blocks.J.obj()).str_at(["footnotes"])
@@ -361,12 +361,12 @@ priv fn save_post(x: Cx, r: Req, pt: bp.core.PostTypeDef, old: bp.core.Post, rev
     apply_dates(x, r, old, mut p)?
     apply_slug(x, r, pt, mut p)?
     if given(r, "categories") && !p_ints(r, "categories").contains(p.primary_category_id) { p.primary_category_id = 0 }
-    let saved = bp.db.update_post(x.env.db, old, p, revise && needs_revision(x, pt, p)?, uid(x))?
+    let saved = bp.db.update_post(old, p, revise && needs_revision(x, pt, p)?, uid(x))?
     if saved.post_name.len() == 0 || saved.guid.len() == 0 { settle_identity(x, mut saved)? }
     // An auto-draft becomes a post only now, and gets the category a new post would have.
     if pt.slug == "post" && old.post_status == "auto-draft" && saved.post_status != "auto-draft" && !given(r, "categories") {
-        let fallback = to_int(bp.db.get_option(x.env.db, "default_category")? ?? "0")
-        if fallback > 0 && bp.db.get_post_terms(x.env.db, saved.id, "category")?.len() == 0 { bp.db.set_post_terms(x.env.db, saved, "category", [fallback])? }
+        let fallback = to_int(bp.db.get_option("default_category")? ?? "0")
+        if fallback > 0 && bp.db.get_post_terms(saved.id, "category")?.len() == 0 { bp.db.set_post_terms(saved, "category", [fallback])? }
     }
     save_terms(x, r, pt, saved)?
     if pt.slug == "attachment" { save_alt(x, r, saved.id)? }
@@ -397,14 +397,14 @@ priv fn delete_post(x: Cx, mut r: Req, p: bp.core.Post) -> Out needs { RestServi
         r.f.links = false
         let previous = post_json(x, r, p)?
         if p.post_type == "attachment" { remove_files(x, p)? }
-        bp.db.delete_post(x.env.db, p.id)?
+        bp.db.delete_post(p.id)?
         posts_changed(x)
         return deleted(previous)
     }
     if p.post_type == "nav_menu_item" { fail err("rest_trash_not_supported", "Menu items do not support trashing. Set 'force=true' to delete.", 501) }
     if p.post_type == "attachment" { fail err("rest_trash_not_supported", "The post does not support trashing. Set 'force=true' to delete.", 501) }
     if p.post_status == "trash" { fail err("rest_already_trashed", "The post has already been deleted.", 410) }
-    let gone = bp.db.trash_post(x.env.db, p.id, uid(x))?
+    let gone = bp.db.trash_post(p.id, uid(x))?
     schedule_publish(x, gone, p.post_status)?
     posts_changed(x)
     Out { body: post_json(x, r, gone)? }

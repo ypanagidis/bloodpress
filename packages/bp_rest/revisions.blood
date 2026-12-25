@@ -62,7 +62,7 @@ priv fn list_revisions(x: Cx, r: Req, parent: bp.core.Post) -> Out needs { RestS
         let n = bind(mut q, bp.db.p_str(p_text(r, "search").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")))
         q.text.push(" AND (bp_norm_text(post_title) LIKE '%' || bp_norm_text($n) || '%' OR bp_norm_text(post_content) LIKE '%' || bp_norm_text($n) || '%')")
     }
-    let total = bp.db.first_i64(x.env.db.query("SELECT count(*) FROM bp_post_revisions WHERE ${q.text}", q.params, 0)?)
+    let total = bp.db.first_i64(bp.db.Database.query("SELECT count(*) FROM bp_post_revisions WHERE ${q.text}", q.params, 0)?)
     let dir = if p_text(r, "order") == "asc" { "ASC" } else { "DESC" }
     let key = match p_text(r, "orderby") {
         "id" => "id"
@@ -78,11 +78,11 @@ priv fn list_revisions(x: Cx, r: Req, parent: bp.core.Post) -> Out needs { RestS
     if total > 0 && p_int(r, "offset") == 0 && page > pages { fail err("rest_revision_invalid_page_number", "The page number requested is larger than the number of pages available.", 400) }
     // A thousand revisions is more than any screen shows; the rest is reached by page.
     let limit = if per_page > 0 { per_page } else { 1000 }
-    let ids = x.env.db.query("SELECT id FROM bp_post_revisions WHERE ${q.text} ORDER BY $key $dir, id $dir LIMIT $limit OFFSET $offset", q.params, 0)?
+    let ids = bp.db.Database.query("SELECT id FROM bp_post_revisions WHERE ${q.text} ORDER BY $key $dir, id $dir LIMIT $limit OFFSET $offset", q.params, 0)?
     let s = new_sink()
     s.w.begin_array()
     for row in ids.rows {
-        if bp.db.get_revision(x.env.db, bp.db.col_i64(row, 0))? is .Some(v) { write_revision(mut s, x, r, pt, rev_of(x, v)?, "")? }
+        if bp.db.get_revision(bp.db.col_i64(row, 0))? is .Some(v) { write_revision(mut s, x, r, pt, rev_of(x, v)?, "")? }
     }
     s.w.end_array()
     let out = Out { body: s.w.finish() }
@@ -91,7 +91,7 @@ priv fn list_revisions(x: Cx, r: Req, parent: bp.core.Post) -> Out needs { RestS
 }
 
 priv fn load_revision(x: Cx, r: Req, parent: bp.core.Post) -> bp.core.Revision needs { RestServices } fails { RestErr, bp.core.BpError } {
-    let .Some(v) = bp.db.get_revision(x.env.db, p_int(r, "id"))? else { fail err("rest_post_invalid_id", "Invalid revision ID.", 404) }
+    let .Some(v) = bp.db.get_revision(p_int(r, "id"))? else { fail err("rest_post_invalid_id", "Invalid revision ID.", 404) }
     if v.post_id != parent.id { fail err("rest_revision_parent_id_mismatch", "The revision does not belong to the specified parent with id of \"${parent.id}\"", 404) }
     v
 }
@@ -120,13 +120,13 @@ priv fn list_autosaves(x: Cx, r: Req, parent: bp.core.Post) -> Out needs { RestS
     let link_to = preview_link(x, parent, true)?
     let s = new_sink()
     s.w.begin_array()
-    for v in bp.db.list_autosaves(x.env.db, parent.id)? { write_revision(mut s, x, r, post_type(r.route), rev_of(x, v)?, link_to)? }
+    for v in bp.db.list_autosaves(parent.id)? { write_revision(mut s, x, r, post_type(r.route), rev_of(x, v)?, link_to)? }
     s.w.end_array()
     Out { body: s.w.finish() }
 }
 
 priv fn get_autosave(x: Cx, r: Req, parent: bp.core.Post) -> Out needs { RestServices } fails { RestErr, bp.core.BpError } {
-    let all = bp.db.list_autosaves(x.env.db, parent.id)?
+    let all = bp.db.list_autosaves(parent.id)?
     if all.len() == 0 { fail err("rest_post_no_autosave", "There is no autosave revision for this post.", 404) }
     let pick = all[0].clone()
     for v in all { if v.id == p_int(r, "id") { pick = v.clone() } }
@@ -138,7 +138,7 @@ priv fn create_autosave(x: Cx, mut r: Req, parent: bp.core.Post) -> Out needs { 
     let pt = post_type(r.route)
     let draft = parent.post_status == "draft" || parent.post_status == "auto-draft"
     let locked = false
-    if bp.db.get_lock(x.env.db, parent.id)? is .Some(l) { locked = l.user_id != uid(x) && l.locked_at > x.now - bp.db.LOCK_WINDOW_SEC }
+    if bp.db.get_lock(parent.id)? is .Some(l) { locked = l.user_id != uid(x) && l.locked_at > x.now - bp.db.LOCK_WINDOW_SEC }
     if draft && parent.post_author == uid(x) && !locked {
         let saved = save_post(x, r, pt, parent, false)?
         set_context(x, mut r, "edit")
@@ -148,8 +148,8 @@ priv fn create_autosave(x: Cx, mut r: Req, parent: bp.core.Post) -> Out needs { 
     let next = apply_request(x, r, pt, parent)?
     set_context(x, mut r, "edit")
     let same = squeeze(next.post_title) == squeeze(parent.post_title) && squeeze(next.post_content) == squeeze(parent.post_content) && squeeze(next.post_excerpt) == squeeze(parent.post_excerpt) && next.meta_json == parent.meta_json
-    if same { for v in bp.db.list_autosaves(x.env.db, parent.id)? { if v.author_id == uid(x) { return revision_out(x, r, v, preview_link(x, parent, true)?)? } } }
-    let saved = bp.db.upsert_autosave(x.env.db, parent.id, uid(x), next.post_title, next.post_content, next.post_excerpt, next.meta_json)?
+    if same { for v in bp.db.list_autosaves(parent.id)? { if v.author_id == uid(x) { return revision_out(x, r, v, preview_link(x, parent, true)?)? } } }
+    let saved = bp.db.upsert_autosave(parent.id, uid(x), next.post_title, next.post_content, next.post_excerpt, next.meta_json)?
     revision_out(x, r, saved, preview_link(x, parent, true)?)?
 }
 

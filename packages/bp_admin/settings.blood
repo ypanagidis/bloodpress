@@ -81,7 +81,7 @@ priv fn clean_option(env: AdminEnv, c: AdminCtx, name: str, value: str) -> Optio
         }
         "timezone_string" => {
             if value.is_empty() { return .Some("") }
-            let known = env.rest.db.query("SELECT 1 FROM pg_timezone_names WHERE name = $1", [bp.db.p_str(value)], 0)?
+            let known = bp.db.Database.query("SELECT 1 FROM pg_timezone_names WHERE name = $1", [bp.db.p_str(value)], 0)?
             if known.rows.len() > 0 { .Some(value.clone()) } else { .None }
         }
         "new_admin_email" => if is_email(value.trim()) { .Some(value.trim()) } else { .None }
@@ -151,8 +151,8 @@ priv fn save_option(env: AdminEnv, c: AdminCtx, name: str, value: str) -> bool n
         return true
     }
     let autoload = name != "moderation_keys" && name != "disallowed_keys"
-    bp.db.set_option(env.rest.db, name, clean, autoload)?
-    if name == "timezone_string" && !clean.is_empty() { bp.db.set_option(env.rest.db, "gmt_offset", "", true)? }
+    bp.db.set_option(name, clean, autoload)?
+    if name == "timezone_string" && !clean.is_empty() { bp.db.set_option("gmt_offset", "", true)? }
     true
 }
 
@@ -161,8 +161,8 @@ priv fn request_admin_email(env: AdminEnv, c: AdminCtx, email: str) needs { bp.r
     let j = bp.blocks.J.obj()
     j.set("hash", bp.blocks.J.str(hash))
     j.set("newemail", bp.blocks.J.str(email))
-    bp.db.set_option(env.rest.db, "adminhash", j.encode(), false)?
-    bp.db.set_option(env.rest.db, "new_admin_email", email, true)?
+    bp.db.set_option("adminhash", j.encode(), false)?
+    bp.db.set_option("new_admin_email", email, true)?
     let blog = bp.core.decode_entities(blog_name(c, env))
     queue_mail(env, email, "[$blog] New Admin Email Address", "Howdy ${c.user.user_login},\r\n\r\nSomeone with administrator capabilities recently requested to have the administration email address changed on this site:\r\n${home_url(env)}\r\n\r\nTo confirm this change, please click on the following link:\r\n${admin_url(env, "options.php?adminhash=$hash")}\r\n\r\nYou can safely ignore and delete this email if you do not want to take this action.\r\n")?
 }
@@ -170,13 +170,13 @@ priv fn request_admin_email(env: AdminEnv, c: AdminCtx, email: str) needs { bp.r
 /// The link in that message.
 priv fn confirm_admin_email(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     need_cap(c, "manage_options")?
-    let saved = bp.blocks.J.parse(bp.db.get_option(env.rest.db, "adminhash")? ?? "") ?? bp.blocks.J.obj()
+    let saved = bp.blocks.J.parse(bp.db.get_option("adminhash")? ?? "") ?? bp.blocks.J.obj()
     let want = saved.str_at(["hash"])
     let email = saved.str_at(["newemail"])
     if want.is_empty() || !is_email(email) || !std.crypto.ct_eq(std.bytes.of_str(want), std.bytes.of_str(get_arg(c, "adminhash"))) { return redirect(admin_url(env, "options-general.php?updated=false")) }
-    bp.db.set_option(env.rest.db, "admin_email", email, true)?
-    let _ = bp.db.delete_option(env.rest.db, "adminhash")?
-    let _ = bp.db.delete_option(env.rest.db, "new_admin_email")?
+    bp.db.set_option("admin_email", email, true)?
+    let _ = bp.db.delete_option("adminhash")?
+    let _ = bp.db.delete_option("new_admin_email")?
     redirect(admin_url(env, "options-general.php?settings-updated=true"))
 }
 
@@ -275,7 +275,7 @@ priv fn handle_discussion(env: AdminEnv, c: AdminCtx) -> http.Response needs { b
     need_cap(c, "manage_options")?
     let v: Map<str, str> = Map.new()
     v.insert("email_hash", bp.core.sha256_hex(std.bytes.of_str(std.text.ascii_lower_str(c.user.user_email.trim()))))
-    for name in ["moderation_keys", "disallowed_keys"] { v.insert(name.clone(), bp.db.get_option(env.rest.db, name)? ?? "") }
+    for name in ["moderation_keys", "disallowed_keys"] { v.insert(name.clone(), bp.db.get_option(name)? ?? "") }
     settings_page(env, c, "Discussion", "options-discussion.php", fill(env, c, DISCUSSION, v))
 }
 
@@ -292,9 +292,9 @@ priv fn handle_permalink(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp
         let form = if post_arg(c, "selection") == "custom" || !has_field(c.req.post, "selection") { post_arg(c, "permalink_structure") } else { post_arg(c, "selection") }
         let clean = clean_permalink(form)
         if !clean.is_empty() && !clean.contains("%") { fail .BadRequest("A structure tag is required when using custom permalinks.") }
-        bp.db.set_option(env.rest.db, "permalink_structure", clean, true)?
+        bp.db.set_option("permalink_structure", clean, true)?
         for name in ["category_base", "tag_base", "wp_random_base"] {
-            if has_field(c.req.post, name) { bp.db.set_option(env.rest.db, name, no_slash(clean_permalink(post_arg(c, name))), true)? }
+            if has_field(c.req.post, name) { bp.db.set_option(name, no_slash(clean_permalink(post_arg(c, name))), true)? }
         }
         return redirect(admin_url(env, "options-permalink.php?settings-updated=true"))
     }
@@ -333,13 +333,13 @@ priv fn handle_privacy(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.r
         let action = post_arg(c, "action")
         if action == "create-privacy-page" {
             need_nonce(env, c, action)?
-            let made = bp.db.create_post(env.rest.db, bp.core.Post { post_author: c.user.id, post_type: "page", post_status: "draft", post_title: "Privacy Policy", post_name: "privacy-policy", comment_status: "closed", ping_status: "closed", post_content: "<!-- wp:heading -->\n<h2 class=\"wp-block-heading\">Who we are</h2>\n<!-- /wp:heading -->\n<!-- wp:paragraph -->\n<p>Our website address is: ${esc(home_url(env))}.</p>\n<!-- /wp:paragraph -->" })?
-            bp.db.set_option(env.rest.db, "wp_page_for_privacy_policy", "${made.id}", true)?
+            let made = bp.db.create_post(bp.core.Post { post_author: c.user.id, post_type: "page", post_status: "draft", post_title: "Privacy Policy", post_name: "privacy-policy", comment_status: "closed", ping_status: "closed", post_content: "<!-- wp:heading -->\n<h2 class=\"wp-block-heading\">Who we are</h2>\n<!-- /wp:heading -->\n<!-- wp:paragraph -->\n<p>Our website address is: ${esc(home_url(env))}.</p>\n<!-- /wp:paragraph -->" })?
+            bp.db.set_option("wp_page_for_privacy_policy", "${made.id}", true)?
             return redirect(admin_url(env, "post.php?post=${made.id}&action=edit"))
         }
         if action == "set-privacy-page" {
             need_nonce(env, c, action)?
-            bp.db.set_option(env.rest.db, "wp_page_for_privacy_policy", "${to_id(post_arg(c, "page_for_privacy_policy"))}", true)?
+            bp.db.set_option("wp_page_for_privacy_policy", "${to_id(post_arg(c, "page_for_privacy_policy"))}", true)?
             return redirect(admin_url(env, "options-privacy.php?updated=1"))
         }
     }
@@ -347,7 +347,7 @@ priv fn handle_privacy(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.r
     let id = option_int(c, "wp_page_for_privacy_policy", 0)
     let v: Map<str, str> = Map.new()
     let links = ""
-    if id > 0 && bp.db.get_post(env.rest.db, id)? is .Some(p) {
+    if id > 0 && bp.db.get_post(id)? is .Some(p) {
         let seen = p.post_status == "publish"
         links = "\t<strong>\n\t\t\t\t<a href=\"${esc_url(admin_url(env, "post.php?post=$id&action=edit"))}\">Edit</a> or <a href=\"${esc_url(permalink(env, c, p))}\">${if seen { "view" } else { "preview" }}</a> your Privacy Policy page content.\t\t\t\t</strong>"
     }

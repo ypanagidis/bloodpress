@@ -49,8 +49,8 @@ priv fn stored_status(s: str) -> str {
 // ---------------------------------------------------------------------------
 
 /// Any comment by id, notes and reactions included.
-pub fn get_comment(db: Db, id: i64) -> Option<bp.core.Comment> needs { Io } fails { bp.core.BpError } {
-    let res = db.query("SELECT ${comment_cols()} FROM bp_comments c WHERE c.comment_id = $1", [p_i64(id)], 0)?
+pub fn get_comment(id: i64) -> Option<bp.core.Comment> needs { Database, Io } fails { bp.core.BpError } {
+    let res = Database.query("SELECT ${comment_cols()} FROM bp_comments c WHERE c.comment_id = $1", [p_i64(id)], 0)?
     if res.rows.len() == 0 { .None } else { .Some(comment_from_row(res.rows[0])) }
 }
 
@@ -110,7 +110,7 @@ priv fn comment_conds(mut ps: Vec<pg.Param>, q: CommentQuery) -> str {
 }
 
 /// Lists comments. With `no_found_rows` both totals are `0`.
-pub fn list_comments(db: Db, q: CommentQuery) -> bp.core.PageResult<bp.core.Comment> needs { Io } fails { bp.core.BpError } {
+pub fn list_comments(q: CommentQuery) -> bp.core.PageResult<bp.core.Comment> needs { Database, Io } fails { bp.core.BpError } {
     let ps: Vec<pg.Param> = []
     let cond = comment_conds(mut ps, q)
     let count_params = ps.clone()
@@ -123,13 +123,13 @@ pub fn list_comments(db: Db, q: CommentQuery) -> bp.core.PageResult<bp.core.Comm
     }
     let w = window_of(bp.core.PostQuery { page: q.page, per_page: q.per_page })
     let sql = "SELECT ${comment_cols()} FROM bp_comments c WHERE $cond ORDER BY $key $dir, c.comment_id $dir${limit_sql(mut ps, w)}"
-    let res = db.query(sql, ps, 0)?
+    let res = Database.query(sql, ps, 0)?
     let items = [comment_from_row(r) for r in res.rows]
     if q.no_found_rows { return bp.core.PageResult<bp.core.Comment> { items, total: 0, total_pages: 0 } }
     let got = items.len().to_i64()
     let total = std.i64.saturating_add(w.offset, got)
     if got == w.limit || (got == 0 && w.offset > 0) {
-        total = first_i64(db.query("SELECT count(*) FROM bp_comments c WHERE $cond", count_params, 0)?)
+        total = first_i64(Database.query("SELECT count(*) FROM bp_comments c WHERE $cond", count_params, 0)?)
     }
     bp.core.PageResult<bp.core.Comment> { items, total, total_pages: page_count(total, w.limit) }
 }
@@ -149,10 +149,10 @@ pub struct CommentCounts {
 }
 
 /// Counts the comments of one post, or of the whole site when `post_id` is `0`.
-pub fn get_comment_counts(db: Db, post_id: i64) -> CommentCounts needs { Io } fails { bp.core.BpError } {
+pub fn get_comment_counts(post_id: i64) -> CommentCounts needs { Database, Io } fails { bp.core.BpError } {
     let ps: Vec<pg.Param> = []
     let on_post = if post_id > 0 { " AND comment_post_id = ${bind(mut ps, p_i64(post_id))}::bigint" } else { "" }
-    let res = db.query("SELECT comment_approved, count(*) FROM bp_comments WHERE comment_type NOT IN $EDITORIAL_TYPES$on_post GROUP BY comment_approved", ps, 0)?
+    let res = Database.query("SELECT comment_approved, count(*) FROM bp_comments WHERE comment_type NOT IN $EDITORIAL_TYPES$on_post GROUP BY comment_approved", ps, 0)?
     let out = CommentCounts {}
     for r in res.rows {
         let n = col_i64(r, 1)
@@ -197,10 +197,10 @@ priv const COMMENT_WRITE_COLS: str = "comment_author, comment_author_email, comm
 priv const COMMENT_WRITE_VALS: str = "$1, $2, $3, $4, $5, $6::int, $7, $8, $9, $10::bigint, $11::bigint, COALESCE(NULLIF($12::text, ''), '{}')::jsonb"
 
 /// Adds a comment and, if it is approved, counts it on its post. Empty dates default to now.
-pub fn create_comment(db: Db, comment: bp.core.Comment) -> bp.core.Comment needs { Io } fails { bp.core.BpError } {
+pub fn create_comment(comment: bp.core.Comment) -> bp.core.Comment needs { Database, Io } fails { bp.core.BpError } {
     // Held and spam comments, the bulk of what arrives, change nothing that is cached.
     let groups: Vec<str> = if stored_status(comment.comment_approved) == "1" { comment_groups() } else { [] }
-    tx_on(db, groups, { c => conn_create_comment(mut c, comment)? })?
+    tx_groups(groups, { c => conn_create_comment(mut c, comment)? })?
 }
 
 priv fn conn_create_comment(mut c: pg.Conn, m: bp.core.Comment) -> bp.core.Comment needs { std.sys.Net, std.sys.Poll } fails { bp.core.BpError } {
@@ -224,8 +224,8 @@ priv fn lock_comment(mut c: pg.Conn, id: i64) -> bp.core.Comment needs { std.sys
 
 /// Saves a comment, moderation status included, and keeps its post's count right. A comment stays
 /// on its post, and empty dates keep the stored ones.
-pub fn update_comment(db: Db, comment: bp.core.Comment) -> bp.core.Comment needs { Io } fails { bp.core.BpError } {
-    tx_on(db, comment_groups(), { c => conn_update_comment(mut c, comment)? })?
+pub fn update_comment(comment: bp.core.Comment) -> bp.core.Comment needs { Database, Io } fails { bp.core.BpError } {
+    tx_groups(comment_groups(), { c => conn_update_comment(mut c, comment)? })?
 }
 
 priv fn conn_update_comment(mut c: pg.Conn, m: bp.core.Comment) -> bp.core.Comment needs { std.sys.Net, std.sys.Poll } fails { bp.core.BpError } {
@@ -246,8 +246,8 @@ priv fn conn_update_comment(mut c: pg.Conn, m: bp.core.Comment) -> bp.core.Comme
 
 /// Deletes a comment for good. Replies move up to its parent, except that a note takes its replies
 /// and reactions with it.
-pub fn delete_comment(db: Db, id: i64) needs { Io } fails { bp.core.BpError } {
-    tx_on(db, comment_groups(), { c => conn_delete_comment(mut c, id)? })?
+pub fn delete_comment(id: i64) needs { Database, Io } fails { bp.core.BpError } {
+    tx_groups(comment_groups(), { c => conn_delete_comment(mut c, id)? })?
 }
 
 priv fn conn_delete_comment(mut c: pg.Conn, id: i64) needs { std.sys.Net, std.sys.Poll } fails { bp.core.BpError } {

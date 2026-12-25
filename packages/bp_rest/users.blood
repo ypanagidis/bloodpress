@@ -65,7 +65,7 @@ priv fn write_user(mut s: Sink, x: Cx, r: Req, u: bp.core.User) needs { RestServ
     if has(f, "meta") {
         let meta = bp.blocks.J.obj()
         if is_edit(r) {
-            let stored = bp.db.get_usermeta(x.env.db, u.id, prefs_key(x))?
+            let stored = bp.db.get_usermeta(u.id, prefs_key(x))?
             let prefs = if stored.len() > 0 { bp.blocks.J.parse(stored[0]) ?? bp.blocks.J.list() } else { bp.blocks.J.list() }
             meta.set("persisted_preferences", php_map(prefs))
         }
@@ -137,7 +137,7 @@ priv fn user_filters(x: Cx, r: Req) -> Sql {
 
 priv fn list_users(x: Cx, r: Req) -> Out needs { RestServices } fails { bp.core.BpError } {
     let q = user_filters(x, r)
-    let total = bp.db.first_i64(x.env.db.query("SELECT count(*) FROM bp_users u WHERE ${q.text}", q.params, 0)?)
+    let total = bp.db.first_i64(bp.db.Database.query("SELECT count(*) FROM bp_users u WHERE ${q.text}", q.params, 0)?)
     let dir = if p_text(r, "order") == "desc" { "DESC" } else { "ASC" }
     let key = match p_text(r, "orderby") {
         "id" => "u.id"
@@ -151,12 +151,12 @@ priv fn list_users(x: Cx, r: Req) -> Out needs { RestServices } fails { bp.core.
     }
     let per_page = std.num.clamp(p_int(r, "per_page"), 1, 100)
     let offset = if p_int(r, "offset") > 0 { p_int(r, "offset") } else { std.i64.saturating_mul(std.num.max(p_int(r, "page"), 1) - 1, per_page) }
-    let res = x.env.db.query("SELECT u.id FROM bp_users u WHERE ${q.text} ORDER BY $key $dir, u.id $dir LIMIT $per_page OFFSET $offset", q.params, 0)?
+    let res = bp.db.Database.query("SELECT u.id FROM bp_users u WHERE ${q.text} ORDER BY $key $dir, u.id $dir LIMIT $per_page OFFSET $offset", q.params, 0)?
     let ids = [bp.db.col_i64(row, 0) for row in res.rows]
     let s = new_sink()
     s.w.begin_array()
     if ids.len() > 0 {
-        for u in bp.db.list_users(x.env.db, bp.db.UserQuery { include: ids, orderby: "include", per_page: 100 })?.items {
+        for u in bp.db.list_users(bp.db.UserQuery { include: ids, orderby: "include", per_page: 100 })?.items {
             if is_edit(r) && !may_edit_user(x, u.id) { continue }
             write_user(mut s, x, r, u)?
         }
@@ -172,7 +172,7 @@ priv fn list_users(x: Cx, r: Req) -> Out needs { RestServices } fails { bp.core.
 priv fn load_user(x: Cx, id: i64) -> bp.core.User needs { RestServices } fails { RestErr, bp.core.BpError } {
     let missing = err("rest_user_invalid_id", "Invalid user ID.", 404)
     if id <= 0 { fail missing }
-    bp.db.get_user(x.env.db, id)? ?? fail missing
+    bp.db.get_user(id)? ?? fail missing
 }
 
 priv fn permit_user(x: Cx, r: Req, u: bp.core.User, method: str) needs { RestServices } fails { RestErr, bp.core.BpError } {
@@ -183,7 +183,7 @@ priv fn permit_user(x: Cx, r: Req, u: bp.core.User, method: str) needs { RestSer
             if may_edit_user(x, u.id) || can(x, "list_users") { return }
             let q = Sql { text: "u.id = $$1", params: [bp.db.p_i64(u.id)] }
             published_authors(mut q, x.env, Req { route: r.route.clone(), q: bp.blocks.J.obj(), p: bp.blocks.J.obj() })
-            if x.env.db.query("SELECT 1 FROM bp_users u WHERE ${q.text}", q.params, 0)?.rows.len() == 0 { fail refuse(x, "rest_user_cannot_view", "Sorry, you are not allowed to list users.") }
+            if bp.db.Database.query("SELECT 1 FROM bp_users u WHERE ${q.text}", q.params, 0)?.rows.len() == 0 { fail refuse(x, "rest_user_cannot_view", "Sorry, you are not allowed to list users.") }
         }
         "DELETE" => if !can(x, "delete_users") { fail refuse(x, "rest_user_cannot_delete", "Sorry, you are not allowed to delete this user.") }
         _ => {
@@ -241,11 +241,11 @@ priv fn save_prefs(x: Cx, r: Req, id: i64) needs { RestServices } fails { RestEr
     if !meta.has("persisted_preferences") { return }
     let prefs = meta.copy_at(["persisted_preferences"])
     if prefs.is_null() {
-        let _ = bp.db.delete_usermeta(x.env.db, id, prefs_key(x))?
+        let _ = bp.db.delete_usermeta(id, prefs_key(x))?
         return
     }
     if !prefs.is_arr() { fail err("rest_invalid_type", "meta.persisted_preferences is not of type object.", 400) }
-    bp.db.set_usermeta(x.env.db, id, prefs_key(x), prefs.encode())?
+    bp.db.set_usermeta(id, prefs_key(x), prefs.encode())?
 }
 
 priv fn random_failed() -> RestErr { err("rest_random_failed", "The server could not generate a secret.", 500) }
@@ -254,15 +254,15 @@ priv fn create_user(x: Cx, mut r: Req) -> Out needs { RestServices } fails { Res
     if p_int(r, "id") != 0 { fail err("rest_user_exists", "Cannot create existing user.", 400) }
     check_roles(x, 0, p_strs(r, "roles"))?
     let login = p_text(r, "username").trim()
-    if bp.db.get_user_by_login(x.env.db, login)? is .Some(_) { fail unplanned("existing_user_login", "Sorry, that username already exists!") }
-    if bp.db.get_user_by_email(x.env.db, p_text(r, "email"))? is .Some(_) { fail unplanned("existing_user_email", "Sorry, that email address is already used!") }
-    let u = bp.core.User { user_login: login.clone(), display_name: login.clone(), nickname: login.clone(), user_nicename: bp.core.sanitize_title(login), roles: [bp.db.get_option(x.env.db, "default_role")? ?? "subscriber"] }
+    if bp.db.get_user_by_login(login)? is .Some(_) { fail unplanned("existing_user_login", "Sorry, that username already exists!") }
+    if bp.db.get_user_by_email(p_text(r, "email"))? is .Some(_) { fail unplanned("existing_user_email", "Sorry, that email address is already used!") }
+    let u = bp.core.User { user_login: login.clone(), display_name: login.clone(), nickname: login.clone(), user_nicename: bp.core.sanitize_title(login), roles: [bp.db.get_option("default_role")? ?? "subscriber"] }
     match try apply_user_safe(x, r, u) {
         .Ok(v) => { u = v }
         .Err(e) => fail e.clone()
     }
     u.user_nicename = unique_nicename(x, u.user_nicename)?
-    let made = bp.db.create_user(x.env.db, u)?
+    let made = bp.db.create_user(u)?
     save_prefs(x, r, made.id)?
     set_context(x, mut r, "edit")
     let out = user_out(x, r, made)?
@@ -275,7 +275,7 @@ priv fn unique_nicename(x: Cx, slug: str) -> str needs { RestServices } fails { 
     let base = if slug.len() > 0 { cut(slug, 0, 50) } else { "user" }
     let one = base.clone()
     let n: u64 = 2
-    while bp.db.get_user_by_slug(x.env.db, one)? is .Some(_) {
+    while bp.db.get_user_by_slug(one)? is .Some(_) {
         one = "$base-$n"
         n += 1
     }
@@ -295,19 +295,19 @@ priv fn apply_user_safe(x: Cx, r: Req, u: bp.core.User) -> bp.core.User needs { 
 
 priv fn update_user(x: Cx, mut r: Req, old: bp.core.User) -> Out needs { RestServices } fails { RestErr, bp.core.BpError } {
     if given(r, "email") {
-        if bp.db.get_user_by_email(x.env.db, p_text(r, "email"))? is .Some(owner) { if owner.id != old.id { fail err("rest_user_invalid_email", "Invalid email address.", 400) } }
+        if bp.db.get_user_by_email(p_text(r, "email"))? is .Some(owner) { if owner.id != old.id { fail err("rest_user_invalid_email", "Invalid email address.", 400) } }
     }
     if p_text(r, "username").len() > 0 && p_text(r, "username") != old.user_login { fail err("rest_user_invalid_argument", "Username is not editable.", 400) }
     let slug = p_text(r, "slug")
-    if slug.len() > 0 && slug != old.user_nicename { if bp.db.get_user_by_slug(x.env.db, slug)? is .Some(_) { fail err("rest_user_invalid_slug", "Invalid slug.", 400) } }
+    if slug.len() > 0 && slug != old.user_nicename { if bp.db.get_user_by_slug(slug)? is .Some(_) { fail err("rest_user_invalid_slug", "Invalid slug.", 400) } }
     check_roles(x, old.id, p_strs(r, "roles"))?
     let u = match try apply_user_safe(x, r, old) {
         .Ok(v) => v
         .Err(e) => fail e.clone()
     }
-    let saved = bp.db.update_user(x.env.db, u)?
+    let saved = bp.db.update_user(u)?
     // Whoever knew the old password is logged out; the session that changed it stays.
-    if given(r, "password") { let _ = bp.db.delete_user_sessions_except(x.env.db, saved.id, if saved.id == uid(x) && x.auth.token.len() > 0 { bp.core.sha256_hex(std.bytes.of_str(x.auth.token)) } else { "" })? }
+    if given(r, "password") { let _ = bp.db.delete_user_sessions_except(saved.id, if saved.id == uid(x) && x.auth.token.len() > 0 { bp.core.sha256_hex(std.bytes.of_str(x.auth.token)) } else { "" })? }
     save_prefs(x, r, saved.id)?
     for g in ["users", "pages"] { bp.db.ObjectCache.flush_group(g) }
     set_context(x, mut r, "edit")
@@ -319,11 +319,11 @@ priv fn delete_user(x: Cx, mut r: Req, u: bp.core.User) -> Out needs { RestServi
     let to = p_text(r, "reassign")
     let reassign = to_int(to)
     if to.len() > 0 && to != "false" && !is_digits(to) { fail err("rest_invalid_param", "Invalid user parameter(s).", 400) }
-    if reassign > 0 { if reassign == u.id || bp.db.get_user(x.env.db, reassign)? is .None { fail err("rest_user_invalid_reassign", "Invalid user ID for reassignment.", 400) } }
+    if reassign > 0 { if reassign == u.id || bp.db.get_user(reassign)? is .None { fail err("rest_user_invalid_reassign", "Invalid user ID for reassignment.", 400) } }
     set_context(x, mut r, "edit")
     r.f.links = false
     let previous = user_out(x, r, u)?.body
-    bp.db.delete_user(x.env.db, u.id, .Some(if reassign > 0 { reassign } else { trash_posts_of(x, u)? }))?
+    bp.db.delete_user(u.id, .Some(if reassign > 0 { reassign } else { trash_posts_of(x, u)? }))?
     posts_changed(x)
     bp.db.ObjectCache.flush_group("users")
     deleted(previous)
@@ -333,10 +333,10 @@ priv fn delete_user(x: Cx, mut r: Req, u: bp.core.User) -> Out needs { RestServi
 /// they belong to from then on: they stay in the trash, where they can be restored.
 priv fn trash_posts_of(x: Cx, u: bp.core.User) -> i64 needs { RestServices } fails { RestErr, bp.core.BpError } {
     let heir = uid(x)
-    if heir == u.id { heir = bp.db.first_i64(x.env.db.query("SELECT id FROM bp_users WHERE id <> $1 AND 'administrator' = ANY(roles) ORDER BY id LIMIT 1", [bp.db.p_i64(u.id)], 0)?) }
+    if heir == u.id { heir = bp.db.first_i64(bp.db.Database.query("SELECT id FROM bp_users WHERE id <> $1 AND 'administrator' = ANY(roles) ORDER BY id LIMIT 1", [bp.db.p_i64(u.id)], 0)?) }
     if heir == 0 { fail err("rest_cannot_delete", "The user cannot be deleted.", 500) }
-    let posts = x.env.db.query("SELECT id FROM bp_posts WHERE post_author = $1 AND post_status <> 'trash' AND post_type <> 'attachment'", [bp.db.p_i64(u.id)], 0)?
-    for row in posts.rows { let _ = bp.db.trash_post(x.env.db, bp.db.col_i64(row, 0), heir)? }
+    let posts = bp.db.Database.query("SELECT id FROM bp_posts WHERE post_author = $1 AND post_status <> 'trash' AND post_type <> 'attachment'", [bp.db.p_i64(u.id)], 0)?
+    for row in posts.rows { let _ = bp.db.trash_post(bp.db.col_i64(row, 0), heir)? }
     heir
 }
 
@@ -376,7 +376,7 @@ priv fn password_json(x: Cx, a: bp.core.ApplicationPassword, plain: str, links: 
 }
 
 priv fn find_password(x: Cx, u: bp.core.User, uuid: str, status: u16) -> bp.core.ApplicationPassword needs { RestServices } fails { RestErr, bp.core.BpError } {
-    for a in bp.db.list_app_passwords(x.env.db, u.id)? { if a.uuid == uuid { return a.clone() } }
+    for a in bp.db.list_app_passwords(u.id)? { if a.uuid == uuid { return a.clone() } }
     fail err("rest_application_password_not_found", "Application password not found.", status)
 }
 
@@ -412,12 +412,12 @@ priv fn passwords_out(x: Cx, r: Req, u: bp.core.User) -> Out needs { RestService
     match r.method {
         "GET" => {
             let list = bp.blocks.J.list()
-            for a in bp.db.list_app_passwords(x.env.db, u.id)? { list.items.push(password_json(x, a, "", r.f.links)) }
+            for a in bp.db.list_app_passwords(u.id)? { list.items.push(password_json(x, a, "", r.f.links)) }
             answer(x, r, list)
         }
         "DELETE" => {
             let n: i64 = 0
-            for a in bp.db.list_app_passwords(x.env.db, u.id)? { if bp.db.delete_app_password(x.env.db, u.id, a.uuid)? { n += 1 } }
+            for a in bp.db.list_app_passwords(u.id)? { if bp.db.delete_app_password(u.id, a.uuid)? { n += 1 } }
             let j = bp.blocks.J.obj()
             j.set("deleted", bp.blocks.J.bool(true))
             j.set("count", bp.blocks.J.int(n))
@@ -426,10 +426,10 @@ priv fn passwords_out(x: Cx, r: Req, u: bp.core.User) -> Out needs { RestService
         _ => {
             let name = text_field(p_text(r, "name"))
             if name.len() == 0 { fail err("application_password_empty_name", "An application name is required to create an application password.", 400) }
-            for a in bp.db.list_app_passwords(x.env.db, u.id)? { if a.name == name { fail err("application_password_duplicate_name", "Each application name should be unique.", 409) } }
+            for a in bp.db.list_app_passwords(u.id)? { if a.name == name { fail err("application_password_duplicate_name", "Each application name should be unique.", 409) } }
             let s = new_secrets() catch { std.os.Errno { .. } => fail random_failed() }
             let a = bp.core.ApplicationPassword { uuid: s.uuid.clone(), user_id: u.id, app_id: p_text(r, "app_id"), name, password_hash: s.hash.clone(), created_at: x.now }
-            bp.db.create_app_password(x.env.db, a)?
+            bp.db.create_app_password(a)?
             let out = answer(x, r, password_json(x, a, chunked(s.plain), r.f.links))
             out.status = 201
             out.headers.push(("Location", "${x.root}/wp/v2/users/${u.id}/application-passwords/${a.uuid}"))
@@ -443,14 +443,14 @@ priv fn password_out(x: Cx, r: Req, u: bp.core.User) -> Out needs { RestServices
     match verb(r.method) {
         "GET" => answer(x, r, password_json(x, a, "", r.f.links))
         "DELETE" => {
-            let _ = bp.db.delete_app_password(x.env.db, u.id, a.uuid)?
+            let _ = bp.db.delete_app_password(u.id, a.uuid)?
             deleted(password_json(x, a, "", false).encode())
         }
         _ => {
             if given(r, "name") {
                 a.name = text_field(p_text(r, "name"))
                 if a.name.len() == 0 { fail err("application_password_empty_name", "An application name is required to create an application password.", 400) }
-                let _ = x.env.db.exec("UPDATE bp_application_passwords SET name = $3 WHERE uuid = $1 AND user_id = $2", [bp.db.p_str(a.uuid), bp.db.p_i64(u.id), bp.db.p_str(a.name)], 0)?
+                let _ = bp.db.Database.exec("UPDATE bp_application_passwords SET name = $3 WHERE uuid = $1 AND user_id = $2", [bp.db.p_str(a.uuid), bp.db.p_i64(u.id), bp.db.p_str(a.name)], 0)?
             }
             answer(x, r, password_json(x, a, "", r.f.links))
         }
@@ -472,8 +472,8 @@ priv const NO_HASH: str = r"$2y$10$abcdefghijklmnopqrstuuWWnAR3hxZBwo8rZB6A4oxqB
 priv fn token_out(x: Cx, r: Req) -> Out needs { RestServices } fails { RestErr, bp.core.BpError } {
     if bp.core.Secrets.jwt_secret().is_empty() { fail err("jwt_auth_bad_config", "JWT is not configured properly, please contact the admin", 403) }
     let name = p_text(r, "username")
-    let by_login = bp.db.get_user_by_login(x.env.db, name)?
-    let user = if by_login is .None && name.contains("@") { bp.db.get_user_by_email(x.env.db, name)? } else { by_login }
+    let by_login = bp.db.get_user_by_login(name)?
+    let user = if by_login is .None && name.contains("@") { bp.db.get_user_by_email(name)? } else { by_login }
     let hash = if user is .Some(u) { u.user_pass.clone() } else { NO_HASH }
     let fits = bp.core.verify_wp_password(p_text(r, "password"), hash)
     let .Some(u) = user else { fail err("[jwt_auth] invalid_username", "Unknown username. Check again or try your email address.", 403) }

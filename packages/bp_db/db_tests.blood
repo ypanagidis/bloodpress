@@ -129,7 +129,7 @@ priv fn open_scratch_with(cfg: DbConfig) -> (Db, str) needs { Io, std.sys.Fs } f
     let _ = admin.simple_query("CREATE SCHEMA $name")?
     let core = std.sys.Fs.read_text("schema/001_core.sql")?
     let db = Db.open(DbConfig { schema: name.clone(), ..cfg.clone() })?
-    let applied = try apply_schema(db, core, [])
+    let applied = provide { Database.Using(db) } { try apply_schema(core, []) }
     if applied is .Err(e) {
         drop_scratch(move db, name)
         fail e
@@ -156,8 +156,8 @@ priv fn drift(db: Db) -> i64 needs { Io } fails { bp.core.BpError } {
     first_i64(res)
 }
 
-priv fn status_total(db: Db, post_type: str, status: str) -> i64 needs { Io } fails { bp.core.BpError } {
-    for c in get_status_counts(db, post_type)? {
+priv fn status_total(post_type: str, status: str) -> i64 needs { Database, Io } fails { bp.core.BpError } {
+    for c in get_status_counts(post_type)? {
         if c.status == status { return c.total }
     }
     0
@@ -167,15 +167,15 @@ priv fn ids_of(page: bp.core.PageResult<bp.core.Post>) -> Vec<i64> {
     [p.id for p in page.items]
 }
 
-priv fn add_term(db: Db, taxonomy: str, name: str, slug: str) -> bp.core.Term needs { Io } fails { bp.core.BpError } {
-    create_term(db, bp.core.Term { taxonomy: taxonomy.clone(), name: name.clone(), slug: slug.clone() })?
+priv fn add_term(taxonomy: str, name: str, slug: str) -> bp.core.Term needs { Database, Io } fails { bp.core.BpError } {
+    create_term(bp.core.Term { taxonomy: taxonomy.clone(), name: name.clone(), slug: slug.clone() })?
 }
 
 /// Post number `n` of a series, dated `n` days into 2026.
-priv fn add_dated(db: Db, n: i64, status: str, author: i64) -> bp.core.Post needs { Io } fails { bp.core.BpError } {
+priv fn add_dated(n: i64, status: str, author: i64) -> bp.core.Post needs { Database, Io } fails { bp.core.BpError } {
     let month = (n - 1) / 28 + 1
     let day = (n - 1) % 28 + 1
-    create_post(db, bp.core.Post { post_title: "Post $n", post_name: "post-$n", post_status: status.clone(), post_author: author, post_date: "2026-${pad2(month)}-${pad2(day)}T10:00:00" })?
+    create_post(bp.core.Post { post_title: "Post $n", post_name: "post-$n", post_status: status.clone(), post_author: author, post_date: "2026-${pad2(month)}-${pad2(day)}T10:00:00" })?
 }
 
 // ---------------------------------------------------------------------------
@@ -203,21 +203,21 @@ test "cells: malformed values never trap" {
 test "posts: lifecycle on the shared database" {
     provide { std.sys.Host } {
         let db = Db.open(test_cfg())?
-        defer db.close()
+        provide { Database.Postgres(move db) } {
         // A type of its own keeps the counters of this test apart from everything else.
         let pt = "bpt_${random_gen()}"
-        let p = create_post(db, bp.core.Post { post_type: pt.clone(), post_title: "Τίτλος \"α\" & <b>\0", post_name: "first", post_date: "2026-03-05T10:00:00", post_date_gmt: "2026-03-05T08:00:00", post_author: 7, meta_json: "{\"k\": [1, \"δ\"]}" })?
+        let p = create_post(bp.core.Post { post_type: pt.clone(), post_title: "Τίτλος \"α\" & <b>\0", post_name: "first", post_date: "2026-03-05T10:00:00", post_date_gmt: "2026-03-05T08:00:00", post_author: 7, meta_json: "{\"k\": [1, \"δ\"]}" })?
         assert p.id > 0
         assert p.post_title == "Τίτλος \"α\" & <b>"
         assert p.post_date == "2026-03-05T10:00:00"
         assert p.post_date_gmt == "2026-03-05T08:00:00"
         assert p.post_modified == p.post_date
         assert p.meta_json == "{\"k\": [1, \"δ\"]}"
-        assert (get_post(db, p.id)? ?? bp.core.Post {}).post_title == p.post_title
-        assert (get_post_by_slug(db, "first", pt)? ?? bp.core.Post {}).id == p.id
-        assert get_post_by_slug(db, "first", "page")? is .None
-        assert status_total(db, pt, "publish")? == 1
-        let months = get_month_counts(db, pt)?
+        assert (get_post(p.id)? ?? bp.core.Post {}).post_title == p.post_title
+        assert (get_post_by_slug("first", pt)? ?? bp.core.Post {}).id == p.id
+        assert get_post_by_slug("first", "page")? is .None
+        assert status_total(pt, "publish")? == 1
+        let months = get_month_counts(pt)?
         assert months.len() == 1 && months[0].year == 2026 && months[0].month == 3 && months[0].total == 1
 
         // New slug, date, author and text, with a revision.
@@ -227,43 +227,44 @@ test "posts: lifecycle on the shared database" {
         edit.post_author = 8
         edit.post_date = "2026-04-05T10:00:00"
         edit.post_date_gmt = "2026-04-05T07:00:00"
-        let q = update_post(db, p, edit, true, 9)?
+        let q = update_post(p, edit, true, 9)?
         assert q.post_name == "second" && q.post_author == 8 && q.post_date == "2026-04-05T10:00:00"
         assert q.post_modified != p.post_modified
-        assert find_post_by_old_slug(db, "first")? == .Some(p.id)
-        let revs = list_revisions(db, p.id)?
+        assert find_post_by_old_slug("first")? == .Some(p.id)
+        let revs = list_revisions(p.id)?
         assert revs.len() == 1 && revs[0].post_title == "Second" && revs[0].author_id == 9
-        assert count_revisions(db, p.id)? == 1
-        let april = get_month_counts(db, pt)?
+        assert count_revisions(p.id)? == 1
+        let april = get_month_counts(pt)?
         assert april.len() == 1 && april[0].month == 4
-        let mine = query_posts(db, bp.core.PostQuery { post_type: pt.clone(), author: .Some(8), per_page: 1 })?
+        let mine = query_posts(bp.core.PostQuery { post_type: pt.clone(), author: .Some(8), per_page: 1 })?
         assert mine.total == 1
-        let theirs = query_posts(db, bp.core.PostQuery { post_type: pt.clone(), author: .Some(7) })?
+        let theirs = query_posts(bp.core.PostQuery { post_type: pt.clone(), author: .Some(7) })?
         assert theirs.total == 0 && theirs.items.len() == 0
 
         // Going back to the first slug forgets it as an old one.
         let back = q.clone()
         back.post_name = "first"
-        let r = update_post(db, q, back, false, 9)?
-        assert find_post_by_old_slug(db, "first")? is .None
-        assert find_post_by_old_slug(db, "second")? == .Some(p.id)
+        let r = update_post(q, back, false, 9)?
+        assert find_post_by_old_slug("first")? is .None
+        assert find_post_by_old_slug("second")? == .Some(p.id)
 
-        let t = trash_post(db, r.id, 9)?
+        let t = trash_post(r.id, 9)?
         assert t.post_status == "trash" && t.post_name == "first__trashed"
-        assert get_postmeta(db, p.id, "_wp_trash_meta_status")? == ["publish"]
-        assert status_total(db, pt, "publish")? == 0 && status_total(db, pt, "trash")? == 1
-        assert get_month_counts(db, pt)?.len() == 0
-        assert trash_post(db, r.id, 9)?.post_name == "first__trashed"
-        let u = untrash_post(db, r.id)?
+        assert get_postmeta(p.id, "_wp_trash_meta_status")? == ["publish"]
+        assert status_total(pt, "publish")? == 0 && status_total(pt, "trash")? == 1
+        assert get_month_counts(pt)?.len() == 0
+        assert trash_post(r.id, 9)?.post_name == "first__trashed"
+        let u = untrash_post(r.id)?
         assert u.post_status == "draft" && u.post_name == "first"
-        assert get_all_postmeta(db, p.id)?.len() == 2
+        assert get_all_postmeta(p.id)?.len() == 2
 
-        delete_post(db, p.id)?
-        assert get_post(db, p.id)? is .None
-        assert get_status_counts(db, pt)?.len() == 0
-        assert (try delete_post(db, p.id)) is .Err(.NotFound(_))
+        delete_post(p.id)?
+        assert get_post(p.id)? is .None
+        assert get_status_counts(pt)?.len() == 0
+        assert (try delete_post(p.id)) is .Err(.NotFound(_))
         for tbl in ["bp_post_status_counts", "bp_post_author_counts", "bp_post_month_counts"] {
-            let _ = db.exec("DELETE FROM $tbl WHERE post_type = $1", [p_str(pt)], 0)?
+            let _ = Database.exec("DELETE FROM $tbl WHERE post_type = $1", [p_str(pt)], 0)?
+        }
         }
     }
 }
@@ -272,27 +273,29 @@ test "posts: stale copies, bad input and missing posts" {
     provide { std.sys.Host } {
         let (db, name) = open_scratch()?
         defer drop_scratch(move db, name)
-        let p = add_dated(db, 1, "draft", 1)?
+        provide { Database.Using(db) } {
+        let p = add_dated(1, "draft", 1)?
         let live = p.clone()
         live.post_status = "publish"
-        let _ = update_post(db, p, live, false, 1)?
+        let _ = update_post(p, live, false, 1)?
         // The same edit again from the same, now stale, copy must not count the post twice.
-        let _ = update_post(db, p, live, false, 1)?
-        assert status_total(db, "post", "publish")? == 1
-        assert status_total(db, "post", "draft")? == 0
+        let _ = update_post(p, live, false, 1)?
+        assert status_total("post", "publish")? == 1
+        assert status_total("post", "draft")? == 0
         assert drift(db)? == 0
 
-        assert (try create_post(db, bp.core.Post { post_date: "not a date" })) is .Err(.BadRequest(_))
-        assert (try create_post(db, bp.core.Post { post_date: "infinity" })) is .Err(.BadRequest(_))
-        assert (try create_post(db, bp.core.Post { meta_json: "{nope" })) is .Err(.BadRequest(_))
-        assert (try update_post(db, bp.core.Post { id: 999_999 }, p, false, 1)) is .Err(.NotFound(_))
-        assert (try query_posts(db, bp.core.PostQuery { after: .Some("not a date") })) is .Err(.BadRequest(_))
+        assert (try create_post(bp.core.Post { post_date: "not a date" })) is .Err(.BadRequest(_))
+        assert (try create_post(bp.core.Post { post_date: "infinity" })) is .Err(.BadRequest(_))
+        assert (try create_post(bp.core.Post { meta_json: "{nope" })) is .Err(.BadRequest(_))
+        assert (try update_post(bp.core.Post { id: 999_999 }, p, false, 1)) is .Err(.NotFound(_))
+        assert (try query_posts(bp.core.PostQuery { after: .Some("not a date") })) is .Err(.BadRequest(_))
         // WordPress's zero date means "none".
-        let z = create_post(db, bp.core.Post { post_date: "0000-00-00 00:00:00", post_date_gmt: "0000-00-00 00:00:00" })?
+        let z = create_post(bp.core.Post { post_date: "0000-00-00 00:00:00", post_date_gmt: "0000-00-00 00:00:00" })?
         assert z.post_date.starts_with("20")
-        let two = get_posts_by_ids(db, [z.id, 999_999, p.id])?
+        let two = get_posts_by_ids([z.id, 999_999, p.id])?
         assert two.len() == 2 && two[0].id == z.id && two[1].id == p.id
         assert drift(db)? == 0
+        }
     }
 }
 
@@ -300,17 +303,19 @@ test "posts: missing dates follow the site's time zone" {
     provide { std.sys.Host } {
         let (db, name) = open_scratch()?
         defer drop_scratch(move db, name)
-        set_option(db, "timezone_string", "Europe/Athens", true)?
-        let summer = create_post(db, bp.core.Post { post_date: "2026-07-01T12:00:00" })?
+        provide { Database.Using(db) } {
+        set_option("timezone_string", "Europe/Athens", true)?
+        let summer = create_post(bp.core.Post { post_date: "2026-07-01T12:00:00" })?
         assert summer.post_date_gmt == "2026-07-01T09:00:00"
-        let winter = create_post(db, bp.core.Post { post_date_gmt: "2026-01-01T12:00:00Z" })?
+        let winter = create_post(bp.core.Post { post_date_gmt: "2026-01-01T12:00:00Z" })?
         assert winter.post_date == "2026-01-01T14:00:00"
         let moved = summer.clone()
         moved.post_date = "2026-12-01T12:00:00"
-        assert update_post(db, summer, moved, false, 1)?.post_date_gmt == "2026-12-01T10:00:00"
-        set_option(db, "timezone_string", "", true)?
-        set_option(db, "gmt_offset", "5.5", true)?
-        assert create_post(db, bp.core.Post { post_date: "2026-07-01T12:00:00" })?.post_date_gmt == "2026-07-01T06:30:00"
+        assert update_post(summer, moved, false, 1)?.post_date_gmt == "2026-12-01T10:00:00"
+        set_option("timezone_string", "", true)?
+        set_option("gmt_offset", "5.5", true)?
+        assert create_post(bp.core.Post { post_date: "2026-07-01T12:00:00" })?.post_date_gmt == "2026-07-01T06:30:00"
+        }
     }
 }
 
@@ -318,29 +323,31 @@ test "revisions, autosaves and locks" {
     provide { std.sys.Host } {
         let (db, name) = open_scratch()?
         defer drop_scratch(move db, name)
-        let p = add_dated(db, 1, "publish", 1)?
-        let a = upsert_autosave(db, p.id, 3, "t1", "c1", "", "")?
-        let b = upsert_autosave(db, p.id, 3, "t2", "c2", "e", "{\"x\": 1}")?
+        provide { Database.Using(db) } {
+        let p = add_dated(1, "publish", 1)?
+        let a = upsert_autosave(p.id, 3, "t1", "c1", "", "")?
+        let b = upsert_autosave(p.id, 3, "t2", "c2", "e", "{\"x\": 1}")?
         assert a.id == b.id && b.post_title == "t2" && b.is_autosave
-        let _ = upsert_autosave(db, p.id, 4, "other", "", "", "{}")?
-        assert list_autosaves(db, p.id)?.len() == 2
-        assert list_revisions(db, p.id)?.len() == 0
-        assert (get_revision(db, b.id)? ?? bp.core.Revision {}).post_content == "c2"
-        assert delete_revision(db, b.id)? && !delete_revision(db, b.id)?
-        assert (try upsert_autosave(db, 999_999, 1, "", "", "", "")) is .Err(.NotFound(_))
+        let _ = upsert_autosave(p.id, 4, "other", "", "", "{}")?
+        assert list_autosaves(p.id)?.len() == 2
+        assert list_revisions(p.id)?.len() == 0
+        assert (get_revision(b.id)? ?? bp.core.Revision {}).post_content == "c2"
+        assert delete_revision(b.id)? && !delete_revision(b.id)?
+        assert (try upsert_autosave(999_999, 1, "", "", "", "")) is .Err(.NotFound(_))
 
-        let l = acquire_lock(db, p.id, 1, 1000)?
+        let l = acquire_lock(p.id, 1, 1000)?
         assert l.user_id == 1 && l.locked_at == 1000
-        assert acquire_lock(db, p.id, 1, 1010)?.locked_at == 1010
+        assert acquire_lock(p.id, 1, 1010)?.locked_at == 1010
         // Live: user 2 is told who has it. Expired: user 2 gets it.
-        assert acquire_lock(db, p.id, 2, 1020)?.user_id == 1
-        let taken = acquire_lock(db, p.id, 2, 1010 + LOCK_WINDOW_SEC)?
+        assert acquire_lock(p.id, 2, 1020)?.user_id == 1
+        let taken = acquire_lock(p.id, 2, 1010 + LOCK_WINDOW_SEC)?
         assert taken.user_id == 2 && taken.last_user_id == 1
-        assert take_over_lock(db, p.id, 1, 1200)?.last_user_id == 2
-        assert !release_lock(db, p.id, 2)?
-        assert get_locks_batch(db, [p.id, 999_999])?.len() == 1
-        assert release_lock(db, p.id, 1)?
-        assert get_lock(db, p.id)? is .None
+        assert take_over_lock(p.id, 1, 1200)?.last_user_id == 2
+        assert !release_lock(p.id, 2)?
+        assert get_locks_batch([p.id, 999_999])?.len() == 1
+        assert release_lock(p.id, 1)?
+        assert get_lock(p.id)? is .None
+        }
     }
 }
 
@@ -348,18 +355,20 @@ test "postmeta" {
     provide { std.sys.Host } {
         let (db, name) = open_scratch()?
         defer drop_scratch(move db, name)
-        let p = add_dated(db, 1, "publish", 1)?
-        set_postmeta(db, p.id, "k", "1")?
-        set_postmeta(db, p.id, "k", "2")?
-        assert get_postmeta(db, p.id, "k")? == ["2"]
-        let _ = add_postmeta(db, p.id, "k", "3")?
-        assert get_postmeta(db, p.id, "k")? == ["2", "3"]
-        assert delete_postmeta(db, p.id, "k")? == 2
-        set_postmeta(db, p.id, "_wp_attached_file", "2026/12/a.jpg")?
-        assert find_attachment_by_file(db, "2026/12/a.jpg")? == .Some(p.id)
-        assert find_attachment_by_file(db, "2026/12/b.jpg")? is .None
-        assert (try set_postmeta(db, 999_999, "k", "v")) is .Err(.NotFound(_))
-        assert get_all_postmeta(db, p.id)?.len() == 1
+        provide { Database.Using(db) } {
+        let p = add_dated(1, "publish", 1)?
+        set_postmeta(p.id, "k", "1")?
+        set_postmeta(p.id, "k", "2")?
+        assert get_postmeta(p.id, "k")? == ["2"]
+        let _ = add_postmeta(p.id, "k", "3")?
+        assert get_postmeta(p.id, "k")? == ["2", "3"]
+        assert delete_postmeta(p.id, "k")? == 2
+        set_postmeta(p.id, "_wp_attached_file", "2026/12/a.jpg")?
+        assert find_attachment_by_file("2026/12/a.jpg")? == .Some(p.id)
+        assert find_attachment_by_file("2026/12/b.jpg")? is .None
+        assert (try set_postmeta(999_999, "k", "v")) is .Err(.NotFound(_))
+        assert get_all_postmeta(p.id)?.len() == 1
+        }
     }
 }
 
@@ -371,54 +380,56 @@ test "query: paging, statuses, dates and order" {
     provide { std.sys.Host } {
         let (db, name) = open_scratch()?
         defer drop_scratch(move db, name)
+        provide { Database.Using(db) } {
         let ids: Vec<i64> = []
         for n in 1..=30 {
             let status = if n % 10 == 0 { "draft" } else { "publish" }
-            ids.push(add_dated(db, n.to_i64(), status, if n <= 5 { 2 } else { 1 })?.id)
+            ids.push(add_dated(n.to_i64(), status, if n <= 5 { 2 } else { 1 })?.id)
         }
-        let first = query_posts(db, bp.core.PostQuery { per_page: 5 })?
+        let first = query_posts(bp.core.PostQuery { per_page: 5 })?
         assert first.total == 27 && first.total_pages == 6
         assert ids_of(first) == [ids[28], ids[27], ids[26], ids[25], ids[24]]
-        let last = query_posts(db, bp.core.PostQuery { per_page: 5, page: 6 })?
+        let last = query_posts(bp.core.PostQuery { per_page: 5, page: 6 })?
         assert ids_of(last) == [ids[1], ids[0]] && last.total == 27
-        let beyond = query_posts(db, bp.core.PostQuery { per_page: 5, page: 99 })?
+        let beyond = query_posts(bp.core.PostQuery { per_page: 5, page: 99 })?
         assert beyond.items.len() == 0 && beyond.total == 27
-        let huge = query_posts(db, bp.core.PostQuery { page: std.i64.MAX, per_page: 100 })?
+        let huge = query_posts(bp.core.PostQuery { page: std.i64.MAX, per_page: 100 })?
         assert huge.items.len() == 0 && huge.total == 27
-        assert query_posts(db, bp.core.PostQuery { per_page: 5, no_found_rows: true })?.total == 0
-        assert query_posts(db, bp.core.PostQuery { per_page: -1 })?.items.len() == 27
+        assert query_posts(bp.core.PostQuery { per_page: 5, no_found_rows: true })?.total == 0
+        assert query_posts(bp.core.PostQuery { per_page: -1 })?.items.len() == 27
 
         // Two statuses are merged back into date order, on every page.
-        let both = query_posts(db, bp.core.PostQuery { statuses: ["draft", "publish"], per_page: 4, page: 2 })?
+        let both = query_posts(bp.core.PostQuery { statuses: ["draft", "publish"], per_page: 4, page: 2 })?
         assert ids_of(both) == [ids[25], ids[24], ids[23], ids[22]] && both.total == 30
-        let any = query_posts(db, bp.core.PostQuery { post_type: "any", statuses: ["any"], per_page: 2, order: "asc" })?
+        let any = query_posts(bp.core.PostQuery { post_type: "any", statuses: ["any"], per_page: 2, order: "asc" })?
         assert ids_of(any) == [ids[0], ids[1]] && any.total == 30
 
-        let by = query_posts(db, bp.core.PostQuery { author: .Some(2), per_page: 2 })?
+        let by = query_posts(bp.core.PostQuery { author: .Some(2), per_page: 2 })?
         assert by.total == 5 && ids_of(by) == [ids[4], ids[3]]
-        let not = query_posts(db, bp.core.PostQuery { author_exclude: [1], per_page: 2 })?
+        let not = query_posts(bp.core.PostQuery { author_exclude: [1], per_page: 2 })?
         assert not.total == 5
-        let feb = query_posts(db, bp.core.PostQuery { year: .Some(2026), month: .Some(2), statuses: ["publish", "draft"] })?
+        let feb = query_posts(bp.core.PostQuery { year: .Some(2026), month: .Some(2), statuses: ["publish", "draft"] })?
         assert ids_of(feb) == [ids[29], ids[28]]
-        assert query_posts(db, bp.core.PostQuery { year: .Some(2026), month: .Some(13) })?.total == 0
-        assert query_posts(db, bp.core.PostQuery { month: .Some(1), per_page: 1 })?.total == 26
-        let span = query_posts(db, bp.core.PostQuery { after: .Some("2026-01-02T10:00:00"), before: .Some("2026-01-05T10:00:00"), order: "asc" })?
+        assert query_posts(bp.core.PostQuery { year: .Some(2026), month: .Some(13) })?.total == 0
+        assert query_posts(bp.core.PostQuery { month: .Some(1), per_page: 1 })?.total == 26
+        let span = query_posts(bp.core.PostQuery { after: .Some("2026-01-02T10:00:00"), before: .Some("2026-01-05T10:00:00"), order: "asc" })?
         assert ids_of(span) == [ids[2], ids[3]]
-        let inc = query_posts(db, bp.core.PostQuery { include: [ids[4], ids[1], ids[2]], orderby: "include" })?
+        let inc = query_posts(bp.core.PostQuery { include: [ids[4], ids[1], ids[2]], orderby: "include" })?
         assert ids_of(inc) == [ids[4], ids[1], ids[2]]
-        let exc = query_posts(db, bp.core.PostQuery { exclude: [ids[28]], per_page: 1 })?
+        let exc = query_posts(bp.core.PostQuery { exclude: [ids[28]], per_page: 1 })?
         assert ids_of(exc) == [ids[27]] && exc.total == 26
-        let titles = query_posts(db, bp.core.PostQuery { orderby: "title", order: "asc", per_page: 2 })?
+        let titles = query_posts(bp.core.PostQuery { orderby: "title", order: "asc", per_page: 2 })?
         assert ids_of(titles) == [ids[0], ids[10]]
         for by in ["id", "modified", "slug", "menu_order", "relevance", "nonsense"] {
-            assert query_posts(db, bp.core.PostQuery { orderby: by.clone(), per_page: 3, page: 2 })?.items.len() == 3
+            assert query_posts(bp.core.PostQuery { orderby: by.clone(), per_page: 3, page: 2 })?.items.len() == 3
         }
-        assert query_posts(db, bp.core.PostQuery { slug: .Some("post-7") })?.total == 1
-        assert query_posts(db, bp.core.PostQuery { sticky: .Some(true) })?.total == 0
-        assert query_posts(db, bp.core.PostQuery { sticky: .Some(false), per_page: 1 })?.total == 27
-        assert query_posts(db, bp.core.PostQuery { parent: .Some(0), per_page: 1 })?.total == 27
-        assert query_posts(db, bp.core.PostQuery { mime_type: .Some("image,video/*,application/pdf") })?.total == 0
+        assert query_posts(bp.core.PostQuery { slug: .Some("post-7") })?.total == 1
+        assert query_posts(bp.core.PostQuery { sticky: .Some(true) })?.total == 0
+        assert query_posts(bp.core.PostQuery { sticky: .Some(false), per_page: 1 })?.total == 27
+        assert query_posts(bp.core.PostQuery { parent: .Some(0), per_page: 1 })?.total == 27
+        assert query_posts(bp.core.PostQuery { mime_type: .Some("image,video/*,application/pdf") })?.total == 0
         assert drift(db)? == 0
+        }
     }
 }
 
@@ -426,27 +437,29 @@ test "query: Greek search ignores accents, case and final sigma" {
     provide { std.sys.Host } {
         let (db, name) = open_scratch()?
         defer drop_scratch(move db, name)
-        let a = create_post(db, bp.core.Post { post_title: "Ο Πρωθυπουργός στην Αθήνα", post_name: "a", post_date: "2026-01-02T00:00:00" })?
-        let b = create_post(db, bp.core.Post { post_title: "100% ανάπτυξη_τώρα", post_name: "b", post_excerpt: "Δηλώσεις για τους μισθούς", post_date: "2026-01-01T00:00:00" })?
-        assert ids_of(search(db, "πρωθυπουργοσ αθηνα")?) == [a.id]
-        assert ids_of(search(db, "ΠΡΩΘΥΠΟΥΡΓΌΣ ΣΤΗΝ")?) == [a.id]
-        assert ids_of(search(db, "θυπουργ")?) == [a.id]
-        assert ids_of(search(db, "ΜΙΣΘΟΥΣ")?) == [b.id]
-        assert ids_of(search(db, "100%")?) == [b.id]
-        assert ids_of(search(db, "ανάπτυξη_")?) == [b.id]
+        provide { Database.Using(db) } {
+        let a = create_post(bp.core.Post { post_title: "Ο Πρωθυπουργός στην Αθήνα", post_name: "a", post_date: "2026-01-02T00:00:00" })?
+        let b = create_post(bp.core.Post { post_title: "100% ανάπτυξη_τώρα", post_name: "b", post_excerpt: "Δηλώσεις για τους μισθούς", post_date: "2026-01-01T00:00:00" })?
+        assert ids_of(search("πρωθυπουργοσ αθηνα")?) == [a.id]
+        assert ids_of(search("ΠΡΩΘΥΠΟΥΡΓΌΣ ΣΤΗΝ")?) == [a.id]
+        assert ids_of(search("θυπουργ")?) == [a.id]
+        assert ids_of(search("ΜΙΣΘΟΥΣ")?) == [b.id]
+        assert ids_of(search("100%")?) == [b.id]
+        assert ids_of(search("ανάπτυξη_")?) == [b.id]
         // Wildcards in the text are plain characters.
-        assert search(db, "%πρωθ%")?.items.len() == 0
-        assert search(db, "ανάπτυξη' OR 1=1 --")?.items.len() == 0
-        assert search(db, "\\")?.items.len() == 0
-        assert search(db, "  ")?.items.len() == 2
-        assert ids_of(search(db, "στην")?) == [a.id]
-        let ranked = query_posts(db, bp.core.PostQuery { search: .Some("αθηνα"), orderby: "relevance" })?
+        assert search("%πρωθ%")?.items.len() == 0
+        assert search("ανάπτυξη' OR 1=1 --")?.items.len() == 0
+        assert search("\\")?.items.len() == 0
+        assert search("  ")?.items.len() == 2
+        assert ids_of(search("στην")?) == [a.id]
+        let ranked = query_posts(bp.core.PostQuery { search: .Some("αθηνα"), orderby: "relevance" })?
         assert ids_of(ranked) == [a.id] && ranked.total == 1
+        }
     }
 }
 
-priv fn search(db: Db, text: str) -> bp.core.PageResult<bp.core.Post> needs { Io } fails { bp.core.BpError } {
-    query_posts(db, bp.core.PostQuery { search: .Some(text.clone()) })?
+priv fn search(text: str) -> bp.core.PageResult<bp.core.Post> needs { Database, Io } fails { bp.core.BpError } {
+    query_posts(bp.core.PostQuery { search: .Some(text.clone()) })?
 }
 
 // ---------------------------------------------------------------------------
@@ -457,52 +470,53 @@ test "terms: feed, counts and archives" {
     provide { std.sys.Host } {
         let (db, name) = open_scratch()?
         defer drop_scratch(move db, name)
-        let news = add_term(db, "category", "Ειδήσεις", "news")?
-        let sport = add_term(db, "category", "Αθλητικά", "sport")?
-        let cup = add_term(db, "post_tag", "Κύπελλο", "cup")?
-        assert (try add_term(db, "category", "x", "news")) is .Err(.Conflict(_))
-        assert add_term(db, "post_tag", "News", "news")?.term_id != news.term_id
+        provide { Database.Using(db) } {
+        let news = add_term("category", "Ειδήσεις", "news")?
+        let sport = add_term("category", "Αθλητικά", "sport")?
+        let cup = add_term("post_tag", "Κύπελλο", "cup")?
+        assert (try add_term("category", "x", "news")) is .Err(.Conflict(_))
+        assert add_term("post_tag", "News", "news")?.term_id != news.term_id
 
         let posts: Vec<bp.core.Post> = []
         for n in 1..=6 {
-            let p = add_dated(db, n.to_i64(), if n == 6 { "draft" } else { "publish" }, 1)?
+            let p = add_dated(n.to_i64(), if n == 6 { "draft" } else { "publish" }, 1)?
             let cats: Vec<i64> = if n % 2 == 0 { [news.term_id] } else { [news.term_id, sport.term_id] }
-            set_post_terms(db, p, "category", cats)?
-            if n < 3 { set_post_terms(db, p, "post_tag", [cup.term_id, 999_999])? }
+            set_post_terms(p, "category", cats)?
+            if n < 3 { set_post_terms(p, "post_tag", [cup.term_id, 999_999])? }
             posts.push(p)
         }
-        assert (get_term(db, news.term_id, "category")? ?? bp.core.Term {}).count == 5
-        assert (get_term_by_slug(db, "sport", "category")? ?? bp.core.Term {}).count == 3
+        assert (get_term(news.term_id, "category")? ?? bp.core.Term {}).count == 5
+        assert (get_term_by_slug("sport", "category")? ?? bp.core.Term {}).count == 3
         assert drift(db)? == 0
 
-        let one = query_posts(db, bp.core.PostQuery { categories: [news.term_id], per_page: 2 })?
+        let one = query_posts(bp.core.PostQuery { categories: [news.term_id], per_page: 2 })?
         assert ids_of(one) == [posts[4].id, posts[3].id] && one.total == 5
-        let page2 = query_posts(db, bp.core.PostQuery { term_taxonomy_ids: [news.term_taxonomy_id], per_page: 2, page: 2 })?
+        let page2 = query_posts(bp.core.PostQuery { term_taxonomy_ids: [news.term_taxonomy_id], per_page: 2, page: 2 })?
         assert ids_of(page2) == [posts[2].id, posts[1].id] && page2.total == 5
         // Posts in both categories appear once.
-        let two = query_posts(db, bp.core.PostQuery { categories: [news.term_id, sport.term_id], per_page: 3 })?
+        let two = query_posts(bp.core.PostQuery { categories: [news.term_id, sport.term_id], per_page: 3 })?
         assert ids_of(two) == [posts[4].id, posts[3].id, posts[2].id] && two.total == 5
-        let both = query_posts(db, bp.core.PostQuery { categories: [sport.term_id], tags: [cup.term_id] })?
+        let both = query_posts(bp.core.PostQuery { categories: [sport.term_id], tags: [cup.term_id] })?
         assert ids_of(both) == [posts[0].id]
-        let except = query_posts(db, bp.core.PostQuery { categories: [news.term_id], categories_exclude: [sport.term_id], per_page: 1 })?
+        let except = query_posts(bp.core.PostQuery { categories: [news.term_id], categories_exclude: [sport.term_id], per_page: 1 })?
         assert ids_of(except) == [posts[3].id] && except.total == 2
-        let author = query_posts(db, bp.core.PostQuery { categories: [news.term_id], author: .Some(1), per_page: 1 })?
+        let author = query_posts(bp.core.PostQuery { categories: [news.term_id], author: .Some(1), per_page: 1 })?
         assert author.total == 5
-        let titled = query_posts(db, bp.core.PostQuery { categories: [news.term_id, sport.term_id], orderby: "title", order: "asc", per_page: 2 })?
+        let titled = query_posts(bp.core.PostQuery { categories: [news.term_id, sport.term_id], orderby: "title", order: "asc", per_page: 2 })?
         assert ids_of(titled) == [posts[0].id, posts[1].id] && titled.total == 5
-        assert query_posts(db, bp.core.PostQuery { categories: [999_999] })?.total == 0
-        let drafts = query_posts(db, bp.core.PostQuery { categories: [news.term_id], statuses: ["draft", "publish"], per_page: 1 })?
+        assert query_posts(bp.core.PostQuery { categories: [999_999] })?.total == 0
+        let drafts = query_posts(bp.core.PostQuery { categories: [news.term_id], statuses: ["draft", "publish"], per_page: 1 })?
         assert ids_of(drafts) == [posts[5].id] && drafts.total == 6
 
         // Cards are the same posts in the same order, without their text and meta.
-        let cards = query_post_cards(db, bp.core.PostQuery { categories: [news.term_id, sport.term_id], per_page: 3 })?
+        let cards = query_post_cards(bp.core.PostQuery { categories: [news.term_id, sport.term_id], per_page: 3 })?
         assert ids_of(cards) == ids_of(two) && cards.total == 5
-        let whole = get_post(db, posts[1].id)? ?? bp.core.Post {}
+        let whole = get_post(posts[1].id)? ?? bp.core.Post {}
         whole.post_content = "Κείμενο"
         whole.post_excerpt = "Περίληψη"
         whole.meta_json = "{\"a\": 1}"
-        let _ = update_post(db, posts[1], whole, false, 1)?
-        let card = get_post_cards_by_ids(db, [posts[3].id, 999_999, posts[1].id])?
+        let _ = update_post(posts[1], whole, false, 1)?
+        let card = get_post_cards_by_ids([posts[3].id, 999_999, posts[1].id])?
         assert [p.id for p in card] == [posts[3].id, posts[1].id]
         assert card[1].post_excerpt == "Περίληψη" && card[1].post_name == "post-2" && card[1].post_date == posts[1].post_date && card[1].post_content == "" && card[1].meta_json == "{}"
 
@@ -513,44 +527,45 @@ test "terms: feed, counts and archives" {
             for types in type_sets {
                 let q = bp.core.PostQuery { term_taxonomy_ids: terms.clone(), post_types: types.clone() }
                 let all: i64 = if types[0] == "post" { 5 } else { 0 }
-                assert count_posts(db, q)? == all
+                assert count_posts(q)? == all
                 // Neither a draft nor a post that is not there counts as left out.
                 q.exclude = [posts[0].id, posts[3].id, posts[5].id, 999_999]
-                assert count_posts(db, q)? == (if all == 5 { 3i64 } else { 0i64 })
+                assert count_posts(q)? == (if all == 5 { 3i64 } else { 0i64 })
             }
         }
 
         // A type change makes the term hold two types, so its own count no longer answers.
         let page = posts[4].clone()
         page.post_type = "page"
-        let _ = update_post(db, posts[4], page, false, 1)?
-        assert query_posts(db, bp.core.PostQuery { categories: [news.term_id], per_page: 1 })?.total == 4
+        let _ = update_post(posts[4], page, false, 1)?
+        assert query_posts(bp.core.PostQuery { categories: [news.term_id], per_page: 1 })?.total == 4
         let both_ways: Vec<Vec<str>> = [["post", "page"], ["page", "post"]]
-        for types in both_ways { assert count_posts(db, bp.core.PostQuery { term_taxonomy_ids: [news.term_taxonomy_id], post_types: types.clone() })? == 5 }
-        assert count_posts(db, bp.core.PostQuery { term_taxonomy_ids: [news.term_taxonomy_id], post_types: ["post", "clip"] })? == 4
-        assert count_posts(db, bp.core.PostQuery { term_taxonomy_ids: [news.term_taxonomy_id], post_type: "page" })? == 1
+        for types in both_ways { assert count_posts(bp.core.PostQuery { term_taxonomy_ids: [news.term_taxonomy_id], post_types: types.clone() })? == 5 }
+        assert count_posts(bp.core.PostQuery { term_taxonomy_ids: [news.term_taxonomy_id], post_types: ["post", "clip"] })? == 4
+        assert count_posts(bp.core.PostQuery { term_taxonomy_ids: [news.term_taxonomy_id], post_type: "page" })? == 1
         assert drift(db)? == 0
 
         // Status and date changes move the feed rows along.
         let late = posts[5].clone()
         late.post_status = "publish"
         late.post_date = "2025-01-01T00:00:00"
-        let _ = update_post(db, posts[5], late, false, 1)?
-        let tail = query_posts(db, bp.core.PostQuery { categories: [news.term_id], order: "asc", per_page: 1 })?
+        let _ = update_post(posts[5], late, false, 1)?
+        let tail = query_posts(bp.core.PostQuery { categories: [news.term_id], order: "asc", per_page: 1 })?
         assert ids_of(tail) == [posts[5].id] && tail.total == 5
-        let _ = trash_post(db, posts[0].id, 1)?
+        let _ = trash_post(posts[0].id, 1)?
         assert drift(db)? == 0
-        delete_post(db, posts[0].id)?
+        delete_post(posts[0].id)?
         assert drift(db)? == 0
 
-        let tags = get_post_terms(db, posts[1].id, "post_tag")?
+        let tags = get_post_terms(posts[1].id, "post_tag")?
         assert tags.len() == 1 && tags[0].slug == "cup"
-        let many = get_terms_for_posts(db, [posts[1].id, posts[2].id, 999_999], "category")?
+        let many = get_terms_for_posts([posts[1].id, posts[2].id, 999_999], "category")?
         assert many.len() == 2
         assert (many.lookup(posts[2].id) ?? []).len() == 2
-        set_post_terms(db, posts[2], "category", [])?
-        assert get_post_terms(db, posts[2].id, "category")?.len() == 0
+        set_post_terms(posts[2], "category", [])?
+        assert get_post_terms(posts[2].id, "category")?.len() == 0
         assert drift(db)? == 0
+        }
     }
 }
 
@@ -558,44 +573,46 @@ test "terms: tree, listing, deletion and meta" {
     provide { std.sys.Host } {
         let (db, name) = open_scratch()?
         defer drop_scratch(move db, name)
-        seed_default_site(db, "http://x.test/", "X", "admin", "hash", "a@x.test")?
-        let top = add_term(db, "category", "Ελλάδα", "ellada")?
-        let mid = create_term(db, bp.core.Term { taxonomy: "category", name: "Αττική", slug: "attiki", parent: top.term_id })?
-        let low = create_term(db, bp.core.Term { taxonomy: "category", name: "Αθήνα", slug: "athina", parent: mid.term_id })?
+        provide { Database.Using(db) } {
+        seed_default_site("http://x.test/", "X", "admin", "hash", "a@x.test")?
+        let top = add_term("category", "Ελλάδα", "ellada")?
+        let mid = create_term(bp.core.Term { taxonomy: "category", name: "Αττική", slug: "attiki", parent: top.term_id })?
+        let low = create_term(bp.core.Term { taxonomy: "category", name: "Αθήνα", slug: "athina", parent: mid.term_id })?
         let loop_ = top.clone()
         loop_.parent = low.term_id
-        assert (try update_term(db, loop_)) is .Err(.BadRequest(_))
+        assert (try update_term(loop_)) is .Err(.BadRequest(_))
         let renamed = mid.clone()
         renamed.name = "Περιφέρεια Αττικής"
         renamed.description = "d"
-        assert update_term(db, renamed)?.description == "d"
-        assert (try update_term(db, bp.core.Term { term_id: 999_999, taxonomy: "category", name: "n", slug: "n" })) is .Err(.NotFound(_))
+        assert update_term(renamed)?.description == "d"
+        assert (try update_term(bp.core.Term { term_id: 999_999, taxonomy: "category", name: "n", slug: "n" })) is .Err(.NotFound(_))
 
-        let all = list_terms(db, "category", .None, .None, false, "name", "asc", 1, 2)?
+        let all = list_terms("category", .None, .None, false, "name", "asc", 1, 2)?
         assert all.total == 4 && all.total_pages == 2 && all.items.len() == 2
-        let greek = list_terms(db, "category", .Some("ΑΘΗΝΑ"), .None, false, "name", "asc", 1, 10)?
+        let greek = list_terms("category", .Some("ΑΘΗΝΑ"), .None, false, "name", "asc", 1, 10)?
         assert greek.total == 1 && greek.items[0].slug == "athina"
-        assert list_terms(db, "category", .None, .Some(top.term_id), false, "id", "desc", 1, 10)?.items[0].slug == "attiki"
-        assert list_terms(db, "category", .None, .None, true, "count", "desc", 1, 10)?.total == 1
+        assert list_terms("category", .None, .Some(top.term_id), false, "id", "desc", 1, 10)?.items[0].slug == "attiki"
+        assert list_terms("category", .None, .None, true, "count", "desc", 1, 10)?.total == 1
 
         // Deleting a category: children move up, orphaned posts fall back to the default one.
-        let p = add_dated(db, 1, "publish", 1)?
-        set_post_terms(db, p, "category", [mid.term_id])?
-        let q = add_dated(db, 2, "draft", 1)?
-        set_post_terms(db, q, "category", [mid.term_id, top.term_id])?
-        delete_term(db, mid.term_id, "category")?
-        assert (get_term(db, low.term_id, "category")? ?? bp.core.Term {}).parent == top.term_id
-        assert get_post_terms(db, p.id, "category")?[0].slug == "uncategorized"
-        assert get_post_terms(db, q.id, "category")?.len() == 1
+        let p = add_dated(1, "publish", 1)?
+        set_post_terms(p, "category", [mid.term_id])?
+        let q = add_dated(2, "draft", 1)?
+        set_post_terms(q, "category", [mid.term_id, top.term_id])?
+        delete_term(mid.term_id, "category")?
+        assert (get_term(low.term_id, "category")? ?? bp.core.Term {}).parent == top.term_id
+        assert get_post_terms(p.id, "category")?[0].slug == "uncategorized"
+        assert get_post_terms(q.id, "category")?.len() == 1
         assert drift(db)? == 0
-        let default = get_term_by_slug(db, "uncategorized", "category")? ?? bp.core.Term {}
+        let default = get_term_by_slug("uncategorized", "category")? ?? bp.core.Term {}
         assert default.count == 2
-        assert (try delete_term(db, default.term_id, "category")) is .Err(.BadRequest(_))
+        assert (try delete_term(default.term_id, "category")) is .Err(.BadRequest(_))
 
-        set_termmeta(db, top.term_id, "color", "red")?
-        set_termmeta(db, top.term_id, "color", "blue")?
-        assert get_termmeta(db, top.term_id, "color")? == ["blue"]
-        assert delete_termmeta(db, top.term_id, "color")? == 1
+        set_termmeta(top.term_id, "color", "red")?
+        set_termmeta(top.term_id, "color", "blue")?
+        assert get_termmeta(top.term_id, "color")? == ["blue"]
+        assert delete_termmeta(top.term_id, "color")? == 1
+        }
     }
 }
 
@@ -607,60 +624,62 @@ test "users: accounts, meta, sessions and application passwords" {
     provide { std.sys.Host } {
         let (db, name) = open_scratch()?
         defer drop_scratch(move db, name)
-        let u = create_user(db, bp.core.User { user_login: "maria", user_pass: "h1", user_email: "Maria@x.test", display_name: "Μαρία Π.", roles: ["editor", "author"], extra_caps_json: "{\"a\": true}" })?
+        provide { Database.Using(db) } {
+        let u = create_user(bp.core.User { user_login: "maria", user_pass: "h1", user_email: "Maria@x.test", display_name: "Μαρία Π.", roles: ["editor", "author"], extra_caps_json: "{\"a\": true}" })?
         assert u.user_nicename == "maria" && u.roles == ["editor", "author"] && u.rich_editing
-        assert (get_user_by_email(db, "maria@X.test")? ?? bp.core.User {}).id == u.id
-        assert (get_user_by_login(db, "maria")? ?? bp.core.User {}).id == u.id
-        assert (get_user_by_slug(db, "maria")? ?? bp.core.User {}).id == u.id
-        assert get_user_by_email(db, "")? is .None
-        assert (try create_user(db, bp.core.User { user_login: "maria" })) is .Err(.Conflict(_))
-        assert (try create_user(db, bp.core.User { user_login: "m2", user_email: "MARIA@x.test" })) is .Err(.Conflict(_))
+        assert (get_user_by_email("maria@X.test")? ?? bp.core.User {}).id == u.id
+        assert (get_user_by_login("maria")? ?? bp.core.User {}).id == u.id
+        assert (get_user_by_slug("maria")? ?? bp.core.User {}).id == u.id
+        assert get_user_by_email("")? is .None
+        assert (try create_user(bp.core.User { user_login: "maria" })) is .Err(.Conflict(_))
+        assert (try create_user(bp.core.User { user_login: "m2", user_email: "MARIA@x.test" })) is .Err(.Conflict(_))
         let e = u.clone()
         e.user_pass = ""
         e.description = "Bio"
         e.show_admin_bar_front = false
-        let v = update_user(db, e)?
+        let v = update_user(e)?
         assert v.user_pass == "h1" && v.description == "Bio" && !v.show_admin_bar_front
-        assert (try update_user(db, bp.core.User { id: 999_999, user_login: "zz" })) is .Err(.NotFound(_))
+        assert (try update_user(bp.core.User { id: 999_999, user_login: "zz" })) is .Err(.NotFound(_))
 
-        let w = create_user(db, bp.core.User { user_login: "nikos", roles: ["author"] })?
-        assert list_users(db, UserQuery { search: .Some("ΜΑΡΙΑ") })?.total == 1
-        assert list_users(db, UserQuery { roles: ["author"], per_page: 1 })?.total == 2
-        assert list_users(db, UserQuery { has_published_posts: true })?.total == 0
-        assert list_users(db, UserQuery { include: [w.id, u.id], orderby: "include" })?.items[0].id == w.id
+        let w = create_user(bp.core.User { user_login: "nikos", roles: ["author"] })?
+        assert list_users(UserQuery { search: .Some("ΜΑΡΙΑ") })?.total == 1
+        assert list_users(UserQuery { roles: ["author"], per_page: 1 })?.total == 2
+        assert list_users(UserQuery { has_published_posts: true })?.total == 0
+        assert list_users(UserQuery { include: [w.id, u.id], orderby: "include" })?.items[0].id == w.id
 
-        set_usermeta(db, u.id, "k", "v")?
-        assert get_usermeta(db, u.id, "k")? == ["v"] && get_all_usermeta(db, u.id)?.len() == 1
-        assert delete_usermeta(db, u.id, "k")? == 1
+        set_usermeta(u.id, "k", "v")?
+        assert get_usermeta(u.id, "k")? == ["v"] && get_all_usermeta(u.id)?.len() == 1
+        assert delete_usermeta(u.id, "k")? == 1
 
         for h in ["s1", "s2", "s3"] {
-            create_session(db, bp.core.UserSession { token_hash: h.clone(), user_id: u.id, ip: "::1", login_at: 100, expires_at: 200 })?
+            create_session(bp.core.UserSession { token_hash: h.clone(), user_id: u.id, ip: "::1", login_at: 100, expires_at: 200 })?
         }
-        assert (get_session(db, "s1", 199)? ?? bp.core.UserSession {}).user_id == u.id
-        assert get_session(db, "s1", 200)? is .None
-        assert delete_session(db, "s1")? && !delete_session(db, "s1")?
-        assert delete_user_sessions_except(db, u.id, "s2")? == 1
-        assert get_session(db, "s2", 150)? is .Some(_)
-        assert delete_all_user_sessions(db, u.id)? == 1
-        assert purge_expired_sessions(db, 500)? == 0
+        assert (get_session("s1", 199)? ?? bp.core.UserSession {}).user_id == u.id
+        assert get_session("s1", 200)? is .None
+        assert delete_session("s1")? && !delete_session("s1")?
+        assert delete_user_sessions_except(u.id, "s2")? == 1
+        assert get_session("s2", 150)? is .Some(_)
+        assert delete_all_user_sessions(u.id)? == 1
+        assert purge_expired_sessions(500)? == 0
 
-        create_app_password(db, bp.core.ApplicationPassword { uuid: "u-1", user_id: u.id, name: "cli", password_hash: "h", created_at: 5 })?
-        assert list_app_passwords(db, u.id)?[0].last_used is .None
-        touch_app_password(db, "u-1", "10.0.0.1", 100_000)?
-        touch_app_password(db, "u-1", "10.0.0.2", 100_001)?
-        let ap = list_app_passwords(db, u.id)?
+        create_app_password(bp.core.ApplicationPassword { uuid: "u-1", user_id: u.id, name: "cli", password_hash: "h", created_at: 5 })?
+        assert list_app_passwords(u.id)?[0].last_used is .None
+        touch_app_password("u-1", "10.0.0.1", 100_000)?
+        touch_app_password("u-1", "10.0.0.2", 100_001)?
+        let ap = list_app_passwords(u.id)?
         assert ap[0].last_used == .Some(100_000) && ap[0].last_ip == .Some("10.0.0.1")
-        assert !delete_app_password(db, w.id, "u-1")?
-        assert delete_app_password(db, u.id, "u-1")?
+        assert !delete_app_password(w.id, "u-1")?
+        assert delete_app_password(u.id, "u-1")?
 
-        let _ = add_dated(db, 1, "publish", u.id)?
-        let _ = add_dated(db, 2, "draft", u.id)?
-        assert list_users(db, UserQuery { has_published_posts: true })?.total == 1
-        assert (try delete_user(db, u.id, .None)) is .Err(.Conflict(_))
-        delete_user(db, u.id, .Some(w.id))?
-        assert get_user(db, u.id)? is .None
-        assert query_posts(db, bp.core.PostQuery { author: .Some(w.id), statuses: ["any"] })?.items.len() == 2
+        let _ = add_dated(1, "publish", u.id)?
+        let _ = add_dated(2, "draft", u.id)?
+        assert list_users(UserQuery { has_published_posts: true })?.total == 1
+        assert (try delete_user(u.id, .None)) is .Err(.Conflict(_))
+        delete_user(u.id, .Some(w.id))?
+        assert get_user(u.id)? is .None
+        assert query_posts(bp.core.PostQuery { author: .Some(w.id), statuses: ["any"] })?.items.len() == 2
         assert drift(db)? == 0
+        }
     }
 }
 
@@ -672,41 +691,43 @@ test "comments: moderation, counts, notes and reactions" {
     provide { std.sys.Host } {
         let (db, name) = open_scratch()?
         defer drop_scratch(move db, name)
-        let p = add_dated(db, 1, "publish", 1)?
+        provide { Database.Using(db) } {
+        let p = add_dated(1, "publish", 1)?
         let base = bp.core.Comment { comment_post_id: p.id, comment_author: "Νίκος", comment_content: "Πρώτο σχόλιο" }
-        let a = create_comment(db, base)?
-        let b = create_comment(db, bp.core.Comment { comment_parent: a.comment_id, comment_approved: "hold", ..base.clone() })?
+        let a = create_comment(base)?
+        let b = create_comment(bp.core.Comment { comment_parent: a.comment_id, comment_approved: "hold", ..base.clone() })?
         assert b.comment_approved == "0"
-        let c = create_comment(db, bp.core.Comment { comment_parent: b.comment_id, comment_content: "third", ..base.clone() })?
-        let note = create_comment(db, bp.core.Comment { comment_type: "note", ..base.clone() })?
-        let reply = create_comment(db, bp.core.Comment { comment_type: "note", comment_parent: note.comment_id, ..base.clone() })?
-        let _ = create_comment(db, bp.core.Comment { comment_type: "reaction", comment_parent: reply.comment_id, comment_content: "👍", ..base.clone() })?
-        assert (get_post(db, p.id)? ?? bp.core.Post {}).comment_count == 2
-        let n = get_comment_counts(db, p.id)?
+        let c = create_comment(bp.core.Comment { comment_parent: b.comment_id, comment_content: "third", ..base.clone() })?
+        let note = create_comment(bp.core.Comment { comment_type: "note", ..base.clone() })?
+        let reply = create_comment(bp.core.Comment { comment_type: "note", comment_parent: note.comment_id, ..base.clone() })?
+        let _ = create_comment(bp.core.Comment { comment_type: "reaction", comment_parent: reply.comment_id, comment_content: "👍", ..base.clone() })?
+        assert (get_post(p.id)? ?? bp.core.Post {}).comment_count == 2
+        let n = get_comment_counts(p.id)?
         assert n.approved == 2 && n.awaiting_moderation == 1 && n.all == 3 && n.total_comments == 3
-        assert get_comment_counts(db, 0)? == n
+        assert get_comment_counts(0)? == n
 
-        assert list_comments(db, CommentQuery { post_id: .Some(p.id) })?.total == 3
-        assert list_comments(db, CommentQuery { post_id: .Some(p.id), status: "approve", per_page: 1 })?.total == 2
-        assert list_comments(db, CommentQuery { comment_type: "note" })?.total == 2
-        assert list_comments(db, CommentQuery { comment_type: "all" })?.total == 6
-        assert list_comments(db, CommentQuery { parent: .Some(a.comment_id) })?.items[0].comment_id == b.comment_id
-        assert list_comments(db, CommentQuery { search: .Some("ΠΡΩΤΟ") })?.total == 2
-        let asc = list_comments(db, CommentQuery { orderby: "id", order: "asc", per_page: 1, page: 2 })?
+        assert list_comments(CommentQuery { post_id: .Some(p.id) })?.total == 3
+        assert list_comments(CommentQuery { post_id: .Some(p.id), status: "approve", per_page: 1 })?.total == 2
+        assert list_comments(CommentQuery { comment_type: "note" })?.total == 2
+        assert list_comments(CommentQuery { comment_type: "all" })?.total == 6
+        assert list_comments(CommentQuery { parent: .Some(a.comment_id) })?.items[0].comment_id == b.comment_id
+        assert list_comments(CommentQuery { search: .Some("ΠΡΩΤΟ") })?.total == 2
+        let asc = list_comments(CommentQuery { orderby: "id", order: "asc", per_page: 1, page: 2 })?
         assert asc.items[0].comment_id == b.comment_id && asc.total == 3
 
         let spam = c.clone()
         spam.comment_approved = "spam"
-        let s = update_comment(db, spam)?
+        let s = update_comment(spam)?
         assert s.comment_approved == "spam" && s.comment_date == c.comment_date
         assert drift(db)? == 0
-        delete_comment(db, a.comment_id)?
-        assert (get_comment(db, b.comment_id)? ?? bp.core.Comment {}).comment_parent == 0
-        delete_comment(db, note.comment_id)?
-        assert list_comments(db, CommentQuery { comment_type: "all", status: "any" })?.total == 2
-        assert (try delete_comment(db, note.comment_id)) is .Err(.NotFound(_))
-        assert (try create_comment(db, bp.core.Comment { comment_post_id: 999_999 })) is .Err(.NotFound(_))
+        delete_comment(a.comment_id)?
+        assert (get_comment(b.comment_id)? ?? bp.core.Comment {}).comment_parent == 0
+        delete_comment(note.comment_id)?
+        assert list_comments(CommentQuery { comment_type: "all", status: "any" })?.total == 2
+        assert (try delete_comment(note.comment_id)) is .Err(.NotFound(_))
+        assert (try create_comment(bp.core.Comment { comment_post_id: 999_999 })) is .Err(.NotFound(_))
         assert drift(db)? == 0
+        }
     }
 }
 
@@ -718,20 +739,22 @@ test "options and transients" {
     provide { std.sys.Host } {
         let (db, name) = open_scratch()?
         defer drop_scratch(move db, name)
-        set_option(db, "a", "1", true)?
-        set_option(db, "b", "2", false)?
-        set_option(db, "a", "3", true)?
-        assert get_option(db, "a")? == .Some("3") && get_option(db, "zz")? is .None
-        let auto = load_autoload_options(db)?
+        provide { Database.Using(db) } {
+        set_option("a", "1", true)?
+        set_option("b", "2", false)?
+        set_option("a", "3", true)?
+        assert get_option("a")? == .Some("3") && get_option("zz")? is .None
+        let auto = load_autoload_options()?
         assert auto.len() == 1 && auto.lookup("a") == .Some("3")
-        assert delete_option(db, "a")? && !delete_option(db, "a")?
-        set_transient(db, "t", "v", 0)?
-        set_transient(db, "u", "w", 3600)?
-        assert get_transient(db, "t")? == .Some("v") && get_transient(db, "u")? == .Some("w")
+        assert delete_option("a")? && !delete_option("a")?
+        set_transient("t", "v", 0)?
+        set_transient("u", "w", 3600)?
+        assert get_transient("t")? == .Some("v") && get_transient("u")? == .Some("w")
         let _ = db.exec("UPDATE bp_transients SET expires_at = 1 WHERE key = 'u'", [], 0)?
-        assert get_transient(db, "u")? is .None
-        assert purge_expired_transients(db)? == 1
-        assert delete_transient(db, "t")?
+        assert get_transient("u")? is .None
+        assert purge_expired_transients()? == 1
+        assert delete_transient("t")?
+        }
     }
 }
 
@@ -739,26 +762,28 @@ test "installer: default site is complete and idempotent" {
     provide { std.sys.Host } {
         let (db, name) = open_scratch()?
         defer drop_scratch(move db, name)
-        seed_default_site(db, "http://news.test/", "Νέα", "Chief Editor", "hash", "chief@news.test")?
-        let opts = load_autoload_options(db)?
+        provide { Database.Using(db) } {
+        seed_default_site("http://news.test/", "Νέα", "Chief Editor", "hash", "chief@news.test")?
+        let opts = load_autoload_options()?
         assert opts.lookup("siteurl") == .Some("http://news.test") && opts.lookup("blogname") == .Some("Νέα")
         // Every WordPress 7.2 default but the five it does not autoload.
         assert opts.len() == 99
-        let admin = get_user_by_login(db, "Chief Editor")? ?? bp.core.User {}
+        let admin = get_user_by_login("Chief Editor")? ?? bp.core.User {}
         assert admin.roles == ["administrator"] && admin.user_nicename == "chief-editor"
-        let hello = get_post_by_slug(db, "hello-world", "post")? ?? bp.core.Post {}
+        let hello = get_post_by_slug("hello-world", "post")? ?? bp.core.Post {}
         assert hello.guid == "http://news.test/?p=${hello.id}"
-        assert get_post_terms(db, hello.id, "category")?[0].slug == "uncategorized"
-        assert get_post_by_slug(db, "sample-page", "page")? is .Some(_)
+        assert get_post_terms(hello.id, "category")?[0].slug == "uncategorized"
+        assert get_post_by_slug("sample-page", "page")? is .Some(_)
 
         // A second run changes nothing, and does not bring deleted content back.
-        delete_post(db, hello.id)?
-        set_option(db, "blogname", "Changed", true)?
-        seed_default_site(db, "http://other.test", "Other", "Chief Editor", "other", "o@news.test")?
-        assert get_option(db, "blogname")? == .Some("Changed")
-        assert get_post_by_slug(db, "hello-world", "post")? is .None
-        assert (get_user_by_login(db, "Chief Editor")? ?? bp.core.User {}).user_pass == "hash"
+        delete_post(hello.id)?
+        set_option("blogname", "Changed", true)?
+        seed_default_site("http://other.test", "Other", "Chief Editor", "other", "o@news.test")?
+        assert get_option("blogname")? == .Some("Changed")
+        assert get_post_by_slug("hello-world", "post")? is .None
+        assert (get_user_by_login("Chief Editor")? ?? bp.core.User {}).user_pass == "hash"
         assert drift(db)? == 0
+        }
     }
 }
 
@@ -766,24 +791,26 @@ test "installer: news benchmark keeps every counter exact" {
     provide { std.sys.Host } {
         let (db, name) = open_scratch()?
         defer drop_scratch(move db, name)
-        let mine = add_dated(db, 1, "publish", 1)?
+        provide { Database.Using(db) } {
+        let mine = add_dated(1, "publish", 1)?
         // Large enough to go through the bulk path, then a small one through the ordinary path.
-        seed_news_benchmark(db, 20_000)?
-        seed_news_benchmark(db, 500)?
+        seed_news_benchmark(20_000)?
+        seed_news_benchmark(500)?
         assert first_i64(db.query("SELECT count(*) FROM bp_posts", [], 0)?) == 20_501
         assert drift(db)? == 0
         assert first_i64(db.query("SELECT count(*) FROM pg_indexes WHERE schemaname = $1 AND tablename = 'bp_posts'", [p_str(name)], 0)?) == 11
-        assert list_terms(db, "category", .None, .None, true, "count", "desc", 1, 50)?.total == 12
-        assert list_terms(db, "post_tag", .None, .None, true, "count", "desc", 1, 50)?.total == 50
-        let cat = get_term_by_slug(db, "politiki", "category")? ?? bp.core.Term {}
-        let page = query_posts(db, bp.core.PostQuery { categories: [cat.term_id], per_page: 10 })?
+        assert list_terms("category", .None, .None, true, "count", "desc", 1, 50)?.total == 12
+        assert list_terms("post_tag", .None, .None, true, "count", "desc", 1, 50)?.total == 50
+        let cat = get_term_by_slug("politiki", "category")? ?? bp.core.Term {}
+        let page = query_posts(bp.core.PostQuery { categories: [cat.term_id], per_page: 10 })?
         assert page.items.len() == 10 && page.total == cat.count
         let hits = first_i64(db.query("SELECT count(*) FROM bp_posts WHERE post_status = 'publish' AND title_norm LIKE '%πρωθυπουργοσ%'", [], 0)?)
-        assert hits > 100 && search(db, "ΠΡΩΘΥΠΟΥΡΓΟΣ")?.total == hits
-        let deep = query_posts(db, bp.core.PostQuery { search: .Some("ΠΡΩΘΥΠΟΥΡΓΟΣ"), page: 9_999 })?
+        assert hits > 100 && search("ΠΡΩΘΥΠΟΥΡΓΟΣ")?.total == hits
+        let deep = query_posts(bp.core.PostQuery { search: .Some("ΠΡΩΘΥΠΟΥΡΓΟΣ"), page: 9_999 })?
         assert deep.items.len() == 0 && deep.total == hits
-        delete_post(db, mine.id)?
+        delete_post(mine.id)?
         assert drift(db)? == 0
+        }
     }
 }
 
@@ -793,40 +820,42 @@ test "installer: news benchmark keeps every counter exact" {
 
 /// One editor working through posts in the shared category, changing everything the counters
 /// depend on.
-priv fn busy_editor(db: Db, who: i64, cat: i64, tag: i64) -> i64 needs { Io } {
+priv fn busy_editor(who: i64, cat: i64, tag: i64) -> i64 needs { Database, Io } {
     let failed: i64 = 0
     for n in 1..=8 {
-        if (try one_round(db, who, n.to_i64(), cat, tag)) is .Err(_) { failed += 1 }
+        if (try one_round(who, n.to_i64(), cat, tag)) is .Err(_) { failed += 1 }
     }
     failed
 }
 
-priv fn one_round(db: Db, who: i64, n: i64, cat: i64, tag: i64) needs { Io } fails { bp.core.BpError } {
-    let p = add_dated(db, n, "draft", who)?
-    set_post_terms(db, p, "category", [cat])?
+priv fn one_round(who: i64, n: i64, cat: i64, tag: i64) needs { Database, Io } fails { bp.core.BpError } {
+    let p = add_dated(n, "draft", who)?
+    set_post_terms(p, "category", [cat])?
     let live = p.clone()
     live.post_status = "publish"
     live.post_author = who + 1
-    let q = update_post(db, p, live, true, who)?
-    if n % 2 == 0 { set_post_terms(db, q, "post_tag", [tag])? }
-    let _ = create_comment(db, bp.core.Comment { comment_post_id: q.id, comment_content: "hi" })?
-    if n % 3 == 0 { let _ = trash_post(db, q.id, who)? }
-    if n % 4 == 0 { delete_post(db, q.id)? }
+    let q = update_post(p, live, true, who)?
+    if n % 2 == 0 { set_post_terms(q, "post_tag", [tag])? }
+    let _ = create_comment(bp.core.Comment { comment_post_id: q.id, comment_content: "hi" })?
+    if n % 3 == 0 { let _ = trash_post(q.id, who)? }
+    if n % 4 == 0 { delete_post(q.id)? }
 }
 
 test "concurrent editors neither deadlock nor lose counts" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let (db, name) = open_scratch()?
         defer drop_scratch(move db, name)
-        let cat = add_term(db, "category", "Shared", "shared")?.term_id
-        let tag = add_term(db, "post_tag", "Shared", "shared")?.term_id
+        provide { Database.Using(db) } {
+        let cat = add_term("category", "Shared", "shared")?.term_id
+        let tag = add_term("post_tag", "Shared", "shared")?.term_id
         // More editors than the 8 connections of the pool, so that some have to wait for one.
         let editors: Vec<i64> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
-        let failed = std.tasks.par_map(editors, { who => busy_editor(db, who, cat, tag) })
+        let failed = std.tasks.par_map(editors, { who => busy_editor(who, cat, tag) })
         for f in failed { assert f == 0 }
         assert db.stats().in_use == 0 && db.stats().idle <= 8
         assert drift(db)? == 0
-        assert status_total(db, "post", "publish")? == 12 * 4
+        assert status_total("post", "publish")? == 12 * 4
+        }
     }
 }
 
@@ -939,23 +968,25 @@ test "query cache: a row read before a flush is not kept after it" {
 
 /// Every cached read as one text.
 priv fn read_all(db: Db, p: bp.core.Post, t: bp.core.Term) -> str needs { Io } fails { bp.core.BpError } {
+    provide { Database.Using(db) } {
     let q = bp.core.PostQuery { categories: [t.term_id], per_page: 2 }
-    let options = load_autoload_options(db)?.entries()
+    let options = load_autoload_options()?.entries()
     options.sort_by { a, b => a.0.cmp(b.0) }
     let parts: Vec<str> = [
-        packed(put_opt_str, get_option(db, "blogname")?), packed(put_opt_str, get_option(db, "no_such_option")?),
-        packed(put_opt_post, get_post(db, p.id)?), packed(put_opt_post, get_post(db, 999_999)?),
-        packed(put_opt_post, get_post_by_slug(db, p.post_name, p.post_type)?), packed(put_opt_post, get_post_by_slug(db, "no-such-slug", "post")?),
-        packed(put_post_page, query_posts(db, q)?), packed(put_post_page, query_post_cards(db, q)?),
-        packed(put_post_page, query_posts(db, bp.core.PostQuery { page: 9_999 })?),
-        packed(put_statuses, get_status_counts(db, "post")?), packed(put_months, get_month_counts(db, "post")?),
-        packed(put_opt_term, get_term(db, t.term_id, "category")?), packed(put_opt_term, get_term_by_slug(db, t.slug, "category")?),
-        packed(put_term_page, list_terms(db, "category", .None, .None, false, "count", "desc", 1, 2)?),
-        packed(put_terms, get_post_terms(db, p.id, "category")?),
-        packed(put_strs, get_postmeta(db, p.id, "k")?), packed(put_meta_rows, get_all_postmeta(db, p.id)?),
+        packed(put_opt_str, get_option("blogname")?), packed(put_opt_str, get_option("no_such_option")?),
+        packed(put_opt_post, get_post(p.id)?), packed(put_opt_post, get_post(999_999)?),
+        packed(put_opt_post, get_post_by_slug(p.post_name, p.post_type)?), packed(put_opt_post, get_post_by_slug("no-such-slug", "post")?),
+        packed(put_post_page, query_posts(q)?), packed(put_post_page, query_post_cards(q)?),
+        packed(put_post_page, query_posts(bp.core.PostQuery { page: 9_999 })?),
+        packed(put_statuses, get_status_counts("post")?), packed(put_months, get_month_counts("post")?),
+        packed(put_opt_term, get_term(t.term_id, "category")?), packed(put_opt_term, get_term_by_slug(t.slug, "category")?),
+        packed(put_term_page, list_terms("category", .None, .None, false, "count", "desc", 1, 2)?),
+        packed(put_terms, get_post_terms(p.id, "category")?),
+        packed(put_strs, get_postmeta(p.id, "k")?), packed(put_meta_rows, get_all_postmeta(p.id)?),
     ]
     for (k, v) in options { parts.push("$k=$v") }
     std.text.join(parts, "\0")
+    }
 }
 
 /// How many reads `read_all` makes through the cache.
@@ -963,28 +994,31 @@ priv const READS: u64 = 18
 
 /// Three posts in a category, with text, meta and options that are hard to store.
 priv fn fill_scratch(db: Db) -> (bp.core.Post, bp.core.Term) needs { Io } fails { bp.core.BpError } {
-    set_option(db, "blogname", "Τα «Νέα»: 1;2:3 \"x\"\n", true)?
-    set_option(db, "empty", "", true)?
-    let t = add_term(db, "category", "Ειδήσεις", "news")?
-    let _ = add_term(db, "category", "Άλλα", "other")?
+    provide { Database.Using(db) } {
+    set_option("blogname", "Τα «Νέα»: 1;2:3 \"x\"\n", true)?
+    set_option("empty", "", true)?
+    let t = add_term("category", "Ειδήσεις", "news")?
+    let _ = add_term("category", "Άλλα", "other")?
     for n in 1..=3 {
-        let p = add_dated(db, n.to_i64(), "publish", 1)?
-        set_post_terms(db, p, "category", [t.term_id])?
+        let p = add_dated(n.to_i64(), "publish", 1)?
+        set_post_terms(p, "category", [t.term_id])?
     }
-    let p = get_post_by_slug(db, "post-3", "post")? ?? fail .NotFound("post-3")
+    let p = get_post_by_slug("post-3", "post")? ?? fail .NotFound("post-3")
     let edit = p.clone()
     edit.post_content = "Κείμενο 👍 12:34;\n".repeat(200)
     edit.meta_json = "{\"k\": \"5:;\"}"
-    let saved = update_post(db, p, edit, false, 1)?
-    set_postmeta(db, p.id, "k", "a:1;")?
-    let _ = add_postmeta(db, p.id, "k", "")?
+    let saved = update_post(p, edit, false, 1)?
+    set_postmeta(p.id, "k", "a:1;")?
+    let _ = add_postmeta(p.id, "k", "")?
     (saved, t)
+    }
 }
 
 test "query cache: hits return the same values" {
     provide { std.sys.Host } {
         let (db, name) = open_scratch_with(DbConfig { redis_host: "", query_cache: .Always, ..test_cfg() })?
         defer drop_scratch(move db, name)
+        provide { Database.Using(db) } {
         assert !db.redis_enabled() && !db.redis_ping() && !db.cache().redis_enabled()
         let (p, t) = fill_scratch(db)?
         let plain = Db.open(DbConfig { schema: name.clone(), query_cache: .Never, ..test_cfg() })?
@@ -1008,11 +1042,12 @@ test "query cache: hits return the same values" {
 
         // Searches always go to the database.
         let had = hits(db)
-        let _ = search(db, "x")?
-        let _ = search(db, "x")?
-        assert list_terms(db, "category", .Some("other"), .None, false, "name", "asc", 1, 10)?.total == 1
-        assert list_terms(db, "category", .Some("other"), .None, false, "name", "asc", 1, 10)?.total == 1
+        let _ = search("x")?
+        let _ = search("x")?
+        assert list_terms("category", .Some("other"), .None, false, "name", "asc", 1, 10)?.total == 1
+        assert list_terms("category", .Some("other"), .None, false, "name", "asc", 1, 10)?.total == 1
         assert hits(db) == had
+        }
     }
 }
 
@@ -1025,54 +1060,55 @@ priv fn is_current(db: Db, plain: Db, p: bp.core.Post, t: bp.core.Term) -> bool 
 
 /// Runs every kind of write on `db` and looks at every cached read of `seen_by` after each.
 priv fn write_and_compare(db: Db, seen_by: Db, plain: Db) needs { Io } fails { bp.core.BpError } {
+    provide { Database.Using(db) } {
     let (p, t) = fill_scratch(db)?
     assert is_current(seen_by, plain, p, t)?
     // Created after its absence was cached.
-    set_option(db, "no_such_option", "now", false)?
-    assert get_option(seen_by, "no_such_option")? == .Some("now")
+    set_option("no_such_option", "now", false)?
+    assert provide { Database.Using(seen_by) } { get_option("no_such_option")? } == .Some("now")
     assert is_current(seen_by, plain, p, t)?
-    assert delete_option(db, "blogname")?
+    assert delete_option("blogname")?
     assert is_current(seen_by, plain, p, t)?
-    let late = create_post(db, bp.core.Post { post_name: "no-such-slug", post_title: "Late" })?
-    assert (get_post_by_slug(seen_by, "no-such-slug", "post")? ?? bp.core.Post {}).id == late.id
+    let late = create_post(bp.core.Post { post_name: "no-such-slug", post_title: "Late" })?
+    assert (provide { Database.Using(seen_by) } { get_post_by_slug("no-such-slug", "post")? } ?? bp.core.Post {}).id == late.id
     assert is_current(seen_by, plain, p, t)?
-    set_post_terms(db, late, "category", [t.term_id])?
+    set_post_terms(late, "category", [t.term_id])?
     assert is_current(seen_by, plain, p, t)?
     let edit = p.clone()
     edit.post_title = "Changed"
-    let _ = update_post(db, p, edit, true, 1)?
-    assert (get_post(seen_by, p.id)? ?? bp.core.Post {}).post_title == "Changed"
+    let _ = update_post(p, edit, true, 1)?
+    assert (provide { Database.Using(seen_by) } { get_post(p.id)? } ?? bp.core.Post {}).post_title == "Changed"
     assert is_current(seen_by, plain, p, t)?
-    let c = create_comment(db, bp.core.Comment { comment_post_id: p.id, comment_content: "hi" })?
-    assert (get_post(seen_by, p.id)? ?? bp.core.Post {}).comment_count == 1
+    let c = create_comment(bp.core.Comment { comment_post_id: p.id, comment_content: "hi" })?
+    assert (provide { Database.Using(seen_by) } { get_post(p.id)? } ?? bp.core.Post {}).comment_count == 1
     assert is_current(seen_by, plain, p, t)?
     let held = c.clone()
     held.comment_approved = "hold"
-    let _ = update_comment(db, held)?
+    let _ = update_comment(held)?
     assert is_current(seen_by, plain, p, t)?
-    delete_comment(db, c.comment_id)?
-    let waiting = create_comment(db, bp.core.Comment { comment_post_id: p.id, comment_content: "hi", comment_approved: "hold" })?
+    delete_comment(c.comment_id)?
+    let waiting = create_comment(bp.core.Comment { comment_post_id: p.id, comment_content: "hi", comment_approved: "hold" })?
     assert is_current(seen_by, plain, p, t)?
-    let _ = update_comment(db, bp.core.Comment { comment_approved: "approve", ..waiting.clone() })?
+    let _ = update_comment(bp.core.Comment { comment_approved: "approve", ..waiting.clone() })?
     assert is_current(seen_by, plain, p, t)?
-    set_postmeta(db, p.id, "k", "2")?
-    assert get_postmeta(seen_by, p.id, "k")? == ["2", "2"]
-    set_postmeta(db, p.id, "first", "1")?
+    set_postmeta(p.id, "k", "2")?
+    assert provide { Database.Using(seen_by) } { get_postmeta(p.id, "k")? } == ["2", "2"]
+    set_postmeta(p.id, "first", "1")?
     assert is_current(seen_by, plain, p, t)?
-    let _ = add_postmeta(db, p.id, "k", "3")?
+    let _ = add_postmeta(p.id, "k", "3")?
     assert is_current(seen_by, plain, p, t)?
-    assert delete_postmeta(db, p.id, "k")? == 3
+    assert delete_postmeta(p.id, "k")? == 3
     assert is_current(seen_by, plain, p, t)?
     let named = t.clone()
     named.name = "Νέο όνομα"
-    let _ = update_term(db, named)?
-    assert (get_term(seen_by, t.term_id, "category")? ?? bp.core.Term {}).name == "Νέο όνομα"
+    let _ = update_term(named)?
+    assert (provide { Database.Using(seen_by) } { get_term(t.term_id, "category")? } ?? bp.core.Term {}).name == "Νέο όνομα"
     assert is_current(seen_by, plain, p, t)?
-    let _ = add_term(db, "category", "Third", "third")?
+    let _ = add_term("category", "Third", "third")?
     assert is_current(seen_by, plain, p, t)?
-    let _ = trash_post(db, p.id, 1)?
+    let _ = trash_post(p.id, 1)?
     assert is_current(seen_by, plain, p, t)?
-    let _ = untrash_post(db, p.id)?
+    let _ = untrash_post(p.id)?
     assert is_current(seen_by, plain, p, t)?
 
     // Statements of other packages.
@@ -1087,30 +1123,33 @@ priv fn write_and_compare(db: Db, seen_by: Db, plain: Db) needs { Io } fails { b
     let _ = db.with_conn({ c => conn_exec(mut c, "UPDATE bp_posts SET post_title = 'conn'", [], 0)? })?
     assert is_current(seen_by, plain, p, t)?
 
-    delete_term(db, t.term_id, "category")?
+    delete_term(t.term_id, "category")?
     assert is_current(seen_by, plain, p, t)?
-    delete_post(db, p.id)?
-    assert get_post(seen_by, p.id)? is .None
+    delete_post(p.id)?
+    assert provide { Database.Using(seen_by) } { get_post(p.id)? } is .None
     assert is_current(seen_by, plain, p, t)?
+    }
 }
 
 test "query cache: every write shows at once" {
     provide { std.sys.Host } {
         let (db, name) = open_scratch_with(DbConfig { query_cache: .Always, ..test_cfg() })?
         defer drop_scratch(move db, name)
+        provide { Database.Using(db) } {
         let plain = Db.open(DbConfig { schema: name.clone(), query_cache: .Never, ..test_cfg() })?
         defer plain.close()
         write_and_compare(db, db, plain)?
         // Users: their posts change hands, and counts with them.
-        let u = create_user(db, bp.core.User { user_login: "old" })?
-        let v = create_user(db, bp.core.User { user_login: "new" })?
-        let mine = add_dated(db, 9, "publish", u.id)?
-        assert (get_post(db, mine.id)? ?? bp.core.Post {}).post_author == u.id
-        assert query_posts(db, bp.core.PostQuery { author: .Some(v.id), per_page: 1 })?.total == 0
-        delete_user(db, u.id, .Some(v.id))?
-        assert (get_post(db, mine.id)? ?? bp.core.Post {}).post_author == v.id
-        let theirs = query_posts(db, bp.core.PostQuery { author: .Some(v.id), per_page: 1 })?.total
-        assert theirs > 0 && theirs == query_posts(plain, bp.core.PostQuery { author: .Some(v.id), per_page: 1 })?.total
+        let u = create_user(bp.core.User { user_login: "old" })?
+        let v = create_user(bp.core.User { user_login: "new" })?
+        let mine = add_dated(9, "publish", u.id)?
+        assert (get_post(mine.id)? ?? bp.core.Post {}).post_author == u.id
+        assert query_posts(bp.core.PostQuery { author: .Some(v.id), per_page: 1 })?.total == 0
+        delete_user(u.id, .Some(v.id))?
+        assert (get_post(mine.id)? ?? bp.core.Post {}).post_author == v.id
+        let theirs = query_posts(bp.core.PostQuery { author: .Some(v.id), per_page: 1 })?.total
+        assert theirs > 0 && theirs == provide { Database.Using(plain) } { query_posts(bp.core.PostQuery { author: .Some(v.id), per_page: 1 })? }.total
+        }
     }
 }
 
@@ -1147,7 +1186,7 @@ priv fn compare_servers(a: Db, name: str, cfg: DbConfig) needs { Io } fails { bp
     behind_its_back(name, "UPDATE bp_posts SET post_title = 'unseen'")?
     assert read_all(b, p, t)? == first
     a.flush_cache_group(POSTS)
-    assert (get_post(b, p.id)? ?? bp.core.Post {}).post_title == "unseen"
+    assert (provide { Database.Using(b) } { get_post(p.id)? } ?? bp.core.Post {}).post_title == "unseen"
     let _ = a.simple_query("TRUNCATE bp_posts, bp_post_status_counts, bp_post_author_counts, bp_post_month_counts, bp_terms, bp_options CASCADE")?
     // Writes of either show in the other at once.
     write_and_compare(a, b, plain)?
@@ -1159,17 +1198,19 @@ test "query cache: works without its Redis" {
     provide { std.sys.Host } {
         let (db, name) = open_scratch_with(DbConfig { redis_host: "127.0.0.1", redis_port: 1, ..test_cfg() })?
         defer drop_scratch(move db, name)
+        provide { Database.Using(db) } {
         assert db.redis_enabled() && !db.redis_ping()
         let plain = Db.open(DbConfig { schema: name.clone(), query_cache: .Never, ..test_cfg() })?
         defer plain.close()
         write_and_compare(db, db, plain)?
         // Other servers cannot be heard, so nothing is kept.
-        set_option(db, "o", "1", true)?
-        assert get_option(db, "o")? == .Some("1")
+        set_option("o", "1", true)?
+        assert get_option("o")? == .Some("1")
         behind_its_back(name, "UPDATE bp_options SET option_value = '2'")?
-        assert get_option(db, "o")? == .Some("2") && hits(db) == 0
+        assert get_option("o")? == .Some("2") && hits(db) == 0
         // Every group starts over once Redis is back.
         assert slot_load(db.cache.sent, 0) < slot_load(db.cache.wanted, 0)
+        }
     }
 }
 
@@ -1200,21 +1241,25 @@ priv fn stale_reads(db: Db, who: i64) -> i64 needs { Io } {
 }
 
 priv fn saved_and_seen(db: Db, who: i64, n: i64) -> bool needs { Io } fails { bp.core.BpError } {
-    set_option(db, "o$who", "$n", true)?
-    let p = create_post(db, bp.core.Post { post_title: "$n", post_author: who })?
+    provide { Database.Using(db) } {
+    set_option("o$who", "$n", true)?
+    let p = create_post(bp.core.Post { post_title: "$n", post_author: who })?
     let edit = p.clone()
     edit.post_title = "$n!"
-    let _ = get_post(db, p.id)?
-    let _ = update_post(db, p, edit, false, who)?
-    let own = query_posts(db, bp.core.PostQuery { author: .Some(who), per_page: 1, orderby: "id" })?
-    get_option(db, "o$who")? == .Some("$n") && load_autoload_options(db)?.lookup("o$who") == .Some("$n") && (get_post(db, p.id)? ?? bp.core.Post {}).post_title == "$n!" && own.total == n && own.items[0].post_title == "$n!"
+    let _ = get_post(p.id)?
+    let _ = update_post(p, edit, false, who)?
+    let own = query_posts(bp.core.PostQuery { author: .Some(who), per_page: 1, orderby: "id" })?
+    get_option("o$who")? == .Some("$n") && load_autoload_options()?.lookup("o$who") == .Some("$n") && (get_post(p.id)? ?? bp.core.Post {}).post_title == "$n!" && own.total == n && own.items[0].post_title == "$n!"
+    }
 }
 
 test "query cache: concurrent writers always read what they wrote" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let (db, name) = open_scratch_with(DbConfig { query_cache: .Always, ..test_cfg() })?
         defer drop_scratch(move db, name)
+        provide { Database.Using(db) } {
         let writers: Vec<i64> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
         for stale in std.tasks.par_map(writers, { who => stale_reads(db, who) }) { assert stale == 0 }
+        }
     }
 }

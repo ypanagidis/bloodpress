@@ -60,7 +60,7 @@ priv fn feed(env: FrontEnv, options: SiteOptions, kind: str, scope: str, slug: s
         if p.post_modified_gmt > changed { changed = p.post_modified_gmt.clone() }
     }
     let info = PageInfo { kind: "home", url: "$home/", now: now_unix(), options: options.clone(), listing: Listing { posts: plan.posts.clone() } }
-    let facts = load_facts(env.db, env.registry, plan.posts, true)?
+    let facts = load_facts(env.registry, plan.posts, true)?
     facts.media = with_home(facts.media, env.config)
     let body = match kind {
         "atom" => atom_xml(env, info, plan, facts, feed_contents(env, info)?, changed)
@@ -71,7 +71,7 @@ priv fn feed(env: FrontEnv, options: SiteOptions, kind: str, scope: str, slug: s
 
 priv fn last_modified(gmt: str) -> str { if gmt.len() >= 19 { "Last-Modified: ${rfc2822(gmt).replace("+0000", "GMT")}\r\n" } else { "" } }
 
-priv fn feed_plan(env: FrontEnv, options: SiteOptions, kind: str, scope: str, slug: str) -> Option<FeedPlan> needs { bp.db.Io, bp.db.ObjectCache } fails { bp.core.BpError } {
+priv fn feed_plan(env: FrontEnv, options: SiteOptions, kind: str, scope: str, slug: str) -> Option<FeedPlan> needs { bp.db.Database, bp.db.Io, bp.db.ObjectCache } fails { bp.core.BpError } {
     let cfg = env.config
     let home = home_of(cfg)
     let site = plain(cfg.blog_name)
@@ -81,7 +81,7 @@ priv fn feed_plan(env: FrontEnv, options: SiteOptions, kind: str, scope: str, sl
     match scope {
         "site" => {}
         "author" => {
-            let .Some(u) = bp.db.get_user_by_slug(env.db, slug)? else { return .None }
+            let .Some(u) = bp.db.get_user_by_slug(slug)? else { return .None }
             ask.author = .Some(u.id)
             plan.title = "${u.display_name} – $site"
             plan.url = feed_url(author_url(u.user_nicename, u.id, cfg), form, cfg)
@@ -94,19 +94,19 @@ priv fn feed_plan(env: FrontEnv, options: SiteOptions, kind: str, scope: str, sl
             plan.url = bp.core.add_query_arg(bp.core.add_query_arg("$home/", "s", slug), "feed", if form.len() > 0 { form } else { "rss2" })
         }
         _ => {
-            let .Some(t) = bp.db.get_term_by_slug(env.db, slug, scope)? else { return .None }
+            let .Some(t) = bp.db.get_term_by_slug(slug, scope)? else { return .None }
             term_query(env, t, mut ask)?
             plan.title = "${plain(t.name)} – $site"
-            plan.url = feed_url(term_url(t, term_ancestors(env.db, [t.parent])?, cfg, env.registry), form, cfg)
+            plan.url = feed_url(term_url(t, term_ancestors([t.parent])?, cfg, env.registry), form, cfg)
             plan.tags.push("term:${t.term_id}")
         }
     }
-    plan.posts = list_posts(env.db, ask)?.posts
+    plan.posts = list_posts(ask)?.posts
     .Some(plan)
 }
 
 /// `the_content()` of each post, blocks and all.
-priv fn feed_contents(env: FrontEnv, info: PageInfo) -> Vec<str> needs { bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
+priv fn feed_contents(env: FrontEnv, info: PageInfo) -> Vec<str> needs { bp.db.Database, bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
     let b = Build { loop_content: true }
     let loaded = page_context(env, info, mut b, [])?
     let posts = loaded.render.main_query ?? []
@@ -282,16 +282,16 @@ priv fn atom_entry(mut x: Xml, env: FrontEnv, p: bp.core.Post, facts: PostFacts,
 }
 
 /// `feed-rss2-comments.php`, for the site or one post.
-priv fn comment_feed(env: FrontEnv, options: SiteOptions, kind: str, post_id: Option<i64>) -> Option<FrontAnswer> needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn comment_feed(env: FrontEnv, options: SiteOptions, kind: str, post_id: Option<i64>) -> Option<FrontAnswer> needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     let home = home_of(env.config)
     let title = "Comments for ${plain(env.config.blog_name)}"
     let link = home.clone()
     let own = slashed(env.config, "$home/comments/feed")
     let tags: Vec<str> = ["comments"]
     if post_id is .Some(id) {
-        let .Some(p) = bp.db.get_post(env.db, id)? else { return .None }
+        let .Some(p) = bp.db.get_post(id)? else { return .None }
         if p.post_status != "publish" { return .None }
-        let facts = load_facts(env.db, env.registry, [p.clone()], false)?
+        let facts = load_facts(env.registry, [p.clone()], false)?
         link = post_url(p, facts, env.config, env.registry)
         own = feed_url(link, "", env.config)
         title = "Comments on: ${plain_title(p)}"
@@ -360,7 +360,7 @@ priv fn url_entry(mut x: Xml, url: str, changed: str) {
 }
 
 /// One sitemap, or `.None` for one without anything in it.
-priv fn sitemap(env: FrontEnv, options: SiteOptions, kind: str, page: i64) -> Option<str> needs { FrontIo } fails { bp.core.BpError } {
+priv fn sitemap(env: FrontEnv, options: SiteOptions, kind: str, page: i64) -> Option<str> needs { FrontIo, bp.db.Database } fails { bp.core.BpError } {
     if !opt_on(options, "blog_public", true) { return .None }
     if kind == "index" { return .Some(sitemap_index(env)?) }
     if kind == "news" { return .Some(news_sitemap(env, options)?) }
@@ -374,20 +374,20 @@ priv fn sitemap(env: FrontEnv, options: SiteOptions, kind: str, page: i64) -> Op
 }
 
 /// Public types and taxonomies, each with how many pages it fills.
-priv fn sitemap_index(env: FrontEnv) -> str needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn sitemap_index(env: FrontEnv) -> str needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     let home = home_of(env.config)
     let names: Vec<(str, i64)> = []
     for t in public_types(env.registry) {
         let total: i64 = 0
-        for c in bp.db.get_status_counts(env.db, t)? { if c.status == "publish" { total = c.total } }
+        for c in bp.db.get_status_counts(t)? { if c.status == "publish" { total = c.total } }
         if t == "page" && env.config.show_on_front == "posts" { total = std.num.max(total, 1) }
         names.push(("posts-$t", total))
     }
     for t in env.registry.taxonomies {
         if !t.public || t.slug == "post_format" { continue }
-        names.push(("taxonomies-${t.slug}", bp.db.list_terms(env.db, t.slug, .None, .None, true, "id", "asc", 1, 1)?.total))
+        names.push(("taxonomies-${t.slug}", bp.db.list_terms(t.slug, .None, .None, true, "id", "asc", 1, 1)?.total))
     }
-    let users = env.db.query("SELECT count(DISTINCT post_author) FROM bp_post_author_counts WHERE post_status = 'publish' AND total > 0", [], 0)?
+    let users = bp.db.Database.query("SELECT count(DISTINCT post_author) FROM bp_post_author_counts WHERE post_status = 'publish' AND total > 0", [], 0)?
     names.push(("users", bp.db.first_i64(users)))
     let x = xml_new()
     raw(mut x, "$XML_HEAD\n<sitemapindex xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">")
@@ -408,18 +408,18 @@ priv fn sitemap_index(env: FrontEnv) -> str needs { bp.db.Io } fails { bp.core.B
 
 /// Posts by id, so that a page of the sitemap stays the same when others are published. Only what
 /// an address is made of is read.
-priv fn sitemap_posts(mut x: Xml, env: FrontEnv, post_type: str, page: i64) -> u64 needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn sitemap_posts(mut x: Xml, env: FrontEnv, post_type: str, page: i64) -> u64 needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     if !public_types(env.registry).contains(post_type) || page > 100_000 { return 0 }
     let stamp = r#"to_char(COL AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS')"#
     let sql = "SELECT id, post_name, post_parent, post_author, primary_category_id, ${stamp.replace("COL", "post_date")}, ${stamp.replace("COL", "post_modified_gmt")} FROM bp_posts WHERE post_type = $$1 AND post_status = 'publish' AND post_password = '' ORDER BY id LIMIT $SITEMAP_SIZE OFFSET $$2"
-    let res = env.db.query(sql, [bp.db.p_str(post_type), bp.db.p_i64((page - 1) * SITEMAP_SIZE)], 0)?
+    let res = bp.db.Database.query(sql, [bp.db.p_str(post_type), bp.db.p_i64((page - 1) * SITEMAP_SIZE)], 0)?
     let posts: Vec<bp.core.Post> = []
     for r in res.rows { posts.push(bp.core.Post { id: bp.db.col_i64(r, 0), post_name: bp.db.col_str(r, 1), post_parent: bp.db.col_i64(r, 2), post_author: bp.db.col_i64(r, 3), primary_category_id: bp.db.col_i64(r, 4), post_date: bp.db.col_str(r, 5), post_modified_gmt: bp.db.col_str(r, 6), post_type: post_type.clone() }) }
     let form = structure_of(post_type, env.config, env.registry)
-    let facts = if form.contains("%category%") || form.contains("%author%") || post_type == "page" { load_facts(env.db, env.registry, posts, false)? } else { PostFacts {} }
+    let facts = if form.contains("%category%") || form.contains("%author%") || post_type == "page" { load_facts(env.registry, posts, false)? } else { PostFacts {} }
     let count = posts.len()
     if post_type == "page" && page == 1 && env.config.show_on_front == "posts" {
-        let newest = env.db.query("SELECT ${stamp.replace("COL", "post_modified_gmt")} FROM bp_posts WHERE post_type = 'post' AND post_status = 'publish' ORDER BY post_modified_gmt DESC, id DESC LIMIT 1", [], 0)?
+        let newest = bp.db.Database.query("SELECT ${stamp.replace("COL", "post_modified_gmt")} FROM bp_posts WHERE post_type = 'post' AND post_status = 'publish' ORDER BY post_modified_gmt DESC, id DESC LIMIT 1", [], 0)?
         url_entry(mut x, "${home_of(env.config)}/", if newest.rows.len() > 0 { bp.db.col_str(newest.rows[0], 0) } else { "" })
         count += 1
     }
@@ -427,30 +427,30 @@ priv fn sitemap_posts(mut x: Xml, env: FrontEnv, post_type: str, page: i64) -> u
     count
 }
 
-priv fn sitemap_terms(mut x: Xml, env: FrontEnv, taxonomy: str, page: i64) -> u64 needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn sitemap_terms(mut x: Xml, env: FrontEnv, taxonomy: str, page: i64) -> u64 needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     let .Some(d) = env.registry.get_taxonomy(taxonomy) else { return 0 }
     if !d.public || page > 100_000 { return 0 }
-    let terms = bp.db.list_terms(env.db, taxonomy, .None, .None, true, "id", "asc", page, SITEMAP_SIZE)?.items
+    let terms = bp.db.list_terms(taxonomy, .None, .None, true, "id", "asc", page, SITEMAP_SIZE)?.items
     let parents: Vec<i64> = []
     for t in terms { if t.parent > 0 && !parents.contains(t.parent) { parents.push(t.parent) } }
-    let up = term_ancestors(env.db, parents)?
+    let up = term_ancestors(parents)?
     for t in terms { url_entry(mut x, term_url(t, up, env.config, env.registry), "") }
     terms.len()
 }
 
-priv fn sitemap_users(mut x: Xml, env: FrontEnv, page: i64) -> u64 needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn sitemap_users(mut x: Xml, env: FrontEnv, page: i64) -> u64 needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     if page > 100_000 { return 0 }
-    let res = env.db.query("SELECT u.id, u.user_nicename FROM bp_users u WHERE EXISTS (SELECT 1 FROM bp_post_author_counts c WHERE c.post_author = u.id AND c.post_status = 'publish' AND c.total > 0) ORDER BY u.id LIMIT $1 OFFSET $2", [bp.db.p_i64(SITEMAP_SIZE), bp.db.p_i64((page - 1) * SITEMAP_SIZE)], 0)?
+    let res = bp.db.Database.query("SELECT u.id, u.user_nicename FROM bp_users u WHERE EXISTS (SELECT 1 FROM bp_post_author_counts c WHERE c.post_author = u.id AND c.post_status = 'publish' AND c.total > 0) ORDER BY u.id LIMIT $1 OFFSET $2", [bp.db.p_i64(SITEMAP_SIZE), bp.db.p_i64((page - 1) * SITEMAP_SIZE)], 0)?
     for r in res.rows { url_entry(mut x, author_url(bp.db.col_str(r, 1), bp.db.col_i64(r, 0), env.config), "") }
     res.rows.len()
 }
 
 /// Google News: articles of the last two days, 1000 at most.
-priv fn news_sitemap(env: FrontEnv, options: SiteOptions) -> str needs { FrontIo } fails { bp.core.BpError } {
+priv fn news_sitemap(env: FrontEnv, options: SiteOptions) -> str needs { FrontIo, bp.db.Database } fails { bp.core.BpError } {
     let since = bp.core.unix_to_iso(now_unix() + site_offset(env.config) - 172_800)
-    let posts = list_posts(env.db, bp.core.PostQuery { post_types: ["post"], after: .Some(since), per_page: 1000, no_found_rows: true })?.posts
+    let posts = list_posts(bp.core.PostQuery { post_types: ["post"], after: .Some(since), per_page: 1000, no_found_rows: true })?.posts
     posts.retain { p => !locked(p) }
-    let facts = load_facts(env.db, env.registry, posts, false)?
+    let facts = load_facts(env.registry, posts, false)?
     let x = xml_new()
     raw(mut x, "$XML_HEAD\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\" xmlns:news=\"http://www.google.com/schemas/sitemap-news/0.9\">")
     for p in posts {

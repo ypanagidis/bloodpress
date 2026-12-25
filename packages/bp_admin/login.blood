@@ -185,8 +185,8 @@ priv fn login(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestS
 
 /// The user a login name or email address stands for.
 priv fn find_login(env: AdminEnv, name: str) -> Option<bp.core.User> needs { bp.rest.RestServices } fails { bp.core.BpError } {
-    if bp.db.get_user_by_login(env.rest.db, name)? is .Some(u) { return .Some(u) }
-    if name.contains("@") { bp.db.get_user_by_email(env.rest.db, name)? } else { .None }
+    if bp.db.get_user_by_login(name)? is .Some(u) { return .Some(u) }
+    if name.contains("@") { bp.db.get_user_by_email(name)? } else { .None }
 }
 
 priv fn try_login(env: AdminEnv, c: AdminCtx, move v: LoginView) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
@@ -213,7 +213,7 @@ priv fn try_login(env: AdminEnv, c: AdminCtx, move v: LoginView) -> http.Respons
     }
     if bp.core.wp_password_needs_rehash(user.user_pass) {
         user.user_pass = hash_password(password)?
-        user = bp.db.update_user(env.rest.db, user)?
+        user = bp.db.update_user(user)?
     }
     let cookies = start_session(env, c, user, post_arg(c, "rememberme") == "forever")?
     if !v.interim.is_empty() { return interim_done(env, c, cookies) }
@@ -231,7 +231,7 @@ priv fn start_session(env: AdminEnv, c: AdminCtx, user: bp.core.User, remember: 
     let token = random_password(43, false)?
     let expiration = c.now + (if remember { 14 } else { 2 }) * DAY_SEC
     let agent = header_of(c.req, "user-agent")
-    bp.db.create_session(env.rest.db, bp.core.UserSession {
+    bp.db.create_session(bp.core.UserSession {
         token_hash: bp.core.sha256_hex(std.bytes.of_str(token))
         user_id: user.id
         ip: header_of(c.req, "x-real-ip")
@@ -268,7 +268,7 @@ priv fn logout(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.Rest
         let link = esc_url(logout_url(env, mine))
         return die_page(403, "WordPress Failure Notice.", "<p>You are attempting to log out of ${esc(blog_name(c, env))}</p><p>Do you really want to <a href=\"$link\">log out</a>?</p>")
     }
-    let _ = bp.db.delete_session(env.rest.db, bp.core.sha256_hex(std.bytes.of_str(mine.token)))?
+    let _ = bp.db.delete_session(bp.core.sha256_hex(std.bytes.of_str(mine.token)))?
     redirect_with(done, cleared_cookies(env, c))
 }
 
@@ -304,14 +304,14 @@ priv fn queue_mail(env: AdminEnv, to: str, subject: str, message: str) needs { b
     w.field_str("subject", subject)
     w.field_str("message", message)
     w.end_object()
-    let _ = env.rest.db.exec("INSERT INTO bp_cron_jobs (hook, args) VALUES ('bp_send_mail', $1::text::jsonb)", [bp.db.p_str(w.finish())], 0)?
+    let _ = bp.db.Database.exec("INSERT INTO bp_cron_jobs (hook, args) VALUES ('bp_send_mail', $1::text::jsonb)", [bp.db.p_str(w.finish())], 0)?
 }
 
 /// Stores the hash of a new key and mails the link to choose a password with it.
 priv fn send_reset_link(env: AdminEnv, c: AdminCtx, user: bp.core.User) needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let key = random_password(20, false)?
     let stored = "${c.now}:${bp.core.sha256_hex(std.bytes.of_str(key))}"
-    let _ = env.rest.db.exec("UPDATE bp_users SET user_activation_key = $2 WHERE id = $1", [bp.db.p_i64(user.id), bp.db.p_str(stored)], 0)?
+    let _ = bp.db.Database.exec("UPDATE bp_users SET user_activation_key = $2 WHERE id = $1", [bp.db.p_i64(user.id), bp.db.p_str(stored)], 0)?
     let blog = bp.core.decode_entities(blog_name(c, env))
     let link = "${site_url(env)}/wp-login.php?login=${bp.core.url_encode(user.user_login)}&key=$key&action=rp&wp_lang=en_US"
     let text = "Someone has requested a password reset for the following account:\r\n\r\nSite Name: $blog\r\n\r\nUsername: ${user.user_login}\r\n\r\nIf this was a mistake, ignore this email and nothing will happen.\r\n\r\nTo reset your password, visit the following address:\r\n\r\n$link\r\n\r\n"
@@ -348,8 +348,8 @@ priv fn lost_password(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.re
 
 /// The user whose stored key matches: `Ok(None)` for a wrong key, `Err` for one older than a day.
 priv fn user_for_key(env: AdminEnv, c: AdminCtx, login_name: str, key: str) -> Option<bp.core.User> needs { bp.rest.RestServices } fails { bp.core.BpError } {
-    let .Some(user) = bp.db.get_user_by_login(env.rest.db, login_name)? else { return .None }
-    let res = env.rest.db.query("SELECT user_activation_key FROM bp_users WHERE id = $1", [bp.db.p_i64(user.id)], 0)?
+    let .Some(user) = bp.db.get_user_by_login(login_name)? else { return .None }
+    let res = bp.db.Database.query("SELECT user_activation_key FROM bp_users WHERE id = $1", [bp.db.p_i64(user.id)], 0)?
     if res.rows.len() == 0 { return .None }
     let stored = bp.db.col_str(res.rows[0], 0)
     let colon = stored.find(":") ?? return .None
@@ -401,9 +401,9 @@ priv fn reset_password(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.r
 priv fn change_password(env: AdminEnv, user: bp.core.User, password: str) needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let u = user.clone()
     u.user_pass = hash_password(password)?
-    let _ = bp.db.update_user(env.rest.db, u)?
-    let _ = env.rest.db.exec("UPDATE bp_users SET user_activation_key = '' WHERE id = $1", [bp.db.p_i64(u.id)], 0)?
-    let _ = bp.db.delete_all_user_sessions(env.rest.db, u.id)?
+    let _ = bp.db.update_user(u)?
+    let _ = bp.db.Database.exec("UPDATE bp_users SET user_activation_key = '' WHERE id = $1", [bp.db.p_i64(u.id)], 0)?
+    let _ = bp.db.delete_all_user_sessions(u.id)?
 }
 
 priv fn reset_form(env: AdminEnv, login_name: str, key: str) -> str needs { std.sys.Random } fails { bp.core.BpError } {

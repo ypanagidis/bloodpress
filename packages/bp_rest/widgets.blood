@@ -49,7 +49,7 @@ priv fn load_bars(x: Cx) -> Bars needs { RestServices } fails { bp.core.BpError 
         b.defs.push(d)
     }
     let placed = bp.blocks.J.obj()
-    for row in x.env.db.query("SELECT option_name, option_value FROM bp_options WHERE option_name = 'sidebars_widgets' OR option_name LIKE 'widget\\_%'", [], 0)?.rows {
+    for row in bp.db.Database.query("SELECT option_name, option_value FROM bp_options WHERE option_name = 'sidebars_widgets' OR option_name LIKE 'widget\\_%'", [], 0)?.rows {
         let name = bp.db.col_str(row, 0)
         let j = bp.blocks.J.parse(bp.db.col_str(row, 1)) ?? bp.blocks.J.obj()
         if name == "sidebars_widgets" { placed = j } else { b.settings.insert(cut(name, 7, name.len()), j) }
@@ -80,7 +80,7 @@ priv fn save_places(x: Cx, b: Bars) needs { RestServices } fails { bp.core.BpErr
     let j = bp.blocks.J.obj()
     for i in 0..b.names.len() { j.set(b.names[i], str_list(b.lists[i])) }
     j.set("array_version", bp.blocks.J.int(3))
-    bp.db.set_option(x.env.db, "sidebars_widgets", j.encode(), true)?
+    bp.db.set_option("sidebars_widgets", j.encode(), true)?
     for g in ["options", "pages"] { bp.db.ObjectCache.flush_group(g) }
 }
 
@@ -277,7 +277,7 @@ priv fn widget_body(x: Cx, base: str, s: bp.blocks.J) -> str needs { RestService
 /// The items of a classic menu as nested lists.
 priv fn classic_menu(x: Cx, menu: i64) -> str needs { RestServices } fails { bp.core.BpError } {
     if menu <= 0 { return "" }
-    let res = x.env.db.query("SELECT p.id, p.post_title, p.meta ->> '_menu_item_url', coalesce(p.meta ->> '_menu_item_menu_item_parent', '0') FROM bp_posts p JOIN bp_term_relationships tr ON tr.object_id = p.id JOIN bp_term_taxonomy tt ON tt.term_taxonomy_id = tr.term_taxonomy_id WHERE tt.term_id = $1 AND tt.taxonomy = 'nav_menu' AND p.post_type = 'nav_menu_item' AND p.post_status = 'publish' ORDER BY p.menu_order, p.id LIMIT 500", [bp.db.p_i64(menu)], 0)?
+    let res = bp.db.Database.query("SELECT p.id, p.post_title, p.meta ->> '_menu_item_url', coalesce(p.meta ->> '_menu_item_menu_item_parent', '0') FROM bp_posts p JOIN bp_term_relationships tr ON tr.object_id = p.id JOIN bp_term_taxonomy tt ON tt.term_taxonomy_id = tr.term_taxonomy_id WHERE tt.term_id = $1 AND tt.taxonomy = 'nav_menu' AND p.post_type = 'nav_menu_item' AND p.post_status = 'publish' ORDER BY p.menu_order, p.id LIMIT 500", [bp.db.p_i64(menu)], 0)?
     let out = "<ul class=\"menu\">"
     for row in res.rows { out.push("<li class=\"menu-item menu-item-${bp.db.col_i64(row, 0)}\"><a href=\"${esc_html(clean_url(bp.db.col_str(row, 2)))}\">${esc_html(bp.db.col_str(row, 1))}</a></li>") }
     out.push("</ul>")
@@ -459,7 +459,7 @@ priv fn save_widget(x: Cx, r: Req, mut b: Bars, old_id: str) -> str needs { Rest
     let sent = if given(r, "instance") { Option<bp.blocks.J>.Some(sent_instance(r.p.copy_at(["instance"]))?) } else { form_settings(p_text(r, "form_data"), base) }
     all.set("$number", clean_widget(x, base, sent ?? bp.blocks.J.obj(), old))
     all.set("_multiwidget", bp.blocks.J.int(1))
-    bp.db.set_option(x.env.db, "widget_$base", all.encode(), true)?
+    bp.db.set_option("widget_$base", all.encode(), true)?
     b.settings.insert(base.clone(), all)
     "$base-$number"
 }
@@ -499,7 +499,7 @@ priv fn widgets_out(x: Cx, mut r: Req) -> Out needs { RestServices } fails { Res
             let p = widget_parts(id)
             let all = b.settings.lookup(p.0) ?? bp.blocks.J.obj()
             if all.kind == .Obj { all.remove("${p.1}") }
-            bp.db.set_option(x.env.db, "widget_${p.0}", all.encode(), true)?
+            bp.db.set_option("widget_${p.0}", all.encode(), true)?
             place(mut b, id, "")
             save_places(x, b)?
             return deleted(pick_fields(previous, r.f.want).encode())

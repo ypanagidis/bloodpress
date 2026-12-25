@@ -5,7 +5,7 @@ namespace bp.rest
 /// The capability to edit and delete terms, `edit_terms` and `delete_terms`.
 priv fn edit_terms_cap(t: bp.core.TaxonomyDef) -> str { if t.slug == "nav_menu" { "edit_theme_options" } else { "manage_categories" } }
 
-priv fn default_category(x: Cx) -> i64 needs { RestServices } fails { bp.core.BpError } { to_int(bp.db.get_option(x.env.db, "default_category")? ?? "0") }
+priv fn default_category(x: Cx) -> i64 needs { RestServices } fails { bp.core.BpError } { to_int(bp.db.get_option("default_category")? ?? "0") }
 
 priv fn permit_terms(x: Cx, r: Req, method: str) needs { RestServices } fails { RestErr, bp.core.BpError } {
     let t = taxonomy(r.route)
@@ -16,7 +16,7 @@ priv fn permit_terms(x: Cx, r: Req, method: str) needs { RestServices } fails { 
     }
     if is_edit(r) && !can(x, edit_terms_cap(t)) { fail refuse(x, "rest_forbidden_context", "Sorry, you are not allowed to edit terms in this taxonomy.") }
     if p_int(r, "post") != 0 {
-        let .Some(p) = bp.db.get_post(x.env.db, p_int(r, "post"))? else { fail err("rest_post_invalid_id", "Invalid post ID.", 400) }
+        let .Some(p) = bp.db.get_post(p_int(r, "post"))? else { fail err("rest_post_invalid_id", "Invalid post ID.", 400) }
         let known = t.object_types.contains(p.post_type)
         if !known || !can_read(x, p)? { fail refuse(x, "rest_forbidden_context", "Sorry, you are not allowed to view terms for this post.") }
     }
@@ -32,7 +32,7 @@ priv fn load_term(x: Cx, r: Req) -> bp.core.Term needs { RestServices } fails { 
     let id = p_int(r, "id")
     let missing = err("rest_term_invalid", "Term does not exist.", 404)
     if id <= 0 { fail missing }
-    bp.db.get_term(x.env.db, id, taxonomy(r.route).slug)? ?? fail missing
+    bp.db.get_term(id, taxonomy(r.route).slug)? ?? fail missing
 }
 
 priv fn permit_term(x: Cx, r: Req, term: bp.core.Term, method: str) needs { RestServices } fails { RestErr, bp.core.BpError } {
@@ -69,7 +69,7 @@ priv fn term_url(x: Cx, t: bp.core.Term) -> str needs { RestServices } fails { b
     let slash = if x.env.config.permalink_structure.ends_with("/") { "/" } else { "" }
     if t.parent <= 0 || !def.hierarchical { return "$home/$base/${t.slug}$slash" }
     let sql = "WITH RECURSIVE up AS (SELECT tt.term_id, tt.parent, 1 AS n FROM bp_term_taxonomy tt WHERE tt.term_id = $1 AND tt.taxonomy = $2 UNION ALL SELECT tt.term_id, tt.parent, up.n + 1 FROM bp_term_taxonomy tt JOIN up ON tt.term_id = up.parent AND tt.taxonomy = $2 WHERE up.n < 20) SELECT t.slug FROM up JOIN bp_terms t ON t.term_id = up.term_id ORDER BY up.n DESC"
-    let res = x.env.db.query(sql, [bp.db.p_i64(t.parent), bp.db.p_str(t.taxonomy)], 0)?
+    let res = bp.db.Database.query(sql, [bp.db.p_i64(t.parent), bp.db.p_str(t.taxonomy)], 0)?
     let path = [bp.db.col_str(row, 0) for row in res.rows]
     path.push(t.slug.clone())
     "$home/$base/${std.text.join(path, "/")}$slash"
@@ -79,8 +79,8 @@ priv fn term_url(x: Cx, t: bp.core.Term) -> str needs { RestServices } fails { b
 priv struct Menus { locations: bp.blocks.J, auto_add: Vec<i64> }
 
 priv fn load_menus(x: Cx) -> Menus needs { RestServices } fails { bp.core.BpError } {
-    let mods = bp.blocks.J.parse(bp.db.get_option(x.env.db, "theme_mods_${x.env.config.active_theme}")? ?? "{}") ?? bp.blocks.J.obj()
-    let opts = bp.blocks.J.parse(bp.db.get_option(x.env.db, "nav_menu_options")? ?? "{}") ?? bp.blocks.J.obj()
+    let mods = bp.blocks.J.parse(bp.db.get_option("theme_mods_${x.env.config.active_theme}")? ?? "{}") ?? bp.blocks.J.obj()
+    let opts = bp.blocks.J.parse(bp.db.get_option("nav_menu_options")? ?? "{}") ?? bp.blocks.J.obj()
     let at = mods.copy_at(["nav_menu_locations"])
     Menus { locations: if at.kind == .Obj { at } else { bp.blocks.J.obj() }, auto_add: as_ints(opts.copy_at(["auto_add"])) }
 }
@@ -153,7 +153,7 @@ priv fn list_terms(x: Cx, r: Req) -> Out needs { RestServices } fails { bp.core.
         q.text.push(" AND (t.name_norm LIKE '%' || bp_norm_text($n) || '%' OR t.slug LIKE '%' || lower($n) || '%')")
     }
     let from = "bp_term_taxonomy tt JOIN bp_terms t ON t.term_id = tt.term_id WHERE ${q.text}"
-    let total = bp.db.first_i64(x.env.db.query("SELECT count(*) FROM $from", q.params, 0)?)
+    let total = bp.db.first_i64(bp.db.Database.query("SELECT count(*) FROM $from", q.params, 0)?)
     let dir = if p_text(r, "order") == "desc" { "DESC" } else { "ASC" }
     let key = match p_text(r, "orderby") {
         "id" => "t.term_id"
@@ -168,7 +168,7 @@ priv fn list_terms(x: Cx, r: Req) -> Out needs { RestServices } fails { bp.core.
     let per_page = std.num.clamp(p_int(r, "per_page"), 1, 100)
     let offset = if p_int(r, "offset") > 0 { p_int(r, "offset") } else { std.i64.saturating_mul(std.num.max(p_int(r, "page"), 1) - 1, per_page) }
     let sql = "SELECT t.term_id, tt.term_taxonomy_id, t.name, t.slug, tt.description, tt.parent, tt.count FROM $from ORDER BY $key $dir, t.term_id $dir LIMIT $per_page OFFSET $offset"
-    let res = x.env.db.query(sql, q.params, 0)?
+    let res = bp.db.Database.query(sql, q.params, 0)?
     let fallback = default_category(x)?
     let menus = menus_if(x, r)?
     let s = new_sink()
@@ -193,7 +193,7 @@ priv fn term_parent(x: Cx, r: Req, t: bp.core.TaxonomyDef, old: i64) -> i64 need
     if !t.hierarchical { fail err("rest_taxonomy_not_hierarchical", "Cannot set parent term, taxonomy is not hierarchical.", 400) }
     let id = p_int(r, "parent")
     if id == 0 { return 0 }
-    if bp.db.get_term(x.env.db, id, t.slug)? is .None { fail err("rest_term_invalid", "Parent term does not exist.", 400) }
+    if bp.db.get_term(id, t.slug)? is .None { fail err("rest_term_invalid", "Parent term does not exist.", 400) }
     id
 }
 
@@ -209,15 +209,15 @@ priv fn term_exists(t: bp.core.Term, tree: bool) -> RestErr {
 
 /// `wp_unique_term_slug()`: a child takes its parent's slug along before a number is tried.
 priv fn unique_term_slug(x: Cx, slug: str, t: bp.core.TaxonomyDef, parent: i64) -> str needs { RestServices } fails { bp.core.BpError } {
-    if bp.db.get_term_by_slug(x.env.db, slug, t.slug)? is .None { return slug.clone() }
+    if bp.db.get_term_by_slug(slug, t.slug)? is .None { return slug.clone() }
     let base = slug.clone()
     if t.hierarchical && parent > 0 {
-        if bp.db.get_term(x.env.db, parent, t.slug)? is .Some(up) {
+        if bp.db.get_term(parent, t.slug)? is .Some(up) {
             base = "$slug-${up.slug}"
-            if bp.db.get_term_by_slug(x.env.db, base, t.slug)? is .None { return base }
+            if bp.db.get_term_by_slug(base, t.slug)? is .None { return base }
         }
     }
-    let res = x.env.db.query("SELECT t.slug FROM bp_term_taxonomy tt JOIN bp_terms t ON t.term_id = tt.term_id WHERE tt.taxonomy = $1 AND left(t.slug, length($2) + 1) = $2 || '-'", [bp.db.p_str(t.slug), bp.db.p_str(base)], 0)?
+    let res = bp.db.Database.query("SELECT t.slug FROM bp_term_taxonomy tt JOIN bp_terms t ON t.term_id = tt.term_id WHERE tt.taxonomy = $1 AND left(t.slug, length($2) + 1) = $2 || '-'", [bp.db.p_str(t.slug), bp.db.p_str(base)], 0)?
     let taken = [bp.db.col_str(row, 0) for row in res.rows]
     let n: u64 = 2
     while taken.contains("$base-$n") { n += 1 }
@@ -232,15 +232,15 @@ priv fn create_term(x: Cx, mut r: Req) -> Out needs { RestServices } fails { Res
     let own_slug = p_text(r, "slug")
     let slug = if own_slug.len() > 0 { own_slug.clone() } else { bp.core.sanitize_title(name) }
     let sql = "SELECT t.term_id FROM bp_term_taxonomy tt JOIN bp_terms t ON t.term_id = tt.term_id WHERE tt.taxonomy = $1 AND lower(t.name) = lower($2)${if def.hierarchical { " AND tt.parent = $3" } else { " AND $3::bigint IS NOT NULL" }} LIMIT 1"
-    let same = bp.db.first_i64(x.env.db.query(sql, [bp.db.p_str(def.slug), bp.db.p_str(name), bp.db.p_i64(parent)], 0)?)
+    let same = bp.db.first_i64(bp.db.Database.query(sql, [bp.db.p_str(def.slug), bp.db.p_str(name), bp.db.p_i64(parent)], 0)?)
     if same > 0 {
-        if bp.db.get_term(x.env.db, same, def.slug)? is .Some(old) {
+        if bp.db.get_term(same, def.slug)? is .Some(old) {
             if def.slug == "nav_menu" { fail menu_exists(name, old) }
             if own_slug.len() == 0 || old.slug == slug { fail term_exists(old, def.hierarchical) }
         }
     }
     if slug.len() == 0 { slug = "term" }
-    let made = bp.db.create_term(x.env.db, bp.core.Term { taxonomy: def.slug.clone(), name, slug: unique_term_slug(x, slug, def, parent)?, description: term_text(x, p_text(r, "description")), parent })?
+    let made = bp.db.create_term(bp.core.Term { taxonomy: def.slug.clone(), name, slug: unique_term_slug(x, slug, def, parent)?, description: term_text(x, p_text(r, "description")), parent })?
     save_menu_settings(x, r, def, made.term_id)?
     terms_changed(x)
     set_context(x, mut r, if def.slug == "nav_menu" { "view" } else { "edit" })
@@ -267,17 +267,17 @@ priv fn update_term(x: Cx, mut r: Req, old: bp.core.Term) -> Out needs { RestSer
     if given(r, "slug") {
         t.slug = if p_text(r, "slug").len() > 0 { p_text(r, "slug") } else { bp.core.sanitize_title(t.name) }
         if t.slug != old.slug {
-            if bp.db.get_term_by_slug(x.env.db, t.slug, def.slug)? is .Some(other) {
+            if bp.db.get_term_by_slug(t.slug, def.slug)? is .Some(other) {
                 if other.term_id != old.term_id { fail unplanned("duplicate_term_slug", "The slug &#8220;${t.slug}&#8221; is already in use by another term.") }
             }
         }
     }
     // WordPress moves a term that would become its own descendant to the top.
-    let saved = match try bp.db.update_term(x.env.db, t) {
+    let saved = match try bp.db.update_term(t) {
         .Ok(v) => v
         .Err(e) => {
             if !(e is .BadRequest(_)) || t.parent == old.parent { fail e.clone() }
-            bp.db.update_term(x.env.db, bp.core.Term { parent: 0, ..t.clone() })?
+            bp.db.update_term(bp.core.Term { parent: 0, ..t.clone() })?
         }
     }
     save_menu_settings(x, r, def, saved.term_id)?
@@ -294,9 +294,9 @@ priv fn delete_term(x: Cx, mut r: Req, t: bp.core.Term) -> Out needs { RestServi
     let previous = term_out(x, r, t)?.body
     if menu {
         // The items of a menu go with it.
-        for p in bp.db.query_posts(x.env.db, bp.core.PostQuery { post_type: "nav_menu_item", statuses: ["any", "publish", "draft"], term_taxonomy_ids: [t.term_taxonomy_id], per_page: -1, no_found_rows: true })?.items { bp.db.delete_post(x.env.db, p.id)? }
+        for p in bp.db.query_posts(bp.core.PostQuery { post_type: "nav_menu_item", statuses: ["any", "publish", "draft"], term_taxonomy_ids: [t.term_taxonomy_id], per_page: -1, no_found_rows: true })?.items { bp.db.delete_post(p.id)? }
     }
-    bp.db.delete_term(x.env.db, t.term_id, t.taxonomy)?
+    bp.db.delete_term(t.term_id, t.taxonomy)?
     posts_changed(x)
     deleted(previous)
 }
@@ -304,7 +304,7 @@ priv fn delete_term(x: Cx, mut r: Req, t: bp.core.Term) -> Out needs { RestServi
 /// Theme locations by name, with their description: those a site registers in `bp_menu_locations`.
 /// Block themes have none.
 priv fn menu_locations(x: Cx) -> bp.blocks.J needs { RestServices } fails { bp.core.BpError } {
-    let j = bp.blocks.J.parse(bp.db.get_option(x.env.db, "bp_menu_locations")? ?? "{}") ?? bp.blocks.J.obj()
+    let j = bp.blocks.J.parse(bp.db.get_option("bp_menu_locations")? ?? "{}") ?? bp.blocks.J.obj()
     if j.kind == .Obj { j } else { bp.blocks.J.obj() }
 }
 
@@ -313,7 +313,7 @@ priv fn save_menu_settings(x: Cx, r: Req, t: bp.core.TaxonomyDef, id: i64) needs
     if given(r, "locations") {
         let known = menu_locations(x)?
         let key = "theme_mods_${x.env.config.active_theme}"
-        let mods = bp.blocks.J.parse(bp.db.get_option(x.env.db, key)? ?? "{}") ?? bp.blocks.J.obj()
+        let mods = bp.blocks.J.parse(bp.db.get_option(key)? ?? "{}") ?? bp.blocks.J.obj()
         let now = load_menus(x)?.locations
         for name in locations_of(Menus { locations: now.clone(), auto_add: [] }, id) { now.remove(name) }
         for name in p_strs(r, "locations") {
@@ -325,15 +325,15 @@ priv fn save_menu_settings(x: Cx, r: Req, t: bp.core.TaxonomyDef, id: i64) needs
             now.set(name, bp.blocks.J.int(id))
         }
         mods.set("nav_menu_locations", now)
-        bp.db.set_option(x.env.db, key, mods.encode(), true)?
+        bp.db.set_option(key, mods.encode(), true)?
     }
     if given(r, "auto_add") {
-        let opts = bp.blocks.J.parse(bp.db.get_option(x.env.db, "nav_menu_options")? ?? "{}") ?? bp.blocks.J.obj()
+        let opts = bp.blocks.J.parse(bp.db.get_option("nav_menu_options")? ?? "{}") ?? bp.blocks.J.obj()
         let ids: Vec<i64> = []
         for one in as_ints(opts.copy_at(["auto_add"])) { if one != id { ids.push(one) } }
         if p_flag(r, "auto_add") { ids.push(id) }
         opts.set("auto_add", int_list(ids))
-        bp.db.set_option(x.env.db, "nav_menu_options", opts.encode(), true)?
+        bp.db.set_option("nav_menu_options", opts.encode(), true)?
     }
 }
 

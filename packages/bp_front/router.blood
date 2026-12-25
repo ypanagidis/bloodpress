@@ -17,12 +17,12 @@ pub bundle FrontIo = {
 pub bundle FrontServices = {
     FrontIo,
     bp.core.Secrets,
+    bp.db.Database,
     bp.db.ObjectCache,
 }
 
 /// Shared by all requests. `FrontEnv.load()` makes it once, when the server starts.
 pub struct FrontEnv {
-    pub db: bp.db.Db
     pub config: bp.core.SiteConfig
     pub registry: bp.core.SiteRegistry
     pub render_env: bp.blocks.RenderEnv
@@ -72,7 +72,7 @@ priv fn param(a: Ask, name: str) -> str {
 }
 
 /// Finds what a path and query show. `path` has no query in it.
-pub fn resolve(env: FrontEnv, auth: bp.core.AuthContext, path: str, query: str) -> RouteMatch needs { bp.db.Io } fails { bp.core.BpError } {
+pub fn resolve(env: FrontEnv, auth: bp.core.AuthContext, path: str, query: str) -> RouteMatch needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     let folder = home_path(env.config)
     let local = if folder.len() > 0 && (path == folder || path.starts_with("$folder/")) { part(path, folder.len(), path.len()) } else { path.clone() }
     if local.len() > 2048 || local.contains("\0") { return .NotFound }
@@ -114,7 +114,7 @@ priv fn file_route(name: str) -> Option<RouteMatch> {
     .Some(.Sitemap { kind: part(body, 0, dash), page: std.num.clamp(to_i64(page), 1, MAX_PAGE) })
 }
 
-priv fn route(env: FrontEnv, auth: bp.core.AuthContext, mut ask: Ask) -> RouteMatch needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn route(env: FrontEnv, auth: bp.core.AuthContext, mut ask: Ask) -> RouteMatch needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     // Feeds of anything: ".../feed/" and ".../feed/atom/".
     let n = ask.segments.len()
     if n >= 1 && ask.segments[n - 1] == "feed" {
@@ -152,7 +152,7 @@ priv fn feed_kind(name: str) -> Option<str> {
 }
 
 /// The feed of whatever the rest of the address shows.
-priv fn feed_route(env: FrontEnv, auth: bp.core.AuthContext, ask: Ask, kind: str) -> RouteMatch needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn feed_route(env: FrontEnv, auth: bp.core.AuthContext, ask: Ask, kind: str) -> RouteMatch needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     if ask.segments.len() == 0 && ask.params.all({ p => !in_list(KEY_PARAMS, p.0) || p.0 == "paged" }) { return .Feed { kind: kind.clone(), scope: "site", slug: "" } }
     if ask.segments.len() == 1 && ask.segments[0] == "comments" { return .Feed { kind: kind.clone(), scope: "comments", slug: "" } }
     let inner = if ask.segments.len() == 0 { query_route(env, auth, ask)? } else { path_route(env, auth, ask)? }
@@ -170,22 +170,22 @@ priv fn feed_route(env: FrontEnv, auth: bp.core.AuthContext, ask: Ask, kind: str
 }
 
 /// Addresses without a path: "/?p=12", "/?s=word", and the home page.
-priv fn query_route(env: FrontEnv, auth: bp.core.AuthContext, ask: Ask) -> RouteMatch needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn query_route(env: FrontEnv, auth: bp.core.AuthContext, ask: Ask) -> RouteMatch needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     for name in ["p", "page_id", "attachment_id"] {
         let v = param(ask, name)
         if !all_digits(v) { continue }
-        let .Some(p) = bp.db.get_post(env.db, to_i64(v))? else { return .NotFound }
+        let .Some(p) = bp.db.get_post(to_i64(v))? else { return .NotFound }
         return post_route(env, auth, p, param(ask, "preview").len() > 0)?
     }
     let words = search_words(ask)
     if words is .Some(w) { return .Search { query: w, page: ask.page } }
     let cat = param(ask, "cat")
     if all_digits(cat) {
-        let .Some(t) = bp.db.get_term(env.db, to_i64(cat), "category")? else { return .NotFound }
+        let .Some(t) = bp.db.get_term(to_i64(cat), "category")? else { return .NotFound }
         return term_route(env, t, ask.page, true)?
     }
     let user: Option<bp.core.User> = .None
-    if all_digits(param(ask, "author")) { user = bp.db.get_user(env.db, to_i64(param(ask, "author")))? } else if param(ask, "author_name").len() > 0 { user = bp.db.get_user_by_slug(env.db, param(ask, "author_name"))? }
+    if all_digits(param(ask, "author")) { user = bp.db.get_user(to_i64(param(ask, "author")))? } else if param(ask, "author_name").len() > 0 { user = bp.db.get_user_by_slug(param(ask, "author_name"))? }
     if user is .Some(u) { return if env.config.permalink_structure.len() > 0 { .Redirect { location: paged_url(author_url(u.user_nicename, u.id, env.config), ask.page, env.config), status: 301 } } else { .AuthorArchive { user: u.clone(), page: ask.page } } }
     let m = param(ask, "m")
     if all_digits(m) && m.len() >= 4 {
@@ -198,16 +198,16 @@ priv fn query_route(env: FrontEnv, auth: bp.core.AuthContext, ask: Ask) -> Route
         if !t.public { continue }
         let slug = param(ask, if t.slug == "post_tag" { "tag" } else if t.slug == "category" { "category_name" } else { t.slug })
         if slug.len() == 0 { continue }
-        let .Some(term) = term_by_slug(env.db, slug, t.slug)? else { return .NotFound }
+        let .Some(term) = term_by_slug(slug, t.slug)? else { return .NotFound }
         return term_route(env, term, ask.page, true)?
     }
     front_route(env, auth, ask)?
 }
 
 /// `/`: the latest posts, or the page chosen for the front.
-priv fn front_route(env: FrontEnv, auth: bp.core.AuthContext, ask: Ask) -> RouteMatch needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn front_route(env: FrontEnv, auth: bp.core.AuthContext, ask: Ask) -> RouteMatch needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     if env.config.show_on_front == "page" && env.config.page_on_front > 0 {
-        if bp.db.get_post(env.db, env.config.page_on_front)? is .Some(p) { if may_read(auth, p) { return .SinglePage { post: p } } }
+        if bp.db.get_post(env.config.page_on_front)? is .Some(p) { if may_read(auth, p) { return .SinglePage { post: p } } }
     }
     .Home { page: ask.page }
 }
@@ -226,7 +226,7 @@ priv fn may_read(auth: bp.core.AuthContext, p: bp.core.Post) -> bool {
     }
 }
 
-priv fn post_route(env: FrontEnv, auth: bp.core.AuthContext, p: bp.core.Post, preview: bool) -> RouteMatch needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn post_route(env: FrontEnv, auth: bp.core.AuthContext, p: bp.core.Post, preview: bool) -> RouteMatch needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     if !may_read(auth, p) { return .NotFound }
     if p.post_type == "attachment" { return file_redirect(env, p)? }
     if p.post_type == "page" {
@@ -239,21 +239,21 @@ priv fn post_route(env: FrontEnv, auth: bp.core.AuthContext, p: bp.core.Post, pr
 }
 
 /// WordPress has had no pages for attachments since 6.4; their addresses lead to the file.
-priv fn file_redirect(env: FrontEnv, p: bp.core.Post) -> RouteMatch needs { bp.db.Io } fails { bp.core.BpError } {
-    let media = with_home(load_media(env.db, [p.id])?, env.config)
+priv fn file_redirect(env: FrontEnv, p: bp.core.Post) -> RouteMatch needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
+    let media = with_home(load_media([p.id])?, env.config)
     if media.len() == 0 || media[0].url.len() == 0 { return .NotFound }
     .Redirect { location: clean_url(media[0].url), status: 301 }
 }
 
-priv fn term_by_slug(db: bp.db.Db, segment: str, taxonomy: str) -> Option<bp.core.Term> needs { bp.db.Io } fails { bp.core.BpError } {
-    for slug in slug_forms(segment) { if bp.db.get_term_by_slug(db, slug, taxonomy)? is .Some(t) { return .Some(t) } }
+priv fn term_by_slug(segment: str, taxonomy: str) -> Option<bp.core.Term> needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
+    for slug in slug_forms(segment) { if bp.db.get_term_by_slug(slug, taxonomy)? is .Some(t) { return .Some(t) } }
     .None
 }
 
 /// A term's archive. An address by number or query leads to the readable one.
-priv fn term_route(env: FrontEnv, t: bp.core.Term, page: i64, by_query: bool) -> RouteMatch needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn term_route(env: FrontEnv, t: bp.core.Term, page: i64, by_query: bool) -> RouteMatch needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     if by_query && env.config.permalink_structure.len() > 0 {
-        let up = term_ancestors(env.db, [t.parent])?
+        let up = term_ancestors([t.parent])?
         return .Redirect { location: paged_url(term_url(t, up, env.config, env.registry), page, env.config), status: 301 }
     }
     match t.taxonomy {
@@ -292,12 +292,12 @@ priv fn has_base(segments: [str], base: str) -> bool {
     true
 }
 
-priv fn path_route(env: FrontEnv, auth: bp.core.AuthContext, ask: Ask) -> RouteMatch needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn path_route(env: FrontEnv, auth: bp.core.AuthContext, ask: Ask) -> RouteMatch needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     if search_words(ask) is .Some(w) { return .Search { query: w, page: ask.page } }
     let first = ask.segments[0]
     let n = ask.segments.len()
     if first == "author" && n == 2 {
-        for slug in slug_forms(ask.segments[1]) { if bp.db.get_user_by_slug(env.db, slug)? is .Some(u) { return .AuthorArchive { user: u, page: ask.page } } }
+        for slug in slug_forms(ask.segments[1]) { if bp.db.get_user_by_slug(slug)? is .Some(u) { return .AuthorArchive { user: u, page: ask.page } } }
         return .NotFound
     }
     if first == "search" && n == 2 { return .Search { query: bp.core.url_decode(ask.segments[1]).trim(), page: ask.page } }
@@ -317,7 +317,7 @@ priv fn path_route(env: FrontEnv, auth: bp.core.AuthContext, ask: Ask) -> RouteM
 }
 
 /// `/category/a/b/`, `/tag/x/`.
-priv fn taxonomy_route(env: FrontEnv, ask: Ask) -> Option<RouteMatch> needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn taxonomy_route(env: FrontEnv, ask: Ask) -> Option<RouteMatch> needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     for t in env.registry.taxonomies {
         if !t.public || at_root(t) { continue }
         let base = if t.rewrite_slug.len() > 0 { trim_slashes(t.rewrite_slug) } else { t.slug.clone() }
@@ -326,14 +326,14 @@ priv fn taxonomy_route(env: FrontEnv, ask: Ask) -> Option<RouteMatch> needs { bp
         let used = if own { base.split("/").len() } else { 1 }
         let left = ask.segments.len() - used
         if left == 0 || (left > 1 && !t.hierarchical) { continue }
-        if term_by_slug(env.db, ask.segments[ask.segments.len() - 1], t.slug)? is .Some(term) { return .Some(term_route(env, term, ask.page, false)?) }
+        if term_by_slug(ask.segments[ask.segments.len() - 1], t.slug)? is .Some(term) { return .Some(term_route(env, term, ask.page, false)?) }
         return .Some(.NotFound)
     }
     .None
 }
 
 /// Archives and posts of registered post types: `/events/`, `/events/opening-night/`.
-priv fn type_route(env: FrontEnv, auth: bp.core.AuthContext, ask: Ask) -> Option<RouteMatch> needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn type_route(env: FrontEnv, auth: bp.core.AuthContext, ask: Ask) -> Option<RouteMatch> needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     for d in env.registry.post_types {
         if !d.public || d.slug == "post" || d.slug == "page" || d.slug == "attachment" { continue }
         if d.has_archive && std.text.join(ask.segments, "/") == trim_slashes(d.archive_slug) { return .Some(.PostTypeArchive { post_type: d.slug.clone(), page: ask.page }) }
@@ -350,16 +350,16 @@ priv fn type_route(env: FrontEnv, auth: bp.core.AuthContext, ask: Ask) -> Option
 priv fn at_root(t: bp.core.TaxonomyDef) -> bool { t.rewrite_slug == "/" }
 
 /// Pages, and terms that live at the root.
-priv fn root_route(env: FrontEnv, auth: bp.core.AuthContext, ask: Ask) -> Option<RouteMatch> needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn root_route(env: FrontEnv, auth: bp.core.AuthContext, ask: Ask) -> Option<RouteMatch> needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     let last = ask.segments[ask.segments.len() - 1]
     for t in env.registry.taxonomies {
         if !t.public || !at_root(t) || (ask.segments.len() > 1 && !t.hierarchical) { continue }
-        let .Some(term) = term_by_slug(env.db, last, t.slug)? else { continue }
+        let .Some(term) = term_by_slug(last, t.slug)? else { continue }
         // Only at its own address: "/a/b" is not the term "b" of another term.
-        let own = term_path(term, term_ancestors(env.db, [term.parent])?)
+        let own = term_path(term, term_ancestors([term.parent])?)
         if own.split("/").len() == ask.segments.len() { return .Some(term_route(env, term, ask.page, false)?) }
     }
-    if page_by_path(env.db, ask.segments)? is .Some(p) {
+    if page_by_path(ask.segments)? is .Some(p) {
         if !may_read(auth, p) { return .Some(.NotFound) }
         if env.config.show_on_front == "page" && p.id == env.config.page_for_posts { return .Some(.Home { page: ask.page }) }
         if env.config.show_on_front == "page" && p.id == env.config.page_on_front { return .Some(.Redirect { location: "${home_of(env.config)}/", status: 301 }) }
@@ -420,12 +420,12 @@ priv fn segment_match(want: str, got: str, mut hit: NameHit) -> bool {
 }
 
 /// The post an address names, or a redirect when the rest of the address is not its own.
-priv fn named_post(env: FrontEnv, auth: bp.core.AuthContext, hit: NameHit, post_type: str, ask: Ask) -> Option<RouteMatch> needs { bp.db.Io } fails { bp.core.BpError } {
-    let post = if hit.id > 0 { bp.db.get_post(env.db, hit.id)? } else { post_by_slug(env.db, hit.name, [post_type.clone()])? }
+priv fn named_post(env: FrontEnv, auth: bp.core.AuthContext, hit: NameHit, post_type: str, ask: Ask) -> Option<RouteMatch> needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
+    let post = if hit.id > 0 { bp.db.get_post(hit.id)? } else { post_by_slug(hit.name, [post_type.clone()])? }
     let .Some(p) = post else { return .None }
     if p.post_type != post_type || !may_read(auth, p) { return .None }
     if p.post_status == "publish" {
-        let facts = load_facts(env.db, env.registry, [p.clone()], false)?
+        let facts = load_facts(env.registry, [p.clone()], false)?
         let url = post_url(p, facts, env.config, env.registry)
         let own = bp.core.url_decode_path(url_path(url, env.config)).trim_matches("/")
         let asked = bp.core.url_decode_path("${home_path(env.config)}/${std.text.join(ask.segments, "/")}").trim_matches("/")
@@ -438,11 +438,11 @@ priv fn named_post(env: FrontEnv, auth: bp.core.AuthContext, hit: NameHit, post_
 // Addresses that are gone.
 
 /// Looks for where a post went: another date or section, or a slug it had before.
-priv fn moved(env: FrontEnv, ask: Ask) -> RouteMatch needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn moved(env: FrontEnv, ask: Ask) -> RouteMatch needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     let n = ask.segments.len()
     if n == 0 || env.config.permalink_structure.len() == 0 { return .NotFound }
     let last = ask.segments[n - 1]
-    let post = post_by_slug(env.db, last, public_types(env.registry))?
+    let post = post_by_slug(last, public_types(env.registry))?
     let ok = match post {
         .Some(p) => p.post_status == "publish"
         .None => false
@@ -450,15 +450,15 @@ priv fn moved(env: FrontEnv, ask: Ask) -> RouteMatch needs { bp.db.Io } fails { 
     if !ok {
         post = .None
         for slug in slug_forms(last) {
-            if bp.db.find_post_by_old_slug(env.db, slug)? is .Some(id) {
-                post = bp.db.get_post(env.db, id)?
+            if bp.db.find_post_by_old_slug(slug)? is .Some(id) {
+                post = bp.db.get_post(id)?
                 break
             }
         }
     }
     let .Some(p) = post else { return .NotFound }
     if p.post_status != "publish" { return .NotFound }
-    let facts = load_facts(env.db, env.registry, [p.clone()], false)?
+    let facts = load_facts(env.registry, [p.clone()], false)?
     let url = post_url(p, facts, env.config, env.registry)
     // Never back to the address that was not found.
     if bp.core.url_decode_path(url_path(url, env.config)).trim_matches("/") == bp.core.url_decode_path("${home_path(env.config)}/${std.text.join(ask.segments, "/")}").trim_matches("/") { return .NotFound }

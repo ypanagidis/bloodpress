@@ -40,16 +40,16 @@ priv fn post_templates(p: bp.core.Post, cfg: bp.core.SiteConfig, mut out: Vec<st
 }
 
 /// Templates and parts saved in the site editor, which go before the theme's files.
-priv fn saved_templates(env: FrontEnv, mut b: Build) -> Map<str, str> needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn saved_templates(env: FrontEnv, mut b: Build) -> Map<str, str> needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     let out: Map<str, str> = Map.new()
     let sql = "SELECT p.post_type, p.post_name, p.post_content FROM bp_term_taxonomy tt JOIN bp_terms t ON t.term_id = tt.term_id JOIN bp_term_relationships r ON r.term_taxonomy_id = tt.term_taxonomy_id JOIN bp_posts p ON p.id = r.object_id WHERE tt.taxonomy = 'wp_theme' AND t.slug = $1 AND p.post_type IN ('wp_template', 'wp_template_part') AND p.post_status = 'publish'"
-    let res = env.db.query(sql, [bp.db.p_str(env.config.active_theme)], 0)?
+    let res = bp.db.Database.query(sql, [bp.db.p_str(env.config.active_theme)], 0)?
     for r in res.rows { if bp.db.col_str(r, 0) == "wp_template" { out.insert(bp.db.col_str(r, 1), bp.db.col_str(r, 2)) } else { b.part_sources.insert(bp.db.col_str(r, 1), bp.db.col_str(r, 2)) } }
     out
 }
 
 /// Renders a page with the active block theme.
-priv fn render_block_page(env: FrontEnv, info: PageInfo) -> Page needs { bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
+priv fn render_block_page(env: FrontEnv, info: PageInfo) -> Page needs { bp.db.Database, bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
     let b = Build {}
     let saved = saved_templates(env, mut b)?
     let markup = ""
@@ -83,7 +83,7 @@ struct Loaded {
 }
 
 /// Loads what the blocks of the tree show and hands it to `bp.blocks`.
-priv fn page_context(env: FrontEnv, info: PageInfo, mut b: Build, tree: [bp.blocks.Block]) -> Loaded needs { bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
+priv fn page_context(env: FrontEnv, info: PageInfo, mut b: Build, tree: [bp.blocks.Block]) -> Loaded needs { bp.db.Database, bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
     let main: Vec<bp.core.Post> = []
     if info.post is .Some(p) { main.push(with_content(env, info, mut b, p)?) }
     let list = info.listing.posts.clone()
@@ -101,7 +101,7 @@ priv fn page_context(env: FrontEnv, info: PageInfo, mut b: Build, tree: [bp.bloc
     for p in list { all.push(p.clone()) }
     for posts in results.values_view() { for p in posts { all.push(p.clone()) } }
     for p in latest { all.push(p.clone()) }
-    let facts = load_facts(env.db, env.registry, all, true)?
+    let facts = load_facts(env.registry, all, true)?
     let logo = to_i64(opt(info.options, "site_logo", "0"))
     facts.media = with_home(facts.media, env.config)
     facts.media.append_move(with_home(gallery_media(env, all, logo)?, env.config))
@@ -126,7 +126,7 @@ priv fn page_context(env: FrontEnv, info: PageInfo, mut b: Build, tree: [bp.bloc
     for id in results.keys() { ctx.query_results.insert(id, with_paths(results.lookup(id) ?? [], facts, env)) }
     for t in facts.ancestors.values_view() { ctx.categories.push(t.clone()) }
     for taxonomy in b.taxonomies {
-        for t in bp.db.list_terms(env.db, taxonomy, .None, .None, false, "name", "asc", 1, 1000)?.items { if !ctx.categories.any({ x => x.term_id == t.term_id }) { ctx.categories.push(t.clone()) } }
+        for t in bp.db.list_terms(taxonomy, .None, .None, false, "name", "asc", 1, 1000)?.items { if !ctx.categories.any({ x => x.term_id == t.term_id }) { ctx.categories.push(t.clone()) } }
     }
     if is_archive(info) { ctx.breadcrumbs = [(info.name.clone(), info.url.clone())] }
     if info.kind == "search" { ctx.breadcrumbs = [("Search results", info.url.clone())] }
@@ -160,7 +160,7 @@ priv fn with_paths(posts: [bp.core.Post], f: PostFacts, env: FrontEnv) -> Vec<bp
 }
 
 /// The post with the blocks in its content prepared like those of the template.
-priv fn with_content(env: FrontEnv, info: PageInfo, mut b: Build, p: bp.core.Post) -> bp.core.Post needs { bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
+priv fn with_content(env: FrontEnv, info: PageInfo, mut b: Build, p: bp.core.Post) -> bp.core.Post needs { bp.db.Database, bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
     let out = p.clone()
     if locked(p) || !bp.blocks.has_blocks(p.post_content) { return out }
     let blocks = expand_list(env, info, mut b, bp.blocks.parse_blocks(p.post_content), Place { post: .Some(p) })?
@@ -169,17 +169,17 @@ priv fn with_content(env: FrontEnv, info: PageInfo, mut b: Build, p: bp.core.Pos
 }
 
 /// Recent posts for "latest posts" blocks, and more of the categories they name.
-priv fn recent_posts(env: FrontEnv, b: Build) -> Vec<bp.core.Post> needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn recent_posts(env: FrontEnv, b: Build) -> Vec<bp.core.Post> needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     if b.latest == 0 { return [] }
-    let out = list_posts(env.db, bp.core.PostQuery { per_page: b.latest, no_found_rows: true })?.posts
+    let out = list_posts(bp.core.PostQuery { per_page: b.latest, no_found_rows: true })?.posts
     if b.latest_categories.len() == 0 { return out }
-    for p in list_posts(env.db, bp.core.PostQuery { per_page: b.latest, no_found_rows: true, categories: b.latest_categories.clone() })?.posts { if !out.any({ x => x.id == p.id }) { out.push(p.clone()) } }
+    for p in list_posts(bp.core.PostQuery { per_page: b.latest, no_found_rows: true, categories: b.latest_categories.clone() })?.posts { if !out.any({ x => x.id == p.id }) { out.push(p.clone()) } }
     out.sort_by { x, y => std.text.cmp(y.post_date, x.post_date) }
     out
 }
 
 /// Files that gallery shortcodes show: the ones they name, or those uploaded to the post.
-priv fn gallery_media(env: FrontEnv, posts: [bp.core.Post], logo: i64) -> Vec<bp.blocks.Media> needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn gallery_media(env: FrontEnv, posts: [bp.core.Post], logo: i64) -> Vec<bp.blocks.Media> needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     let ids: Vec<i64> = []
     if logo > 0 { ids.push(logo) }
     let parents: Vec<i64> = []
@@ -193,10 +193,10 @@ priv fn gallery_media(env: FrontEnv, posts: [bp.core.Post], logo: i64) -> Vec<bp
         }
     }
     if parents.len() > 0 {
-        let res = env.db.query("SELECT id FROM bp_posts WHERE post_parent = ANY($1::bigint[]) AND post_type = 'attachment' AND post_mime_type LIKE 'image/%' ORDER BY menu_order, id LIMIT 500", [bp.db.p_ids(parents)], 0)?
+        let res = bp.db.Database.query("SELECT id FROM bp_posts WHERE post_parent = ANY($1::bigint[]) AND post_type = 'attachment' AND post_mime_type LIKE 'image/%' ORDER BY menu_order, id LIMIT 500", [bp.db.p_ids(parents)], 0)?
         for r in res.rows { ids.push(bp.db.col_i64(r, 0)) }
     }
-    load_media(env.db, ids)?
+    load_media(ids)?
 }
 
 pub fn page_tags(info: PageInfo, posts: [bp.core.Post], facts: PostFacts) -> Vec<str> {

@@ -132,19 +132,19 @@ priv fn post_from_url(x: Cx, url: str) -> Option<bp.core.Post> needs { RestServi
     if after(bare, "://") != after(home, "://") && !after(bare, "://").starts_with("${after(home, "://")}/") && !after(bare, "://").starts_with("${after(home, "://")}?") { return .None }
     let query = after(bare, "?")
     for name in ["p", "page_id", "attachment_id"] {
-        if bp.core.query_get(query, name) is .Some(id) { if to_int(id) > 0 { return bp.db.get_post(x.env.db, to_int(id))? } }
+        if bp.core.query_get(query, name) is .Some(id) { if to_int(id) > 0 { return bp.db.get_post(to_int(id))? } }
     }
     let path = cut(before(bare, "?"), index_of(bare, "://") ?? 0, bare.len())
     path = cut(path, 3 + after(home, "://").len(), path.len()).trim_matches("/")
-    if path.len() == 0 { return if x.env.config.show_on_front == "page" { bp.db.get_post(x.env.db, x.env.config.page_on_front)? } else { .None } }
+    if path.len() == 0 { return if x.env.config.show_on_front == "page" { bp.db.get_post(x.env.config.page_on_front)? } else { .None } }
     let parts = path.split("/")
     let slug = bp.core.url_decode_path(parts[parts.len() - 1])
     for kind in ["post", "page"] {
-        if bp.db.get_post_by_slug(x.env.db, slug, kind)? is .Some(p) { if post_link(x, p)?.trim_matches("/") == "$home/$path" { return .Some(p) } }
+        if bp.db.get_post_by_slug(slug, kind)? is .Some(p) { if post_link(x, p)?.trim_matches("/") == "$home/$path" { return .Some(p) } }
     }
     for pt in x.env.registry.post_types {
         if !pt.viewable || pt.slug == "post" || pt.slug == "page" { continue }
-        if bp.db.get_post_by_slug(x.env.db, slug, pt.slug)? is .Some(p) { if post_link(x, p)?.trim_matches("/") == "$home/$path" { return .Some(p) } }
+        if bp.db.get_post_by_slug(slug, pt.slug)? is .Some(p) { if post_link(x, p)?.trim_matches("/") == "$home/$path" { return .Some(p) } }
     }
     .None
 }
@@ -162,7 +162,7 @@ priv fn oembed_data(x: Cx, p: bp.core.Post, max_width: i64) -> Option<bp.blocks.
     j.set("version", bp.blocks.J.str("1.0"))
     j.set("provider_name", bp.blocks.J.str(c.blog_name))
     j.set("provider_url", bp.blocks.J.str(home_url(x)))
-    let author = bp.db.get_user(x.env.db, p.post_author)?
+    let author = bp.db.get_user(p.post_author)?
     j.set("author_name", bp.blocks.J.str(if author is .Some(u) { u.display_name } else { c.blog_name }))
     j.set("author_url", bp.blocks.J.str(if author is .Some(u) { "${home_url(x)}/author/${u.user_nicename}/" } else { home_url(x) }))
     j.set("title", bp.blocks.J.str(title))
@@ -211,7 +211,7 @@ priv fn oembed_proxy(x: Cx, r: Req) -> Out needs { RestServices } fails { RestEr
     let width = if p_int(r, "maxwidth") > 0 { p_int(r, "maxwidth") } else { 600 }
     if post_from_url(x, url)? is .Some(p) { if oembed_data(x, p, width)? is .Some(j) { return answer(x, r, j) } }
     let key = "oembed_${bp.core.md5_hex(std.bytes.of_str("$url:$width:${p_int(r, "maxheight")}"))}"
-    if bp.db.get_transient(x.env.db, key)? is .Some(text) { if bp.blocks.J.parse(text) is .Some(j) { return answer(x, r, j) } }
+    if bp.db.get_transient(key)? is .Some(text) { if bp.blocks.J.parse(text) is .Some(j) { return answer(x, r, j) } }
     let host = std.text.lower(before(after(origin_of(url), "://"), ":"))
     let endpoint = ""
     for p in PROVIDERS { if host == p.0 || host.ends_with(".${p.0}") { endpoint = p.1.clone() } }
@@ -224,7 +224,7 @@ priv fn oembed_proxy(x: Cx, r: Req) -> Out needs { RestServices } fails { RestEr
     let j = bp.blocks.J.parse(std.text.from_utf8_lossy(got.body)) ?? fail invalid
     if j.kind != .Obj { fail invalid }
     clean_embed(mut j, url, trusted)?
-    bp.db.set_transient(x.env.db, key, j.encode(), 86_400)?
+    bp.db.set_transient(key, j.encode(), 86_400)?
     answer(x, r, j)
 }
 

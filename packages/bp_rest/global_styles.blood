@@ -9,11 +9,11 @@ priv fn user_styles_id(x: Cx) -> i64 needs { RestServices } fails { bp.core.BpEr
     let theme = x.env.config.active_theme
     let found = saved_templates(x, "wp_global_styles", "")?
     if found.len() > 0 { return found[0].id }
-    let named = bp.db.get_post_by_slug(x.env.db, "wp-global-styles-${bp.core.sanitize_title(theme)}", "wp_global_styles")?
+    let named = bp.db.get_post_by_slug("wp-global-styles-${bp.core.sanitize_title(theme)}", "wp_global_styles")?
     if named is .Some(p) { return p.id }
     if !can(x, "edit_theme_options") { return 0 }
     let p = bp.core.Post { post_type: "wp_global_styles", post_author: uid(x), post_status: "publish", post_title: "Custom Styles", post_name: "wp-global-styles-${bp.core.sanitize_title(theme)}", post_content: "{\"version\": 3, \"isGlobalStylesUserThemeJSON\": true }", comment_status: "closed", ping_status: "closed" }
-    let made = bp.db.create_post(x.env.db, p)?
+    let made = bp.db.create_post(p)?
     settle_identity(x, mut made)?
     tag_template(x, made, "wp_theme", theme)?
     made.id
@@ -21,7 +21,7 @@ priv fn user_styles_id(x: Cx) -> i64 needs { RestServices } fails { bp.core.BpEr
 
 priv fn load_styles(x: Cx, r: Req, name: str) -> bp.core.Post needs { RestServices } fails { RestErr, bp.core.BpError } {
     let missing = if name == "parent" { err("rest_post_invalid_parent", "Invalid post parent ID.", 404) } else { err("rest_global_styles_not_found", "No global styles config exists with that ID.", 404) }
-    let p = bp.db.get_post(x.env.db, p_int(r, name))? ?? fail missing
+    let p = bp.db.get_post(p_int(r, name))? ?? fail missing
     if p.post_type != "wp_global_styles" { fail missing }
     p
 }
@@ -124,7 +124,7 @@ priv fn save_styles(x: Cx, mut r: Req, old: bp.core.Post) -> Out needs { RestSer
     }
     if raw_param(r, "title") is .Some(t) { if t.len() > 0 { p.post_title = clean_line(x, t) } }
     let pt = bp.core.PostTypeDef { slug: "wp_global_styles", name: "", singular_name: "", supports: ["revisions"] }
-    let saved = bp.db.update_post(x.env.db, old, p, needs_revision(x, pt, p)?, uid(x))?
+    let saved = bp.db.update_post(old, p, needs_revision(x, pt, p)?, uid(x))?
     posts_changed(x)
     set_context(x, mut r, "edit")
     styles_out(x, r, saved)?
@@ -133,7 +133,7 @@ priv fn save_styles(x: Cx, mut r: Req, old: bp.core.Post) -> Out needs { RestSer
 priv fn styles_revisions(x: Cx, r: Req, p: bp.core.Post) -> Out needs { RestServices } fails { RestErr, bp.core.BpError } {
     if r.route.kind is .GlobalStylesRevision { return answer(x, r, style_revision(x, r, load_revision(x, r, p)?)?) }
     let list = bp.blocks.J.list()
-    let all = bp.db.list_revisions(x.env.db, p.id)?
+    let all = bp.db.list_revisions(p.id)?
     let total = all.len().to_i64()
     let page = std.num.max(p_int(r, "page"), 1)
     let per_page = if p_int(r, "per_page") > 0 { p_int(r, "per_page") } else { std.num.max(total, 1) }

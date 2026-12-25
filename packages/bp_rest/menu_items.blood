@@ -22,7 +22,7 @@ priv const ITEM_META: str = "_menu_item_"
 /// `wp_setup_nav_menu_item()`
 priv fn load_item(x: Cx, p: bp.core.Post) -> MenuItem needs { RestServices } fails { bp.core.BpError } {
     let m = MenuItem { title: p.post_title.clone() }
-    for e in bp.db.get_all_postmeta(x.env.db, p.id)? {
+    for e in bp.db.get_all_postmeta(p.id)? {
         if !e.meta_key.starts_with(ITEM_META) { continue }
         let v = e.meta_value
         match cut(e.meta_key, ITEM_META.len(), e.meta_key.len()) {
@@ -47,7 +47,7 @@ priv fn resolve_item(x: Cx, mut m: MenuItem) needs { RestServices } fails { bp.c
     match m.kind {
         "post_type" => {
             m.type_label = if x.env.registry.get_post_type(m.object) is .Some(pt) { pt.singular_name } else { m.object.clone() }
-            match bp.db.get_post(x.env.db, m.object_id)? {
+            match bp.db.get_post(m.object_id)? {
                 .Some(p) => {
                     m.url = post_link(x, p)?
                     m.invalid = p.post_status == "trash"
@@ -58,7 +58,7 @@ priv fn resolve_item(x: Cx, mut m: MenuItem) needs { RestServices } fails { bp.c
         }
         "taxonomy" => {
             m.type_label = if x.env.registry.get_taxonomy(m.object) is .Some(t) { t.singular_name } else { m.object.clone() }
-            match bp.db.get_term(x.env.db, m.object_id, m.object)? {
+            match bp.db.get_term(m.object_id, m.object)? {
                 .Some(t) => {
                     m.url = term_url(x, t)?
                     if m.title.len() == 0 { m.title = t.name.clone() }
@@ -156,17 +156,17 @@ priv fn save_menu_item(x: Cx, mut r: Req, old: Option<bp.core.Post>) -> Out need
     check_item(x, mut m)?
     if old is .None { if p.post_name.len() == 0 { p.post_name = bp.core.sanitize_title(m.title) } }
     let saved = match old {
-        .Some(o) => bp.db.update_post(x.env.db, o, p, false, uid(x))?
-        .None => bp.db.create_post(x.env.db, p)?
+        .Some(o) => bp.db.update_post(o, p, false, uid(x))?
+        .None => bp.db.create_post(p)?
     }
     if old is .None { settle_identity(x, mut saved)? }
     // Resolved values belong to the target; only what the item itself says is stored.
     let own_url = if m.kind == "custom" { m.url.clone() } else { "" }
     let object_id = if m.kind == "custom" { saved.id } else { m.object_id }
     for e in [("type", m.kind.clone()), ("menu_item_parent", "${m.parent}"), ("object_id", "$object_id"), ("object", m.object.clone()), ("target", m.target.clone()), ("classes", str_list(m.classes).encode()), ("xfn", m.xfn.clone()), ("url", own_url)] {
-        bp.db.set_postmeta(x.env.db, saved.id, "$ITEM_META${e.0}", e.1)?
+        bp.db.set_postmeta(saved.id, "$ITEM_META${e.0}", e.1)?
     }
-    if p_int(r, "menus") > 0 { bp.db.set_post_terms(x.env.db, saved, "nav_menu", [p_int(r, "menus")])? }
+    if p_int(r, "menus") > 0 { bp.db.set_post_terms(saved, "nav_menu", [p_int(r, "menus")])? }
     posts_changed(x)
     set_context(x, mut r, "edit")
     if old is .None { created(x, r, saved)? } else { Out { body: post_json(x, r, saved)? } }
@@ -182,12 +182,12 @@ priv fn html_class(s: str) -> str {
 priv fn check_item(x: Cx, mut m: MenuItem) needs { RestServices } fails { RestErr, bp.core.BpError } {
     match m.kind {
         "taxonomy" => if m.object.len() == 0 {
-            let res = x.env.db.query("SELECT taxonomy FROM bp_term_taxonomy WHERE term_id = $1 LIMIT 1", [bp.db.p_i64(m.object_id)], 0)?
+            let res = bp.db.Database.query("SELECT taxonomy FROM bp_term_taxonomy WHERE term_id = $1 LIMIT 1", [bp.db.p_i64(m.object_id)], 0)?
             if res.rows.len() == 0 { fail err("rest_term_invalid_id", "Invalid term ID.", 400) }
             m.object = bp.db.col_str(res.rows[0], 0)
         }
         "post_type" => if m.object.len() == 0 {
-            let .Some(p) = bp.db.get_post(x.env.db, m.object_id)? else { fail err("rest_post_invalid_id", "Invalid post ID.", 400) }
+            let .Some(p) = bp.db.get_post(m.object_id)? else { fail err("rest_post_invalid_id", "Invalid post ID.", 400) }
             m.object = p.post_type.clone()
         }
         "post_type_archive" => if x.env.registry.get_post_type(m.object) is .None { fail err("rest_post_invalid_type", "Invalid post type.", 400) }

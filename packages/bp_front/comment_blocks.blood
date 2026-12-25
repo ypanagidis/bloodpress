@@ -8,17 +8,17 @@ priv const MAX_COMMENTS: i64 = 1000
 /// Whether anyone needs the post's password first. There is no way yet to have given it.
 pub fn locked(p: bp.core.Post) -> bool { p.post_password.len() > 0 }
 
-priv fn load_comments(env: FrontEnv, mut b: Build, post_id: i64) -> Vec<bp.core.Comment> needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn load_comments(env: FrontEnv, mut b: Build, post_id: i64) -> Vec<bp.core.Comment> needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     if b.comments is .Some(all) { return all.clone() }
-    let found = bp.db.list_comments(env.db, bp.db.CommentQuery { post_id: .Some(post_id), status: "approve", order: "asc", per_page: MAX_COMMENTS })?.items
+    let found = bp.db.list_comments(bp.db.CommentQuery { post_id: .Some(post_id), status: "approve", order: "asc", per_page: MAX_COMMENTS })?.items
     let ids: Vec<i64> = []
     for c in found { if c.user_id > 0 && !ids.contains(c.user_id) { ids.push(c.user_id) } }
-    if ids.len() > 0 { b.commenters = load_authors(env.db, ids)? }
+    if ids.len() > 0 { b.commenters = load_authors(ids)? }
     b.comments = .Some(found.clone())
     found
 }
 
-priv fn expand_comments(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Block, a: bp.blocks.J, pl: Place) -> bp.blocks.Block needs { bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
+priv fn expand_comments(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Block, a: bp.blocks.J, pl: Place) -> bp.blocks.Block needs { bp.db.Database, bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
     let .Some(p) = pl.post else { return finished(x, "") }
     if pl.in_loop || locked(p) { return finished(x, "") }
     let all = load_comments(env, mut b, p.id)?
@@ -30,7 +30,7 @@ priv fn expand_comments(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.block
     out
 }
 
-priv fn comment_items(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Block, pl: Place, all: [bp.core.Comment], parent: i64, depth: i64, deepest: i64, mut out: bp.blocks.Block) needs { bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
+priv fn comment_items(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Block, pl: Place, all: [bp.core.Comment], parent: i64, depth: i64, deepest: i64, mut out: bp.blocks.Block) needs { bp.db.Database, bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
     let .Some(p) = pl.post else { return }
     let seen: Vec<i64> = []
     if parent == 0 { for c in all { seen.push(c.comment_id) } }
@@ -186,20 +186,20 @@ struct RecentComments {
 }
 
 /// Comments on posts that everyone may read; `post_id` narrows them to one.
-priv fn recent_comments(env: FrontEnv, post_id: Option<i64>, count: i64) -> RecentComments needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn recent_comments(env: FrontEnv, post_id: Option<i64>, count: i64) -> RecentComments needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     let out = RecentComments {}
-    let found = bp.db.list_comments(env.db, bp.db.CommentQuery { post_id, status: "approve", per_page: std.num.min(count * 2, 200) })?.items
+    let found = bp.db.list_comments(bp.db.CommentQuery { post_id, status: "approve", per_page: std.num.min(count * 2, 200) })?.items
     let ids: Vec<i64> = []
     for c in found { if !ids.contains(c.comment_post_id) { ids.push(c.comment_post_id) } }
-    let posts = bp.db.get_posts_by_ids(env.db, ids)?
+    let posts = bp.db.get_posts_by_ids(ids)?
     posts.retain { p => p.post_status == "publish" && !locked(p) }
-    out.facts = load_facts(env.db, env.registry, posts, false)?
+    out.facts = load_facts(env.registry, posts, false)?
     for p in posts { out.posts.insert(p.id, p.clone()) }
     for c in found { if out.posts.contains(c.comment_post_id) && out.items.len().to_i64() < count { out.items.push(c.clone()) } }
     out
 }
 
-priv fn latest_comments(env: FrontEnv, a: bp.blocks.J) -> str needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn latest_comments(env: FrontEnv, a: bp.blocks.J) -> str needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     let on = "displayAvatar"
     let avatars = !a.has(on) || a.truthy(on)
     let dates = !a.has("displayDate") || a.truthy("displayDate")

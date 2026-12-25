@@ -75,24 +75,24 @@ priv fn cond_ids(mut ps: Vec<pg.Param>, col: str, ids: Vec<i64>) -> str {
 // ---------------------------------------------------------------------------
 
 /// `.None` means that nothing can match.
-priv fn resolve_scope(db: Db, q: bp.core.PostQuery) -> Option<Scope> needs { Io } fails { bp.core.BpError } {
+priv fn resolve_scope(q: bp.core.PostQuery) -> Option<Scope> needs { Database, Io } fails { bp.core.BpError } {
     let types = q.post_types.clone()
     if types.len() == 0 { types.push(q.post_type.clone()) }
     if types.contains("any") {
-        types = query_words(db, "SELECT DISTINCT post_type FROM bp_post_status_counts WHERE total > 0 AND post_type <> ALL($HIDDEN_TYPES)", [])?
+        types = query_words("SELECT DISTINCT post_type FROM bp_post_status_counts WHERE total > 0 AND post_type <> ALL($HIDDEN_TYPES)", [])?
     }
     let statuses = q.statuses.clone()
     if statuses.contains("any") {
-        statuses = query_words(db, "SELECT DISTINCT post_status FROM bp_post_status_counts WHERE total > 0 AND post_type = ANY($1::text[]) AND post_status NOT IN ('trash', 'auto-draft')", [p_strs(types)])?
+        statuses = query_words("SELECT DISTINCT post_status FROM bp_post_status_counts WHERE total > 0 AND post_type = ANY($1::text[]) AND post_status NOT IN ('trash', 'auto-draft')", [p_strs(types)])?
     }
     if types.len() == 0 || statuses.len() == 0 { return .None }
     let scope = Scope { types: dedup(types), statuses: dedup(statuses), groups: [], excluded: [], search: (q.search ?? "").trim() }
-    if !resolve_terms(db, q, mut scope)? { return .None }
+    if !resolve_terms(q, mut scope)? { return .None }
     .Some(scope)
 }
 
-priv fn query_words(db: Db, sql: str, params: [pg.Param]) -> Vec<str> needs { Io } fails { bp.core.BpError } {
-    let res = db.query(sql, params, 0)?
+priv fn query_words(sql: str, params: [pg.Param]) -> Vec<str> needs { Database, Io } fails { bp.core.BpError } {
+    let res = Database.query(sql, params, 0)?
     [col_str(r, 0) for r in res.rows]
 }
 
@@ -105,7 +105,7 @@ priv fn dedup(words: Vec<str>) -> Vec<str> {
 }
 
 /// Turns category and tag ids into term taxonomy ids. Returns false when a group is empty.
-priv fn resolve_terms(db: Db, q: bp.core.PostQuery, mut s: Scope) -> bool needs { Io } fails { bp.core.BpError } {
+priv fn resolve_terms(q: bp.core.PostQuery, mut s: Scope) -> bool needs { Database, Io } fails { bp.core.BpError } {
     let n = q.categories.len() + q.tags.len() + q.categories_exclude.len() + q.tags_exclude.len()
     if n == 0 {
         if q.term_taxonomy_ids.len() > 0 { s.groups.push(q.term_taxonomy_ids.clone()) }
@@ -114,7 +114,7 @@ priv fn resolve_terms(db: Db, q: bp.core.PostQuery, mut s: Scope) -> bool needs 
     let sql = "SELECT term_taxonomy_id, term_id, taxonomy, count FROM bp_term_taxonomy WHERE (taxonomy = 'category' AND term_id = ANY($1::bigint[])) OR (taxonomy = 'post_tag' AND term_id = ANY($2::bigint[])) OR term_taxonomy_id = ANY($3::bigint[])"
     let cat_ids = concat_ids(q.categories, q.categories_exclude)
     let tag_ids = concat_ids(q.tags, q.tags_exclude)
-    let res = db.query(sql, [p_ids(cat_ids), p_ids(tag_ids), p_ids(q.term_taxonomy_ids)], 0)?
+    let res = Database.query(sql, [p_ids(cat_ids), p_ids(tag_ids), p_ids(q.term_taxonomy_ids)], 0)?
     let cats: Vec<i64> = []
     let tags: Vec<i64> = []
     let direct: Vec<i64> = []
@@ -454,9 +454,9 @@ priv fn feed_total_sql(mut ps: Vec<pg.Param>, q: bp.core.PostQuery, s: Scope) ->
 // Entry point
 // ---------------------------------------------------------------------------
 
-priv fn run_built(db: Db, sql: str, ps: Vec<pg.Param>, s: Scope) -> pg.QueryResult needs { Io } fails { bp.core.BpError } {
+priv fn run_built(sql: str, ps: Vec<pg.Param>, s: Scope) -> pg.QueryResult needs { Database, Io } fails { bp.core.BpError } {
     // How many rows a search matches depends entirely on its text, so it is planned each time.
-    if s.search.len() > 0 { db.query_unprepared(sql, ps)? } else { db.query(sql, ps, 0)? }
+    if s.search.len() > 0 { Database.query_unprepared(sql, ps)? } else { Database.query(sql, ps, 0)? }
 }
 
 /// Lists posts. `categories`, `tags` and `term_taxonomy_ids` each match any of their ids and are
@@ -464,35 +464,35 @@ priv fn run_built(db: Db, sql: str, ps: Vec<pg.Param>, s: Scope) -> pg.QueryResu
 ///
 /// With `no_found_rows` both totals are `0`, as in `WP_Query`. `per_page = -1` returns up to
 /// 10,000 posts.
-pub fn query_posts(db: Db, q: bp.core.PostQuery) -> bp.core.PageResult<bp.core.Post> needs { Io } fails { bp.core.BpError } { query_cached(db, q, "full", post_cols())? }
+pub fn query_posts(q: bp.core.PostQuery) -> bp.core.PageResult<bp.core.Post> needs { Database, Io } fails { bp.core.BpError } { query_cached(q, "full", post_cols())? }
 
 /// `query_posts` for cards and lists, with the fields `get_post_cards_by_ids` reads.
-pub fn query_post_cards(db: Db, q: bp.core.PostQuery) -> bp.core.PageResult<bp.core.Post> needs { Io } fails { bp.core.BpError } { query_cached(db, q, "cards", card_cols())? }
+pub fn query_post_cards(q: bp.core.PostQuery) -> bp.core.PageResult<bp.core.Post> needs { Database, Io } fails { bp.core.BpError } { query_cached(q, "cards", card_cols())? }
 
 /// Searches are not cached: what readers type rarely repeats.
-priv fn query_cached(db: Db, q: bp.core.PostQuery, kind: str, cols: str) -> bp.core.PageResult<bp.core.Post> needs { Io } fails { bp.core.BpError } {
-    if (q.search ?? "").trim().len() > 0 { return query_cols(db, q, cols)? }
-    cached(db, QUERIES, query_key(q, kind), QUERIES_TTL, put_post_page, take_post_page, { => query_cols(db, q, cols)? })?
+priv fn query_cached(q: bp.core.PostQuery, kind: str, cols: str) -> bp.core.PageResult<bp.core.Post> needs { Database, Io } fails { bp.core.BpError } {
+    if (q.search ?? "").trim().len() > 0 { return query_cols(q, cols)? }
+    cached(QUERIES, query_key(q, kind), QUERIES_TTL, put_post_page, take_post_page, { => query_cols(q, cols)? })?
 }
 
 /// How many posts a query finds on all its pages together. Not for searches, whose first page says so.
-pub fn count_posts(db: Db, q: bp.core.PostQuery) -> i64 needs { Io } fails { bp.core.BpError } {
-    let .Some(s) = resolve_scope(db, q)? else { return 0 }
+pub fn count_posts(q: bp.core.PostQuery) -> i64 needs { Database, Io } fails { bp.core.BpError } {
+    let .Some(s) = resolve_scope(q)? else { return 0 }
     let ps: Vec<pg.Param> = []
     let sql = total_sql(mut ps, q, s)
-    first_i64(run_built(db, sql, ps, s)?)
+    first_i64(run_built(sql, ps, s)?)
 }
 
-priv fn query_cols(db: Db, q: bp.core.PostQuery, cols: str) -> bp.core.PageResult<bp.core.Post> needs { Io } fails { bp.core.BpError } {
+priv fn query_cols(q: bp.core.PostQuery, cols: str) -> bp.core.PageResult<bp.core.Post> needs { Database, Io } fails { bp.core.BpError } {
     let none = bp.core.PageResult<bp.core.Post> { items: [], total: 0, total_pages: 0 }
-    let .Some(s) = resolve_scope(db, q)? else { return none }
+    let .Some(s) = resolve_scope(q)? else { return none }
     let w = window_of(q)
     let ps: Vec<pg.Param> = []
     let sql = page_sql(mut ps, q, s, w, cols)
-    let res = run_built(db, sql, ps, s)?
+    let res = run_built(sql, ps, s)?
     let items = posts_from(res)
     if q.no_found_rows { return bp.core.PageResult<bp.core.Post> { items, total: 0, total_pages: 0 } }
-    let total = if s.search.len() > 0 && items.len() > 0 { col_i64(res.rows[0], POST_COL_COUNT) } else { post_total(db, q, s, w, items.len().to_i64())? }
+    let total = if s.search.len() > 0 && items.len() > 0 { col_i64(res.rows[0], POST_COL_COUNT) } else { post_total(q, s, w, items.len().to_i64())? }
     bp.core.PageResult<bp.core.Post> { items, total, total_pages: page_count(total, w.limit) }
 }
 
@@ -500,10 +500,10 @@ priv fn page_count(total: i64, per_page: i64) -> i64 {
     if total <= 0 || per_page <= 0 { 0 } else { (total - 1) / per_page + 1 }
 }
 
-priv fn post_total(db: Db, q: bp.core.PostQuery, s: Scope, w: Window, got: i64) -> i64 needs { Io } fails { bp.core.BpError } {
+priv fn post_total(q: bp.core.PostQuery, s: Scope, w: Window, got: i64) -> i64 needs { Database, Io } fails { bp.core.BpError } {
     // A short page is the last one, which gives the total away.
     if got < w.limit && (got > 0 || w.offset == 0) { return std.i64.saturating_add(w.offset, got) }
     let ps: Vec<pg.Param> = []
     let sql = total_sql(mut ps, q, s)
-    first_i64(run_built(db, sql, ps, s)?)
+    first_i64(run_built(sql, ps, s)?)
 }

@@ -58,9 +58,9 @@ priv fn cookie_user(env: RestEnv, headers: [(str, str)]) -> Option<(bp.core.User
     let .Some(parts) = bp.core.parse_auth_cookie(raw) else { return .None }
     let now = unix_now()
     if parts.1 < now { return .None }
-    let .Some(user) = bp.db.get_user_by_login(env.db, parts.0)? else { return .None }
+    let .Some(user) = bp.db.get_user_by_login(parts.0)? else { return .None }
     let .Some(token) = bp.core.verify_auth_cookie(raw, user, "logged_in", now) else { return .None }
-    let .Some(session) = bp.db.get_session(env.db, bp.core.sha256_hex(std.bytes.of_str(token)), now)? else { return .None }
+    let .Some(session) = bp.db.get_session(bp.core.sha256_hex(std.bytes.of_str(token)), now)? else { return .None }
     if session.user_id != user.id { return .None }
     .Some((user, token))
 }
@@ -93,7 +93,7 @@ priv fn by_cookie(env: RestEnv, headers: [(str, str)], query: str, form_nonce: s
 priv fn by_jwt(env: RestEnv, token: str) -> Login needs { RestServices } {
     let invalid = Login { ctx: bp.core.AuthContext { auth_method: "jwt" }, error: .Some(err("jwt_auth_invalid_token", "Invalid or expired token.", 403)) }
     let .Some(id) = bp.core.verify_jwt(token, unix_now()) else { return invalid }
-    let found = try { bp.db.get_user(env.db, id)? } catch { _ => .None }
+    let found = try { bp.db.get_user(id)? } catch { _ => .None }
     let .Some(user) = found else { return invalid }
     Login { ctx: bp.core.AuthContext { user: .Some(user), auth_method: "jwt" } }
 }
@@ -118,15 +118,15 @@ priv fn by_app_password(env: RestEnv, encoded: str, ip: str) -> Login needs { Re
     let .Some(hit) = found else {
         return refused
     }
-    let _ = try bp.db.touch_app_password(env.db, hit.1, ip, unix_now())
+    let _ = try bp.db.touch_app_password(hit.1, ip, unix_now())
     Login { ctx: bp.core.AuthContext { user: .Some(hit.0), token: hit.1, auth_method: "app_password" } }
 }
 
 /// The user and the uuid of the application password that matches.
 priv fn find_app_password(env: RestEnv, login: str, password: str) -> Option<(bp.core.User, str)> needs { RestServices } fails { bp.core.BpError } {
-    let by_login = bp.db.get_user_by_login(env.db, login)?
-    let user = by_login ?? (bp.db.get_user_by_email(env.db, login)? ?? return .None)
-    for a in bp.db.list_app_passwords(env.db, user.id)? {
+    let by_login = bp.db.get_user_by_login(login)?
+    let user = by_login ?? (bp.db.get_user_by_email(login)? ?? return .None)
+    for a in bp.db.list_app_passwords(user.id)? {
         // The hash is slow on purpose, and clients send the password with every request: remember
         // for a while that this one fits. Revoking it takes effect at once, as the list is fresh.
         let key = bp.core.sha256_hex(std.bytes.of_str("${a.uuid}:${a.password_hash}:$password"))

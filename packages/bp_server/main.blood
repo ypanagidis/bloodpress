@@ -117,26 +117,28 @@ priv fn init_db(c: ServerConfig, args: Vec<str>) needs { bp.db.Io, std.sys.Fs, s
     if hash == "*" { fail Stop { message: "ADMIN_PASS is too long" } }
 
     let db = open_for_admin(c)?
-    defer db.close()
-    if !c.db.schema.is_empty() {
-        // The name was checked when the pool was opened.
-        let _ = db.simple_query("CREATE SCHEMA IF NOT EXISTS ${c.db.schema}") catch { e => fail stop("cannot create the schema", e) }
+    provide { bp.db.Database.Postgres(move db) } {
+        if !c.db.schema.is_empty() {
+            // The name was checked when the pool was opened.
+            let _ = bp.db.Database.simple_query("CREATE SCHEMA IF NOT EXISTS ${c.db.schema}") catch { e => fail stop("cannot create the schema", e) }
+        }
+        bp.db.apply_schema(core, SitePlugins.extra_schemas()) catch { e => fail stop("cannot create the tables", e) }
+        let had = (try { bp.db.get_user_by_login(user)? } catch { e => fail stop("cannot read the users", e) }).is_some()
+        bp.db.seed_default_site(url, "BloodPress", user, hash, email) catch { e => fail stop("cannot create the site", e) }
+        say("database  ${database(c)}\nsite      $url\n")
+        if had { say("user      $user (existed already; the password was not changed)\n") } else { say("user      $user\n${if made { "password  $password\n" } else { "" }}") }
     }
-    bp.db.apply_schema(db, core, SitePlugins.extra_schemas()) catch { e => fail stop("cannot create the tables", e) }
-    let had = (try { bp.db.get_user_by_login(db, user)? } catch { e => fail stop("cannot read the users", e) }).is_some()
-    bp.db.seed_default_site(db, url, "BloodPress", user, hash, email) catch { e => fail stop("cannot create the site", e) }
-    say("database  ${database(c)}\nsite      $url\n")
-    if had { say("user      $user (existed already; the password was not changed)\n") } else { say("user      $user\n${if made { "password  $password\n" } else { "" }}") }
 }
 
 priv fn seed_news(c: ServerConfig, args: Vec<str>) needs { bp.db.Io, std.sys.Stdio } fails { Stop } {
     let count = std.num.parse_i64(args.get_cloned(1) ?? "") ?? 0
     if count <= 0 || count > 50_000_000 { fail Stop { message: "seed-news needs the number of articles, from 1 to 50000000" } }
     let db = open_for_admin(c)?
-    defer db.close()
-    let start = std.sys.Clock.now()
-    bp.db.seed_news_benchmark(db, count) catch { e => fail stop("cannot add the articles", e) }
-    say("added $count articles to ${database(c)} in ${(std.sys.Clock.now() - start) / 1_000_000} ms\n")
+    provide { bp.db.Database.Postgres(move db) } {
+        let start = std.sys.Clock.now()
+        bp.db.seed_news_benchmark(count) catch { e => fail stop("cannot add the articles", e) }
+        say("added $count articles to ${database(c)} in ${(std.sys.Clock.now() - start) / 1_000_000} ms\n")
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -173,12 +175,13 @@ priv fn es_reindex(c: ServerConfig, args: Vec<str>) needs { bp.db.Io, std.sys.St
     let ask = reindex_ask(args)?
     if !c.es.is_enabled() { fail Stop { message: "there is no Elasticsearch to fill; set ELASTICSEARCH_URL or EP_HOST first" } }
     let db = open_for_admin(c)?
-    defer db.close()
-    // Before `--recreate` can empty the index for the articles of another site.
-    need_schema(db, c.db.schema) catch { e => fail stop("cannot use the database ${database(c)}", e) }
-    let done = bp.search.es_reindex_all(db, c.es, ask.batch, ask.limit, ask.recreate) catch { e => fail stop("cannot fill the index ${c.es.index} at ${c.es.url}", e) }
-    say("indexed     ${done.indexed}\nfailed      ${done.failed}\nbatches     ${done.batches}\nelapsed_ms  ${done.elapsed_ms}\nindex       ${c.es.index}\nurl         ${c.es.url}\n")
-    if done.failed > 0 { fail Stop { message: "Elasticsearch did not take ${done.failed} articles" } }
+    provide { bp.db.Database.Postgres(move db) } {
+        // Before `--recreate` can empty the index for the articles of another site.
+        need_schema(c.db.schema) catch { e => fail stop("cannot use the database ${database(c)}", e) }
+        let done = bp.search.es_reindex_all(c.es, ask.batch, ask.limit, ask.recreate) catch { e => fail stop("cannot fill the index ${c.es.index} at ${c.es.url}", e) }
+        say("indexed     ${done.indexed}\nfailed      ${done.failed}\nbatches     ${done.batches}\nelapsed_ms  ${done.elapsed_ms}\nindex       ${c.es.index}\nurl         ${c.es.url}\n")
+        if done.failed > 0 { fail Stop { message: "Elasticsearch did not take ${done.failed} articles" } }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -298,7 +301,7 @@ priv fn add_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
 }
 
 /// Opens the site with a message that says what to do about the usual reasons it cannot be.
-priv fn open_live(c: ServerConfig) -> Live needs { SiteIo, SitePlugins } fails { Stop } {
+priv fn open_live(c: ServerConfig) -> Live needs { SiteIo, bp.db.Database, SitePlugins } fails { Stop } {
     if c.wp_assets_dir.is_empty() { fail Stop { message: "set WP_ASSETS_DIR to a WordPress directory" } }
     Live.open(c) catch {
         e => {
@@ -330,22 +333,25 @@ priv fn serve(c: ServerConfig) needs { SiteIo, std.sys.Stdio, std.sys.Signals, s
     // Before any thread starts, so that all of them leave these signals to the watcher.
     let signals = std.sys.Signals.open([.Int, .Term]) catch { e => fail Stop { message: "cannot watch for signals: $e" } }
     defer { let _ = try std.sys.Signals.close(move signals) }
-    let live = open_live(c)?
-    defer live.close()
-    let s = live.state()
-    let keys = Shared.with(s, { state => state.config.secrets.clone() })
-    drop_state(move s)
-    let cache = bp.db.BpCache.open(bp.db.CacheConfig.from_db(c.db)) catch { e => fail stop("cannot start the object cache", e) }
-    provide { bp.core.Secrets.FromKeys(keys, c.plugin_secrets), bp.db.ObjectCache.Live(move cache) } {
-        let limits = http.Config { max_body: MAX_FORM_BYTES, max_requests: 0, idle_ms: 75_000, read_progress_ms: 20_000 }
-        let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr, port: c.port, config: limits, drain_ms: 10_000 }) catch {
-            e => fail Stop { message: "cannot listen on ${c.host}:${c.port}: $e" }
+    let db = bp.db.Db.open(c.db) catch { e => fail stop("cannot use the database ${database(c)}", e) }
+    provide { bp.db.Database.Postgres(move db) } {
+        let live = open_live(c)?
+        defer live.close()
+        let s = live.state()
+        let keys = Shared.with(s, { state => state.config.secrets.clone() })
+        drop_state(move s)
+        let cache = bp.db.BpCache.open(bp.db.CacheConfig.from_db(c.db)) catch { e => fail stop("cannot start the object cache", e) }
+        provide { bp.core.Secrets.FromKeys(keys, c.plugin_secrets), bp.db.ObjectCache.Live(move cache) } {
+            let limits = http.Config { max_body: MAX_FORM_BYTES, max_requests: 0, idle_ms: 75_000, read_progress_ms: 20_000 }
+            let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr, port: c.port, config: limits, drain_ms: 10_000 }) catch {
+                e => fail Stop { message: "cannot listen on ${c.host}:${c.port}: $e" }
+            }
+            defer handle.release()
+            say(banner(c, live, handle.port()))
+            let fault = serve_live(live, move server, c.workers, signals)
+            if !fault.is_empty() { fail Stop { message: fault } }
+            say("bloodpress: stopped\n")
         }
-        defer handle.release()
-        say(banner(c, live, handle.port()))
-        let fault = serve_live(live, move server, c.workers, signals)
-        if !fault.is_empty() { fail Stop { message: fault } }
-        say("bloodpress: stopped\n")
     }
 }
 
@@ -386,7 +392,7 @@ priv fn serve_live(live: Live, move server: http.BoundServer, workers: u64, sign
 }
 
 /// Background work until `done`.
-priv fn care(live: Live, done: std.sync.WaitFlag) needs { SiteIo, std.sys.Stdio, SitePlugins } {
+priv fn care(live: Live, done: std.sync.WaitFlag) needs { SiteIo, bp.db.Database, std.sys.Stdio, SitePlugins } {
     let round: u64 = 1
     while !done.wait_timeout(TICK_NS) {
         live.tick(round % 6 == 0)

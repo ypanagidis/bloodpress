@@ -27,9 +27,9 @@ const NEWS_META: [str; 5] = ["is_live", "is_breaking", "subtitle", "reading_time
 /// The two languages of the texts around the articles.
 priv fn say(n: News, greek: str, english: str) -> str { if n.greek { greek.clone() } else { english.clone() } }
 
-priv fn load_news(env: FrontEnv, info: PageInfo, posts: [bp.core.Post]) -> News needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn load_news(env: FrontEnv, info: PageInfo, posts: [bp.core.Post]) -> News needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     let n = News { greek: language(info.options).starts_with("el"), now: info.now }
-    n.facts = load_facts(env.db, env.registry, posts, true)?
+    n.facts = load_facts(env.registry, posts, true)?
     n.facts.media = with_home(n.facts.media, env.config)
     let ids: Vec<i64> = []
     for p in posts { ids.push(p.id) }
@@ -37,7 +37,7 @@ priv fn load_news(env: FrontEnv, info: PageInfo, posts: [bp.core.Post]) -> News 
     for k in NEWS_META { keys.push(k.clone()) }
     let files: Vec<i64> = []
     for m in n.facts.media { files.push(m.id) }
-    let res = env.db.query("SELECT post_id, meta_key, meta_value FROM bp_postmeta WHERE post_id = ANY($1::bigint[] || $2::bigint[]) AND meta_key = ANY($3::text[])", [bp.db.p_ids(ids), bp.db.p_ids(files), bp.db.p_strs(keys)], 0)?
+    let res = bp.db.Database.query("SELECT post_id, meta_key, meta_value FROM bp_postmeta WHERE post_id = ANY($1::bigint[] || $2::bigint[]) AND meta_key = ANY($3::text[])", [bp.db.p_ids(ids), bp.db.p_ids(files), bp.db.p_strs(keys)], 0)?
     for r in res.rows {
         let id = bp.db.col_i64(r, 0)
         let own = n.meta.lookup(id) ?? Map.new()
@@ -62,11 +62,11 @@ const HERO_POSTS: i64 = 5
 /// The opening section and the section grids, `most` in all, no article twice. Editors choose the
 /// opening one by making posts sticky. The sections are the categories named in the option
 /// `bp_front_home_sections`, a JSON list of slugs, or else the largest top-level ones.
-priv fn home_sections(env: FrontEnv, options: SiteOptions, most: u64) -> Vec<Section> needs { bp.db.Io, bp.db.ObjectCache } fails { bp.core.BpError } {
+priv fn home_sections(env: FrontEnv, options: SiteOptions, most: u64) -> Vec<Section> needs { bp.db.Database, bp.db.Io, bp.db.ObjectCache } fails { bp.core.BpError } {
     let hero = Section {}
     let shown: Vec<i64> = []
-    let sticky = list_posts(env.db, bp.core.PostQuery { sticky: .Some(true), per_page: HERO_POSTS, no_found_rows: true })?.posts
-    for p in list_posts(env.db, bp.core.PostQuery { per_page: HERO_POSTS * 2, no_found_rows: true })?.posts { if !sticky.any({ x => x.id == p.id }) { sticky.push(p.clone()) } }
+    let sticky = list_posts(bp.core.PostQuery { sticky: .Some(true), per_page: HERO_POSTS, no_found_rows: true })?.posts
+    for p in list_posts(bp.core.PostQuery { per_page: HERO_POSTS * 2, no_found_rows: true })?.posts { if !sticky.any({ x => x.id == p.id }) { sticky.push(p.clone()) } }
     for p in sticky {
         if hero.posts.len().to_i64() >= HERO_POSTS { break }
         shown.push(p.id)
@@ -75,7 +75,7 @@ priv fn home_sections(env: FrontEnv, options: SiteOptions, most: u64) -> Vec<Sec
     let out: Vec<Section> = [hero]
     for t in home_terms(env, options)? {
         if out.len() >= most { break }
-        let posts = list_posts(env.db, bp.core.PostQuery { term_taxonomy_ids: term_tree(env, t)?, exclude: shown.clone(), per_page: SECTION_POSTS, no_found_rows: true })?.posts
+        let posts = list_posts(bp.core.PostQuery { term_taxonomy_ids: term_tree(env, t)?, exclude: shown.clone(), per_page: SECTION_POSTS, no_found_rows: true })?.posts
         if posts.len() == 0 { continue }
         for p in posts { shown.push(p.id) }
         out.push(Section { title: t.name.clone(), url: term_url(t, Map.new(), env.config, env.registry), posts })
@@ -83,14 +83,14 @@ priv fn home_sections(env: FrontEnv, options: SiteOptions, most: u64) -> Vec<Sec
     out
 }
 
-priv fn home_terms(env: FrontEnv, options: SiteOptions) -> Vec<bp.core.Term> needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn home_terms(env: FrontEnv, options: SiteOptions) -> Vec<bp.core.Term> needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     let out: Vec<bp.core.Term> = []
     for s in (bp.blocks.J.parse(opt(options, "bp_front_home_sections", "")) ?? bp.blocks.J.list()).items {
         if out.len() >= 20 { break }
-        if bp.db.get_term_by_slug(env.db, s.scalar(), "category")? is .Some(t) { out.push(t) }
+        if bp.db.get_term_by_slug(s.scalar(), "category")? is .Some(t) { out.push(t) }
     }
     if out.len() > 0 { return out }
-    let all = bp.db.list_terms(env.db, "category", .None, .None, false, "name", "asc", 1, 1000)?.items
+    let all = bp.db.list_terms("category", .None, .None, false, "name", "asc", 1, 1000)?.items
     let sizes: Vec<(i64, u64)> = []
     for i in 0..all.len() {
         if all[i].parent != 0 || all[i].slug == "uncategorized" { continue }
@@ -252,12 +252,12 @@ priv fn render_news_page(env: FrontEnv, info: PageInfo) -> Page needs { FrontSer
     }
 }
 
-priv fn news_page(env: FrontEnv, info: PageInfo, n: News, main: str, head: str, posts: [bp.core.Post]) -> Page needs { bp.db.Io, bp.core.Secrets } fails { bp.core.BpError } {
+priv fn news_page(env: FrontEnv, info: PageInfo, n: News, main: str, head: str, posts: [bp.core.Post]) -> Page needs { bp.db.Database, bp.db.Io, bp.core.Secrets } fails { bp.core.BpError } {
     let html = news_document(env, info, n, main, head)?
     Page { html, status: if info.kind == "404" { 404 } else { 200 }, tags: page_tags(info, posts, n.facts) }
 }
 
-priv fn news_home(env: FrontEnv, info: PageInfo) -> Page needs { bp.db.Io, bp.core.Secrets, bp.db.ObjectCache } fails { bp.core.BpError } {
+priv fn news_home(env: FrontEnv, info: PageInfo) -> Page needs { bp.db.Database, bp.db.Io, bp.core.Secrets, bp.db.ObjectCache } fails { bp.core.BpError } {
     let sections = home_sections(env, info.options, 9)?
     let all: Vec<bp.core.Post> = []
     for s in sections { for p in s.posts { all.push(p.clone()) } }
@@ -268,8 +268,8 @@ priv fn news_home(env: FrontEnv, info: PageInfo) -> Page needs { bp.db.Io, bp.co
     news_page(env, info, n, main, "", all)?
 }
 
-priv fn news_missing(env: FrontEnv, info: PageInfo) -> Page needs { bp.db.Io, bp.core.Secrets } fails { bp.core.BpError } {
-    let posts = list_posts(env.db, bp.core.PostQuery { per_page: 4, no_found_rows: true })?.posts
+priv fn news_missing(env: FrontEnv, info: PageInfo) -> Page needs { bp.db.Database, bp.db.Io, bp.core.Secrets } fails { bp.core.BpError } {
+    let posts = list_posts(bp.core.PostQuery { per_page: 4, no_found_rows: true })?.posts
     let n = load_news(env, info, posts)?
     let main = "<main class=\"site-main\"><section class=\"bp-band\"><div class=\"bp-missing\"><p>${say(n, "Λυπούμαστε. Δεν μπορούμε να βρούμε τη σελίδα που αναζητάτε.", "Sorry, we cannot find the page you are looking for.")}</p><h1>404</h1></div></section>"
     if posts.len() > 0 { main.push(section_html(env, n, Section { title: say(n, "Τελευταία Νέα", "Latest news"), url: "${home_of(env.config)}/", posts: posts.clone() })) }
@@ -278,7 +278,7 @@ priv fn news_missing(env: FrontEnv, info: PageInfo) -> Page needs { bp.db.Io, bp
 }
 
 /// Archives of terms, authors, dates and post types, and search.
-priv fn news_archive(env: FrontEnv, info: PageInfo) -> Page needs { bp.db.Io, bp.core.Secrets } fails { bp.core.BpError } {
+priv fn news_archive(env: FrontEnv, info: PageInfo) -> Page needs { bp.db.Database, bp.db.Io, bp.core.Secrets } fails { bp.core.BpError } {
     let posts = info.listing.posts
     let n = load_news(env, info, posts)?
     let main = "<main class=\"site-main\"><section class=\"bp-band\"><div class=\"bp-band__main\"><section class=\"bp-list\">${archive_head(env, info, n)}"
@@ -313,29 +313,29 @@ priv fn archive_head(env: FrontEnv, info: PageInfo, n: News) -> str {
 // Articles.
 
 /// Articles like this one: of the same tags first, then of the same section, newest first.
-pub fn related_posts(env: FrontEnv, p: bp.core.Post, f: PostFacts, most: i64) -> Vec<bp.core.Post> needs { bp.db.Io, bp.db.ObjectCache } fails { bp.core.BpError } {
+pub fn related_posts(env: FrontEnv, p: bp.core.Post, f: PostFacts, most: i64) -> Vec<bp.core.Post> needs { bp.db.Database, bp.db.Io, bp.db.ObjectCache } fails { bp.core.BpError } {
     let tags: Vec<i64> = []
     if f.terms.get_view(p.id) is .Some(list) { for i in 0..list.len() { if list[i].taxonomy == "post_tag" { tags.push(list[i].term_id) } } }
     let out: Vec<bp.core.Post> = []
-    if tags.len() > 0 { out = bp.db.query_post_cards(env.db, bp.core.PostQuery { tags: tags, exclude: [p.id], per_page: most, no_found_rows: true })?.items }
+    if tags.len() > 0 { out = bp.db.query_post_cards(bp.core.PostQuery { tags: tags, exclude: [p.id], per_page: most, no_found_rows: true })?.items }
     if out.len().to_i64() < most {
         if news_section(p, f) is .Some(t) {
             let skip: Vec<i64> = [p.id]
             for x in out { skip.push(x.id) }
-            for x in bp.db.query_post_cards(env.db, bp.core.PostQuery { term_taxonomy_ids: term_tree(env, t)?, exclude: skip, per_page: most - out.len().to_i64(), no_found_rows: true })?.items { out.push(x.clone()) }
+            for x in bp.db.query_post_cards(bp.core.PostQuery { term_taxonomy_ids: term_tree(env, t)?, exclude: skip, per_page: most - out.len().to_i64(), no_found_rows: true })?.items { out.push(x.clone()) }
         }
     }
     out
 }
 
-priv fn news_article(env: FrontEnv, info: PageInfo) -> Page needs { bp.db.Io, bp.core.Secrets, bp.db.ObjectCache, BlockPlugins } fails { bp.core.BpError } {
+priv fn news_article(env: FrontEnv, info: PageInfo) -> Page needs { bp.db.Database, bp.db.Io, bp.core.Secrets, bp.db.ObjectCache, BlockPlugins } fails { bp.core.BpError } {
     let .Some(p) = info.post else { return news_missing(env, info)? }
-    let own = load_facts(env.db, env.registry, [p.clone()], false)?
+    let own = load_facts(env.registry, [p.clone()], false)?
     let article = p.post_type != "page"
     let related = if article { related_posts(env, p, own, SECTION_POSTS)? } else { [] }
     let all: Vec<bp.core.Post> = [p.clone()]
     for r in related { all.push(r.clone()) }
-    let next = if article { neighbour(env.db, p, false)? } else { Option<bp.core.Post>.None }
+    let next = if article { neighbour(p, false)? } else { Option<bp.core.Post>.None }
     if next is .Some(x) { all.push(x.clone()) }
     let n = load_news(env, info, all)?
     let b = Build {}
@@ -367,7 +367,7 @@ priv fn news_article(env: FrontEnv, info: PageInfo) -> Page needs { bp.db.Io, bp
 }
 
 /// The article's content, and the styles its blocks need.
-priv fn article_body(env: FrontEnv, info: PageInfo, mut b: Build, p: bp.core.Post) -> (str, str) needs { bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
+priv fn article_body(env: FrontEnv, info: PageInfo, mut b: Build, p: bp.core.Post) -> (str, str) needs { bp.db.Database, bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
     if locked(p) { return ("<p>This content is password protected.</p>", "") }
     let loaded = page_context(env, info, mut b, [])?
     let content = if loaded.render.post is .Some(one) { one.post_content.clone() } else { "" }
@@ -417,7 +417,7 @@ priv fn tag_list(env: FrontEnv, n: News, p: bp.core.Post) -> str {
     if links.len() == 0 { "" } else { "<section class=\"bp-post__tags\"><h2 class=\"bp-title\">${say(n, "Ετικέτες", "Tags")}</h2><div>$links</div></section>" }
 }
 
-priv fn news_comments(env: FrontEnv, info: PageInfo, mut b: Build, p: bp.core.Post, n: News) -> str needs { bp.db.Io, bp.core.Secrets } fails { bp.core.BpError } {
+priv fn news_comments(env: FrontEnv, info: PageInfo, mut b: Build, p: bp.core.Post, n: News) -> str needs { bp.db.Database, bp.db.Io, bp.core.Secrets } fails { bp.core.BpError } {
     let open = p.comment_status == "open"
     if locked(p) || (!open && p.comment_count == 0) { return "" }
     let out = "<section id=\"comments-section\" class=\"bp-post__comments\"><h2 class=\"bp-title\">${say(n, "Σχόλια", "Comments")} (${p.comment_count})</h2>"
@@ -472,22 +472,22 @@ priv fn article_head(env: FrontEnv, info: PageInfo, n: News, p: bp.core.Post, su
 // The document.
 
 /// Posts marked as breaking in the last day, for the strip under the header.
-priv fn breaking_strip(env: FrontEnv, info: PageInfo, n: News) -> str needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn breaking_strip(env: FrontEnv, info: PageInfo, n: News) -> str needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     let since = bp.core.unix_to_iso(info.now + site_offset(env.config) - 86400)
-    let res = env.db.query("SELECT p.id FROM bp_posts p JOIN bp_postmeta m ON m.post_id = p.id AND m.meta_key = 'is_breaking' AND m.meta_value IN ('1', 'true', 'yes', 'on') WHERE p.post_type = 'post' AND p.post_status = 'publish' AND p.post_date > ($1::text::timestamp AT TIME ZONE 'UTC') ORDER BY p.post_date DESC, p.id DESC LIMIT 3", [bp.db.p_str(part(since, 0, 19))], 0)?
+    let res = bp.db.Database.query("SELECT p.id FROM bp_posts p JOIN bp_postmeta m ON m.post_id = p.id AND m.meta_key = 'is_breaking' AND m.meta_value IN ('1', 'true', 'yes', 'on') WHERE p.post_type = 'post' AND p.post_status = 'publish' AND p.post_date > ($1::text::timestamp AT TIME ZONE 'UTC') ORDER BY p.post_date DESC, p.id DESC LIMIT 3", [bp.db.p_str(part(since, 0, 19))], 0)?
     if res.rows.len() == 0 { return "" }
-    let posts = bp.db.get_posts_by_ids(env.db, [bp.db.col_i64(r, 0) for r in res.rows])?
-    let facts = load_facts(env.db, env.registry, posts, false)?
+    let posts = bp.db.get_posts_by_ids([bp.db.col_i64(r, 0) for r in res.rows])?
+    let facts = load_facts(env.registry, posts, false)?
     let items = ""
     for p in posts { items.push("<li><a href=\"${esc_url(post_url(p, facts, env.config, env.registry))}\">${esc(plain_title(p))}</a></li>") }
     "<div id=\"bp-breaking\"><strong>${say(n, "Έκτακτο", "Breaking")}</strong><ul>$items</ul></div>"
 }
 
-priv fn news_header(env: FrontEnv, info: PageInfo, n: News) -> str needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn news_header(env: FrontEnv, info: PageInfo, n: News) -> str needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     let home = "${home_of(env.config)}/"
     let logo = to_i64(opt(info.options, "site_logo", "0"))
     let name = esc(env.config.blog_name)
-    if logo > 0 { for m in with_home(load_media(env.db, [logo])?, env.config) { name = news_image(m, env.config.blog_name, "186px", true) } }
+    if logo > 0 { for m in with_home(load_media([logo])?, env.config) { name = news_image(m, env.config.blog_name, "186px", true) } }
     let tag = if info.kind == "home" { "strong" } else { "span" }
     let links = ""
     for t in home_terms(env, info.options)? {
@@ -502,7 +502,7 @@ priv fn news_footer(env: FrontEnv, info: PageInfo, n: News) -> str {
     "<footer class=\"site-footer\"><div class=\"bp-footer__row\"><a href=\"${esc_url("${home_of(env.config)}/")}\" rel=\"home\">${esc(env.config.blog_name)}</a><a href=\"${esc_url(feed_url("${home_of(env.config)}/", "", env.config))}\">RSS</a></div><p>© ${part(bp.core.unix_to_iso(info.now), 0, 4)} ${esc(env.config.blog_name)}. ${say(n, "Με επιφύλαξη κάθε νομίμου δικαιώματος.", "All rights reserved.")}</p></footer>"
 }
 
-priv fn news_document(env: FrontEnv, info: PageInfo, n: News, main: str, head: str) -> str needs { bp.db.Io, bp.core.Secrets } fails { bp.core.BpError } {
+priv fn news_document(env: FrontEnv, info: PageInfo, n: News, main: str, head: str) -> str needs { bp.db.Database, bp.db.Io, bp.core.Secrets } fails { bp.core.BpError } {
     let top = news_header(env, info, n)?
     let out = std.bytes.Bytes.with_capacity(main.len() + 40_000)
     out.push_str("<!DOCTYPE html>\n<html lang=\"${esc(language(info.options))}\">\n<head>\n<meta charset=\"UTF-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n")

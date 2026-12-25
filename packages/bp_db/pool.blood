@@ -323,6 +323,27 @@ pub layer Database.Postgres(move db: Db): Database needs { Io } {
     fn redis_hits() -> u64 { db.cache.redis_hits() }
 }
 
+/// Non-owning PostgreSQL layer borrowing an existing `Db` (caller remains responsible for `db.close()`).
+pub layer Database.Using(db: Db): Database needs { Io } {
+    fn query(sql: str, params: [pg.Param], stmt_id: u64) -> pg.QueryResult fails { bp.core.BpError } { db.query(sql, params, stmt_id)? }
+    fn exec(sql: str, params: [pg.Param], stmt_id: u64) -> i64 fails { bp.core.BpError } { db.exec(sql, params, stmt_id)? }
+    fn query_unprepared(sql: str, params: [pg.Param]) -> pg.QueryResult fails { bp.core.BpError } { db.query_unprepared(sql, params)? }
+    fn simple_query(sql: str) -> Vec<pg.QueryResult> fails { bp.core.BpError } { db.simple_query(sql)? }
+    fn acquire() -> sql.pg.Lease fails { bp.core.BpError } { lease(db)? }
+    fn release(move l: sql.pg.Lease) { db.pool.release(move l) }
+    fn flush_groups(groups: [str]) { db.cache.flush_groups(groups) }
+    fn flush_cache_group(group: str) { db.cache.flush_group(group) }
+    fn query_cache_on() -> bool { db.query_cache }
+    fn slot_of(group: str, key: str) -> CacheSlot { slot_of(db.cache, group, key) }
+    fn slot_fetch(slot: CacheSlot) -> Option<str> { slot_fetch(db.cache, slot) }
+    fn slot_fill(slot: CacheSlot, val: str, ttl_ns: u64) { slot_fill(db.cache, slot, val, ttl_ns) }
+    fn pool_stats() -> pool.Stats { db.stats() }
+    fn cache_stats() -> cache.Stats { db.cache_stats() }
+    fn redis_enabled() -> bool { db.redis_enabled() }
+    fn redis_ping() -> bool { db.redis_ping() }
+    fn redis_hits() -> u64 { db.cache.redis_hits() }
+}
+
 /// Runs `f` with one leased connection from the active `Database` service.
 pub fn with_conn<T>(f: (mut pg.Conn) -> T from { f } fails E) -> T needs { Database, Io } fails { bp.core.BpError, E } {
     defer Database.flush_groups(all_groups())

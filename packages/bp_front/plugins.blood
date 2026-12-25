@@ -134,7 +134,7 @@ priv fn with_slots(info: PageInfo, html: str) -> str {
 }
 
 /// The text of a post as its page shows it, with the styles its blocks need: for a theme written in Blood.
-pub fn render_article_html(env: FrontEnv, info: PageInfo, post: bp.core.Post) -> (str, str) needs { bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
+pub fn render_article_html(env: FrontEnv, info: PageInfo, post: bp.core.Post) -> (str, str) needs { bp.db.Database, bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
     let own = info.clone()
     own.post = .Some(post.clone())
     let b = Build {}
@@ -143,6 +143,6 @@ pub fn render_article_html(env: FrontEnv, info: PageInfo, post: bp.core.Post) ->
 
 /// Everything BloodPress knows about the page at an address, for a theme written in Blood: the post, or the
 /// archive with its articles. `kind` is `404` when there is nothing. `found` comes from `resolve()`.
-pub fn load_page(env: FrontEnv, auth: bp.core.AuthContext, found: RouteMatch, query: str) -> PageInfo needs { bp.db.Io, bp.db.ObjectCache, std.sys.Clock } fails { bp.core.BpError } {
-    page_info(env, auth, found, query, load_options(env.db)?)?
+pub fn load_page(env: FrontEnv, auth: bp.core.AuthContext, found: RouteMatch, query: str) -> PageInfo needs { bp.db.Database, bp.db.Io, bp.db.ObjectCache, std.sys.Clock } fails { bp.core.BpError } {
+    page_info(env, auth, found, query, load_options()?)?
 }

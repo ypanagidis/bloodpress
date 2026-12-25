@@ -138,7 +138,7 @@ priv fn EsReply.is_ok(r: EsReply) -> bool { r.status >= 200 && r.status < 300 }
 
 /// Sends one request. `path` follows the server's address. Any answer is a result, whatever its
 /// status; only silence is a failure, always `.Io`.
-priv fn es_send(cfg: EsConfig, method: http.Method, path: str, kind: str, body: str, timeout_ms: u64) -> EsReply needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn es_send(cfg: EsConfig, method: http.Method, path: str, kind: str, body: str, timeout_ms: u64) -> EsReply needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     // Also `.Io`, so that a wrong setting leaves the site with the search of PostgreSQL.
     if !es_index_ok(cfg.index) { fail .Io("the name of the Elasticsearch index is not valid") }
     let headers: Vec<(str, str)> = [("Accept", ES_JSON.clone())]
@@ -212,7 +212,7 @@ priv fn es_refused(what: str, r: EsReply) -> bp.core.BpError {
 }
 
 /// Asks the server how it is. Never fails: what went wrong is in `error`.
-pub fn es_health(cfg: EsConfig) -> EsHealth needs { bp.db.Io } {
+pub fn es_health(cfg: EsConfig) -> EsHealth needs { bp.db.Database, bp.db.Io } {
     let out = EsHealth { index: cfg.index.clone() }
     if !cfg.is_enabled() {
         out.error = "Elasticsearch is not configured"
@@ -245,7 +245,7 @@ priv fn es_message(e: bp.core.BpError) -> str {
 
 /// Creates the index with its Greek analyzers. True when it was created, false when it was there
 /// already. `recreate` deletes it first, with everything in it.
-pub fn es_ensure_index(cfg: EsConfig, recreate: bool) -> bool needs { bp.db.Io } fails { bp.core.BpError } {
+pub fn es_ensure_index(cfg: EsConfig, recreate: bool) -> bool needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     let path = "/${cfg.index}"
     let ms = std.num.max(cfg.timeout_ms, ES_ADMIN_MS)
     if recreate {
@@ -465,12 +465,12 @@ priv fn es_bulk_lines(doc: EsDoc) -> str {
 
 /// The documents of published articles with `after < id <= upto`, by id: one query for the
 /// articles and their authors, one for all their terms.
-priv fn es_load_docs(db: bp.db.Db, private: [str], after: i64, upto: i64, limit: i64) -> Vec<EsDoc> needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn es_load_docs(private: [str], after: i64, upto: i64, limit: i64) -> Vec<EsDoc> needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     let sql = "SELECT p.id, p.post_title, CASE WHEN p.post_password = '' THEN p.post_excerpt ELSE '' END, CASE WHEN p.post_password = '' THEN p.post_content ELSE '' END, p.post_type, to_char(p.post_date AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS'), p.post_author, u.display_name, p.post_name FROM bp_posts p LEFT JOIN bp_users u ON u.id = p.post_author WHERE p.id > $1::bigint AND p.id <= $2::bigint AND p.post_status = 'publish' AND p.post_type <> ALL($INTERNAL_TYPES) ORDER BY p.id LIMIT $3::bigint"
     let docs: Vec<EsDoc> = []
     let ids: Vec<i64> = []
     let place: Map<i64, u64> = Map.new()
-    for r in db.query(sql, [bp.db.p_i64(after), bp.db.p_i64(upto), bp.db.p_i64(limit)], 0)?.rows {
+    for r in bp.db.Database.query(sql, [bp.db.p_i64(after), bp.db.p_i64(upto), bp.db.p_i64(limit)], 0)?.rows {
         let id = bp.db.col_i64(r, 0)
         place.insert(id, docs.len())
         ids.push(id)
@@ -488,7 +488,7 @@ priv fn es_load_docs(db: bp.db.Db, private: [str], after: i64, upto: i64, limit:
     }
     if ids.is_empty() { return docs }
     let terms = "SELECT r.object_id, tt.taxonomy, t.term_id, t.name FROM bp_term_relationships r JOIN bp_term_taxonomy tt ON tt.term_taxonomy_id = r.term_taxonomy_id AND tt.taxonomy IN ('category', 'post_tag') JOIN bp_terms t ON t.term_id = tt.term_id WHERE r.object_id = ANY($1::bigint[]) ORDER BY r.object_id, r.term_order, t.term_id"
-    for r in db.query(terms, [bp.db.p_ids(ids)], 0)?.rows {
+    for r in bp.db.Database.query(terms, [bp.db.p_ids(ids)], 0)?.rows {
         let .Some(i) = place.lookup(bp.db.col_i64(r, 0)) else { continue }
         let name = bp.core.decode_entities(bp.db.col_str(r, 3))
         if bp.db.col_str(r, 1) == "category" {
@@ -503,10 +503,10 @@ priv fn es_load_docs(db: bp.db.Db, private: [str], after: i64, upto: i64, limit:
 /// Brings one article up to date in the index: written when it is published, removed when it is
 /// not. Call it after every save. False when Elasticsearch could not be told; the caller's own
 /// work is done either way.
-pub fn es_index_post(db: bp.db.Db, cfg: EsConfig, post_id: i64) -> bool needs { bp.db.Io } {
+pub fn es_index_post(cfg: EsConfig, post_id: i64) -> bool needs { bp.db.Database, bp.db.Io } {
     if !cfg.is_enabled() || post_id <= 0 { return false }
     try {
-        let docs = es_load_docs(db, cfg.private_blocks, post_id - 1, post_id, 1)?
+        let docs = es_load_docs(cfg.private_blocks, post_id - 1, post_id, 1)?
         if docs.is_empty() { return es_delete_post(cfg, post_id) }
         // Without this the first document would create an index that knows no Greek.
         let _ = es_ensure_index(cfg, false)?
@@ -517,7 +517,7 @@ pub fn es_index_post(db: bp.db.Db, cfg: EsConfig, post_id: i64) -> bool needs { 
 }
 
 /// Removes one article from the index. True also when it was not there.
-pub fn es_delete_post(cfg: EsConfig, post_id: i64) -> bool needs { bp.db.Io } {
+pub fn es_delete_post(cfg: EsConfig, post_id: i64) -> bool needs { bp.db.Database, bp.db.Io } {
     if !cfg.is_enabled() || post_id <= 0 { return false }
     let r = es_send(cfg, .Delete, "/${cfg.index}/_doc/$post_id", ES_JSON, "", cfg.timeout_ms) catch { _ => return false }
     r.is_ok() || r.status == 404
@@ -547,7 +547,7 @@ priv fn es_bulk_result(body: str) -> (i64, bool) fails { bp.core.BpError } {
 
 /// Sends one bulk request and returns how many documents were refused. A server that is busy or
 /// away is asked again: the documents carry their ids, so sending them twice changes nothing.
-priv fn es_send_bulk(cfg: EsConfig, payload: str) -> i64 needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn es_send_bulk(cfg: EsConfig, payload: str) -> i64 needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     let path = "/${cfg.index}/_bulk?filter_path=errors,items.*.status"
     let ms = std.num.max(cfg.timeout_ms, ES_BULK_MS)
     let n: i64 = 1
@@ -572,7 +572,7 @@ priv fn es_send_bulk(cfg: EsConfig, payload: str) -> i64 needs { bp.db.Io } fail
 /// Copies the published articles into the index, `batch_size` at a time, oldest first: all of
 /// them, or the first `limit`. With `recreate` the index starts empty; without it, articles
 /// deleted while Elasticsearch was away stay in it. Fails when the server is gone for good.
-pub fn es_reindex_all(db: bp.db.Db, cfg: EsConfig, batch_size: i64, limit: i64, recreate: bool) -> EsReindexStats needs { bp.db.Io } fails { bp.core.BpError } {
+pub fn es_reindex_all(cfg: EsConfig, batch_size: i64, limit: i64, recreate: bool) -> EsReindexStats needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     let started = std.sys.Clock.now()
     let _ = es_ensure_index(cfg, recreate)?
     let batch = if batch_size <= 0 { ES_BATCH } else { std.num.min(batch_size, ES_MAX_BATCH) }
@@ -583,7 +583,7 @@ pub fn es_reindex_all(db: bp.db.Db, cfg: EsConfig, batch_size: i64, limit: i64, 
     while true {
         let want = if limit > 0 { std.num.min(batch, limit - read) } else { batch }
         if want <= 0 { break }
-        let docs = es_load_docs(db, cfg.private_blocks, last_id, std.i64.MAX, want)?
+        let docs = es_load_docs(cfg.private_blocks, last_id, std.i64.MAX, want)?
         let payload = ""
         let waiting: i64 = 0
         for i in 0..docs.len() {
@@ -832,9 +832,9 @@ priv fn es_read_facet(aggs: std.json.Value, name: str, labelled: bool) -> Vec<Fa
 }
 
 /// A category with everything below it.
-priv fn es_category_tree(db: bp.db.Db, term_id: i64) -> Vec<i64> needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn es_category_tree(term_id: i64) -> Vec<i64> needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     let sql = "WITH RECURSIVE down AS (SELECT $1::bigint AS term_id, 0 AS depth UNION SELECT tt.term_id, down.depth + 1 FROM down JOIN bp_term_taxonomy tt ON tt.parent = down.term_id AND tt.taxonomy = 'category' WHERE down.depth < 10) SELECT DISTINCT term_id FROM down ORDER BY term_id"
-    [bp.db.col_i64(r, 0) for r in db.query(sql, [bp.db.p_i64(term_id)], 0)?.rows]
+    [bp.db.col_i64(r, 0) for r in bp.db.Database.query(sql, [bp.db.p_i64(term_id)], 0)?.rows]
 }
 
 /// `YYYY-MM-DD HH:MM:SS`, as PostgreSQL takes it, to the form of the index.
@@ -843,7 +843,7 @@ priv fn es_date(d: Option<str>) -> Option<str> fails { bp.core.BpError } {
     .Some(s.replace(" ", "T"))
 }
 
-priv fn es_ask(cfg: EsConfig, a: EsAsk) -> EsFound needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn es_ask(cfg: EsConfig, a: EsAsk) -> EsFound needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     // Part of the answer would look like all of it.
     let r = es_send(cfg, .Post, "/${cfg.index}/_search?allow_partial_search_results=false", ES_JSON, es_search_json(a), cfg.timeout_ms)?
     if !r.is_ok() { fail es_refused("the search", r) }
@@ -853,7 +853,7 @@ priv fn es_ask(cfg: EsConfig, a: EsAsk) -> EsFound needs { bp.db.Io } fails { bp
 /// Searches published articles in Elasticsearch. Takes the same query as `search_articles` and
 /// answers in the same form. A bad date is `.BadRequest`; anything wrong with Elasticsearch is
 /// `.Io`.
-pub fn es_search_articles(db: bp.db.Db, cfg: EsConfig, q: SearchQuery) -> SearchResult needs { bp.db.Io } fails { bp.core.BpError } {
+pub fn es_search_articles(cfg: EsConfig, q: SearchQuery) -> SearchResult needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     let text = srch_text(q.text)
     if text.is_empty() { return SearchResult {} }
     let limit = std.num.clamp(q.per_page, 1, SEARCH_MAX_PER_PAGE)
@@ -871,7 +871,7 @@ pub fn es_search_articles(db: bp.db.Db, cfg: EsConfig, q: SearchQuery) -> Search
         size: if past { 0 } else { limit },
         facets: q.facets,
     }
-    if q.category is .Some(id) { ask.categories = .Some(es_category_tree(db, id)?) }
+    if q.category is .Some(id) { ask.categories = .Some(es_category_tree(id)?) }
     let found = es_ask(cfg, ask)?
     let out = SearchResult {}
     if found.total == 0 && q.fuzzy {
@@ -879,7 +879,7 @@ pub fn es_search_articles(db: bp.db.Db, cfg: EsConfig, q: SearchQuery) -> Search
         found = es_ask(cfg, ask)?
         out.fuzzy = found.total > 0
     }
-    for p in bp.db.get_posts_by_ids(db, found.ids)? {
+    for p in bp.db.get_posts_by_ids(found.ids)? {
         // The index may not have heard yet that an article was withdrawn.
         if p.post_status != "publish" { continue }
         out.hits.push(SearchHit { post: p.clone(), score: found.scores.lookup(p.id) ?? 0.0 })

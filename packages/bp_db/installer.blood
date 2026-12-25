@@ -10,8 +10,8 @@ priv const INSTALLED_OPTION: str = "bp_schema_version"
 /// Creates every table, index and function that is missing: those of BloodPress, then those of plugins
 /// in the order of `more`. All of it or nothing. Safe to run at each start, as long as every statement
 /// of a plugin is too.
-pub fn apply_schema(db: Db, core_sql: str, more: [str]) needs { Io } fails { bp.core.BpError } {
-    db.tx({ c => conn_apply_schema(mut c, core_sql, more)? })?
+pub fn apply_schema(core_sql: str, more: [str]) needs { Database, Io } fails { bp.core.BpError } {
+    tx({ c => conn_apply_schema(mut c, core_sql, more)? })?
 }
 
 priv fn conn_apply_schema(mut c: pg.Conn, core_sql: str, more: [str]) needs { std.sys.Net, std.sys.Poll } fails { bp.core.BpError } {
@@ -75,8 +75,8 @@ priv fn default_options(site_url: str, blog_name: str, admin_email: str) -> Defa
 
 /// Sets up a new site: options, the Uncategorized category, the administrator, "Hello world!" and
 /// a sample page. Anything that already exists is left as it is, so this can run again safely.
-pub fn seed_default_site(db: Db, site_url: str, blog_name: str, admin_login: str, admin_pass_hash: str, admin_email: str) needs { Io } fails { bp.core.BpError } {
-    db.tx({ c => conn_seed_site(mut c, site_url, blog_name, admin_login, admin_pass_hash, admin_email)? })?
+pub fn seed_default_site(site_url: str, blog_name: str, admin_login: str, admin_pass_hash: str, admin_email: str) needs { Database, Io } fails { bp.core.BpError } {
+    tx({ c => conn_seed_site(mut c, site_url, blog_name, admin_login, admin_pass_hash, admin_email)? })?
 }
 
 priv fn conn_seed_site(mut c: pg.Conn, site_url: str, blog_name: str, admin_login: str, admin_pass_hash: str, admin_email: str) needs { std.sys.Net, std.sys.Poll } fails { bp.core.BpError } {
@@ -162,11 +162,11 @@ priv const BENCH_TAGS: str = "('Κυβέρνηση', 'kyvernisi'), ('Βουλή'
 /// Everything is generated inside PostgreSQL. Links, term feed, term counts and all counters end up
 /// exactly as if each article had been created on its own. A large load holds `bp_posts` locked and
 /// runs in one transaction, so it is meant for development and benchmark databases.
-pub fn seed_news_benchmark(db: Db, article_count: i64) needs { Io } fails { bp.core.BpError } {
+pub fn seed_news_benchmark(article_count: i64) needs { Database, Io } fails { bp.core.BpError } {
     if article_count <= 0 { return }
-    db.tx({ c => conn_seed_news(mut c, article_count)? })?
+    tx({ c => conn_seed_news(mut c, article_count)? })?
     // Fresh statistics, and the visibility map that index-only scans rely on.
-    let _ = db.simple_query("VACUUM (ANALYZE) bp_posts, bp_term_feed, bp_term_relationships, bp_term_taxonomy, bp_post_status_counts, bp_post_author_counts, bp_post_month_counts")?
+    let _ = Database.simple_query("VACUUM (ANALYZE) bp_posts, bp_term_feed, bp_term_relationships, bp_term_taxonomy, bp_post_status_counts, bp_post_author_counts, bp_post_month_counts")?
 }
 
 priv fn conn_seed_news(mut c: pg.Conn, count: i64) needs { std.sys.Net, std.sys.Poll } fails { bp.core.BpError } {

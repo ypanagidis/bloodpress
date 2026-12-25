@@ -25,11 +25,11 @@ pub fn language(o: SiteOptions) -> str {
     if l.len() == 0 { "en-US" } else { l.replace("_", "-") }
 }
 
-pub fn load_options(db: bp.db.Db) -> SiteOptions needs { bp.db.Io } fails { bp.core.BpError } {
+pub fn load_options() -> SiteOptions needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     let out = SiteOptions {}
     let names: Vec<str> = []
     for n in OPTION_NAMES { names.push(n.clone()) }
-    let res = db.query("SELECT option_name, option_value FROM bp_options WHERE option_name = ANY($1::text[])", [bp.db.p_strs(names)], 0)?
+    let res = bp.db.Database.query("SELECT option_name, option_value FROM bp_options WHERE option_name = ANY($1::text[])", [bp.db.p_strs(names)], 0)?
     for r in res.rows { out.values.insert(bp.db.col_str(r, 0), bp.db.col_str(r, 1)) }
     out
 }
@@ -44,8 +44,8 @@ pub struct Listing {
     pub page: i64 = 1
 }
 
-pub fn list_posts(db: bp.db.Db, q: bp.core.PostQuery) -> Listing needs { bp.db.Io } fails { bp.core.BpError } {
-    let r = bp.db.query_posts(db, q)?
+pub fn list_posts(q: bp.core.PostQuery) -> Listing needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
+    let r = bp.db.query_posts(q)?
     Listing { posts: r.items, total: r.total, pages: r.total_pages, page: q.page }
 }
 
@@ -58,9 +58,9 @@ pub fn public_types(reg: bp.core.SiteRegistry) -> Vec<str> {
 }
 
 /// The posts with a name, whatever their type, published ones first.
-pub fn post_by_slug(db: bp.db.Db, segment: str, types: [str]) -> Option<bp.core.Post> needs { bp.db.Io } fails { bp.core.BpError } {
+pub fn post_by_slug(segment: str, types: [str]) -> Option<bp.core.Post> needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     for slug in slug_forms(segment) {
-        for t in types { if bp.db.get_post_by_slug(db, slug, t)? is .Some(p) { return .Some(p) } }
+        for t in types { if bp.db.get_post_by_slug(slug, t)? is .Some(p) { return .Some(p) } }
     }
     .None
 }
@@ -83,11 +83,11 @@ pub fn slug_forms(segment: str) -> Vec<str> {
 }
 
 /// `get_page_by_path()`: the page whose ancestors are the segments before it.
-pub fn page_by_path(db: bp.db.Db, segments: [str]) -> Option<bp.core.Post> needs { bp.db.Io } fails { bp.core.BpError } {
+pub fn page_by_path(segments: [str]) -> Option<bp.core.Post> needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     if segments.len() == 0 || segments.len() > 12 { return .None }
     let names: Vec<str> = []
     for s in segments { names.append_move(slug_forms(s)) }
-    let res = db.query("SELECT id, post_parent, post_name FROM bp_posts WHERE post_name = ANY($1::text[]) AND post_type = 'page' AND post_status IN ('publish', 'private') ORDER BY (post_status = 'publish') DESC, id", [bp.db.p_strs(names)], 0)?
+    let res = bp.db.Database.query("SELECT id, post_parent, post_name FROM bp_posts WHERE post_name = ANY($1::text[]) AND post_type = 'page' AND post_status IN ('publish', 'private') ORDER BY (post_status = 'publish') DESC, id", [bp.db.p_strs(names)], 0)?
     let parent: i64 = 0
     let id: i64 = 0
     for i in 0..segments.len() {
@@ -97,15 +97,15 @@ pub fn page_by_path(db: bp.db.Db, segments: [str]) -> Option<bp.core.Post> needs
         if id == 0 { return .None }
         parent = id
     }
-    bp.db.get_post(db, id)?
+    bp.db.get_post(id)?
 }
 
 /// Paths of pages with their parents, such as "about/team".
-pub fn page_paths(db: bp.db.Db, ids: [i64]) -> Map<i64, str> needs { bp.db.Io } fails { bp.core.BpError } {
+pub fn page_paths(ids: [i64]) -> Map<i64, str> needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     let out: Map<i64, str> = Map.new()
     if ids.len() == 0 { return out }
     let sql = "WITH RECURSIVE up AS (SELECT p.id AS leaf, p.post_parent AS parent, p.post_name AS path, 1 AS depth FROM bp_posts p WHERE p.id = ANY($1::bigint[]) UNION ALL SELECT up.leaf, p.post_parent, p.post_name || '/' || up.path, up.depth + 1 FROM up JOIN bp_posts p ON p.id = up.parent AND p.post_type = 'page' WHERE up.depth < 12) SELECT DISTINCT ON (leaf) leaf, path FROM up ORDER BY leaf, depth DESC"
-    let res = db.query(sql, [bp.db.p_ids(ids)], 0)?
+    let res = bp.db.Database.query(sql, [bp.db.p_ids(ids)], 0)?
     for r in res.rows { out.insert(bp.db.col_i64(r, 0), bp.db.col_str(r, 1)) }
     out
 }
@@ -139,7 +139,7 @@ pub fn term_of(r: [Option<Vec<u8>>], from: u64) -> bp.core.Term {
     }
 }
 
-pub fn load_facts(db: bp.db.Db, reg: bp.core.SiteRegistry, posts: [bp.core.Post], media: bool) -> PostFacts needs { bp.db.Io } fails { bp.core.BpError } {
+pub fn load_facts(reg: bp.core.SiteRegistry, posts: [bp.core.Post], media: bool) -> PostFacts needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     let out = PostFacts {}
     if posts.len() == 0 { return out }
     let ids: Vec<i64> = []
@@ -155,43 +155,43 @@ pub fn load_facts(db: bp.db.Db, reg: bp.core.SiteRegistry, posts: [bp.core.Post]
     let taxonomies: Vec<str> = []
     for t in reg.taxonomies { if t.public { taxonomies.push(t.slug.clone()) } }
     let sql = "SELECT r.object_id, $TERM_FIELDS FROM bp_term_relationships r JOIN bp_term_taxonomy tt ON tt.term_taxonomy_id = r.term_taxonomy_id JOIN bp_terms t ON t.term_id = tt.term_id WHERE r.object_id = ANY($$1::bigint[]) AND tt.taxonomy = ANY($$2::text[]) ORDER BY r.object_id, array_position($$2::text[], tt.taxonomy), t.name_norm, t.term_id"
-    let res = db.query(sql, [bp.db.p_ids(ids), bp.db.p_strs(taxonomies)], 0)?
+    let res = bp.db.Database.query(sql, [bp.db.p_ids(ids), bp.db.p_strs(taxonomies)], 0)?
     for r in res.rows { out.terms.push_entry(bp.db.col_i64(r, 0), term_of(r, 1)) }
-    load_ancestors(db, mut out)?
-    out.authors = load_authors(db, authors)?
-    if pages.len() > 0 { out.paths = page_paths(db, pages)? }
-    if media { out.media = load_media(db, files)? }
+    load_ancestors(mut out)?
+    out.authors = load_authors(authors)?
+    if pages.len() > 0 { out.paths = page_paths(pages)? }
+    if media { out.media = load_media(files)? }
     out
 }
 
-priv fn load_ancestors(db: bp.db.Db, mut f: PostFacts) needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn load_ancestors(mut f: PostFacts) needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     let parents: Vec<i64> = []
     for list in f.terms.values_view() { for t in list { if t.parent > 0 && !parents.contains(t.parent) { parents.push(t.parent) } } }
-    f.ancestors = term_ancestors(db, parents)?
+    f.ancestors = term_ancestors(parents)?
 }
 
 /// These terms and the terms above them, by id.
-pub fn term_ancestors(db: bp.db.Db, ids: [i64]) -> Map<i64, bp.core.Term> needs { bp.db.Io } fails { bp.core.BpError } {
+pub fn term_ancestors(ids: [i64]) -> Map<i64, bp.core.Term> needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     let out: Map<i64, bp.core.Term> = Map.new()
     if ids.len() == 0 { return out }
     let sql = "WITH RECURSIVE up AS (SELECT tt.term_id, tt.taxonomy, tt.parent, 1 AS depth FROM bp_term_taxonomy tt WHERE tt.term_id = ANY($$1::bigint[]) UNION SELECT tt.term_id, tt.taxonomy, tt.parent, up.depth + 1 FROM up JOIN bp_term_taxonomy tt ON tt.term_id = up.parent AND tt.taxonomy = up.taxonomy WHERE up.depth < 20) SELECT DISTINCT $TERM_FIELDS FROM up JOIN bp_term_taxonomy tt ON tt.term_id = up.term_id AND tt.taxonomy = up.taxonomy JOIN bp_terms t ON t.term_id = tt.term_id"
-    let res = db.query(sql, [bp.db.p_ids(ids)], 0)?
+    let res = bp.db.Database.query(sql, [bp.db.p_ids(ids)], 0)?
     for r in res.rows { out.insert(bp.db.col_i64(r, 0), term_of(r, 0)) }
     out
 }
 
-priv fn load_authors(db: bp.db.Db, ids: [i64]) -> Map<i64, Author> needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn load_authors(ids: [i64]) -> Map<i64, Author> needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     let out: Map<i64, Author> = Map.new()
-    let res = db.query("SELECT id, display_name, user_nicename, description, user_email FROM bp_users WHERE id = ANY($1::bigint[])", [bp.db.p_ids(ids)], 0)?
+    let res = bp.db.Database.query("SELECT id, display_name, user_nicename, description, user_email FROM bp_users WHERE id = ANY($1::bigint[])", [bp.db.p_ids(ids)], 0)?
     for r in res.rows { out.insert(bp.db.col_i64(r, 0), Author { id: bp.db.col_i64(r, 0), name: bp.db.col_str(r, 1), slug: bp.db.col_str(r, 2), bio: bp.db.col_str(r, 3), email: bp.db.col_str(r, 4) }) }
     out
 }
 
 /// Attachments with their sizes and texts.
-pub fn load_media(db: bp.db.Db, ids: [i64]) -> Vec<bp.blocks.Media> needs { bp.db.Io } fails { bp.core.BpError } {
+pub fn load_media(ids: [i64]) -> Vec<bp.blocks.Media> needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     if ids.len() == 0 { return [] }
     let sql = "SELECT p.id, p.guid, p.post_parent, p.post_excerpt, (SELECT m.meta_value FROM bp_postmeta m WHERE m.post_id = p.id AND m.meta_key = '_wp_attached_file' LIMIT 1), (SELECT m.meta_value FROM bp_postmeta m WHERE m.post_id = p.id AND m.meta_key = '_wp_attachment_metadata' LIMIT 1), (SELECT m.meta_value FROM bp_postmeta m WHERE m.post_id = p.id AND m.meta_key = '_wp_attachment_image_alt' LIMIT 1) FROM bp_posts p WHERE p.id = ANY($1::bigint[]) AND p.post_type = 'attachment'"
-    let res = db.query(sql, [bp.db.p_ids(ids)], 0)?
+    let res = bp.db.Database.query(sql, [bp.db.p_ids(ids)], 0)?
     [media_of(r) for r in res.rows]
 }
 

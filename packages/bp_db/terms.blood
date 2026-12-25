@@ -30,12 +30,12 @@ priv fn first_term(res: pg.QueryResult) -> Option<bp.core.Term> {
 // Reads
 // ---------------------------------------------------------------------------
 
-pub fn get_term(db: Db, term_id: i64, taxonomy: str) -> Option<bp.core.Term> needs { Io } fails { bp.core.BpError } {
-    cached(db, TERMS, "id:$term_id:$taxonomy", TERMS_TTL, put_opt_term, take_opt_term, { => first_term(db.query("SELECT $TERM_COLS FROM $TERM_FROM WHERE tt.term_id = $1 AND tt.taxonomy = $2", [p_i64(term_id), p_str(taxonomy)], 0)?) })?
+pub fn get_term(term_id: i64, taxonomy: str) -> Option<bp.core.Term> needs { Database, Io } fails { bp.core.BpError } {
+    cached(TERMS, "id:$term_id:$taxonomy", TERMS_TTL, put_opt_term, take_opt_term, { => first_term(Database.query("SELECT $TERM_COLS FROM $TERM_FROM WHERE tt.term_id = $1 AND tt.taxonomy = $2", [p_i64(term_id), p_str(taxonomy)], 0)?) })?
 }
 
-pub fn get_term_by_slug(db: Db, slug: str, taxonomy: str) -> Option<bp.core.Term> needs { Io } fails { bp.core.BpError } {
-    cached(db, TERMS, key_of_two("slug", taxonomy, slug), TERMS_TTL, put_opt_term, take_opt_term, { => first_term(db.query("SELECT $TERM_COLS FROM $TERM_FROM WHERE t.slug = $1 AND tt.taxonomy = $2 ORDER BY t.term_id LIMIT 1", [p_str(slug), p_str(taxonomy)], 0)?) })?
+pub fn get_term_by_slug(slug: str, taxonomy: str) -> Option<bp.core.Term> needs { Database, Io } fails { bp.core.BpError } {
+    cached(TERMS, key_of_two("slug", taxonomy, slug), TERMS_TTL, put_opt_term, take_opt_term, { => first_term(Database.query("SELECT $TERM_COLS FROM $TERM_FROM WHERE t.slug = $1 AND tt.taxonomy = $2 ORDER BY t.term_id LIMIT 1", [p_str(slug), p_str(taxonomy)], 0)?) })?
 }
 
 priv fn term_order_sql(orderby: str, order: str) -> str {
@@ -56,14 +56,14 @@ priv fn term_order_sql(orderby: str, order: str) -> str {
 /// Lists terms of a taxonomy. `search` matches part of the name or slug, ignoring case and
 /// accents. `orderby`: name (default), slug, id, count, description, parent, term_order,
 /// term_group. `per_page = -1` returns up to 10,000 terms.
-pub fn list_terms(db: Db, taxonomy: str, search: Option<str>, parent: Option<i64>, hide_empty: bool, orderby: str, order: str, page: i64, per_page: i64) -> bp.core.PageResult<bp.core.Term> needs { Io } fails { bp.core.BpError } {
-    if (search ?? "").trim().len() > 0 { return read_term_list(db, taxonomy, search, parent, hide_empty, orderby, order, page, per_page)? }
+pub fn list_terms(taxonomy: str, search: Option<str>, parent: Option<i64>, hide_empty: bool, orderby: str, order: str, page: i64, per_page: i64) -> bp.core.PageResult<bp.core.Term> needs { Database, Io } fails { bp.core.BpError } {
+    if (search ?? "").trim().len() > 0 { return read_term_list(taxonomy, search, parent, hide_empty, orderby, order, page, per_page)? }
     // Only the taxonomy can be any text, so it comes last.
     let key = "list:${if parent is .Some(id) { "$id" } else { "any" }}:$hide_empty:${term_order_sql(orderby, order)}:$page:$per_page:$taxonomy"
-    cached(db, TERMS, key, TERMS_TTL, put_term_page, take_term_page, { => read_term_list(db, taxonomy, .None, parent, hide_empty, orderby, order, page, per_page)? })?
+    cached(TERMS, key, TERMS_TTL, put_term_page, take_term_page, { => read_term_list(taxonomy, .None, parent, hide_empty, orderby, order, page, per_page)? })?
 }
 
-priv fn read_term_list(db: Db, taxonomy: str, search: Option<str>, parent: Option<i64>, hide_empty: bool, orderby: str, order: str, page: i64, per_page: i64) -> bp.core.PageResult<bp.core.Term> needs { Io } fails { bp.core.BpError } {
+priv fn read_term_list(taxonomy: str, search: Option<str>, parent: Option<i64>, hide_empty: bool, orderby: str, order: str, page: i64, per_page: i64) -> bp.core.PageResult<bp.core.Term> needs { Database, Io } fails { bp.core.BpError } {
     let ps: Vec<pg.Param> = []
     // With the name in the text the planner knows how large the taxonomy is: the first ten of 100,000
     // tags are found by walking all terms by name, and those of 70 categories are not.
@@ -82,33 +82,33 @@ priv fn read_term_list(db: Db, taxonomy: str, search: Option<str>, parent: Optio
     let count_params = ps.clone()
     let w = window_of(bp.core.PostQuery { page, per_page })
     let sql = "SELECT $TERM_COLS FROM $TERM_FROM WHERE $cond ORDER BY ${term_order_sql(orderby, order)}${limit_sql(mut ps, w)}"
-    let res = db.query(sql, ps, 0)?
+    let res = Database.query(sql, ps, 0)?
     let items = [term_from_row(r) for r in res.rows]
     let got = items.len().to_i64()
     let total = std.i64.saturating_add(w.offset, got)
     if got == w.limit || (got == 0 && w.offset > 0) {
-        total = first_i64(db.query("SELECT count(*) FROM $counted WHERE $cond", count_params, 0)?)
+        total = first_i64(Database.query("SELECT count(*) FROM $counted WHERE $cond", count_params, 0)?)
     }
     bp.core.PageResult<bp.core.Term> { items, total, total_pages: page_count(total, w.limit) }
 }
 
 /// Terms of one taxonomy on a post, by name.
-pub fn get_post_terms(db: Db, post_id: i64, taxonomy: str) -> Vec<bp.core.Term> needs { Io } fails { bp.core.BpError } {
-    cached(db, TERMS, "post:$post_id:$taxonomy", TERMS_TTL, put_terms, take_terms, { => read_post_terms(db, post_id, taxonomy)? })?
+pub fn get_post_terms(post_id: i64, taxonomy: str) -> Vec<bp.core.Term> needs { Database, Io } fails { bp.core.BpError } {
+    cached(TERMS, "post:$post_id:$taxonomy", TERMS_TTL, put_terms, take_terms, { => read_post_terms(post_id, taxonomy)? })?
 }
 
-priv fn read_post_terms(db: Db, post_id: i64, taxonomy: str) -> Vec<bp.core.Term> needs { Io } fails { bp.core.BpError } {
+priv fn read_post_terms(post_id: i64, taxonomy: str) -> Vec<bp.core.Term> needs { Database, Io } fails { bp.core.BpError } {
     let sql = "SELECT $TERM_COLS FROM bp_term_relationships r JOIN bp_term_taxonomy tt ON tt.term_taxonomy_id = r.term_taxonomy_id JOIN bp_terms t ON t.term_id = tt.term_id WHERE r.object_id = $1 AND tt.taxonomy = $2 ORDER BY t.name_norm, t.term_id"
-    let res = db.query(sql, [p_i64(post_id), p_str(taxonomy)], 0)?
+    let res = Database.query(sql, [p_i64(post_id), p_str(taxonomy)], 0)?
     [term_from_row(r) for r in res.rows]
 }
 
 /// Terms of many posts in one query, keyed by post id. Posts without terms have no entry.
-pub fn get_terms_for_posts(db: Db, post_ids: [i64], taxonomy: str) -> Map<i64, Vec<bp.core.Term>> needs { Io } fails { bp.core.BpError } {
+pub fn get_terms_for_posts(post_ids: [i64], taxonomy: str) -> Map<i64, Vec<bp.core.Term>> needs { Database, Io } fails { bp.core.BpError } {
     let out: Map<i64, Vec<bp.core.Term>> = Map.new()
     if post_ids.len() == 0 { return out }
     let sql = "SELECT $TERM_COLS, r.object_id FROM bp_term_relationships r JOIN bp_term_taxonomy tt ON tt.term_taxonomy_id = r.term_taxonomy_id JOIN bp_terms t ON t.term_id = tt.term_id WHERE r.object_id = ANY($1::bigint[]) AND tt.taxonomy = $2 ORDER BY r.object_id, t.name_norm, t.term_id"
-    let res = db.query(sql, [p_ids(post_ids), p_str(taxonomy)], 0)?
+    let res = Database.query(sql, [p_ids(post_ids), p_str(taxonomy)], 0)?
     for r in res.rows { out.push_entry(col_i64(r, 10), term_from_row(r)) }
     out
 }
@@ -128,8 +128,8 @@ priv fn claim_slug(mut c: pg.Conn, taxonomy: str, slug: str, except_id: i64) nee
 
 /// Creates a term from its taxonomy, name, slug, description, parent, group and order. The ids and
 /// the count are assigned here. Fails with `Conflict` when the slug is taken in that taxonomy.
-pub fn create_term(db: Db, term: bp.core.Term) -> bp.core.Term needs { Io } fails { bp.core.BpError } {
-    tx_on(db, term_groups(), { c => conn_create_term(mut c, term)? })?
+pub fn create_term(term: bp.core.Term) -> bp.core.Term needs { Database, Io } fails { bp.core.BpError } {
+    tx_groups(term_groups(), { c => conn_create_term(mut c, term)? })?
 }
 
 priv fn conn_create_term(mut c: pg.Conn, term: bp.core.Term) -> bp.core.Term needs { std.sys.Net, std.sys.Poll } fails { bp.core.BpError } {
@@ -143,8 +143,8 @@ priv fn conn_create_term(mut c: pg.Conn, term: bp.core.Term) -> bp.core.Term nee
 
 /// Saves name, slug, description, parent, group and order of the term `term.term_id` in
 /// `term.taxonomy`.
-pub fn update_term(db: Db, term: bp.core.Term) -> bp.core.Term needs { Io } fails { bp.core.BpError } {
-    tx_on(db, term_groups(), { c => conn_update_term(mut c, term)? })?
+pub fn update_term(term: bp.core.Term) -> bp.core.Term needs { Database, Io } fails { bp.core.BpError } {
+    tx_groups(term_groups(), { c => conn_update_term(mut c, term)? })?
 }
 
 priv fn conn_update_term(mut c: pg.Conn, term: bp.core.Term) -> bp.core.Term needs { std.sys.Net, std.sys.Poll } fails { bp.core.BpError } {
@@ -169,8 +169,8 @@ priv fn check_parent(mut c: pg.Conn, term: bp.core.Term) needs { std.sys.Net, st
 
 /// Deletes a term. Its children move up to its parent. Posts left without any category get the
 /// default one, which itself cannot be deleted.
-pub fn delete_term(db: Db, term_id: i64, taxonomy: str) needs { Io } fails { bp.core.BpError } {
-    tx_on(db, term_link_groups(), { c => conn_delete_term(mut c, term_id, taxonomy)? })?
+pub fn delete_term(term_id: i64, taxonomy: str) needs { Database, Io } fails { bp.core.BpError } {
+    tx_groups(term_link_groups(), { c => conn_delete_term(mut c, term_id, taxonomy)? })?
 }
 
 priv fn conn_delete_term(mut c: pg.Conn, term_id: i64, taxonomy: str) needs { std.sys.Net, std.sys.Poll } fails { bp.core.BpError } {
@@ -199,8 +199,8 @@ priv fn move_to_default_category(mut c: pg.Conn, term: bp.core.Term) needs { std
 /// Makes `term_ids` the post's exact set of terms in `taxonomy`, updating links, term feed and
 /// term counts in one transaction. Unknown ids are skipped. Type, status and date come from the
 /// stored post, so `post` may be stale.
-pub fn set_post_terms(db: Db, post: bp.core.Post, taxonomy: str, term_ids: [i64]) needs { Io } fails { bp.core.BpError } {
-    tx_on(db, term_link_groups(), { c => conn_set_post_terms(mut c, post.id, taxonomy, term_ids)? })?
+pub fn set_post_terms(post: bp.core.Post, taxonomy: str, term_ids: [i64]) needs { Database, Io } fails { bp.core.BpError } {
+    tx_groups(term_link_groups(), { c => conn_set_post_terms(mut c, post.id, taxonomy, term_ids)? })?
 }
 
 priv fn conn_set_post_terms(mut c: pg.Conn, post_id: i64, taxonomy: str, term_ids: [i64]) needs { std.sys.Net, std.sys.Poll } fails { bp.core.BpError } {
@@ -227,19 +227,19 @@ priv fn conn_set_post_terms(mut c: pg.Conn, post_id: i64, taxonomy: str, term_id
 // ---------------------------------------------------------------------------
 
 /// Every value stored under `key`, oldest first.
-pub fn get_termmeta(db: Db, term_id: i64, key: str) -> Vec<str> needs { Io } fails { bp.core.BpError } {
-    meta_get(db, .Term, term_id, key)?
+pub fn get_termmeta(term_id: i64, key: str) -> Vec<str> needs { Database, Io } fails { bp.core.BpError } {
+    meta_get(.Term, term_id, key)?
 }
 
-pub fn get_all_termmeta(db: Db, term_id: i64) -> Vec<bp.core.MetaEntry> needs { Io } fails { bp.core.BpError } {
-    meta_get_all(db, .Term, term_id)?
+pub fn get_all_termmeta(term_id: i64) -> Vec<bp.core.MetaEntry> needs { Database, Io } fails { bp.core.BpError } {
+    meta_get_all(.Term, term_id)?
 }
 
-pub fn set_termmeta(db: Db, term_id: i64, key: str, val: str) needs { Io } fails { bp.core.BpError } {
-    meta_set(db, .Term, term_id, key, val)?
+pub fn set_termmeta(term_id: i64, key: str, val: str) needs { Database, Io } fails { bp.core.BpError } {
+    meta_set(.Term, term_id, key, val)?
 }
 
 /// Removes every row under `key` and returns how many there were.
-pub fn delete_termmeta(db: Db, term_id: i64, key: str) -> i64 needs { Io } fails { bp.core.BpError } {
-    meta_delete(db, .Term, term_id, key)?
+pub fn delete_termmeta(term_id: i64, key: str) -> i64 needs { Database, Io } fails { bp.core.BpError } {
+    meta_delete(.Term, term_id, key)?
 }

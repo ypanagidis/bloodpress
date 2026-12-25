@@ -32,10 +32,10 @@ pub shareable service SitePlugins default SitePlugins.None {
     /// Called after a post was created, changed, trashed or deleted through the REST API or the admin
     /// screens, with the post as it was and as it is. The change is saved already, so a failure is only
     /// logged.
-    fn on_post_write(_db: bp.db.Db, _before: Option<bp.core.Post>, _after: Option<bp.core.Post>) fails { bp.core.BpError } {}
+    fn on_post_write(_before: Option<bp.core.Post>, _after: Option<bp.core.Post>) fails { bp.core.BpError } {}
 
     /// Called every ten seconds by one thread, and once more when the server stops. A failure is logged.
-    fn on_tick(_db: bp.db.Db, _site: bp.core.SiteConfig) fails { bp.core.BpError } {}
+    fn on_tick(_site: bp.core.SiteConfig) fails { bp.core.BpError } {}
 }
 
 /// Nothing beside WordPress.

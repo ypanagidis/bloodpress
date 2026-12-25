@@ -160,7 +160,7 @@ priv fn family_settings(p: bp.core.Post) -> bp.blocks.J {
 }
 
 priv fn face_ids(x: Cx, family: i64) -> Vec<i64> needs { RestServices } fails { bp.core.BpError } {
-    [bp.db.col_i64(row, 0) for row in x.env.db.query("SELECT id FROM bp_posts WHERE post_parent = $1 AND post_type = 'wp_font_face' AND post_status = 'publish' ORDER BY id LIMIT 99", [bp.db.p_i64(family)], 0)?.rows]
+    [bp.db.col_i64(row, 0) for row in bp.db.Database.query("SELECT id FROM bp_posts WHERE post_parent = $1 AND post_type = 'wp_font_face' AND post_status = 'publish' ORDER BY id LIMIT 99", [bp.db.p_i64(family)], 0)?.rows]
 }
 
 priv const FAMILIES: str = "/wp/v2/font-families"
@@ -196,7 +196,7 @@ priv fn face_json(x: Cx, r: Req, p: bp.core.Post) -> bp.blocks.J {
 }
 
 priv fn font_post(x: Cx, id: i64, kind: str) -> bp.core.Post needs { RestServices } fails { RestErr, bp.core.BpError } {
-    if id > 0 { if bp.db.get_post(x.env.db, id)? is .Some(p) { if p.post_type == kind { return p } } }
+    if id > 0 { if bp.db.get_post(id)? is .Some(p) { if p.post_type == kind { return p } } }
     fail if kind == "wp_font_family" { err("rest_post_invalid_parent", "Invalid post parent ID.", 404) } else { err("rest_post_invalid_id", "Invalid post ID.", 404) }
 }
 
@@ -204,7 +204,7 @@ priv fn font_post(x: Cx, id: i64, kind: str) -> bp.core.Post needs { RestService
 priv fn load_font(x: Cx, r: Req) -> bp.core.Post needs { RestServices } fails { RestErr, bp.core.BpError } {
     if r.route.kind is .FontFaces { return font_post(x, p_int(r, "font_family_id"), "wp_font_family")? }
     if r.route.kind is .FontFamily {
-        let p = bp.db.get_post(x.env.db, p_int(r, "id"))?
+        let p = bp.db.get_post(p_int(r, "id"))?
         if p is .Some(v) { if v.post_type == "wp_font_family" { return v.clone() } }
         fail err("rest_post_invalid_id", "Invalid post ID.", 404)
     }
@@ -221,16 +221,16 @@ priv fn list_fonts(x: Cx, r: Req, kind: str, parent: i64) -> Out needs { RestSer
     if p_ints(r, "include").len() > 0 { q.text.push(" AND p.id = ANY(${bind(mut q, bp.db.p_ids(p_ints(r, "include")))}::bigint[])") }
     if p_ints(r, "exclude").len() > 0 { q.text.push(" AND p.id <> ALL(${bind(mut q, bp.db.p_ids(p_ints(r, "exclude")))}::bigint[])") }
     if p_strs(r, "slug").len() > 0 { q.text.push(" AND p.post_name = ANY(${bind(mut q, bp.db.p_strs(p_strs(r, "slug")))}::text[])") }
-    let total = bp.db.first_i64(x.env.db.query("SELECT count(*) FROM bp_posts p WHERE ${q.text}", q.params, 0)?)
+    let total = bp.db.first_i64(bp.db.Database.query("SELECT count(*) FROM bp_posts p WHERE ${q.text}", q.params, 0)?)
     let page = std.num.max(p_int(r, "page"), 1)
     let per_page = std.num.clamp(p_int(r, "per_page"), 1, 100)
     let pages = pages_for(total, per_page)
     if page > pages && total > 0 { fail err("rest_post_invalid_page_number", "The page number requested is larger than the number of pages available.", 400) }
     let from = if p_int(r, "offset") > 0 { p_int(r, "offset") } else { std.i64.saturating_mul(page - 1, per_page) }
     let order = if p_text(r, "orderby") == "include" && p_ints(r, "include").len() > 0 { "array_position(${bind(mut q, bp.db.p_ids(p_ints(r, "include")))}::bigint[], p.id)" } else { "p.id ${if p_text(r, "order") == "asc" { "ASC" } else { "DESC" }}" }
-    let ids = x.env.db.query("SELECT p.id FROM bp_posts p WHERE ${q.text} ORDER BY $order LIMIT $per_page OFFSET $from", q.params, 0)?
+    let ids = bp.db.Database.query("SELECT p.id FROM bp_posts p WHERE ${q.text} ORDER BY $order LIMIT $per_page OFFSET $from", q.params, 0)?
     let list = bp.blocks.J.list()
-    for p in bp.db.get_posts_by_ids(x.env.db, [bp.db.col_i64(row, 0) for row in ids.rows])? { list.items.push(if kind == "wp_font_family" { family_json(x, r, p)? } else { face_json(x, r, p) }) }
+    for p in bp.db.get_posts_by_ids([bp.db.col_i64(row, 0) for row in ids.rows])? { list.items.push(if kind == "wp_font_family" { family_json(x, r, p)? } else { face_json(x, r, p) }) }
     let out = answer(x, r, list)
     page_headers(mut out, x, r, if parent > 0 { "$FAMILIES/$parent/font-faces" } else { FAMILIES }, total, pages, page)
     out
@@ -239,7 +239,7 @@ priv fn list_fonts(x: Cx, r: Req, kind: str, parent: i64) -> Out needs { RestSer
 /// Finds a published font by its name or slug.
 priv fn font_exists(x: Cx, kind: str, column: str, value: str) -> bool needs { RestServices } fails { bp.core.BpError } {
     let sql = if column == "slug" { "SELECT 1 FROM bp_posts WHERE post_type = $1 AND post_name = $2 LIMIT 1" } else { "SELECT 1 FROM bp_posts WHERE post_type = $1 AND post_title = $2 LIMIT 1" }
-    x.env.db.query(sql, [bp.db.p_str(kind), bp.db.p_str(value)], 0)?.rows.len() > 0
+    bp.db.Database.query(sql, [bp.db.p_str(kind), bp.db.p_str(value)], 0)?.rows.len() > 0
 }
 
 priv fn save_family(x: Cx, mut r: Req, old: Option<bp.core.Post>) -> Out needs { RestServices } fails { RestErr, bp.core.BpError } {
@@ -255,14 +255,14 @@ priv fn save_family(x: Cx, mut r: Req, old: Option<bp.core.Post>) -> Out needs {
     p.post_content = stored.encode()
     set_context(x, mut r, "edit")
     if old.is_some() {
-        let saved = bp.db.update_post(x.env.db, before_save, p, false, uid(x))?
+        let saved = bp.db.update_post(before_save, p, false, uid(x))?
         posts_changed(x)
         return answer(x, r, family_json(x, r, saved)?)
     }
     let slug = bp.core.sanitize_title(s.str_at(["slug"]))
     if font_exists(x, "wp_font_family", "slug", slug)? { fail err("rest_duplicate_font_family", "A font family with slug \"$slug\" already exists.", 400) }
     p.post_name = slug
-    let made = bp.db.create_post(x.env.db, p)?
+    let made = bp.db.create_post(p)?
     settle_identity(x, mut made)?
     posts_changed(x)
     let out = answer(x, r, family_json(x, r, made)?)
@@ -324,9 +324,9 @@ priv fn create_face(x: Cx, mut r: Req, family: bp.core.Post) -> Out needs { Rest
         files.push(saved)
     }
     clean.set("src", if links.len() == 1 { bp.blocks.J.str(links[0]) } else { str_list(links) })
-    let made = bp.db.create_post(x.env.db, bp.core.Post { post_type: "wp_font_face", post_author: uid(x), post_status: "publish", post_parent: family.id, post_title: title, post_name: bp.core.sanitize_title(title), post_content: clean.encode(), comment_status: "closed", ping_status: "closed" })?
+    let made = bp.db.create_post(bp.core.Post { post_type: "wp_font_face", post_author: uid(x), post_status: "publish", post_parent: family.id, post_title: title, post_name: bp.core.sanitize_title(title), post_content: clean.encode(), comment_status: "closed", ping_status: "closed" })?
     settle_identity(x, mut made)?
-    for f in files { let _ = bp.db.add_postmeta(x.env.db, made.id, FACE_FILE, f)? }
+    for f in files { let _ = bp.db.add_postmeta(made.id, FACE_FILE, f)? }
     posts_changed(x)
     set_context(x, mut r, "edit")
     let out = answer(x, r, face_json(x, r, made))
@@ -338,7 +338,7 @@ priv fn create_face(x: Cx, mut r: Req, family: bp.core.Post) -> Out needs { Rest
 priv fn trimmed_start(s: str) -> str { cut(s, s.len() - s.trim_start().len(), s.len()) }
 
 priv fn delete_face_files(x: Cx, id: i64) needs { RestServices } fails { bp.core.BpError } {
-    for f in bp.db.get_postmeta(x.env.db, id, FACE_FILE)? {
+    for f in bp.db.get_postmeta(id, FACE_FILE)? {
         let path = upload_path(x, "fonts/$f")
         if path.len() > 0 { std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => {} } }
     }
@@ -353,7 +353,7 @@ priv fn delete_font(x: Cx, mut r: Req, p: bp.core.Post) -> Out needs { RestServi
     gone.push(p.id)
     for id in gone {
         delete_face_files(x, id)?
-        bp.db.delete_post(x.env.db, id)?
+        bp.db.delete_post(id)?
     }
     posts_changed(x)
     deleted(pick_fields(previous, r.f.want).encode())

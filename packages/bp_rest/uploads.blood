@@ -173,7 +173,7 @@ priv fn stored_size(set: Map<str, str>, key: str, usual: i64) -> i64 { if set.lo
 /// The sizes pictures are made in: those of the settings, WordPress's two large ones and the theme's.
 priv fn image_sizes(x: Cx) -> Vec<SizeDef> needs { RestServices } fails { bp.core.BpError } {
     let set: Map<str, str> = Map.new()
-    for row in x.env.db.query("SELECT option_name, option_value FROM bp_options WHERE option_name LIKE '%\\_size\\__' OR option_name = 'thumbnail_crop'", [], 0)?.rows { set.insert(bp.db.col_str(row, 0), bp.db.col_str(row, 1)) }
+    for row in bp.db.Database.query("SELECT option_name, option_value FROM bp_options WHERE option_name LIKE '%\\_size\\__' OR option_name = 'thumbnail_crop'", [], 0)?.rows { set.insert(bp.db.col_str(row, 0), bp.db.col_str(row, 1)) }
     let out: Vec<SizeDef> = [
         SizeDef { name: "thumbnail", w: stored_size(set, "thumbnail_size_w", 150), h: stored_size(set, "thumbnail_size_h", 150), crop: stored_size(set, "thumbnail_crop", 1) != 0 }
         SizeDef { name: "medium", w: stored_size(set, "medium_size_w", 300), h: stored_size(set, "medium_size_h", 300), crop: false }

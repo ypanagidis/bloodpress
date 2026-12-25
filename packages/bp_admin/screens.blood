@@ -178,7 +178,7 @@ priv fn dash(what: str) -> str { "<span aria-hidden=\"true\">&#8212;</span><span
 
 /// Columns the user has switched off on a screen.
 priv fn hidden_columns(env: AdminEnv, c: AdminCtx, screen: str) -> Vec<str> needs { bp.rest.RestServices } {
-    let saved = (try bp.db.get_usermeta(env.rest.db, c.user.id, "manage${screen}columnshidden")).ok() ?? []
+    let saved = (try bp.db.get_usermeta(c.user.id, "manage${screen}columnshidden")).ok() ?? []
     if saved.is_empty() { return [] }
     let .Some(j) = bp.blocks.J.parse(saved[0]) else { return [] }
     let out: Vec<str> = []
@@ -189,7 +189,7 @@ priv fn hidden_columns(env: AdminEnv, c: AdminCtx, screen: str) -> Vec<str> need
 }
 
 priv fn per_page(env: AdminEnv, c: AdminCtx, name: str, fallback: i64) -> i64 needs { bp.rest.RestServices } {
-    let saved = (try bp.db.get_usermeta(env.rest.db, c.user.id, name)).ok() ?? []
+    let saved = (try bp.db.get_usermeta(c.user.id, name)).ok() ?? []
     let n = if saved.is_empty() { 0 } else { to_id(saved[0]) }
     if n < 1 || n > 999 { fallback } else { n }
 }
@@ -197,10 +197,10 @@ priv fn per_page(env: AdminEnv, c: AdminCtx, name: str, fallback: i64) -> i64 ne
 priv fn list_mode(env: AdminEnv, c: AdminCtx) -> str needs { bp.rest.RestServices } {
     let asked = get_arg(c, "mode")
     if asked == "excerpt" || asked == "list" {
-        let _ = try bp.db.set_usermeta(env.rest.db, c.user.id, "posts_list_mode", asked)
+        let _ = try bp.db.set_usermeta(c.user.id, "posts_list_mode", asked)
         return asked
     }
-    let saved = (try bp.db.get_usermeta(env.rest.db, c.user.id, "posts_list_mode")).ok() ?? []
+    let saved = (try bp.db.get_usermeta(c.user.id, "posts_list_mode")).ok() ?? []
     if !saved.is_empty() && saved[0] == "excerpt" { "excerpt" } else { "list" }
 }
 
@@ -228,9 +228,9 @@ priv fn save_screen_options(env: AdminEnv, c: AdminCtx) -> http.Response needs {
     if !nonce_ok(env, c, post_arg(c, "screenoptionnonce"), "screen-options-nonce") { fail .Forbidden("The link you followed has expired.") }
     let name = clean_key(post_arg(c, "wp_screen_options[option]"))
     let value = to_id(post_arg(c, "wp_screen_options[value]"))
-    if name.ends_with("per_page") && value >= 1 && value <= 999 { bp.db.set_usermeta(env.rest.db, c.user.id, name, "$value")? }
+    if name.ends_with("per_page") && value >= 1 && value <= 999 { bp.db.set_usermeta(c.user.id, name, "$value")? }
     let mode = post_arg(c, "mode")
-    if mode == "list" || mode == "excerpt" { bp.db.set_usermeta(env.rest.db, c.user.id, "posts_list_mode", mode)? }
+    if mode == "list" || mode == "excerpt" { bp.db.set_usermeta(c.user.id, "posts_list_mode", mode)? }
     redirect("${site_scheme_host(env)}${without_args(request_uri(c), ["paged", "mode"])}")
 }
 
@@ -271,7 +271,7 @@ priv fn type_taxonomies(env: AdminEnv, t: bp.core.PostTypeDef) -> Vec<bp.core.Ta
 priv fn author_names(env: AdminEnv, ids: [i64]) -> Map<i64, str> needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let out: Map<i64, str> = Map.new()
     if ids.len() == 0 { return out }
-    let res = env.rest.db.query("SELECT id, display_name FROM bp_users WHERE id = ANY($1::bigint[])", [bp.db.p_ids(ids)], 0)?
+    let res = bp.db.Database.query("SELECT id, display_name FROM bp_users WHERE id = ANY($1::bigint[])", [bp.db.p_ids(ids)], 0)?
     for r in res.rows { out.insert(bp.db.col_i64(r, 0), bp.db.col_str(r, 1)) }
     out
 }
@@ -288,16 +288,16 @@ priv fn row_data(env: AdminEnv, c: AdminCtx, t: bp.core.PostTypeDef, posts: [bp.
     let d = RowData {}
     if ids.is_empty() { return d }
     d.authors = author_names(env, people)?
-    for x in type_taxonomies(env, t) { d.terms.insert(x.slug.clone(), bp.db.get_terms_for_posts(env.rest.db, ids, x.slug)?) }
-    let waiting = env.rest.db.query("SELECT comment_post_id, count(*) FROM bp_comments WHERE comment_post_id = ANY($1::bigint[]) AND comment_approved = '0' AND comment_type NOT IN ('note', 'reaction') GROUP BY comment_post_id", [bp.db.p_ids(ids)], 0)?
+    for x in type_taxonomies(env, t) { d.terms.insert(x.slug.clone(), bp.db.get_terms_for_posts(ids, x.slug)?) }
+    let waiting = bp.db.Database.query("SELECT comment_post_id, count(*) FROM bp_comments WHERE comment_post_id = ANY($1::bigint[]) AND comment_approved = '0' AND comment_type NOT IN ('note', 'reaction') GROUP BY comment_post_id", [bp.db.p_ids(ids)], 0)?
     for r in waiting.rows { d.pending.insert(bp.db.col_i64(r, 0), bp.db.col_i64(r, 1)) }
-    for l in bp.db.get_locks_batch(env.rest.db, ids)? {
+    for l in bp.db.get_locks_batch(ids)? {
         if l.user_id == c.user.id || l.locked_at + bp.db.LOCK_WINDOW_SEC <= c.now { continue }
-        if bp.db.get_user(env.rest.db, l.user_id)? is .Some(u) {
+        if bp.db.get_user(l.user_id)? is .Some(u) {
             d.locks.push((l.post_id, "<span class=\"locked-avatar\">${avatar(u.user_email, 18)}</span> <span class=\"locked-text\">${esc(u.display_name)} is currently editing</span>"))
         }
     }
-    for p in bp.db.get_posts_by_ids(env.rest.db, parents)? { d.parents.insert(p.id, p.clone()) }
+    for p in bp.db.get_posts_by_ids(parents)? { d.parents.insert(p.id, p.clone()) }
     d
 }
 
@@ -530,7 +530,7 @@ priv fn post_filter(env: AdminEnv, c: AdminCtx, t: bp.core.PostTypeDef) -> PostF
     for (arg, tax) in [("category_name", "category"), ("tag", "post_tag")] {
         let slug = get_arg(c, arg)
         if slug.is_empty() { continue }
-        if bp.db.get_term_by_slug(env.rest.db, slug, tax)? is .Some(x) { f.category = x.term_id }
+        if bp.db.get_term_by_slug(slug, tax)? is .Some(x) { f.category = x.term_id }
     }
     // Contributors start on their own posts, and the links of others' posts lead nowhere for them.
     let own_only = !can(c, bp.core.post_type_caps(t.slug).edit_others)
@@ -557,7 +557,7 @@ priv fn filter_query(env: AdminEnv, c: AdminCtx, t: bp.core.PostTypeDef, f: Post
         let arg = if x.slug == "post_tag" { get_arg(c, "tag") } else if x.slug == "category" { "" } else { get_arg(c, x.slug) }
         if arg.is_empty() { continue }
         q.categories = []
-        let found = bp.db.get_term_by_slug(env.rest.db, arg, x.slug)?
+        let found = bp.db.get_term_by_slug(arg, x.slug)?
         q.term_taxonomy_ids = if found is .Some(term) { [term.term_taxonomy_id] } else { [-1] }
     }
     q
@@ -620,7 +620,7 @@ priv fn handle_edit(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest
     let found = bp.core.PageResult<bp.core.Post> {}
     let rows: Vec<(bp.core.Post, u64)> = []
     if as_tree {
-        let all = bp.db.query_posts(env.rest.db, bp.core.PostQuery { orderby: "title", order: "asc", page: 1, per_page: TREE_LIMIT, ..q.clone() })?
+        let all = bp.db.query_posts(bp.core.PostQuery { orderby: "title", order: "asc", page: 1, per_page: TREE_LIMIT, ..q.clone() })?
         if all.total <= TREE_LIMIT {
             // `menu_order` first; the query already put the titles in order.
             all.items.sort_by { a, b => a.menu_order.cmp(b.menu_order) }
@@ -632,10 +632,10 @@ priv fn handle_edit(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest
             found.total = all.total
             found.total_pages = (all.total + count - 1) / count
         } else {
-            found = bp.db.query_posts(env.rest.db, q)?
+            found = bp.db.query_posts(q)?
         }
     } else {
-        found = bp.db.query_posts(env.rest.db, q)?
+        found = bp.db.query_posts(q)?
     }
     for p in found.items { rows.push((p.clone(), 0)) }
     let posts: Vec<bp.core.Post> = [r.0.clone() for r in rows]
@@ -708,7 +708,7 @@ priv fn empty_trash_button(c: AdminCtx, t: bp.core.PostTypeDef, status: str, tot
 priv fn post_filters(env: AdminEnv, c: AdminCtx, t: bp.core.PostTypeDef, f: PostFilter) -> str needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let h = bp.core.HtmlBuf.new()
     h.raw("\t\t\t\t<div class=\"alignleft actions\">\n")
-    let months = bp.db.get_month_counts(env.rest.db, t.slug)?
+    let months = bp.db.get_month_counts(t.slug)?
     if !months.is_empty() {
         h.raw("\t\t\t\t<label for=\"filter-by-date\" class=\"screen-reader-text\">Filter by date</label>\n\t\t<select name=\"m\" id=\"filter-by-date\">\n\t\t\t<option${if f.month == 0 { " selected='selected'" } else { "" }} value=\"0\">All dates</option>\n")
         for m in months {
@@ -729,7 +729,7 @@ priv fn post_filters(env: AdminEnv, c: AdminCtx, t: bp.core.PostTypeDef, f: Post
 /// All, Mine, the statuses with something in them, and Sticky. The numbers come from the counters
 /// the database keeps, so they cost the same for ten posts and for ten million.
 priv fn post_views(env: AdminEnv, c: AdminCtx, t: bp.core.PostTypeDef, f: PostFilter) -> str needs { bp.rest.RestServices } fails { bp.core.BpError } {
-    let counts = bp.db.get_status_counts(env.rest.db, t.slug)?
+    let counts = bp.db.get_status_counts(t.slug)?
     let total: i64 = 0
     for x in counts {
         if in_list(shown_statuses(), x.status) { total += x.total }
@@ -737,10 +737,10 @@ priv fn post_views(env: AdminEnv, c: AdminCtx, t: bp.core.PostTypeDef, f: PostFi
     let base = "edit.php?post_type=${t.slug}"
     let plain = f.status.is_empty() && f.author == 0 && !f.sticky && f.month == 0 && f.category == 0 && f.search.is_empty()
     let out: Vec<(str, str, bool, str)> = []
-    let mine = bp.db.first_i64(env.rest.db.query("SELECT COALESCE(sum(total), 0)::bigint FROM bp_post_author_counts WHERE post_type = $1 AND post_author = $2 AND post_status = ANY($3::text[])", [bp.db.p_str(t.slug), bp.db.p_i64(c.user.id), bp.db.p_strs(shown_statuses())], 0)?)
+    let mine = bp.db.first_i64(bp.db.Database.query("SELECT COALESCE(sum(total), 0)::bigint FROM bp_post_author_counts WHERE post_type = $1 AND post_author = $2 AND post_status = ANY($3::text[])", [bp.db.p_str(t.slug), bp.db.p_i64(c.user.id), bp.db.p_strs(shown_statuses())], 0)?)
     out.push(("all", if mine > 0 && mine != total { "$base&all_posts=1" } else { base.clone() }, plain, "All ${count_span(total)}"))
     if mine > 0 && mine != total { out.push(("mine", "$base&author=${c.user.id}", f.author == c.user.id, "Mine ${count_span(mine)}")) }
-    let stuck = if t.slug == "post" { bp.db.first_i64(env.rest.db.query("SELECT count(*) FROM bp_posts WHERE is_sticky = true AND post_type = 'post' AND post_status = 'publish'", [], 0)?) } else { 0 }
+    let stuck = if t.slug == "post" { bp.db.first_i64(bp.db.Database.query("SELECT count(*) FROM bp_posts WHERE is_sticky = true AND post_type = 'post' AND post_status = 'publish'", [], 0)?) } else { 0 }
     for (status, one, many) in LIST_STATUSES {
         let n: i64 = 0
         for x in counts {
@@ -782,7 +782,7 @@ priv fn bulk_posts(env: AdminEnv, c: AdminCtx, t: bp.core.PostTypeDef) -> http.R
     let back = without_args(back_to(env, c, admin_url(env, list_file(t.slug))), ["_wpnonce", "action", "action2", "post[]", "post%5B%5D", "ids", "doaction"])
     if back.contains("post.php") { back = admin_url(env, list_file(t.slug)) }
     let action = bulk_action(c)
-    let posts = bp.db.get_posts_by_ids(env.rest.db, picked_posts(c))?
+    let posts = bp.db.get_posts_by_ids(picked_posts(c))?
     let done: Vec<str> = []
     let locked: i64 = 0
     for p in posts {
@@ -795,7 +795,7 @@ priv fn bulk_posts(env: AdminEnv, c: AdminCtx, t: bp.core.PostTypeDef) -> http.R
         }
         match action {
             "trash" => trash_one(env, c, p)?
-            "untrash" => if p.post_status == "trash" { let _ = bp.db.untrash_post(env.rest.db, p.id)? }
+            "untrash" => if p.post_status == "trash" { let _ = bp.db.untrash_post(p.id)? }
             "delete" => delete_one(env, c, p)?
             "edit" => if !any_arg(c, "bulk_edit").is_empty() { bulk_edit_one(env, c, t, p)? }
             _ => fail .BadRequest("Unknown action.")
@@ -835,14 +835,14 @@ priv fn bulk_edit_one(env: AdminEnv, c: AdminCtx, t: bp.core.PostTypeDef, p: bp.
     if !template.is_empty() && template != "-1" { n.page_template = if template == "default" { "" } else { clean_text(template) } }
     let parent = any_arg(c, "post_parent")
     if t.hierarchical && !parent.is_empty() && parent != "-1" && to_id(parent) != p.id { n.post_parent = to_id(parent) }
-    let saved = bp.db.update_post(env.rest.db, p, n, false, c.user.id)?
+    let saved = bp.db.update_post(p, n, false, c.user.id)?
     for x in type_taxonomies(env, t) {
         let add = if x.slug == "category" { to_ids(any_list(c, "post_category")) } else { to_ids(any_list(c, "tax_input[${x.slug}]")) }
         if add.is_empty() || !x.hierarchical { continue }
-        for old in bp.db.get_post_terms(env.rest.db, p.id, x.slug)? {
+        for old in bp.db.get_post_terms(p.id, x.slug)? {
             if !add.contains(old.term_id) { add.push(old.term_id) }
         }
-        bp.db.set_post_terms(env.rest.db, saved, x.slug, add)?
+        bp.db.set_post_terms(saved, x.slug, add)?
     }
 }
 
@@ -858,7 +858,7 @@ priv fn allowed_status(c: AdminCtx, p: bp.core.Post, wanted: str) -> str {
 /// Deletes the trash in portions, so that one click cannot hold the database for minutes.
 priv fn empty_trash(env: AdminEnv, c: AdminCtx, t: bp.core.PostTypeDef) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     need_nonce(env, c, "bulk-posts")?
-    let found = bp.db.query_posts(env.rest.db, bp.core.PostQuery { post_type: t.slug.clone(), statuses: ["trash"], orderby: "id", order: "asc", per_page: 100, no_found_rows: true })?
+    let found = bp.db.query_posts(bp.core.PostQuery { post_type: t.slug.clone(), statuses: ["trash"], orderby: "id", order: "asc", per_page: 100, no_found_rows: true })?
     let n: i64 = 0
     for p in found.items {
         if !may_delete(c, p) { continue }
@@ -875,7 +875,7 @@ priv fn empty_trash(env: AdminEnv, c: AdminCtx, t: bp.core.PostTypeDef) -> http.
 /// Terms of a taxonomy as `<option>`s, children under their parents.
 priv fn term_options(env: AdminEnv, taxonomy: str, selected: i64, except: i64) -> str needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let out = ""
-    for (t, level) in term_tree(bp.db.list_terms(env.rest.db, taxonomy, .None, .None, false, "name", "asc", 1, 1000)?.items) {
+    for (t, level) in term_tree(bp.db.list_terms(taxonomy, .None, .None, false, "name", "asc", 1, 1000)?.items) {
         if t.term_id == except { continue }
         let pad = ""
         for _ in 0..level { pad.push("&nbsp;&nbsp;&nbsp;") }
@@ -898,7 +898,7 @@ priv fn term_tree(terms: [bp.core.Term]) -> Vec<(bp.core.Term, u64)> {
 
 /// People who can be authors, as `<option>`s.
 priv fn author_options(env: AdminEnv, selected: i64) -> str needs { bp.rest.RestServices } fails { bp.core.BpError } {
-    let found = bp.db.list_users(env.rest.db, bp.db.UserQuery { roles: ["administrator", "editor", "author", "contributor"], per_page: 500 })?
+    let found = bp.db.list_users(bp.db.UserQuery { roles: ["administrator", "editor", "author", "contributor"], per_page: 500 })?
     let out = ""
     for u in found.items { out.push("\t<option value='${u.id}'${if u.id == selected { " selected='selected'" } else { "" }}>${esc(u.display_name)} (${esc(u.user_login)})</option>\n") }
     out
@@ -908,7 +908,7 @@ priv fn author_options(env: AdminEnv, selected: i64) -> str needs { bp.rest.Rest
 priv fn page_options(env: AdminEnv, post_type: str, selected: i64, statuses: [str]) -> str needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let q = bp.core.PostQuery { post_type: post_type.clone(), statuses: std.slice.to_vec(statuses), orderby: "title", order: "asc", per_page: 500, no_found_rows: true }
     let out = ""
-    for (p, level) in page_tree(bp.db.query_posts(env.rest.db, q)?.items) {
+    for (p, level) in page_tree(bp.db.query_posts(q)?.items) {
         let pad = ""
         for _ in 0..level { pad.push("&nbsp;&nbsp;&nbsp;") }
         out.push("\t<option class=\"level-$level\" value=\"${p.id}\"${if p.id == selected { " selected=\"selected\"" } else { "" }}>$pad${esc(shown_title(p))}</option>\n")
@@ -941,7 +941,7 @@ priv fn term_checklist(env: AdminEnv, x: bp.core.TaxonomyDef) -> str needs { bp.
     h.raw("\n\t\t\t\t\t\t<span class=\"title inline-edit-categories-label\">${esc(x.name)}</span>\n\t\t\t\t\t\t<input type=\"hidden\" name=\"$name\" value=\"0\" />\n\t\t\t\t\t\t<ul class=\"cat-checklist ${x.slug}-checklist\">\n\t\t\t\t\t\t\t")
     let open: u64 = 0
     let first = true
-    for (t, level) in term_tree(bp.db.list_terms(env.rest.db, x.slug, .None, .None, false, "name", "asc", 1, 1000)?.items) {
+    for (t, level) in term_tree(bp.db.list_terms(x.slug, .None, .None, false, "name", "asc", 1, 1000)?.items) {
         while open < level {
             h.raw("\n<ul class='children'>\n")
             open += 1
@@ -1013,9 +1013,9 @@ priv fn handle_upload(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.re
     if !any_arg(c, "found_post_id").is_empty() || !any_arg(c, "parent_post_id").is_empty() { return attach_media(env, c)? }
     let mode = get_arg(c, "mode")
     if mode == "grid" || mode == "list" {
-        bp.db.set_usermeta(env.rest.db, c.user.id, "${env.rest.config.table_prefix}media_library_mode", mode)?
+        bp.db.set_usermeta(c.user.id, "${env.rest.config.table_prefix}media_library_mode", mode)?
     } else {
-        let saved = bp.db.get_usermeta(env.rest.db, c.user.id, "${env.rest.config.table_prefix}media_library_mode")?
+        let saved = bp.db.get_usermeta(c.user.id, "${env.rest.config.table_prefix}media_library_mode")?
         mode = if !saved.is_empty() && saved[0] == "list" { "list" } else { "grid" }
     }
     if mode == "grid" { media_grid(env, c)? } else { media_list(env, c)? }
@@ -1041,7 +1041,7 @@ priv fn media_grid(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.
         scripts: ["media-editor", "media-audiovideo", "mce-view", "image-edit", "media-grid", "media"]
         extras: [
             ("media-grid", "var _wpMediaGridSettings = {\"adminUrl\":${js_str("${site_path(env)}wp-admin/")},\"queryVars\":$query};"),
-            ("media-views", media_views_extra(env, c, "{\"id\":0}", bp.db.get_month_counts(env.rest.db, "attachment")?)),
+            ("media-views", media_views_extra(env, c, "{\"id\":0}", bp.db.get_month_counts("attachment")?)),
         ]
         content: fill(env, c, UPLOAD_GRID, v)
         footer: media_footer(env, c)
@@ -1113,7 +1113,7 @@ priv fn media_list(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.
         q.year = .Some(month / 100)
         q.month = .Some(month % 100)
     }
-    let found = bp.db.query_posts(env.rest.db, q)?
+    let found = bp.db.query_posts(q)?
     let t = env.rest.registry.get_post_type("attachment") ?? fail .Internal("no attachment type")
     let d = row_data(env, c, t, found.items)?
     let rows = ""
@@ -1121,7 +1121,7 @@ priv fn media_list(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.
     let hidden = hidden_columns(env, c, "upload")
     let cols = media_columns()
     let months = ""
-    for m in bp.db.get_month_counts(env.rest.db, "attachment")? {
+    for m in bp.db.get_month_counts("attachment")? {
         let v = m.year * 100 + m.month
         months.push("\t\t<option ${if v == month { "selected='selected'" } else { "" }} value='${m.year}${two(m.month)}'>${month_name(m.month)} ${m.year}</option>\n")
     }
@@ -1168,7 +1168,7 @@ priv fn bulk_media(env: AdminEnv, c: AdminCtx, action: str) -> http.Response nee
     need_nonce(env, c, "bulk-media")?
     if action != "delete" { fail .BadRequest("Unknown action.") }
     let n: i64 = 0
-    for p in bp.db.get_posts_by_ids(env.rest.db, to_ids(any_list(c, "media")))? {
+    for p in bp.db.get_posts_by_ids(to_ids(any_list(c, "media")))? {
         if p.post_type != "attachment" { continue }
         delete_one(env, c, p)?
         n += 1
@@ -1183,9 +1183,9 @@ priv fn attach_media(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.res
     if target > 0 && !bp.core.user_can_edit_post(c.user, find_post(env, target)?) { fail .Forbidden("Sorry, you are not allowed to edit this post.") }
     let ids = to_ids(any_list(c, "media"))
     let n: i64 = 0
-    for p in bp.db.get_posts_by_ids(env.rest.db, ids)? {
+    for p in bp.db.get_posts_by_ids(ids)? {
         if p.post_type != "attachment" || !bp.core.user_can_edit_post(c.user, p) { continue }
-        let _ = bp.db.update_post(env.rest.db, p, bp.core.Post { post_parent: target, ..p.clone() }, false, c.user.id)?
+        let _ = bp.db.update_post(p, bp.core.Post { post_parent: target, ..p.clone() }, false, c.user.id)?
         n += 1
     }
     redirect(admin_url(env, "upload.php?${if target > 0 { "attached" } else { "detach" }}=$n"))
@@ -1236,8 +1236,8 @@ priv fn save_attachment_form(env: AdminEnv, c: AdminCtx, p: bp.core.Post) -> htt
     if !is_post(c) || p.post_type != "attachment" { return redirect(admin_url(env, "post.php?post=${p.id}&action=edit")) }
     if !bp.core.user_can_edit_post(c.user, p) { fail .Forbidden("Sorry, you are not allowed to edit this item.") }
     let n = bp.core.Post { post_title: allowed_html(c, post_arg(c, "post_title")), post_excerpt: allowed_html(c, post_arg(c, "excerpt")), post_content: allowed_html(c, post_arg(c, "content")), ..p.clone() }
-    let _ = bp.db.update_post(env.rest.db, p, n, false, c.user.id)?
-    if has_field(c.req.post, "_wp_attachment_image_alt") { bp.db.set_postmeta(env.rest.db, p.id, "_wp_attachment_image_alt", clean_text(post_arg(c, "_wp_attachment_image_alt")))? }
+    let _ = bp.db.update_post(p, n, false, c.user.id)?
+    if has_field(c.req.post, "_wp_attachment_image_alt") { bp.db.set_postmeta(p.id, "_wp_attachment_image_alt", clean_text(post_arg(c, "_wp_attachment_image_alt")))? }
     redirect(admin_url(env, "post.php?post=${p.id}&action=edit&message=4"))
 }
 
@@ -1322,7 +1322,7 @@ priv fn term_from_form(env: AdminEnv, c: AdminCtx, x: bp.core.TaxonomyDef, name:
     let n: i64 = 1
     let base = slug.clone()
     while n < 100 {
-        let .Some(other) = bp.db.get_term_by_slug(env.rest.db, slug, x.slug)? else { break }
+        let .Some(other) = bp.db.get_term_by_slug(slug, x.slug)? else { break }
         if other.term_id == t.term_id { break }
         if old.is_none() && other.name == t.name && other.parent == t.parent { fail .Conflict("A term with the name provided already exists${if x.hierarchical { " with this parent" } else { " in this taxonomy" }}.") }
         n += 1
@@ -1340,14 +1340,14 @@ priv fn handle_edit_tags(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp
     match action {
         "add-tag" => {
             if !nonce_ok(env, c, post_arg(c, "_wpnonce_add-tag"), "add-tag") { fail .Forbidden("The link you followed has expired.") }
-            let _ = bp.db.create_term(env.rest.db, term_from_form(env, c, x, post_arg(c, "tag-name"), .None)?)?
+            let _ = bp.db.create_term(term_from_form(env, c, x, post_arg(c, "tag-name"), .None)?)?
             return redirect("$here&message=1")
         }
         "editedtag" => {
             let id = to_id(post_arg(c, "tag_ID"))
             need_nonce(env, c, "update-tag_$id")?
-            let old = bp.db.get_term(env.rest.db, id, x.slug)? ?? fail .NotFound("You attempted to edit an item that does not exist. Perhaps it was deleted?")
-            let _ = bp.db.update_term(env.rest.db, term_from_form(env, c, x, post_arg(c, "name"), .Some(old))?)?
+            let old = bp.db.get_term(id, x.slug)? ?? fail .NotFound("You attempted to edit an item that does not exist. Perhaps it was deleted?")
+            let _ = bp.db.update_term(term_from_form(env, c, x, post_arg(c, "name"), .Some(old))?)?
             return redirect("$here&message=3")
         }
         "delete" | "bulk-delete" => {
@@ -1355,7 +1355,7 @@ priv fn handle_edit_tags(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp
             if id > 0 { need_nonce(env, c, "delete-tag_$id")? } else { need_nonce(env, c, "bulk-tags")? }
             let ids = to_ids(any_list(c, "delete_tags"))
             if id > 0 { ids = [id] }
-            for one in ids { bp.db.delete_term(env.rest.db, one, x.slug)? }
+            for one in ids { bp.db.delete_term(one, x.slug)? }
             return redirect("$here&message=${if id > 0 { "2" } else { "6" }}")
         }
         _ => {}
@@ -1391,7 +1391,7 @@ priv fn term_list(env: AdminEnv, c: AdminCtx, x: bp.core.TaxonomyDef, kind: str)
     let found = bp.core.PageResult<bp.core.Term> {}
     let rows = ""
     if x.hierarchical && search.is_empty() && by.is_empty() {
-        let all = bp.db.list_terms(env.rest.db, x.slug, .None, .None, false, "name", "asc", 1, 1000)?
+        let all = bp.db.list_terms(x.slug, .None, .None, false, "name", "asc", 1, 1000)?
         let tree = term_tree(all.items)
         for i in (page - 1) * count..page * count {
             if i < tree.len().to_i64() { rows.push(term_row(env, c, x, tree[i.to_u64()].0, tree[i.to_u64()].1)) }
@@ -1399,7 +1399,7 @@ priv fn term_list(env: AdminEnv, c: AdminCtx, x: bp.core.TaxonomyDef, kind: str)
         found.total = all.total
         found.total_pages = (all.total + count - 1) / count
     } else {
-        found = bp.db.list_terms(env.rest.db, x.slug, wanted, .None, false, if by.is_empty() { "name" } else { by.clone() }, order, page, count)?
+        found = bp.db.list_terms(x.slug, wanted, .None, false, if by.is_empty() { "name" } else { by.clone() }, order, page, count)?
         for t in found.items { rows.push(term_row(env, c, x, t, 0)) }
     }
     let hidden = hidden_columns(env, c, screen)
@@ -1458,7 +1458,7 @@ priv fn term_notes(env: AdminEnv, c: AdminCtx, x: bp.core.TaxonomyDef) -> str ne
     match x.slug {
         "category" => {
             let name = "Uncategorized"
-            if bp.db.get_term(env.rest.db, option_int(c, "default_category", 0), "category")? is .Some(t) { name = t.name.clone() }
+            if bp.db.get_term(option_int(c, "default_category", 0), "category")? is .Some(t) { name = t.name.clone() }
             "<div class=\"form-wrap edit-term-notes\">\n<p>\n\tDeleting a category does not delete the posts in that category. Instead, posts that were only assigned to the deleted category are set to the default category <strong>${esc(name)}</strong>. The default category cannot be deleted.</p>\n\t\t<p>\n\t\tCategories can be selectively converted to tags using the <a href=\"$import\">category to tag converter</a>.\t</p>\n\t</div>\n"
         }
         "post_tag" => "<div class=\"form-wrap edit-term-notes\">\n<p>\n\tTags can be selectively converted to categories using the <a href=\"$import\">tag to category converter</a>.\t</p>\n</div>\n\t"
@@ -1469,7 +1469,7 @@ priv fn term_notes(env: AdminEnv, c: AdminCtx, x: bp.core.TaxonomyDef) -> str ne
 priv fn handle_term(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let x = screen_taxonomy(env, c)?
     let id = to_id(get_arg(c, "tag_ID"))
-    let .Some(t) = bp.db.get_term(env.rest.db, id, x.slug)? else { fail .NotFound("You attempted to edit an item that does not exist. Perhaps it was deleted?") }
+    let .Some(t) = bp.db.get_term(id, x.slug)? else { fail .NotFound("You attempted to edit an item that does not exist. Perhaps it was deleted?") }
     let kind = term_post_type(c, x)
     let v: Map<str, str> = Map.new()
     v.insert("tag_id", "$id")
@@ -1641,13 +1641,13 @@ priv fn comment_columns() -> Vec<Col> {
 
 priv fn pending_by_post(env: AdminEnv, ids: [i64]) -> Map<i64, i64> needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let out: Map<i64, i64> = Map.new()
-    let res = env.rest.db.query("SELECT comment_post_id, count(*) FROM bp_comments WHERE comment_post_id = ANY($1::bigint[]) AND comment_approved = '0' AND comment_type NOT IN ('note', 'reaction') GROUP BY comment_post_id", [bp.db.p_ids(ids)], 0)?
+    let res = bp.db.Database.query("SELECT comment_post_id, count(*) FROM bp_comments WHERE comment_post_id = ANY($1::bigint[]) AND comment_approved = '0' AND comment_type NOT IN ('note', 'reaction') GROUP BY comment_post_id", [bp.db.p_ids(ids)], 0)?
     for r in res.rows { out.insert(bp.db.col_i64(r, 0), bp.db.col_i64(r, 1)) }
     out
 }
 
 priv fn comments_of(env: AdminEnv, user_id: i64) -> i64 needs { bp.rest.RestServices } fails { bp.core.BpError } {
-    bp.db.first_i64(env.rest.db.query("SELECT count(*) FROM bp_comments WHERE user_id = $1 AND comment_approved IN ('0', '1') AND comment_type NOT IN ('note', 'reaction')", [bp.db.p_i64(user_id)], 0)?)
+    bp.db.first_i64(bp.db.Database.query("SELECT count(*) FROM bp_comments WHERE user_id = $1 AND comment_approved IN ('0', '1') AND comment_type NOT IN ('note', 'reaction')", [bp.db.p_i64(user_id)], 0)?)
 }
 
 priv fn comment_bulk_actions(status: str) -> Vec<(str, str, str)> {
@@ -1694,13 +1694,13 @@ priv fn handle_edit_comments(env: AdminEnv, c: AdminCtx) -> http.Response needs 
     if status == "mine" { q.user_id = .Some(c.user.id) }
     if post_id > 0 { q.post_id = .Some(post_id) }
     if !search.is_empty() { q.search = .Some(search.clone()) }
-    let found = bp.db.list_comments(env.rest.db, q)?
+    let found = bp.db.list_comments(q)?
     let ids: Vec<i64> = []
     for x in found.items {
         if !ids.contains(x.comment_post_id) { ids.push(x.comment_post_id) }
     }
     let posts: Map<i64, bp.core.Post> = Map.new()
-    for p in bp.db.get_posts_by_ids(env.rest.db, ids)? { posts.insert(p.id, p.clone()) }
+    for p in bp.db.get_posts_by_ids(ids)? { posts.insert(p.id, p.clone()) }
     let waiting = pending_by_post(env, ids)?
     let hidden = hidden_columns(env, c, "edit-comments")
     let rows = ""
@@ -1709,7 +1709,7 @@ priv fn handle_edit_comments(env: AdminEnv, c: AdminCtx) -> http.Response needs 
         rows.push(comment_row(env, c, x, posts.lookup(x.comment_post_id), waiting.lookup(x.comment_post_id) ?? 0, hidden, odd))
         odd = !odd
     }
-    let counts = bp.db.get_comment_counts(env.rest.db, post_id)?
+    let counts = bp.db.get_comment_counts(post_id)?
     let types = ""
     for (value, label) in [("", "All comment types"), ("comment", "Comments"), ("pings", "Pings")] { types.push("\t<option value='$value'${if kind == value { " selected='selected'" } else { "" }}>$label</option>") }
     let clear = if (status == "spam" || status == "trash") && found.total > 0 && can(c, "moderate_comments") { "<input type=\"submit\" name=\"delete_all\" id=\"delete_all\" class=\"button apply\" value=\"${if status == "spam" { "Empty Spam" } else { "Empty Trash" }}\"  />" } else { "" }
@@ -1787,14 +1787,14 @@ priv fn set_comment_status(env: AdminEnv, cm: bp.core.Comment, action: str) -> b
         _ => fail .BadRequest("Unknown action.")
     }
     n.meta_json = if meta.is_empty() { "{}" } else { meta.encode() }
-    bp.db.update_comment(env.rest.db, n)?
+    bp.db.update_comment(n)?
 }
 
 /// Applies an action to one comment: true when this user may.
 priv fn moderate(env: AdminEnv, c: AdminCtx, id: i64, action: str) -> bool needs { bp.rest.RestServices } fails { bp.core.BpError } {
-    let .Some(cm) = bp.db.get_comment(env.rest.db, id)? else { return false }
-    if !may_edit_comment(c, bp.db.get_post(env.rest.db, cm.comment_post_id)?) { return false }
-    if action == "delete" { bp.db.delete_comment(env.rest.db, id)? } else { let _ = set_comment_status(env, cm, action)? }
+    let .Some(cm) = bp.db.get_comment(id)? else { return false }
+    if !may_edit_comment(c, bp.db.get_post(cm.comment_post_id)?) { return false }
+    if action == "delete" { bp.db.delete_comment(id)? } else { let _ = set_comment_status(env, cm, action)? }
     true
 }
 
@@ -1818,7 +1818,7 @@ priv fn bulk_comments(env: AdminEnv, c: AdminCtx, action: str, emptying: bool) -
         let status = any_arg(c, "comment_status")
         if status != "spam" && status != "trash" { fail .BadRequest("Unknown action.") }
         need_cap(c, "moderate_comments")?
-        ids = [x.comment_id for x in bp.db.list_comments(env.rest.db, bp.db.CommentQuery { status, per_page: 100, no_found_rows: true })?.items]
+        ids = [x.comment_id for x in bp.db.list_comments(bp.db.CommentQuery { status, per_page: 100, no_found_rows: true })?.items]
         verb = "delete"
     }
     let n: i64 = 0
@@ -1834,13 +1834,13 @@ priv fn handle_comment(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.r
     let id = to_id(any_arg(c, "c"))
     if id == 0 { id = to_id(any_arg(c, "comment_ID")) }
     let action = any_arg(c, "action")
-    let cm = bp.db.get_comment(env.rest.db, id)? ?? fail .NotFound("Invalid comment ID.")
-    let post = bp.db.get_post(env.rest.db, cm.comment_post_id)?
+    let cm = bp.db.get_comment(id)? ?? fail .NotFound("Invalid comment ID.")
+    let post = bp.db.get_post(cm.comment_post_id)?
     if !may_edit_comment(c, post) { fail .Forbidden("Sorry, you are not allowed to edit comments on this post.") }
     if action == "editcomment" || action.is_empty() { return comment_form(env, c, cm, post) }
     if action == "editedcomment" {
         need_nonce(env, c, "update-comment_$id")?
-        let _ = bp.db.update_comment(env.rest.db, comment_from_form(c, cm))?
+        let _ = bp.db.update_comment(comment_from_form(c, cm))?
         return redirect(admin_url(env, "edit-comments.php"))
     }
     let verb = std.text.strip_suffix(action, "comment") ?? fail .BadRequest("Unknown action.")
@@ -1907,7 +1907,7 @@ priv fn role_names(u: bp.core.User) -> str {
 /// Published posts by author, from the counters.
 priv fn post_counts(env: AdminEnv, ids: [i64]) -> Map<i64, i64> needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let out: Map<i64, i64> = Map.new()
-    let res = env.rest.db.query("SELECT post_author, sum(total)::bigint FROM bp_post_author_counts WHERE post_type = 'post' AND post_status IN ('publish', 'private') AND post_author = ANY($1::bigint[]) GROUP BY post_author", [bp.db.p_ids(ids)], 0)?
+    let res = bp.db.Database.query("SELECT post_author, sum(total)::bigint FROM bp_post_author_counts WHERE post_type = 'post' AND post_status IN ('publish', 'private') AND post_author = ANY($1::bigint[]) GROUP BY post_author", [bp.db.p_ids(ids)], 0)?
     for r in res.rows { out.insert(bp.db.col_i64(r, 0), bp.db.col_i64(r, 1)) }
     out
 }
@@ -1966,7 +1966,7 @@ priv fn handle_users(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.res
     let q = bp.db.UserQuery { orderby: by.clone(), order: order.clone(), page, per_page: count }
     if !role.is_empty() { q.roles = [role.clone()] }
     if !search.is_empty() { q.search = .Some(search.clone()) }
-    let found = bp.db.list_users(env.rest.db, q)?
+    let found = bp.db.list_users(q)?
     let ids: Vec<i64> = [u.id for u in found.items]
     let counts = post_counts(env, ids)?
     let rows = ""
@@ -2004,8 +2004,8 @@ priv fn handle_users(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.res
 }
 
 priv fn user_views(env: AdminEnv, role: str) -> str needs { bp.rest.RestServices } fails { bp.core.BpError } {
-    let res = env.rest.db.query("SELECT r, count(*) FROM bp_users, unnest(CASE WHEN roles = '{}' THEN ARRAY['none'] ELSE roles END) AS r GROUP BY r", [], 0)?
-    let total = bp.db.first_i64(env.rest.db.query("SELECT count(*) FROM bp_users", [], 0)?)
+    let res = bp.db.Database.query("SELECT r, count(*) FROM bp_users, unnest(CASE WHEN roles = '{}' THEN ARRAY['none'] ELSE roles END) AS r GROUP BY r", [], 0)?
+    let total = bp.db.first_i64(bp.db.Database.query("SELECT count(*) FROM bp_users", [], 0)?)
     let out: Vec<(str, str, bool, str)> = [("all", "users.php", role.is_empty(), "All ${count_span(total)}")]
     for k in 0..ROLES.len() {
         let (slug, name) = ROLES[ROLES.len() - 1 - k]
@@ -2032,9 +2032,9 @@ priv fn users_action(env: AdminEnv, c: AdminCtx, action: str) -> http.Response n
             for id in ids {
                 // Taking the last keys from oneself would lock everyone out.
                 if id == c.user.id && role != "administrator" { return redirect(admin_url(env, "users.php?update=err_admin_role")) }
-                let u = bp.db.get_user(env.rest.db, id)? ?? continue
+                let u = bp.db.get_user(id)? ?? continue
                 u.roles = if role == "none" { [] } else { [role.clone()] }
-                let _ = bp.db.update_user(env.rest.db, u)?
+                let _ = bp.db.update_user(u)?
             }
             redirect(admin_url(env, "users.php?update=promote"))
         }
@@ -2042,7 +2042,7 @@ priv fn users_action(env: AdminEnv, c: AdminCtx, action: str) -> http.Response n
             need_nonce(env, c, "bulk-users")?
             need_cap(c, "edit_users")?
             for id in ids {
-                if bp.db.get_user(env.rest.db, id)? is .Some(u) { send_reset_link(env, c, u)? }
+                if bp.db.get_user(id)? is .Some(u) { send_reset_link(env, c, u)? }
             }
             redirect(admin_url(env, "users.php?update=resetpassword&reset_count=${ids.len()}"))
         }
@@ -2069,22 +2069,22 @@ priv const DELETE_WITH_USER: i64 = 5000
 
 /// Their content goes to someone else, or away with them.
 priv fn delete_user_with(env: AdminEnv, c: AdminCtx, id: i64) needs { bp.rest.RestServices } fails { bp.core.BpError } {
-    if post_arg(c, "delete_option") == "reassign" { return bp.db.delete_user(env.rest.db, id, .Some(to_id(post_arg(c, "reassign_user"))))? }
-    let n = bp.db.first_i64(env.rest.db.query("SELECT COALESCE(sum(total), 0)::bigint FROM bp_post_author_counts WHERE post_author = $1", [bp.db.p_i64(id)], 0)?)
+    if post_arg(c, "delete_option") == "reassign" { return bp.db.delete_user(id, .Some(to_id(post_arg(c, "reassign_user"))))? }
+    let n = bp.db.first_i64(bp.db.Database.query("SELECT COALESCE(sum(total), 0)::bigint FROM bp_post_author_counts WHERE post_author = $1", [bp.db.p_i64(id)], 0)?)
     if n > DELETE_WITH_USER { fail .Conflict("This user has ${num(n)} posts, which is too many to delete at once. Attribute them to someone else instead.") }
     while true {
-        let res = env.rest.db.query("SELECT id FROM bp_posts WHERE post_author = $1 ORDER BY id LIMIT 200", [bp.db.p_i64(id)], 0)?
+        let res = bp.db.Database.query("SELECT id FROM bp_posts WHERE post_author = $1 ORDER BY id LIMIT 200", [bp.db.p_i64(id)], 0)?
         if res.rows.len() == 0 { break }
         let ids: Vec<i64> = [bp.db.col_i64(r, 0) for r in res.rows]
-        for p in bp.db.get_posts_by_ids(env.rest.db, ids)? { delete_one(env, c, p)? }
+        for p in bp.db.get_posts_by_ids(ids)? { delete_one(env, c, p)? }
     }
-    bp.db.delete_user(env.rest.db, id, .None)?
+    bp.db.delete_user(id, .None)?
 }
 
 priv fn confirm_user_delete(env: AdminEnv, c: AdminCtx, ids: [i64]) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let list = ""
     for id in ids {
-        if bp.db.get_user(env.rest.db, id)? is .Some(u) {
+        if bp.db.get_user(id)? is .Some(u) {
             list.push(if id == c.user.id { "<li>ID #$id: ${esc(u.user_login)} <strong>The current user will not be deleted.</strong></li>\n" } else { "<li><input type=\"hidden\" name=\"users[]\" value=\"$id\" />ID #$id: ${esc(u.user_login)}</li>\n" })
         }
     }
@@ -2143,15 +2143,15 @@ priv fn create_user_from_form(env: AdminEnv, c: AdminCtx) -> Vec<str> needs { bp
     let role = post_arg(c, "role")
     if login.is_empty() { errors.push("$ERROR Please enter a username.") }
     else if clean_login(login) != login { errors.push("$ERROR This username is invalid because it uses illegal characters. Please enter a valid username.") }
-    else if bp.db.get_user_by_login(env.rest.db, login)? is .Some(_) { errors.push("$ERROR This username is already registered. Please choose another one.") }
+    else if bp.db.get_user_by_login(login)? is .Some(_) { errors.push("$ERROR This username is already registered. Please choose another one.") }
     if pass.is_empty() { errors.push("$ERROR Please enter a password.") }
     if has_field(c.req.post, "pass2") && post_arg(c, "pass2").trim() != pass { errors.push("$ERROR Passwords do not match. Please enter the same password in both password fields.") }
     if email.is_empty() { errors.push("$ERROR Please enter an email address.") }
     else if !is_email(email) { errors.push("$ERROR The email address is not correct.") }
-    else if bp.db.get_user_by_email(env.rest.db, email)? is .Some(_) { errors.push("$ERROR This email is already registered. Please choose another one.") }
+    else if bp.db.get_user_by_email(email)? is .Some(_) { errors.push("$ERROR This email is already registered. Please choose another one.") }
     if !can(c, "promote_users") || !is_role(role) { role = option(c, "default_role") }
     if !errors.is_empty() { return errors }
-    let made = bp.db.create_user(env.rest.db, bp.core.User {
+    let made = bp.db.create_user(bp.core.User {
         user_login: login
         user_nicename: bp.core.sanitize_title(login)
         user_pass: hash_password(pass)?
@@ -2169,7 +2169,7 @@ priv fn create_user_from_form(env: AdminEnv, c: AdminCtx) -> Vec<str> needs { bp
 priv fn handle_profile(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let id = if c.req.script == "profile.php" { c.user.id } else { to_id(any_arg(c, "user_id")) }
     if c.req.script == "user-edit.php" && id == c.user.id && !is_post(c) { return redirect(admin_url(env, "profile.php")) }
-    let u = bp.db.get_user(env.rest.db, id)? ?? fail .NotFound("Invalid user ID.")
+    let u = bp.db.get_user(id)? ?? fail .NotFound("Invalid user ID.")
     if !bp.core.user_can_edit_user(c.user, id) { fail .Forbidden("Sorry, you are not allowed to edit this user.") }
     let errors: Vec<str> = []
     let cookies = ""
@@ -2178,11 +2178,11 @@ priv fn handle_profile(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.r
         let n = user_from_form(env, c, u, mut errors)?
         if errors.is_empty() {
             let changed = !post_arg(c, "pass1").trim().is_empty()
-            let saved = bp.db.update_user(env.rest.db, n)?
+            let saved = bp.db.update_user(n)?
             save_user_choices(env, c, id)?
             if changed {
                 // A new password ends every session; the one doing this goes on with fresh cookies.
-                let _ = bp.db.delete_all_user_sessions(env.rest.db, id)?
+                let _ = bp.db.delete_all_user_sessions(id)?
                 if id == c.user.id { cookies = start_session(env, c, saved, false)? }
             }
             let target = if id == c.user.id { "profile.php?updated=1" } else { "user-edit.php?user_id=$id&updated=1" }
@@ -2194,8 +2194,8 @@ priv fn handle_profile(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.r
 }
 
 priv fn save_user_choices(env: AdminEnv, c: AdminCtx, id: i64) needs { bp.rest.RestServices } fails { bp.core.BpError } {
-    bp.db.set_usermeta(env.rest.db, id, "comment_shortcuts", if post_arg(c, "comment_shortcuts") == "true" { "true" } else { "" })?
-    bp.db.set_usermeta(env.rest.db, id, "infinite_scrolling", if post_arg(c, "infinite_scrolling") == "false" { "false" } else { "true" })?
+    bp.db.set_usermeta(id, "comment_shortcuts", if post_arg(c, "comment_shortcuts") == "true" { "true" } else { "" })?
+    bp.db.set_usermeta(id, "infinite_scrolling", if post_arg(c, "infinite_scrolling") == "false" { "false" } else { "true" })?
 }
 
 priv fn user_from_form(env: AdminEnv, c: AdminCtx, u: bp.core.User, mut errors: Vec<str>) -> bp.core.User needs { bp.rest.RestServices } fails { bp.core.BpError } {
@@ -2211,7 +2211,7 @@ priv fn user_from_form(env: AdminEnv, c: AdminCtx, u: bp.core.User, mut errors: 
     if n.nickname.is_empty() { errors.push("$ERROR Please enter a nickname.") }
     if email.is_empty() { errors.push("$ERROR Please enter an email address.") }
     else if !is_email(email) { errors.push("$ERROR The email address is not correct.") }
-    else if bp.db.get_user_by_email(env.rest.db, email)? is .Some(o) && o.id != u.id { errors.push("$ERROR This email is already registered. Please choose another one.") }
+    else if bp.db.get_user_by_email(email)? is .Some(o) && o.id != u.id { errors.push("$ERROR This email is already registered. Please choose another one.") }
     else { n.user_email = email }
     let color = post_arg(c, "admin_color")
     if in_list(["modern", "fresh", "light", "blue", "coffee", "ectoplasm", "midnight", "ocean", "sunrise"], color) { n.admin_color = color }
@@ -2233,8 +2233,8 @@ priv fn user_from_form(env: AdminEnv, c: AdminCtx, u: bp.core.User, mut errors: 
 priv fn profile_page(env: AdminEnv, c: AdminCtx, u: bp.core.User, errors: [str]) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let mine = u.id == c.user.id
     let v: Map<str, str> = Map.new()
-    let shortcuts = bp.db.get_usermeta(env.rest.db, u.id, "comment_shortcuts")?
-    let scrolling = bp.db.get_usermeta(env.rest.db, u.id, "infinite_scrolling")?
+    let shortcuts = bp.db.get_usermeta(u.id, "comment_shortcuts")?
+    let scrolling = bp.db.get_usermeta(u.id, "infinite_scrolling")?
     let full = "${u.first_name} ${u.last_name}".trim()
     let names: Vec<str> = []
     for x in [u.nickname.clone(), u.user_login.clone(), u.first_name.clone(), u.last_name.clone(), full, "${u.last_name} ${u.first_name}".trim(), u.display_name.clone()] {
@@ -2278,7 +2278,7 @@ priv fn role_row(c: AdminCtx, u: bp.core.User) -> str {
 
 /// "Log Out Everywhere Else", which only works when there is somewhere else.
 priv fn sessions_row(env: AdminEnv, c: AdminCtx, u: bp.core.User) -> str needs { bp.rest.RestServices } fails { bp.core.BpError } {
-    let n = bp.db.first_i64(env.rest.db.query("SELECT count(*) FROM bp_user_sessions WHERE user_id = $1 AND expires_at > $2", [bp.db.p_i64(u.id), bp.db.p_i64(c.now)], 0)?)
+    let n = bp.db.first_i64(bp.db.Database.query("SELECT count(*) FROM bp_user_sessions WHERE user_id = $1 AND expires_at > $2", [bp.db.p_i64(u.id), bp.db.p_i64(c.now)], 0)?)
     let mine = u.id == c.user.id
     if !mine && n == 0 { return "" }
     let (off, button, about) = if mine && n <= 1 { (" disabled", "Log Out Everywhere Else", "You are only logged in at this location.") } else if mine { ("", "Log Out Everywhere Else", "Did you lose your phone or leave your account logged in at a public computer? You can log out everywhere else, and stay logged in here.") } else { ("", "Log Out Everywhere", "Log ${esc(u.display_name)} out of all locations.") }
@@ -2289,7 +2289,7 @@ priv fn sessions_row(env: AdminEnv, c: AdminCtx, u: bp.core.User) -> str needs {
 priv fn app_passwords(env: AdminEnv, c: AdminCtx, u: bp.core.User) -> str needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let intro = "<div class=\"application-passwords hide-if-no-js\" id=\"application-passwords-section\">\n\t\t\t\t\t\t\t<h2>Application Passwords</h2>\n\t\t\t\t\t\t\t<p>Application passwords allow authentication via non-interactive systems, such as XML-RPC or the REST API, without providing your actual password. Application passwords can be easily revoked. They cannot be used for traditional logins to your website.</p>\n\t\t\t\t\t\t\t"
     let rows = ""
-    for a in bp.db.list_app_passwords(env.rest.db, u.id)? {
+    for a in bp.db.list_app_passwords(u.id)? {
         rows.push("<tr data-uuid=\"${esc(a.uuid)}\"><th class='name column-name column-primary' data-colname=\"Name\">${esc(a.name)}</th><td class='created column-created' data-colname=\"Created\">${php_date("F j, Y", bp.core.unix_to_iso(a.created_at + c.tz_offset))}</td><td class='last_used column-last_used' data-colname=\"Last Used\">${if a.last_used is .Some(t) { php_date("F j, Y", bp.core.unix_to_iso(t + c.tz_offset)) } else { dash("Never") }}</td><td class='last_ip column-last_ip' data-colname=\"Last IP\">${esc(a.last_ip ?? "")}</td></tr>")
     }
     let table = if rows.is_empty() { "" } else { "<div class=\"application-passwords-list-table-wrapper\"><table class=\"wp-list-table widefat fixed striped table-view-list application-passwords-user\"><thead><tr><th scope=\"col\" id='name'>Name</th><th scope=\"col\" id='created'>Created</th><th scope=\"col\" id='last_used'>Last Used</th><th scope=\"col\" id='last_ip'>Last IP</th></tr></thead><tbody id=\"the-list\">$rows</tbody></table></div>" }
@@ -2302,7 +2302,7 @@ priv fn app_passwords(env: AdminEnv, c: AdminCtx, u: bp.core.User) -> str needs 
 // ---------------------------------------------------------------------------
 
 priv fn user_flag(env: AdminEnv, c: AdminCtx, key: str) -> str needs { bp.rest.RestServices } {
-    let v = (try bp.db.get_usermeta(env.rest.db, c.user.id, key)).ok() ?? []
+    let v = (try bp.db.get_usermeta(c.user.id, key)).ok() ?? []
     if v.is_empty() { "" } else { v[0].clone() }
 }
 
@@ -2332,14 +2332,14 @@ priv fn at_a_glance(env: AdminEnv, c: AdminCtx) -> str needs { bp.rest.RestServi
     h.raw("\t<div class=\"main\">\n\t<ul>\n\t")
     for (slug, one, many) in [("post", "Published post", "Published posts"), ("page", "Published page", "Published pages")] {
         let n: i64 = 0
-        for x in bp.db.get_status_counts(env.rest.db, slug)? {
+        for x in bp.db.get_status_counts(slug)? {
             if x.status == "publish" { n = x.total }
         }
         if n == 0 { continue }
         let text = "${if has_icons(env) { icon("menu-${slug}s", 20) } else { "" }}${num(n)} ${plural(n, one, many)}"
         h.raw(if can(c, bp.core.post_type_caps(slug).edit) { "<li class=\"$slug-count\"><a href=\"${esc_url(admin_url(env, "edit.php?post_status=publish&post_type=$slug"))}\">$text</a></li>" } else { "<li class=\"$slug-count\"><span>$text</span></li>" })
     }
-    let n = bp.db.get_comment_counts(env.rest.db, 0)?
+    let n = bp.db.get_comment_counts(0)?
     if n.approved > 0 || n.awaiting_moderation > 0 {
         let icon_ = if has_icons(env) { icon("menu-comments", 20) } else { "" }
         h.raw("\t\t<li class=\"comment-count\">\n\t\t\t<a href=\"edit-comments.php\">$icon_<span class=\"comments-count-text\">${num(n.approved)} ${plural(n.approved, "Comment", "Comments")}</span></a>\n\t\t</li>\n")
@@ -2365,7 +2365,7 @@ priv fn near_date(c: AdminCtx, iso: str) -> str {
 
 priv fn activity_posts(env: AdminEnv, c: AdminCtx, id: str, title: str, q: bp.core.PostQuery) -> str needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let items = ""
-    for p in bp.db.query_posts(env.rest.db, q)?.items {
+    for p in bp.db.query_posts(q)?.items {
         let name = esc(shown_title(p))
         let link = if bp.core.user_can_edit_post(c.user, p) { "<a href=\"${esc(admin_url(env, "post.php?post=${p.id}&action=edit"))}\" aria-label=\"Edit &#8220;$name&#8221;\">$name</a>" } else { "<a href=\"${esc_url(permalink(env, c, p))}\">$name</a>" }
         items.push("<li><span>${near_date(c, p.post_date)}</span> $link</li>")
@@ -2393,18 +2393,18 @@ priv fn activity_box(env: AdminEnv, c: AdminCtx) -> str needs { bp.rest.RestServ
     let recent = activity_posts(env, c, "published-posts", "Recently Published", bp.core.PostQuery { per_page: 5, no_found_rows: true })?
     h.raw(soon)
     h.raw(recent)
-    let found = bp.db.list_comments(env.rest.db, bp.db.CommentQuery { per_page: 5, no_found_rows: true })?.items
+    let found = bp.db.list_comments(bp.db.CommentQuery { per_page: 5, no_found_rows: true })?.items
     if !found.is_empty() {
         h.raw("<div id=\"latest-comments\" class=\"activity-block table-view-list\"><h3>Recent Comments</h3><ul id=\"the-comment-list\" data-wp-lists=\"list:comment\">\n")
         let odd = false
         for cm in found {
-            h.raw(activity_comment(env, c, cm, bp.db.get_post(env.rest.db, cm.comment_post_id)?, odd))
+            h.raw(activity_comment(env, c, cm, bp.db.get_post(cm.comment_post_id)?, odd))
             odd = !odd
         }
         h.raw("\t</ul>")
         if can(c, "edit_posts") {
             h.raw("<h3 class=\"screen-reader-text\">View more comments</h3>")
-            h.raw(comment_views(env, bp.db.get_comment_counts(env.rest.db, 0)?, comments_of(env, c.user.id)?, c.user.id, "", 0).replace("<h2 class='screen-reader-text'>Filter comments list</h2>", ""))
+            h.raw(comment_views(env, bp.db.get_comment_counts(0)?, comments_of(env, c.user.id)?, c.user.id, "", 0).replace("<h2 class='screen-reader-text'>Filter comments list</h2>", ""))
         }
         // The list's reply form, as a block instead of a table.
         let reply = fill(env, c, COMMENT_REPLY, Map.new()).replace("<table style=\"display:none;\"><tbody id=\"com-reply\"><tr id=\"replyrow\" class=\"inline-edit-row\" style=\"display:none;\"><td colspan=\"5\" class=\"colspanchange\">", "<div id=\"com-reply\" style=\"display:none;\"><div id=\"replyrow\" style=\"display:none;\">").replace("</td></tr></tbody></table>", "</div></div>")
@@ -2420,9 +2420,9 @@ priv fn activity_box(env: AdminEnv, c: AdminCtx) -> str needs { bp.rest.RestServ
 priv fn quick_draft_post(env: AdminEnv, c: AdminCtx) -> i64 needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let key = "${env.rest.config.table_prefix}dashboard_quick_press_last_post_id"
     let id = to_id(user_flag(env, c, key))
-    if id > 0 && bp.db.get_post(env.rest.db, id)? is .Some(p) && p.post_status == "auto-draft" && p.post_author == c.user.id { return id }
-    let made = bp.db.create_post(env.rest.db, bp.core.Post { post_author: c.user.id, post_status: "auto-draft", post_title: "Auto Draft", comment_status: if option(c, "default_comment_status") == "open" { "open" } else { "closed" } })?
-    bp.db.set_usermeta(env.rest.db, c.user.id, key, "${made.id}")?
+    if id > 0 && bp.db.get_post(id)? is .Some(p) && p.post_status == "auto-draft" && p.post_author == c.user.id { return id }
+    let made = bp.db.create_post(bp.core.Post { post_author: c.user.id, post_status: "auto-draft", post_title: "Auto Draft", comment_status: if option(c, "default_comment_status") == "open" { "open" } else { "closed" } })?
+    bp.db.set_usermeta(c.user.id, key, "${made.id}")?
     made.id
 }
 
@@ -2431,7 +2431,7 @@ priv fn quick_draft_box(env: AdminEnv, c: AdminCtx) -> str needs { bp.rest.RestS
     let v: Map<str, str> = Map.new()
     v.insert("draft_id", "${quick_draft_post(env, c)?}")
     let out = "\n${fill(env, c, QUICK_DRAFT, v)}\t"
-    let drafts = bp.db.query_posts(env.rest.db, bp.core.PostQuery { statuses: ["draft"], author: .Some(c.user.id), orderby: "modified", per_page: 4 })?
+    let drafts = bp.db.query_posts(bp.core.PostQuery { statuses: ["draft"], author: .Some(c.user.id), orderby: "modified", per_page: 4 })?
     if drafts.items.is_empty() {
         out.push("<div class=\"no-drafts\"><p>There are no recent drafts.</p></div>")
         return out
@@ -2460,9 +2460,9 @@ priv fn save_quick_draft(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp
     let title = allowed_html(c, post_arg(c, "post_title")).trim()
     let content = allowed_html(c, post_arg(c, "content")).trim()
     if !title.is_empty() || !content.is_empty() {
-        let saved = bp.db.update_post(env.rest.db, old, bp.core.Post { post_title: title, post_content: content, post_status: "draft", ..old.clone() }, false, c.user.id)?
+        let saved = bp.db.update_post(old, bp.core.Post { post_title: title, post_content: content, post_status: "draft", ..old.clone() }, false, c.user.id)?
         let first = option_int(c, "default_category", 0)
-        if first > 0 { bp.db.set_post_terms(env.rest.db, saved, "category", [first])? }
+        if first > 0 { bp.db.set_post_terms(saved, "category", [first])? }
     }
     html_page(200, quick_draft_box(env, c)?)
 }
@@ -2503,7 +2503,7 @@ priv fn may_see_box(c: AdminCtx, id: str) -> bool {
 
 priv fn handle_index(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let choice = get_arg(c, "welcome")
-    if choice == "0" || choice == "1" { bp.db.set_usermeta(env.rest.db, c.user.id, "show_welcome_panel", choice)? }
+    if choice == "0" || choice == "1" { bp.db.set_usermeta(c.user.id, "show_welcome_panel", choice)? }
     let closed = saved_names(user_flag(env, c, "closedpostboxes_dashboard"))
     let hidden = saved_names(user_flag(env, c, "metaboxhidden_dashboard"))
     let order = bp.blocks.J.parse(user_flag(env, c, "meta-box-order_dashboard")) ?? bp.blocks.J.obj()
@@ -2592,7 +2592,7 @@ priv fn health_tests(env: AdminEnv, c: AdminCtx) -> Vec<HealthTest> needs { bp.r
     let out: Vec<HealthTest> = []
     let version = env.assets.version.version.clone()
     out.push(HealthTest { name: "wordpress_version", label: "The interface is that of WordPress $version", status: "good", badge: "Performance", text: "Scripts, styles and blocks come from this release." })
-    let pg = bp.db.first_i64(env.rest.db.query("SELECT current_setting('server_version_num')::bigint", [], 0)?) / 10000
+    let pg = bp.db.first_i64(bp.db.Database.query("SELECT current_setting('server_version_num')::bigint", [], 0)?) / 10000
     out.push(HealthTest { name: "sql_server", label: if pg >= 18 { "PostgreSQL is up to date" } else { "PostgreSQL is older than this site needs" }, status: if pg >= 18 { "good" } else { "critical" }, badge: "Performance", text: "The database runs PostgreSQL $pg; version 18 or newer is required." })
     let secure = site_url(env).starts_with("https://")
     out.push(HealthTest { name: "https_status", label: if secure { "Your website is using an active HTTPS connection" } else { "Your website does not use HTTPS" }, status: if secure { "good" } else { "recommended" }, badge: "Security", text: "An HTTPS connection is a more secure way of browsing the web. Many services now have HTTPS as a requirement." })
@@ -2640,10 +2640,10 @@ priv fn handle_site_health(env: AdminEnv, c: AdminCtx) -> http.Response needs { 
 
 /// The Info tab.
 priv fn health_info(env: AdminEnv, c: AdminCtx) -> str needs { bp.rest.RestServices } fails { bp.core.BpError } {
-    let pg = env.rest.db.query("SELECT version(), pg_size_pretty(pg_database_size(current_database()))", [], 0)?
+    let pg = bp.db.Database.query("SELECT version(), pg_size_pretty(pg_database_size(current_database()))", [], 0)?
     let pg_text = if pg.rows.len() > 0 { bp.db.col_str(pg.rows[0], 0) } else { "" }
     let pg_size = if pg.rows.len() > 0 { bp.db.col_str(pg.rows[0], 1) } else { "" }
-    let stats = env.rest.db.stats()
+    let stats = bp.db.Database.pool_stats()
     let _ = stats
     let sections: Vec<(str, str, Vec<(str, str)>)> = [
         ("wp-core", "WordPress", [("Version", env.assets.version.version.clone()), ("BloodPress version", bp.core.VERSION), ("Site Language", "en_US"), ("Home URL", home_url(env)), ("Site URL", site_url(env)), ("Permalink structure", option(c, "permalink_structure")), ("Is this site using HTTPS?", if site_url(env).starts_with("https://") { "Yes" } else { "No" }), ("Can anyone register on this site?", if option(c, "users_can_register") == "1" { "Yes" } else { "No" }), ("Default comment status", option(c, "default_comment_status"))]),
@@ -2789,7 +2789,7 @@ priv fn handle_themes(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.re
         need_cap(c, "switch_themes")?
         let t = theme_info(env, slug)
         if t.name.is_empty() { fail .NotFound("The requested theme does not exist.") }
-        for (name, value) in [("template", slug.clone()), ("stylesheet", slug.clone()), ("current_theme", t.name.clone())] { bp.db.set_option(env.rest.db, name, value, true)? }
+        for (name, value) in [("template", slug.clone()), ("stylesheet", slug.clone()), ("current_theme", t.name.clone())] { bp.db.set_option(name, value, true)? }
         return redirect(admin_url(env, "themes.php?activated=true"))
     }
     let active = theme_slug(env, c)
@@ -2854,7 +2854,7 @@ priv fn theme_json(env: AdminEnv, c: AdminCtx, t: ThemeInfo, active: bool) -> st
 priv fn save_plugins(env: AdminEnv, files: [str]) needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let j = bp.blocks.J.list()
     for f in files { j.items.push(bp.blocks.J.str(f)) }
-    bp.db.set_option(env.rest.db, "active_plugins", j.encode(), true)?
+    bp.db.set_option("active_plugins", j.encode(), true)?
 }
 
 priv fn handle_plugins(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices, AdminPlugins } fails { bp.core.BpError } {
@@ -2953,7 +2953,7 @@ priv fn handle_export(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.re
     v.insert("opts_page_author", authors)
     for kind in ["post", "page", "attachment"] {
         let months = ""
-        for m in bp.db.get_month_counts(env.rest.db, kind)? { months.push("<option value=\"${m.year}-${two(m.month)}\">${month_name(m.month)} ${m.year}</option>") }
+        for m in bp.db.get_month_counts(kind)? { months.push("<option value=\"${m.year}-${two(m.month)}\">${month_name(m.month)} ${m.year}</option>") }
         v.insert("months_$kind", months)
     }
     let custom = ""
@@ -3014,13 +3014,13 @@ priv fn export_query(env: AdminEnv, c: AdminCtx) -> bp.core.PostQuery fails { bp
 /// `export_wp()`: a WXR 1.2 file.
 priv fn export_file(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let q = export_query(env, c)?
-    let page = bp.db.query_posts(env.rest.db, q)?
+    let page = bp.db.query_posts(q)?
     if page.total > EXPORT_LIMIT { fail .BadRequest("That is ${num(page.total)} items. An export file holds up to ${num(EXPORT_LIMIT)}; choose a kind of content and a shorter date range.") }
     let h = bp.core.HtmlBuf.with_capacity(1048576)
     let blog = esc(blog_name(c, env))
     h.raw("<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n<!-- This is a WordPress eXtended RSS file generated by WordPress as an export of your site. -->\n<!-- generator=\"WordPress/${env.assets.version.version}\" created=\"${local_now(c).replace("T", " ")}\" -->\n<rss version=\"2.0\"\n\txmlns:excerpt=\"http://wordpress.org/export/1.2/excerpt/\"\n\txmlns:content=\"http://purl.org/rss/1.0/modules/content/\"\n\txmlns:wfw=\"http://wellformedweb.org/CommentAPI/\"\n\txmlns:dc=\"http://purl.org/dc/elements/1.1/\"\n\txmlns:wp=\"http://wordpress.org/export/1.2/\"\n>\n\n<channel>\n\t<title>$blog</title>\n\t<link>${esc(home_url(env))}</link>\n\t<description>${esc(option(c, "blogdescription"))}</description>\n\t<pubDate>${bp.core.unix_to_rfc2822(c.now)}</pubDate>\n\t<language>en-US</language>\n\t<wp:wxr_version>1.2</wp:wxr_version>\n\t<wp:base_site_url>${esc(site_url(env))}</wp:base_site_url>\n\t<wp:base_blog_url>${esc(home_url(env))}</wp:base_blog_url>\n\n")
     let logins: Map<i64, str> = Map.new()
-    let people = env.rest.db.query("SELECT DISTINCT u.id, u.user_login, u.user_email, u.display_name, u.first_name, u.last_name FROM bp_users u JOIN bp_post_author_counts n ON n.post_author = u.id AND n.total > 0 ORDER BY u.id", [], 0)?
+    let people = bp.db.Database.query("SELECT DISTINCT u.id, u.user_login, u.user_email, u.display_name, u.first_name, u.last_name FROM bp_users u JOIN bp_post_author_counts n ON n.post_author = u.id AND n.total > 0 ORDER BY u.id", [], 0)?
     for r in people.rows {
         logins.insert(bp.db.col_i64(r, 0), bp.db.col_str(r, 1))
         h.raw("\t<wp:author><wp:author_id>${bp.db.col_i64(r, 0)}</wp:author_id><wp:author_login>${cdata(bp.db.col_str(r, 1))}</wp:author_login><wp:author_email>${cdata(bp.db.col_str(r, 2))}</wp:author_email><wp:author_display_name>${cdata(bp.db.col_str(r, 3))}</wp:author_display_name><wp:author_first_name>${cdata(bp.db.col_str(r, 4))}</wp:author_first_name><wp:author_last_name>${cdata(bp.db.col_str(r, 5))}</wp:author_last_name></wp:author>\n")
@@ -3031,7 +3031,7 @@ priv fn export_file(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest
         for p in page.items { export_item(env, c, p, logins.lookup(p.post_author) ?? "", mut h)? }
         if at >= page.total_pages || page.items.is_empty() { break }
         at += 1
-        page = bp.db.query_posts(env.rest.db, bp.core.PostQuery { page: at, ..q.clone() })?
+        page = bp.db.query_posts(bp.core.PostQuery { page: at, ..q.clone() })?
     }
     h.raw("\t\t\t\t</channel>\n</rss>\n")
     let name = bp.core.sanitize_title(blog_name(c, env))
@@ -3044,10 +3044,10 @@ priv fn export_terms(env: AdminEnv, mut h: bp.core.HtmlBuf) needs { bp.rest.Rest
     for x in env.rest.registry.taxonomies {
         let at: i64 = 1
         while true {
-            let found = bp.db.list_terms(env.rest.db, x.slug, .None, .None, false, "id", "asc", at, 500)?
+            let found = bp.db.list_terms(x.slug, .None, .None, false, "id", "asc", at, 500)?
             for t in found.items {
                 let parent_slug = ""
-                if t.parent > 0 && bp.db.get_term(env.rest.db, t.parent, x.slug)? is .Some(p) { parent_slug = p.slug.clone() }
+                if t.parent > 0 && bp.db.get_term(t.parent, x.slug)? is .Some(p) { parent_slug = p.slug.clone() }
                 h.raw(match x.slug {
                     "category" => "\t<wp:category><wp:term_id>${t.term_id}</wp:term_id><wp:category_nicename>${cdata(t.slug)}</wp:category_nicename><wp:category_parent>${cdata(parent_slug)}</wp:category_parent><wp:cat_name>${cdata(t.name)}</wp:cat_name></wp:category>\n"
                     "post_tag" => "\t<wp:tag><wp:term_id>${t.term_id}</wp:term_id><wp:tag_slug>${cdata(t.slug)}</wp:tag_slug><wp:tag_name>${cdata(t.name)}</wp:tag_name></wp:tag>\n"
@@ -3069,16 +3069,16 @@ priv fn export_item(env: AdminEnv, c: AdminCtx, p: bp.core.Post, login: str, mut
     if p.post_type == "attachment" { h.raw("\t\t<wp:attachment_url>${cdata(load_media(env, p)?.url)}</wp:attachment_url>\n") }
     for x in env.rest.registry.taxonomies {
         if !x.object_types.contains(p.post_type) { continue }
-        for t in bp.db.get_post_terms(env.rest.db, p.id, x.slug)? { h.raw("\t\t<category domain=\"${x.slug}\" nicename=\"${esc(t.slug)}\">${cdata(t.name)}</category>\n") }
+        for t in bp.db.get_post_terms(p.id, x.slug)? { h.raw("\t\t<category domain=\"${x.slug}\" nicename=\"${esc(t.slug)}\">${cdata(t.name)}</category>\n") }
     }
     if p.featured_media > 0 { h.raw("\t\t<wp:postmeta>\n\t\t<wp:meta_key>${cdata("_thumbnail_id")}</wp:meta_key>\n\t\t<wp:meta_value>${cdata("${p.featured_media}")}</wp:meta_value>\n\t\t</wp:postmeta>\n") }
-    for m in bp.db.get_all_postmeta(env.rest.db, p.id)? {
+    for m in bp.db.get_all_postmeta(p.id)? {
         if m.meta_key == "_edit_lock" { continue }
         h.raw("\t\t<wp:postmeta>\n\t\t<wp:meta_key>${cdata(m.meta_key)}</wp:meta_key>\n\t\t<wp:meta_value>${cdata(m.meta_value)}</wp:meta_value>\n\t\t</wp:postmeta>\n")
     }
     let at: i64 = 1
     while p.comment_count > 0 {
-        let found = bp.db.list_comments(env.rest.db, bp.db.CommentQuery { post_id: .Some(p.id), status: "any", orderby: "id", order: "asc", page: at, per_page: 200 })?
+        let found = bp.db.list_comments(bp.db.CommentQuery { post_id: .Some(p.id), status: "any", orderby: "id", order: "asc", page: at, per_page: 200 })?
         for cm in found.items {
             if cm.comment_approved == "spam" { continue }
             h.raw("\t\t<wp:comment>\n\t\t\t<wp:comment_id>${cm.comment_id}</wp:comment_id>\n\t\t\t<wp:comment_author>${cdata(cm.comment_author)}</wp:comment_author>\n\t\t\t<wp:comment_author_email>${cdata(cm.comment_author_email)}</wp:comment_author_email>\n\t\t\t<wp:comment_author_url>${esc(cm.comment_author_url)}</wp:comment_author_url>\n\t\t\t<wp:comment_author_IP>${cdata(cm.comment_author_ip)}</wp:comment_author_IP>\n\t\t\t<wp:comment_date>${cdata(cm.comment_date.replace("T", " "))}</wp:comment_date>\n\t\t\t<wp:comment_date_gmt>${cdata(cm.comment_date_gmt.replace("T", " "))}</wp:comment_date_gmt>\n\t\t\t<wp:comment_content>${cdata(cm.comment_content)}</wp:comment_content>\n\t\t\t<wp:comment_approved>${cdata(cm.comment_approved)}</wp:comment_approved>\n\t\t\t<wp:comment_type>${cdata(cm.comment_type)}</wp:comment_type>\n\t\t\t<wp:comment_parent>${cm.comment_parent}</wp:comment_parent>\n\t\t\t<wp:comment_user_id>${cm.user_id}</wp:comment_user_id>\n\t\t</wp:comment>\n")

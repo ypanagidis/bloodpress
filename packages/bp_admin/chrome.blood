@@ -378,7 +378,7 @@ priv fn zone_offset(env: AdminEnv, options: Map<str, str>) -> i64 needs { bp.res
         let hours = std.num.parse_f64(options.lookup_str("gmt_offset") ?? "0") catch { std.Malformed { .. } => 0.0 }
         return std.num.clamp((hours * 3600.0).to_i64(), -50400, 50400)
     }
-    let res = try env.rest.db.query("SELECT EXTRACT(EPOCH FROM ((now() AT TIME ZONE $1) - (now() AT TIME ZONE 'UTC')))::bigint", [bp.db.p_str(zone)], 0)
+    let res = try bp.db.Database.query("SELECT EXTRACT(EPOCH FROM ((now() AT TIME ZONE $1) - (now() AT TIME ZONE 'UTC')))::bigint", [bp.db.p_str(zone)], 0)
     match res {
         .Ok(r) => bp.db.first_i64(r)
         .Err(_) => 0
@@ -681,9 +681,9 @@ priv fn error_page(e: bp.core.BpError) -> http.Response {
 priv fn session_user(env: AdminEnv, raw: str, scheme: str, now: i64) -> Option<(bp.core.User, str)> needs { bp.rest.RestServices } fails { bp.core.BpError } {
     if raw.len() > 4096 { return .None }
     let .Some(parts) = bp.core.parse_auth_cookie(raw) else { return .None }
-    let .Some(user) = bp.db.get_user_by_login(env.rest.db, parts.0)? else { return .None }
+    let .Some(user) = bp.db.get_user_by_login(parts.0)? else { return .None }
     let .Some(token) = bp.core.verify_auth_cookie(raw, user, scheme, now) else { return .None }
-    let .Some(s) = bp.db.get_session(env.rest.db, bp.core.sha256_hex(std.bytes.of_str(token)), now)? else { return .None }
+    let .Some(s) = bp.db.get_session(bp.core.sha256_hex(std.bytes.of_str(token)), now)? else { return .None }
     if s.user_id != user.id { return .None }
     .Some((user, token))
 }
@@ -705,7 +705,7 @@ priv fn unix_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_
 
 /// A context for someone who is not logged in.
 priv fn guest_ctx(env: AdminEnv, move r: AdminRequest) -> AdminCtx needs { bp.rest.RestServices } fails { bp.core.BpError } {
-    let options = bp.db.load_autoload_options(env.rest.db)?
+    let options = bp.db.load_autoload_options()?
     let tz_offset = zone_offset(env, options)
     AdminCtx { req: r, now: unix_now(), tz_offset, options }
 }
@@ -718,7 +718,7 @@ priv fn user_ctx(env: AdminEnv, move r: AdminRequest, any_cookie: bool) -> Optio
     c.user = found.0.clone()
     env.rest.registry.grant_role_caps(mut c.user)
     c.token = found.1.clone()
-    if can(c, "edit_posts") { c.pending_comments = bp.db.get_comment_counts(env.rest.db, 0)?.awaiting_moderation }
+    if can(c, "edit_posts") { c.pending_comments = bp.db.get_comment_counts(0)?.awaiting_moderation }
     .Some(c)
 }
 
@@ -1139,8 +1139,8 @@ priv fn default_inlines(env: AdminEnv, c: AdminCtx, menu: [MenuItem]) -> Vec<Inl
     let dow = to_id(option(c, "start_of_week"))
     let zone = option(c, "timezone_string")
     let abbr = if zone == "UTC" { "UTC" } else { "" }
-    let prefs = (try bp.db.get_usermeta(env.rest.db, c.user.id, "${env.rest.config.table_prefix}persisted_preferences")).ok() ?? []
-    if prefs.is_empty() { prefs = (try bp.db.get_usermeta(env.rest.db, c.user.id, "persisted_preferences")).ok() ?? [] }
+    let prefs = (try bp.db.get_usermeta(c.user.id, "${env.rest.config.table_prefix}persisted_preferences")).ok() ?? []
+    if prefs.is_empty() { prefs = (try bp.db.get_usermeta(c.user.id, "persisted_preferences")).ok() ?? [] }
     let saved = if prefs.is_empty() { "[]" } else { prefs[0].clone() }
     let server_data = if bp.blocks.J.parse(saved) is .Some(j) && j.is_arr() { script_json(j.encode()) } else { "[]" }
     let root = js_str(rest_root(env))

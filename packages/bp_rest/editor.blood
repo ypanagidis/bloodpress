@@ -164,7 +164,7 @@ priv fn block_types_out(x: Cx, r: Req) -> Out needs { RestServices } fails { Res
 priv fn permit_renderer(x: Cx, r: Req) needs { RestServices } fails { RestErr, bp.core.BpError } {
     let id = p_int(r, "post_id")
     if id > 0 {
-        let p = bp.db.get_post(x.env.db, id)?
+        let p = bp.db.get_post(id)?
         let may = if p is .Some(v) { can_edit(x, v) } else { false }
         if !may { fail refuse(x, "block_cannot_read", "Sorry, you are not allowed to read blocks of this post.") }
         return
@@ -189,13 +189,13 @@ priv fn block_preview(x: Cx, r: Req) -> Out needs { RestServices } fails { RestE
     }
     let b = bp.blocks.Block { name, attrs_json: with_defaults(x, name, attrs).encode() }
     let ctx = bp.blocks.RenderContext { site: x.env.config.clone(), now: x.now }
-    if p_int(r, "post_id") > 0 { if bp.db.get_post(x.env.db, p_int(r, "post_id"))? is .Some(p) {
-        if bp.db.get_user(x.env.db, p.post_author)? is .Some(u) {
+    if p_int(r, "post_id") > 0 { if bp.db.get_post(p_int(r, "post_id"))? is .Some(p) {
+        if bp.db.get_user(p.post_author)? is .Some(u) {
             ctx.author_name = u.display_name.clone()
             ctx.authors.insert(u.id, bp.blocks.RenderAuthor { name: u.display_name.clone(), slug: u.user_nicename.clone(), bio: u.description.clone(), avatar_url: avatar_urls(u.user_email).str_at(["48"]) })
         }
         let terms: Vec<bp.core.Term> = []
-        for t in ["category", "post_tag"] { for one in bp.db.get_post_terms(x.env.db, p.id, t)? { terms.push(one.clone()) } }
+        for t in ["category", "post_tag"] { for one in bp.db.get_post_terms(p.id, t)? { terms.push(one.clone()) } }
         ctx.post_terms.insert(p.id, terms)
         ctx.post = .Some(p)
     } }
@@ -389,9 +389,9 @@ priv fn permit_fallback(x: Cx, r: Req) fails { RestErr } {
 
 /// `WP_Navigation_Fallback::get_fallback()`: the latest menu, else one listing the site's pages.
 priv fn fallback_out(x: Cx, r: Req) -> Out needs { RestServices } fails { bp.core.BpError } {
-    let found = bp.db.query_posts(x.env.db, bp.core.PostQuery { post_type: "wp_navigation", per_page: 1, no_found_rows: true })?.items
+    let found = bp.db.query_posts(bp.core.PostQuery { post_type: "wp_navigation", per_page: 1, no_found_rows: true })?.items
     let p = if found.len() > 0 { found[0].clone() } else {
-        let made = bp.db.create_post(x.env.db, bp.core.Post { post_type: "wp_navigation", post_author: uid(x), post_status: "publish", post_title: "Navigation", post_name: "navigation", post_content: "<!-- wp:page-list /-->", comment_status: "closed", ping_status: "closed" })?
+        let made = bp.db.create_post(bp.core.Post { post_type: "wp_navigation", post_author: uid(x), post_status: "publish", post_title: "Navigation", post_name: "navigation", post_content: "<!-- wp:page-list /-->", comment_status: "closed", ping_status: "closed" })?
         settle_identity(x, mut made)?
         posts_changed(x)
         made

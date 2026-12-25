@@ -7,7 +7,7 @@ namespace bp.front
 /// Blocks whose HTML depends on the post around them.
 const POST_BLOCKS: [str; 6] = ["core/avatar", "core/post-author-biography", "core/post-comments-count", "core/post-comments-link", "core/post-time-to-read", "bp/comments-cta"]
 
-priv fn own_block(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Block, a: bp.blocks.J, pl: Place) -> bp.blocks.Block needs { bp.db.Io, bp.core.Secrets } fails { bp.core.BpError } {
+priv fn own_block(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Block, a: bp.blocks.J, pl: Place) -> bp.blocks.Block needs { bp.db.Database, bp.db.Io, bp.core.Secrets } fails { bp.core.BpError } {
     let by_comment = pl.comment.is_some() && x.name == "core/avatar"
     if in_list(POST_BLOCKS, x.name) && !by_comment && !a.has("userId") {
         let class = if x.name == "core/avatar" { "" } else { text_class(a) }
@@ -16,14 +16,14 @@ priv fn own_block(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Bloc
             let (before, link, after) = slot_parts(mut b, x.name, a, wrap)
             return bp.blocks.Block { name: x.name.clone(), attrs_json: x.attrs_json.clone(), inner_blocks: [link], inner_content: [.Some(before), .None, .Some(after)] }
         }
-        if pl.post is .Some(p) { return finished(x, post_block_html(env, info, x.name, a, wrap, p, load_facts(env.db, env.registry, [p.to_owned()], false)?)) }
+        if pl.post is .Some(p) { return finished(x, post_block_html(env, info, x.name, a, wrap, p, load_facts(env.registry, [p.to_owned()], false)?)) }
         if x.name == "core/avatar" { if info.author is .Some(u) { return finished(x, avatar_block(env, a, wrap, u.display_name, u.user_email, author_url(u.user_nicename, u.id, env.config))) } }
         return finished(x, "")
     }
     if pl.comment is .Some(c) { if x.name == "core/avatar" || x.name.starts_with("core/comment-") { return finished(x, comment_block_html(env, info, b, x.name, a, c, pl)) } }
     let html = match x.name {
         "core/avatar" => {
-            let users = load_authors(env.db, [a.i64_or("userId", 0)])?
+            let users = load_authors([a.i64_or("userId", 0)])?
             if users.lookup(a.i64_or("userId", 0)) is .Some(u) { avatar_block(env, a, wrapper_attrs(env.theme, x.name, a, ""), u.name, u.email, author_url(u.slug, u.id, env.config)) } else { "" }
         }
         "core/social-link" => social_link(env, a, pl)
@@ -256,22 +256,22 @@ priv fn term_block(env: FrontEnv, info: PageInfo, name: str, a: bp.blocks.J) -> 
 }
 
 /// The post before or after this one, by date.
-priv fn neighbour(db: bp.db.Db, p: bp.core.Post, next: bool) -> Option<bp.core.Post> needs { bp.db.Io } fails { bp.core.BpError } { if neighbour_id(db, p, next)? is .Some(id) { bp.db.get_post(db, id)? } else { .None } }
-pub fn neighbour_id(db: bp.db.Db, p: bp.core.Post, next: bool) -> Option<i64> needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn neighbour(p: bp.core.Post, next: bool) -> Option<bp.core.Post> needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } { if neighbour_id(p, next)? is .Some(id) { bp.db.get_post(id)? } else { .None } }
+pub fn neighbour_id(p: bp.core.Post, next: bool) -> Option<i64> needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     let sql = if next { "SELECT id FROM bp_posts WHERE post_type = $1 AND post_status = 'publish' AND (post_date, id) > (SELECT post_date, id FROM bp_posts WHERE id = $2) ORDER BY post_date, id LIMIT 1" } else { "SELECT id FROM bp_posts WHERE post_type = $1 AND post_status = 'publish' AND (post_date, id) < (SELECT post_date, id FROM bp_posts WHERE id = $2) ORDER BY post_date DESC, id DESC LIMIT 1" }
-    let res = db.query(sql, [bp.db.p_str(p.post_type), bp.db.p_i64(p.id)], 0)?
+    let res = bp.db.Database.query(sql, [bp.db.p_str(p.post_type), bp.db.p_i64(p.id)], 0)?
     if res.rows.len() == 0 { .None } else { .Some(bp.db.col_i64(res.rows[0], 0)) }
 }
 
-priv fn neighbour_link(env: FrontEnv, a: bp.blocks.J, pl: Place) -> str needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn neighbour_link(env: FrontEnv, a: bp.blocks.J, pl: Place) -> str needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     let .Some(here) = pl.post else { return "" }
     if pl.in_loop { return "" }
     let next = a.s("type") != "previous"
     let kind = if next { "next" } else { "previous" }
     let align = a.s("textAlign")
     let wrap = wrapper_attrs(env.theme, "core/post-navigation-link", a, "post-navigation-link-$kind${if align.len() > 0 { " has-text-align-$align" } else { "" }}")
-    let .Some(p) = neighbour(env.db, here, next)? else { return "<div $wrap></div>" }
-    let facts = load_facts(env.db, env.registry, [p.clone()], false)?
+    let .Some(p) = neighbour(here, next)? else { return "<div $wrap></div>" }
+    let facts = load_facts(env.registry, [p.clone()], false)?
     let own = bp.core.kses_post(a.s("label"))
     let title = title_of(p)
     let link = if own.len() > 0 { own.clone() } else if next { "Next" } else { "Previous" }
@@ -302,10 +302,10 @@ const DOWN_ICON: str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="12" hei
 /// More pages than this in a menu help nobody.
 priv const MAX_MENU_PAGES: i64 = 500
 
-priv fn menu_pages(env: FrontEnv, mut b: Build) -> Vec<PageRow> needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn menu_pages(env: FrontEnv, mut b: Build) -> Vec<PageRow> needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     if b.pages is .Some(rows) { return rows.clone() }
     let sql = "WITH RECURSIVE p AS (SELECT id, post_parent, post_title, post_name::text AS path, menu_order, 1 AS depth FROM bp_posts WHERE post_type = 'page' AND post_status = 'publish' AND post_parent = 0 UNION ALL SELECT c.id, c.post_parent, c.post_title, p.path || '/' || c.post_name, c.menu_order, p.depth + 1 FROM p JOIN bp_posts c ON c.post_parent = p.id AND c.post_type = 'page' AND c.post_status = 'publish' WHERE p.depth < 12) SELECT id, post_parent, post_title, path FROM p ORDER BY menu_order, post_title, id LIMIT $MAX_MENU_PAGES"
-    let res = env.db.query(sql, [], 0)?
+    let res = bp.db.Database.query(sql, [], 0)?
     let rows: Vec<PageRow> = []
     for r in res.rows { rows.push(PageRow { id: bp.db.col_i64(r, 0), parent: bp.db.col_i64(r, 1), title: bp.db.col_str(r, 2), path: bp.db.col_str(r, 3) }) }
     b.pages = .Some(rows.clone())
@@ -322,7 +322,7 @@ struct MenuStyle {
     overlay: str
 }
 
-priv fn page_list(env: FrontEnv, info: PageInfo, mut b: Build, a: bp.blocks.J, pl: Place) -> str needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn page_list(env: FrontEnv, info: PageInfo, mut b: Build, a: bp.blocks.J, pl: Place) -> str needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     let rows = menu_pages(env, mut b)?
     if rows.len() == 0 { return "" }
     let nav = pl.nav
@@ -406,10 +406,10 @@ priv fn loginout(env: FrontEnv, info: PageInfo, a: bp.blocks.J) -> str needs { b
 // Lists.
 
 /// `wp_get_archives()` by month or year.
-priv fn archives(env: FrontEnv, a: bp.blocks.J) -> str needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn archives(env: FrontEnv, a: bp.blocks.J) -> str needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     let yearly = a.s("type") == "yearly"
     let rows: Vec<(str, str, i64)> = []
-    for m in bp.db.get_month_counts(env.db, "post")? {
+    for m in bp.db.get_month_counts("post")? {
         if m.total <= 0 { continue }
         if yearly {
             let n = rows.len()
@@ -433,11 +433,11 @@ priv fn archives(env: FrontEnv, a: bp.blocks.J) -> str needs { bp.db.Io } fails 
 }
 
 /// `wp_tag_cloud()`: the most used terms by name, larger ones for more posts.
-priv fn tag_cloud(env: FrontEnv, a: bp.blocks.J) -> str needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn tag_cloud(env: FrontEnv, a: bp.blocks.J) -> str needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     let taxonomy = if a.s("taxonomy").len() > 0 { a.s("taxonomy") } else { "post_tag" }
     let .Some(d) = env.registry.get_taxonomy(taxonomy) else { return "" }
     if !d.public { return "" }
-    let found = bp.db.list_terms(env.db, taxonomy, .None, .None, true, "count", "desc", 1, std.num.clamp(a.i64_or("numberOfTags", 45), 1, 100))?.items
+    let found = bp.db.list_terms(taxonomy, .None, .None, true, "count", "desc", 1, std.num.clamp(a.i64_or("numberOfTags", 45), 1, 100))?.items
     if found.len() == 0 { return "" }
     let least = found[0].count
     let most = found[0].count
@@ -457,7 +457,7 @@ priv fn tag_cloud(env: FrontEnv, a: bp.blocks.J) -> str needs { bp.db.Io } fails
     for i in 0..found.len() {
         let t = found[i]
         let size = small + (log_count(t.count) - low) * ((large - small) / spread)
-        let up = term_ancestors(env.db, [t.parent])?
+        let up = term_ancestors([t.parent])?
         links.push("<a href=\"${esc_url(term_url(t, up, env.config, env.registry))}\" class=\"tag-cloud-link tag-link-${t.term_id} tag-link-position-${i + 1}\" style=\"font-size: $size$unit;\" aria-label=\"${esc(t.name)} (${thousands(t.count)} item${if t.count == 1 { "" } else { "s" }})\">${esc(t.name)}${if a.truthy("showTagCounts") { "<span class=\"tag-link-count\"> (${t.count})</span>" } else { "" }}</a>")
     }
     "<p ${wrapper_attrs(env.theme, "core/tag-cloud", a, "")}>${std.text.join(links, "\n")}</p>"

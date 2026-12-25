@@ -209,7 +209,7 @@ priv fn settings_out(x: Cx, r: Req) -> Out needs { RestServices } fails { bp.cor
     let schema = settings_schema()
     let names: Vec<str> = []
     for s in SETTINGS { names.push(s.1.clone()) }
-    let res = x.env.db.query("SELECT option_name, option_value FROM bp_options WHERE option_name = ANY($1::text[])", [bp.db.p_strs(names)], 0)?
+    let res = bp.db.Database.query("SELECT option_name, option_value FROM bp_options WHERE option_name = ANY($1::text[])", [bp.db.p_strs(names)], 0)?
     let stored: Map<str, str> = Map.new()
     for row in res.rows { stored.insert(bp.db.col_str(row, 0), bp.db.col_str(row, 1)) }
     let j = bp.blocks.J.obj()
@@ -250,13 +250,13 @@ priv fn save_settings(x: Cx, r: Req) -> Out needs { RestServices } fails { RestE
         match r.p.get(s.0) {
             .Some(v) => {
                 if s.0 == "timezone" && v.text.len() > 0 {
-                    let known = x.env.db.query("SELECT 1 FROM pg_timezone_names WHERE name = $1", [bp.db.p_str(v.text)], 0)?
+                    let known = bp.db.Database.query("SELECT 1 FROM pg_timezone_names WHERE name = $1", [bp.db.p_str(v.text)], 0)?
                     // `sanitize_option()` keeps the old zone when the new one does not exist.
                     if known.rows.len() == 0 { continue }
                 }
-                bp.db.set_option(x.env.db, s.1, clean_setting(s.0, v), true)?
+                bp.db.set_option(s.1, clean_setting(s.0, v), true)?
             }
-            .None => { let _ = bp.db.delete_option(x.env.db, s.1)? }
+            .None => { let _ = bp.db.delete_option(s.1)? }
         }
     }
     for g in ["options", "pages", "posts"] { bp.db.ObjectCache.flush_group(g) }
@@ -306,11 +306,11 @@ priv fn search_posts(x: Cx, r: Req, subtype: Vec<str>, any: bool, page: i64, per
     if p_ints(r, "include").len() > 0 { q.text.push(" AND p.id = ANY(${bind(mut q, bp.db.p_ids(p_ints(r, "include")))}::bigint[])") }
     if p_ints(r, "exclude").len() > 0 { q.text.push(" AND p.id <> ALL(${bind(mut q, bp.db.p_ids(p_ints(r, "exclude")))}::bigint[])") }
     search_filter(mut q, r)
-    let total = bp.db.first_i64(x.env.db.query("SELECT count(*) FROM bp_posts p WHERE ${q.text}", q.params, 0)?)
+    let total = bp.db.first_i64(bp.db.Database.query("SELECT count(*) FROM bp_posts p WHERE ${q.text}", q.params, 0)?)
     // Titles that match come first.
     let best = if text.trim().len() > 0 { "(bp_norm_text(p.post_title) LIKE '%' || bp_norm_text(${bind(mut q, bp.db.p_str(text.trim().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")))}) || '%') DESC, " } else { "" }
-    let ids = x.env.db.query("SELECT p.id FROM bp_posts p WHERE ${q.text} ORDER BY ${best}p.post_date DESC, p.id DESC LIMIT $per_page OFFSET ${std.i64.saturating_mul(page - 1, per_page)}", q.params, 0)?
-    for p in bp.db.get_posts_by_ids(x.env.db, [bp.db.col_i64(row, 0) for row in ids.rows])? {
+    let ids = bp.db.Database.query("SELECT p.id FROM bp_posts p WHERE ${q.text} ORDER BY ${best}p.post_date DESC, p.id DESC LIMIT $per_page OFFSET ${std.i64.saturating_mul(page - 1, per_page)}", q.params, 0)?
+    for p in bp.db.get_posts_by_ids([bp.db.col_i64(row, 0) for row in ids.rows])? {
         let self_link = Link { allow: post_methods(x, p), ..embeddable("self", "${x.root}${post_route_of(x, p.post_type, p.id)}") }
         list.items.push(found_item(x, r, bp.blocks.J.int(p.id), shown_title(p), post_link(x, p)?, "post", p.post_type, [self_link, link("about", "${x.root}/wp/v2/types/${p.post_type}")]))
     }
@@ -327,11 +327,11 @@ priv fn search_terms(x: Cx, r: Req, subtype: Vec<str>, any: bool, page: i64, per
     let text = p_text(r, "search").trim()
     if text.len() > 0 { q.text.push(" AND t.name_norm LIKE '%' || bp_norm_text(${bind(mut q, bp.db.p_str(text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")))}) || '%'") }
     let from = "bp_term_taxonomy tt JOIN bp_terms t ON t.term_id = tt.term_id WHERE ${q.text}"
-    let total = bp.db.first_i64(x.env.db.query("SELECT count(*) FROM $from", q.params, 0)?)
-    let res = x.env.db.query("SELECT t.term_id, tt.taxonomy FROM $from ORDER BY t.name_norm, t.term_id LIMIT $per_page OFFSET ${std.i64.saturating_mul(page - 1, per_page)}", q.params, 0)?
+    let total = bp.db.first_i64(bp.db.Database.query("SELECT count(*) FROM $from", q.params, 0)?)
+    let res = bp.db.Database.query("SELECT t.term_id, tt.taxonomy FROM $from ORDER BY t.name_norm, t.term_id LIMIT $per_page OFFSET ${std.i64.saturating_mul(page - 1, per_page)}", q.params, 0)?
     for row in res.rows {
         let kind = bp.db.col_str(row, 1)
-        let .Some(t) = bp.db.get_term(x.env.db, bp.db.col_i64(row, 0), kind)? else { continue }
+        let .Some(t) = bp.db.get_term(bp.db.col_i64(row, 0), kind)? else { continue }
         let .Some(def) = x.env.registry.get_taxonomy(kind) else { continue }
         let self_link = Link { allow: term_methods(x, def, kind == "category" && t.term_id == default_category(x)?), ..embeddable("self", "${x.root}${term_base(def)}/${t.term_id}") }
         list.items.push(found_item(x, r, bp.blocks.J.int(t.term_id), t.name, term_url(x, t)?, kind, "", [self_link, link("about", "${x.root}/wp/v2/taxonomies/$kind")]))
@@ -345,7 +345,7 @@ priv fn search_formats(x: Cx, r: Req, page: i64, per_page: i64, mut list: bp.blo
     let hits: Vec<(str, str)> = []
     for f in [("aside", "Aside"), ("chat", "Chat"), ("gallery", "Gallery"), ("link", "Link"), ("image", "Image"), ("quote", "Quote"), ("status", "Status"), ("video", "Video"), ("audio", "Audio")] {
         if text.len() > 0 && !f.0.contains(text) { continue }
-        if x.env.db.query("SELECT 1 FROM bp_posts WHERE post_type = 'post' AND post_status = 'publish' AND post_format = $1 LIMIT 1", [bp.db.p_str(f.0)], 0)?.rows.len() > 0 { hits.push((f.0.clone(), f.1.clone())) }
+        if bp.db.Database.query("SELECT 1 FROM bp_posts WHERE post_type = 'post' AND post_status = 'publish' AND post_format = $1 LIMIT 1", [bp.db.p_str(f.0)], 0)?.rows.len() > 0 { hits.push((f.0.clone(), f.1.clone())) }
     }
     let from = std.i64.saturating_mul(page - 1, per_page)
     for i in 0..hits.len() {
@@ -399,7 +399,7 @@ priv fn plugin_names(x: Cx) -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
-priv fn active_plugins(x: Cx) -> Vec<str> needs { RestServices } fails { bp.core.BpError } { as_strs(bp.blocks.J.parse(bp.db.get_option(x.env.db, "active_plugins")? ?? "[]") ?? bp.blocks.J.list()) }
+priv fn active_plugins(x: Cx) -> Vec<str> needs { RestServices } fails { bp.core.BpError } { as_strs(bp.blocks.J.parse(bp.db.get_option("active_plugins")? ?? "[]") ?? bp.blocks.J.list()) }
 
 priv fn plugin_json(x: Cx, r: Req, name: str, active: Vec<str>) -> bp.blocks.J needs { std.sys.Fs } {
     let text = plugin_header(x, name)
@@ -450,7 +450,7 @@ priv fn plugins_out(x: Cx, r: Req) -> Out needs { RestServices } fails { RestErr
             let file = "$name.php"
             if on == "active" && !active.contains(file) { active.push(file.clone()) }
             if on == "inactive" { active.retain { f => f != file } }
-            if on.len() > 0 { bp.db.set_option(x.env.db, "active_plugins", str_list(active).encode(), true)? }
+            if on.len() > 0 { bp.db.set_option("active_plugins", str_list(active).encode(), true)? }
             answer(x, r, plugin_json(x, r, name, active))
         }
     }
@@ -558,7 +558,7 @@ priv fn directory_sizes(x: Cx, r: Req) -> Out needs { RestServices } fails { bp.
         }
         j.set(paths[i].0, one)
     }
-    let db = bp.db.first_i64(x.env.db.query("SELECT coalesce(sum(pg_total_relation_size(oid)), 0)::bigint FROM pg_class WHERE relnamespace = current_schema()::regnamespace AND relkind IN ('r', 'm')", [], 0)?)
+    let db = bp.db.first_i64(bp.db.Database.query("SELECT coalesce(sum(pg_total_relation_size(oid)), 0)::bigint FROM pg_class WHERE relnamespace = current_schema()::regnamespace AND relkind IN ('r', 'm')", [], 0)?)
     let one = bp.blocks.J.obj()
     sized(mut one, db.to_u64())
     j.set("database_size", one)
@@ -636,7 +636,7 @@ priv fn run_ability(x: Cx, r: Req) -> Out needs { RestServices } fails { RestErr
     let all = bp.blocks.J.obj()
     match name {
         "core/get-site-info" => {
-            for e in [("name", c.blog_name.clone()), ("description", c.blog_description.clone()), ("url", home_url(x)), ("wpurl", c.site_url.clone()), ("admin_email", bp.db.get_option(x.env.db, "admin_email")? ?? ""), ("charset", "UTF-8"), ("language", "en-US"), ("version", c.wp_version.clone())] { all.set(e.0, bp.blocks.J.str(e.1)) }
+            for e in [("name", c.blog_name.clone()), ("description", c.blog_description.clone()), ("url", home_url(x)), ("wpurl", c.site_url.clone()), ("admin_email", bp.db.get_option("admin_email")? ?? ""), ("charset", "UTF-8"), ("language", "en-US"), ("version", c.wp_version.clone())] { all.set(e.0, bp.blocks.J.str(e.1)) }
         }
         "core/get-user-info" => {
             let u = x.auth.user.clone() ?? bp.core.User {}
@@ -645,7 +645,7 @@ priv fn run_ability(x: Cx, r: Req) -> Out needs { RestServices } fails { RestErr
             for e in [("display_name", u.display_name.clone()), ("user_nicename", u.user_nicename.clone()), ("user_login", u.user_login.clone()), ("locale", if u.locale.len() > 0 { u.locale.clone() } else { "en_US" }), ("first_name", u.first_name.clone()), ("last_name", u.last_name.clone()), ("nickname", u.nickname.clone()), ("description", u.description.clone()), ("user_url", u.user_url.clone())] { all.set(e.0, bp.blocks.J.str(e.1)) }
         }
         "core/get-environment-info" => {
-            let version = x.env.db.query("SHOW server_version", [], 0)?
+            let version = bp.db.Database.query("SHOW server_version", [], 0)?
             for e in [("environment", if is_local(c.home_url) { "local" } else { "production" }), ("php_version", ""), ("db_server_info", "PostgreSQL ${if version.rows.len() > 0 { bp.db.col_str(version.rows[0], 0) } else { "" }}"), ("wp_version", c.wp_version.clone())] { all.set(e.0, bp.blocks.J.str(e.1)) }
         }
         _ => fail err("rest_ability_not_available", "This ability is not available on this server.", 501)

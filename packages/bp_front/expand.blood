@@ -98,13 +98,13 @@ priv const MAX_TREE_DEPTH: u64 = 110
 /// Queries that the blocks of one page may run. A post by any author can hold query blocks.
 priv const MAX_BLOCK_QUERIES: i64 = 25
 
-priv fn expand_list(env: FrontEnv, info: PageInfo, mut b: Build, blocks: [bp.blocks.Block], pl: Place) -> Vec<bp.blocks.Block> needs { bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
+priv fn expand_list(env: FrontEnv, info: PageInfo, mut b: Build, blocks: [bp.blocks.Block], pl: Place) -> Vec<bp.blocks.Block> needs { bp.db.Database, bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
     let out: Vec<bp.blocks.Block> = []
     for x in blocks { out.push(expand_one(env, info, mut b, x, pl)?) }
     out
 }
 
-priv fn expand_one(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Block, pl: Place) -> bp.blocks.Block needs { bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
+priv fn expand_one(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Block, pl: Place) -> bp.blocks.Block needs { bp.db.Database, bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
     if x.name.len() == 0 && x.inner_blocks.len() == 0 { return x.clone() }
     if b.depth >= MAX_TREE_DEPTH { return bp.blocks.Block {} }
     b.depth += 1
@@ -114,7 +114,7 @@ priv fn expand_one(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Blo
     out
 }
 
-priv fn expand_named(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Block, pl: Place) -> bp.blocks.Block needs { bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
+priv fn expand_named(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Block, pl: Place) -> bp.blocks.Block needs { bp.db.Database, bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
     let attrs = bp.blocks.J.parse(x.attrs_json) ?? bp.blocks.J.obj()
     match x.name {
         "core/template-part" => {
@@ -127,7 +127,7 @@ priv fn expand_named(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.B
         }
         "core/block" => {
             let ref = attrs.i64_or("ref", 0)
-            let .Some(p) = bp.db.get_post(env.db, ref)? else { return bp.blocks.Block {} }
+            let .Some(p) = bp.db.get_post(ref)? else { return bp.blocks.Block {} }
             if p.post_type != "wp_block" || p.post_status != "publish" || p.post_password.len() > 0 { return bp.blocks.Block {} }
             return nested_markup(env, info, mut b, "block $ref", p.post_content, pl)?
         }
@@ -180,7 +180,7 @@ priv fn group_of(move blocks: Vec<bp.blocks.Block>) -> bp.blocks.Block {
     bp.blocks.Block { inner_blocks: blocks, inner_content: slots }
 }
 
-priv fn nested_markup(env: FrontEnv, info: PageInfo, mut b: Build, key: str, markup: str, pl: Place) -> bp.blocks.Block needs { bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
+priv fn nested_markup(env: FrontEnv, info: PageInfo, mut b: Build, key: str, markup: str, pl: Place) -> bp.blocks.Block needs { bp.db.Database, bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
     if markup.len() == 0 || b.open.contains(key) { return bp.blocks.Block {} }
     b.open.push(key.clone())
     let out = group_of(expand_list(env, info, mut b, bp.blocks.parse_blocks(markup), pl)?)
@@ -189,7 +189,7 @@ priv fn nested_markup(env: FrontEnv, info: PageInfo, mut b: Build, key: str, mar
 }
 
 /// Prepares a template part once; `bp.blocks` takes it from the page's context.
-priv fn expand_part(env: FrontEnv, info: PageInfo, mut b: Build, slug: str, pl: Place) needs { bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
+priv fn expand_part(env: FrontEnv, info: PageInfo, mut b: Build, slug: str, pl: Place) needs { bp.db.Database, bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
     if b.parts.contains(slug) { return }
     // One saved in the site editor has only one form, so the overlay's is made here.
     let saved = b.part_sources.lookup(slug)
@@ -252,7 +252,7 @@ priv fn between(s: str, open: str, close: str) -> str {
 
 // Navigation.
 
-priv fn expand_navigation(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Block, attrs: bp.blocks.J, pl: Place) -> bp.blocks.Block needs { bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
+priv fn expand_navigation(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Block, attrs: bp.blocks.J, pl: Place) -> bp.blocks.Block needs { bp.db.Database, bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
     let overlay = ""
     if attrs.s("overlay").len() > 0 {
         let names = attrs.s("overlay").split("//")
@@ -265,9 +265,9 @@ priv fn expand_navigation(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blo
         let markup = "<!-- wp:page-list /-->"
         if ref != 0 {
             markup = ""
-            if bp.db.get_post(env.db, ref)? is .Some(p) { if p.post_type == "wp_navigation" && p.post_status == "publish" { markup = p.post_content.clone() } }
+            if bp.db.get_post(ref)? is .Some(p) { if p.post_type == "wp_navigation" && p.post_status == "publish" { markup = p.post_content.clone() } }
         } else {
-            let res = env.db.query("SELECT post_content FROM bp_posts WHERE post_type = 'wp_navigation' AND post_status = 'publish' ORDER BY post_date DESC, id DESC LIMIT 1", [], 0)?
+            let res = bp.db.Database.query("SELECT post_content FROM bp_posts WHERE post_type = 'wp_navigation' AND post_status = 'publish' ORDER BY post_date DESC, id DESC LIMIT 1", [], 0)?
             if res.rows.len() > 0 { if bp.db.col_str(res.rows[0], 0).trim_view().len() > 0 { markup = bp.db.col_str(res.rows[0], 0) } }
         }
         blocks = bp.blocks.parse_blocks(markup)
@@ -289,7 +289,7 @@ priv fn expand_navigation(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blo
 
 // Query loops.
 
-priv fn expand_query(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Block, attrs: bp.blocks.J, pl: Place) -> bp.blocks.Block needs { bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
+priv fn expand_query(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Block, attrs: bp.blocks.J, pl: Place) -> bp.blocks.Block needs { bp.db.Database, bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
     let out = x.clone()
     let inner = pl.clone()
     let q = attrs.copy_at(["query"])
@@ -305,7 +305,7 @@ priv fn expand_query(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.B
         let ask = block_query(env, q, page, pl)
         let found = Listing {}
         b.queries += 1
-        if b.queries <= MAX_BLOCK_QUERIES { found = list_posts(env.db, ask)? }
+        if b.queries <= MAX_BLOCK_QUERIES { found = list_posts(ask)? }
         let id = 9_000_000 + b.queries
         let own = attrs.clone()
         own.set("queryId", bp.blocks.J.int(id))
@@ -358,7 +358,7 @@ priv fn block_query(env: FrontEnv, q: bp.blocks.J, page: i64, pl: Place) -> bp.c
 
 // Pagination.
 
-priv fn expand_pagination(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Block, attrs: bp.blocks.J, pl: Place) -> bp.blocks.Block needs { bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
+priv fn expand_pagination(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Block, attrs: bp.blocks.J, pl: Place) -> bp.blocks.Block needs { bp.db.Database, bp.db.Io, bp.core.Secrets, BlockPlugins } fails { bp.core.BpError } {
     let inner = pl.clone()
     inner.query.arrow = attrs.s("paginationArrow")
     inner.query.show_label = !attrs.has("showLabel") || attrs.truthy("showLabel")
@@ -396,7 +396,7 @@ priv fn text_class(attrs: bp.blocks.J) -> str {
 }
 
 /// A paragraph whose text a theme binds to the call to join a post's comments.
-priv fn bound_paragraph(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Block, attrs: bp.blocks.J, pl: Place) -> bp.blocks.Block needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn bound_paragraph(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.blocks.Block, attrs: bp.blocks.J, pl: Place) -> bp.blocks.Block needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     let html = ""
     for c in x.inner_content { if c is .Some(text) { html.push(text) } }
     let open = html.find("<p") catch { NotFound { .. } => return x.clone() }
@@ -405,7 +405,7 @@ priv fn bound_paragraph(env: FrontEnv, info: PageInfo, mut b: Build, x: bp.block
     if end < start { return x.clone() }
     if !pl.in_loop {
         let .Some(p) = pl.post else { return x.clone() }
-        let facts = load_facts(env.db, env.registry, [p.to_owned()], false)?
+        let facts = load_facts(env.registry, [p.to_owned()], false)?
         return finished(x, "${part(html, 0, start)}${post_block_html(env, info, "bp/comments-cta", attrs, "", p, facts)}${part(html, end, html.len())}")
     }
     let (before, link, after) = slot_parts(mut b, "bp/comments-cta", attrs, "")

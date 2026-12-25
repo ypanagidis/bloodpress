@@ -15,25 +15,25 @@ priv fn meta_names(k: MetaKind) -> (str, str, str, str, str) {
     }
 }
 
-priv fn meta_get(db: Db, k: MetaKind, id: i64, key: str) -> Vec<str> needs { Io } fails { bp.core.BpError } {
+priv fn meta_get(k: MetaKind, id: i64, key: str) -> Vec<str> needs { Database, Io } fails { bp.core.BpError } {
     let (tbl, owner, _, _, pk) = meta_names(k)
-    let res = db.query("SELECT meta_value FROM $tbl WHERE $owner = $1 AND meta_key = $2 ORDER BY $pk", [p_i64(id), p_str(key)], 0)?
+    let res = Database.query("SELECT meta_value FROM $tbl WHERE $owner = $1 AND meta_key = $2 ORDER BY $pk", [p_i64(id), p_str(key)], 0)?
     [col_str(r, 0) for r in res.rows]
 }
 
-priv fn meta_get_all(db: Db, k: MetaKind, id: i64) -> Vec<bp.core.MetaEntry> needs { Io } fails { bp.core.BpError } {
+priv fn meta_get_all(k: MetaKind, id: i64) -> Vec<bp.core.MetaEntry> needs { Database, Io } fails { bp.core.BpError } {
     let (tbl, owner, _, _, pk) = meta_names(k)
-    let res = db.query("SELECT $pk, $owner, meta_key, meta_value FROM $tbl WHERE $owner = $1 ORDER BY $pk", [p_i64(id)], 0)?
+    let res = Database.query("SELECT $pk, $owner, meta_key, meta_value FROM $tbl WHERE $owner = $1 ORDER BY $pk", [p_i64(id)], 0)?
     [bp.core.MetaEntry { meta_id: col_i64(r, 0), object_id: col_i64(r, 1), meta_key: col_str(r, 2), meta_value: col_str(r, 3) } for r in res.rows]
 }
 
 /// Sets every row of `key`, adding one when there is none.
-priv fn meta_set(db: Db, k: MetaKind, id: i64, key: str, val: str) needs { Io } fails { bp.core.BpError } {
+priv fn meta_set(k: MetaKind, id: i64, key: str, val: str) needs { Database, Io } fails { bp.core.BpError } {
     let (tbl, owner, _, _, _) = meta_names(k)
     let sql = "UPDATE $tbl SET meta_value = $3 WHERE $owner = $1 AND meta_key = $2"
-    if db.exec(sql, [p_i64(id), p_str(key), p_str(val)], 0)? > 0 { return }
+    if Database.exec(sql, [p_i64(id), p_str(key), p_str(val)], 0)? > 0 { return }
     let groups: Vec<str> = if k is .Post { [META.clone()] } else { [] }
-    tx_on(db, groups, { c => conn_meta_set(mut c, k, id, key, val)? })?
+    tx_groups(groups, { c => conn_meta_set(mut c, k, id, key, val)? })?
 }
 
 priv fn conn_meta_set(mut c: pg.Conn, k: MetaKind, id: i64, key: str, val: str) needs { std.sys.Net, std.sys.Poll } fails { bp.core.BpError } {
@@ -47,15 +47,15 @@ priv fn conn_meta_set(mut c: pg.Conn, k: MetaKind, id: i64, key: str, val: str) 
     let _ = conn_exec(mut c, "INSERT INTO $tbl ($owner, meta_key, meta_value) VALUES ($1, $2, $3)", params, 0)?
 }
 
-priv fn meta_add(db: Db, k: MetaKind, id: i64, key: str, val: str) -> i64 needs { Io } fails { bp.core.BpError } {
+priv fn meta_add(k: MetaKind, id: i64, key: str, val: str) -> i64 needs { Database, Io } fails { bp.core.BpError } {
     let (tbl, owner, _, _, pk) = meta_names(k)
     let sql = "INSERT INTO $tbl ($owner, meta_key, meta_value) VALUES ($1, $2, $3) RETURNING $pk"
-    first_i64(db.query(sql, [p_i64(id), p_str(key), p_str(val)], 0)?)
+    first_i64(Database.query(sql, [p_i64(id), p_str(key), p_str(val)], 0)?)
 }
 
-priv fn meta_delete(db: Db, k: MetaKind, id: i64, key: str) -> i64 needs { Io } fails { bp.core.BpError } {
+priv fn meta_delete(k: MetaKind, id: i64, key: str) -> i64 needs { Database, Io } fails { bp.core.BpError } {
     let (tbl, owner, _, _, _) = meta_names(k)
-    db.exec("DELETE FROM $tbl WHERE $owner = $1 AND meta_key = $2", [p_i64(id), p_str(key)], 0)?
+    Database.exec("DELETE FROM $tbl WHERE $owner = $1 AND meta_key = $2", [p_i64(id), p_str(key)], 0)?
 }
 
 // ---------------------------------------------------------------------------
@@ -63,39 +63,39 @@ priv fn meta_delete(db: Db, k: MetaKind, id: i64, key: str) -> i64 needs { Io } 
 // ---------------------------------------------------------------------------
 
 /// Every value stored under `key`, oldest first.
-pub fn get_postmeta(db: Db, post_id: i64, key: str) -> Vec<str> needs { Io } fails { bp.core.BpError } {
-    cached(db, META, "one:$post_id:$key", META_TTL, put_strs, take_strs, { => meta_get(db, .Post, post_id, key)? })?
+pub fn get_postmeta(post_id: i64, key: str) -> Vec<str> needs { Database, Io } fails { bp.core.BpError } {
+    cached(META, "one:$post_id:$key", META_TTL, put_strs, take_strs, { => meta_get(.Post, post_id, key)? })?
 }
 
-pub fn get_all_postmeta(db: Db, post_id: i64) -> Vec<bp.core.MetaEntry> needs { Io } fails { bp.core.BpError } {
-    cached(db, META, "all:$post_id", META_TTL, put_meta_rows, take_meta_rows, { => meta_get_all(db, .Post, post_id)? })?
+pub fn get_all_postmeta(post_id: i64) -> Vec<bp.core.MetaEntry> needs { Database, Io } fails { bp.core.BpError } {
+    cached(META, "all:$post_id", META_TTL, put_meta_rows, take_meta_rows, { => meta_get_all(.Post, post_id)? })?
 }
 
-pub fn set_postmeta(db: Db, post_id: i64, key: str, val: str) needs { Io } fails { bp.core.BpError } {
-    meta_set(db, .Post, post_id, key, val)?
+pub fn set_postmeta(post_id: i64, key: str, val: str) needs { Database, Io } fails { bp.core.BpError } {
+    meta_set(.Post, post_id, key, val)?
 }
 
 /// Adds another row under `key` and returns its id.
-pub fn add_postmeta(db: Db, post_id: i64, key: str, val: str) -> i64 needs { Io } fails { bp.core.BpError } {
-    meta_add(db, .Post, post_id, key, val)?
+pub fn add_postmeta(post_id: i64, key: str, val: str) -> i64 needs { Database, Io } fails { bp.core.BpError } {
+    meta_add(.Post, post_id, key, val)?
 }
 
 /// Removes every row under `key` and returns how many there were.
-pub fn delete_postmeta(db: Db, post_id: i64, key: str) -> i64 needs { Io } fails { bp.core.BpError } {
-    meta_delete(db, .Post, post_id, key)?
+pub fn delete_postmeta(post_id: i64, key: str) -> i64 needs { Database, Io } fails { bp.core.BpError } {
+    meta_delete(.Post, post_id, key)?
 }
 
 /// The post that used to have this slug, for redirects.
-pub fn find_post_by_old_slug(db: Db, slug: str) -> Option<i64> needs { Io } fails { bp.core.BpError } {
+pub fn find_post_by_old_slug(slug: str) -> Option<i64> needs { Database, Io } fails { bp.core.BpError } {
     // The key is a literal so that the partial index on it can be used.
     let sql = "SELECT post_id FROM bp_postmeta WHERE meta_key = '_wp_old_slug' AND meta_value = $1 ORDER BY meta_id DESC LIMIT 1"
-    let res = db.query(sql, [p_str(slug)], 0)?
+    let res = Database.query(sql, [p_str(slug)], 0)?
     if res.rows.len() == 0 { .None } else { col_opt_i64(res.rows[0], 0) }
 }
 
 /// The attachment whose `_wp_attached_file` is `file` (such as `2026/12/photo.jpg`).
-pub fn find_attachment_by_file(db: Db, file: str) -> Option<i64> needs { Io } fails { bp.core.BpError } {
+pub fn find_attachment_by_file(file: str) -> Option<i64> needs { Database, Io } fails { bp.core.BpError } {
     let sql = "SELECT post_id FROM bp_postmeta WHERE meta_key = '_wp_attached_file' AND meta_value = $1 ORDER BY meta_id DESC LIMIT 1"
-    let res = db.query(sql, [p_str(file)], 0)?
+    let res = Database.query(sql, [p_str(file)], 0)?
     if res.rows.len() == 0 { .None } else { col_opt_i64(res.rows[0], 0) }
 }

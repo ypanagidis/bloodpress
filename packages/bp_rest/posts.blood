@@ -50,7 +50,7 @@ priv fn can_read(x: Cx, p: bp.core.Post) -> bool needs { RestServices } fails { 
         if x.env.registry.get_status(at.post_status) is .Some(s) { if s.public { return true } }
         if at.post_status != "inherit" { return false }
         if at.post_parent <= 0 { return true }
-        let .Some(up) = bp.db.get_post(x.env.db, at.post_parent)? else { return true }
+        let .Some(up) = bp.db.get_post(at.post_parent)? else { return true }
         at = up
     }
     false
@@ -101,7 +101,7 @@ priv fn permalink(x: Cx, p: bp.core.Post, path: str, terms: [bp.core.Term], auth
 priv fn page_path(x: Cx, p: bp.core.Post) -> str needs { RestServices } fails { bp.core.BpError } {
     if p.post_parent <= 0 { return p.post_name.clone() }
     let sql = "WITH RECURSIVE up AS (SELECT id, post_parent, post_name, 1 AS n FROM bp_posts WHERE id = $1 UNION ALL SELECT p.id, p.post_parent, p.post_name, up.n + 1 FROM bp_posts p JOIN up ON p.id = up.post_parent WHERE up.n < 20) SELECT post_name FROM up ORDER BY n DESC"
-    let res = x.env.db.query(sql, [bp.db.p_i64(p.post_parent)], 0)?
+    let res = bp.db.Database.query(sql, [bp.db.p_i64(p.post_parent)], 0)?
     let names = [bp.db.col_str(r, 0) for r in res.rows]
     names.push(p.post_name.clone())
     std.text.join(names, "/")
@@ -112,9 +112,9 @@ priv fn post_link(x: Cx, p: bp.core.Post) -> str needs { RestServices } fails { 
     let s = x.env.config.permalink_structure
     let nested = x.env.registry.get_post_type(p.post_type)
     let path = if nested is .Some(pt) { if pt.hierarchical || pt.slug == "attachment" { page_path(x, p)? } else { "" } } else { "" }
-    let terms = if s.contains("%category%") { bp.db.get_post_terms(x.env.db, p.id, "category")? } else { [] }
+    let terms = if s.contains("%category%") { bp.db.get_post_terms(p.id, "category")? } else { [] }
     let author = ""
-    if s.contains("%author%") { if bp.db.get_user(x.env.db, p.post_author)? is .Some(u) { author = u.user_nicename.clone() } }
+    if s.contains("%author%") { if bp.db.get_user(p.post_author)? is .Some(u) { author = u.user_nicename.clone() } }
     permalink(x, p, path, terms, author)
 }
 
@@ -133,7 +133,7 @@ priv fn unique_slug(x: Cx, slug: str, p: bp.core.Post) -> str needs { RestServic
         params.push(bp.db.p_i64(p.post_parent))
     }
     let sql = "SELECT post_name FROM bp_posts WHERE (post_name = $1 OR (post_name LIKE replace(replace($1, '%', '\\%'), '_', '\\_') || '-%' AND substr(post_name, length($1) + 2) ~ '^[0-9]{1,9}$')) AND id <> $2 AND $scope"
-    let res = x.env.db.query(sql, params, 0)?
+    let res = bp.db.Database.query(sql, params, 0)?
     let taken = [bp.db.col_str(r, 0) for r in res.rows]
     let blocked = FEEDS.contains(" $slug ") || (tree && is_digits(slug)) || hides_archive(x, slug, p)
     if !blocked && !taken.contains(slug) { return slug.clone() }
@@ -177,10 +177,10 @@ priv fn load_set(x: Cx, r: Req, pt: bp.core.PostTypeDef, posts: [bp.core.Post]) 
     let need_terms = has(r.f, "class_list") || (structure.contains("%category%") && has(r.f, "link"))
     for t in set.taxes {
         let show = need_terms || has(r.f, rest_base(t.slug, t.rest_base))
-        set.terms.push(if show { bp.db.get_terms_for_posts(x.env.db, ids, t.slug)? } else { Map.new() })
+        set.terms.push(if show { bp.db.get_terms_for_posts(ids, t.slug)? } else { Map.new() })
     }
     if r.f.links && (pt.supports.contains("revisions") || pt.slug == "post" || pt.slug == "page") { set.revs = revision_counts(x, ids)? }
-    if structure.contains("%author%") { for p in posts { if !set.authors.contains(p.post_author) { set.authors.insert(p.post_author, if bp.db.get_user(x.env.db, p.post_author)? is .Some(u) { u.user_nicename.clone() } else { "" }) } } }
+    if structure.contains("%author%") { for p in posts { if !set.authors.contains(p.post_author) { set.authors.insert(p.post_author, if bp.db.get_user(p.post_author)? is .Some(u) { u.user_nicename.clone() } else { "" }) } } }
     if pt.hierarchical || pt.slug == "attachment" { for p in posts { if p.post_parent > 0 { set.paths.insert(p.id, page_path(x, p)?) } } }
     if pt.slug == "attachment" {
         set.media = load_media(x, ids)?
@@ -192,7 +192,7 @@ priv fn load_set(x: Cx, r: Req, pt: bp.core.PostTypeDef, posts: [bp.core.Post]) 
 
 priv fn revision_counts(x: Cx, ids: [i64]) -> Map<i64, (i64, i64)> needs { RestServices } fails { bp.core.BpError } {
     let out: Map<i64, (i64, i64)> = Map.new()
-    let res = x.env.db.query("SELECT post_id, count(*), (array_agg(id ORDER BY created_at DESC, id DESC))[1] FROM bp_post_revisions WHERE post_id = ANY($1::bigint[]) GROUP BY post_id", [bp.db.p_ids(ids)], 0)?
+    let res = bp.db.Database.query("SELECT post_id, count(*), (array_agg(id ORDER BY created_at DESC, id DESC))[1] FROM bp_post_revisions WHERE post_id = ANY($1::bigint[]) GROUP BY post_id", [bp.db.p_ids(ids)], 0)?
     for r in res.rows { out.insert(bp.db.col_i64(r, 0), (bp.db.col_i64(r, 1), bp.db.col_i64(r, 2))) }
     out
 }
@@ -210,15 +210,14 @@ priv fn load_blocks(x: Cx, mut ctx: bp.blocks.RenderContext, posts: [bp.core.Pos
 
 priv fn load_markup(x: Cx, mut ctx: bp.blocks.RenderContext, all: str, depth: u64) needs { RestServices } fails { bp.core.BpError } {
     if all.len() == 0 || depth >= REF_DEPTH { return }
-    let db = x.env.db
     if ctx.latest_posts.len() == 0 && (all.contains("<!-- wp:latest-posts") || all.contains("<!-- wp:query") || all.contains("<!-- wp:post-template")) {
-        ctx.latest_posts = bp.db.query_posts(db, bp.core.PostQuery { per_page: 50, no_found_rows: true })?.items
+        ctx.latest_posts = bp.db.query_posts(bp.core.PostQuery { per_page: 50, no_found_rows: true })?.items
     }
     if ctx.categories.len() == 0 && (all.contains("<!-- wp:categories") || all.contains("<!-- wp:post-terms")) {
-        ctx.categories = bp.db.list_terms(db, "category", .None, .None, false, "name", "asc", 1, 1000)?.items
+        ctx.categories = bp.db.list_terms("category", .None, .None, false, "name", "asc", 1, 1000)?.items
     }
     if all.contains("<!-- wp:navigation") && ctx.menus.len() == 0 {
-        for m in bp.db.query_posts(db, bp.core.PostQuery { post_type: "wp_navigation", per_page: 50, no_found_rows: true })?.items {
+        for m in bp.db.query_posts(bp.core.PostQuery { post_type: "wp_navigation", per_page: 50, no_found_rows: true })?.items {
             if !ctx.menus.contains(0) { ctx.menus.insert(0, m.post_content.clone()) }
             ctx.menus.insert(m.id, m.post_content.clone())
             load_markup(x, mut ctx, m.post_content, depth + 1)?
@@ -241,7 +240,7 @@ priv fn load_refs(x: Cx, mut ctx: bp.blocks.RenderContext, b: bp.blocks.Block, d
         // Set first, so that a pattern holding itself ends here.
         ctx.custom_rendered.insert(key.clone(), "")
         let id = (bp.blocks.J.parse(b.attrs_json) ?? bp.blocks.J.obj()).i64_or("ref", 0)
-        let .Some(p) = bp.db.get_post(x.env.db, id)? else { return }
+        let .Some(p) = bp.db.get_post(id)? else { return }
         if p.post_type != "wp_block" || p.post_status != "publish" || p.post_password.len() > 0 { return }
         load_markup(x, mut ctx, p.post_content, depth + 1)?
         let st = bp.blocks.RenderState.new()
@@ -254,7 +253,7 @@ priv fn load_refs(x: Cx, mut ctx: bp.blocks.RenderContext, b: bp.blocks.Block, d
 
 /// `render_block_core_page_list()` for published pages, one level inside another.
 priv fn page_list(x: Cx) -> str needs { RestServices } fails { bp.core.BpError } {
-    let pages = bp.db.query_posts(x.env.db, bp.core.PostQuery { post_type: "page", orderby: "title", order: "asc", per_page: 500, no_found_rows: true })?.items
+    let pages = bp.db.query_posts(bp.core.PostQuery { post_type: "page", orderby: "title", order: "asc", per_page: 500, no_found_rows: true })?.items
     if pages.len() == 0 { return "" }
     let b = bp.core.HtmlBuf.new()
     b.raw("<ul class=\"wp-block-page-list\">")
@@ -610,7 +609,7 @@ priv fn site_time(x: Cx, s: str) -> str needs { RestServices } fails { bp.core.B
     let utc = w.local - off
     let zone = x.env.config.timezone_string
     if zone.len() == 0 || zone == "UTC" { return bp.core.unix_to_iso(utc + ((std.num.parse_f64(x.env.config.gmt_offset) ?? 0.0) * 3600.0).to_i64()) }
-    let res = x.env.db.query("SELECT to_char(to_timestamp($1::bigint) AT TIME ZONE $2, 'YYYY-MM-DD\"T\"HH24:MI:SS')", [bp.db.p_i64(utc), bp.db.p_str(zone)], 0)?
+    let res = bp.db.Database.query("SELECT to_char(to_timestamp($1::bigint) AT TIME ZONE $2, 'YYYY-MM-DD\"T\"HH24:MI:SS')", [bp.db.p_i64(utc), bp.db.p_str(zone)], 0)?
     if res.rows.len() == 0 { s.clone() } else { bp.db.col_str(res.rows[0], 0) }
 }
 
@@ -668,7 +667,7 @@ priv fn find_posts(x: Cx, r: Req, pt: bp.core.PostTypeDef) -> bp.core.PageResult
                 _ => if f.exclude { q.tags_exclude = f.ids.clone() } else { q.tags = f.ids.clone() }
             }
         }
-        return bp.db.query_posts(x.env.db, q)?
+        return bp.db.query_posts(q)?
     }
     query_wide(x, r, q, filters)?
 }
@@ -731,12 +730,12 @@ priv fn query_wide(x: Cx, r: Req, q: bp.core.PostQuery, filters: Vec<TermFilter>
         }
         _ => "p.post_date"
     }
-    let count = x.env.db.query_unprepared("SELECT count(*) FROM bp_posts p WHERE ${s.text}", s.params)?
+    let count = bp.db.Database.query_unprepared("SELECT count(*) FROM bp_posts p WHERE ${s.text}", s.params)?
     let total = bp.db.first_i64(count)
     let offset = q.offset ?? std.i64.saturating_mul(std.num.max(q.page, 1) - 1, q.per_page)
     let sql = "SELECT p.id FROM bp_posts p WHERE ${s.text} ORDER BY $key $dir, p.id $dir LIMIT ${q.per_page} OFFSET ${std.num.max(offset, 0)}"
-    let ids = x.env.db.query_unprepared(sql, s.params)?
-    let items = bp.db.get_posts_by_ids(x.env.db, [bp.db.col_i64(row, 0) for row in ids.rows])?
+    let ids = bp.db.Database.query_unprepared(sql, s.params)?
+    let items = bp.db.get_posts_by_ids([bp.db.col_i64(row, 0) for row in ids.rows])?
     bp.core.PageResult<bp.core.Post> { items, total, total_pages: pages_for(total, q.per_page) }
 }
 
@@ -819,7 +818,7 @@ priv fn list_posts(x: Cx, r: Req) -> Out needs { RestServices } fails { RestErr,
 
 /// Sticky posts first, as on the blog's front page.
 priv fn with_sticky(x: Cx, move posts: Vec<bp.core.Post>) -> Vec<bp.core.Post> needs { RestServices } fails { bp.core.BpError } {
-    let out = bp.db.query_posts(x.env.db, bp.core.PostQuery { sticky: .Some(true), per_page: 100, no_found_rows: true })?.items
+    let out = bp.db.query_posts(bp.core.PostQuery { sticky: .Some(true), per_page: 100, no_found_rows: true })?.items
     for p in posts { if !p.is_sticky { out.push(p.clone()) } }
     out
 }
@@ -829,7 +828,7 @@ priv fn load_post(x: Cx, r: Req, name: str) -> bp.core.Post needs { RestServices
     let id = p_int(r, name)
     let missing = if name == "parent" { err("rest_post_invalid_parent", "Invalid post parent ID.", 404) } else { err("rest_post_invalid_id", "Invalid post ID.", 404) }
     if id <= 0 { fail missing }
-    let .Some(p) = bp.db.get_post(x.env.db, id)? else { fail missing }
+    let .Some(p) = bp.db.get_post(id)? else { fail missing }
     if p.post_type != post_type(r.route).slug { fail missing }
     p
 }

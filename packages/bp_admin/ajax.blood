@@ -191,7 +191,7 @@ priv fn refresh_nonces(env: AdminEnv, c: AdminCtx, mut out: bp.blocks.J) needs {
     for key in ["wp-refresh-post-nonces", "wp-refresh-metabox-loader-nonces"] {
         let id = to_id(post_arg(c, "data[$key][post_id]"))
         if id == 0 { continue }
-        let .Some(p) = bp.db.get_post(env.rest.db, id)? else { continue }
+        let .Some(p) = bp.db.get_post(id)? else { continue }
         if !bp.core.user_can_edit_post(c.user, p) { continue }
         let names = bp.blocks.J.obj()
         names.set("_wpnonce", bp.blocks.J.str(nonce(env, c, "update-post_$id")))
@@ -221,13 +221,13 @@ priv fn holder_json(c: AdminCtx, u: bp.core.User, text: str, size: i64) -> bp.bl
 priv fn refresh_lock(env: AdminEnv, c: AdminCtx, mut out: bp.blocks.J) needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let id = to_id(post_arg(c, "data[wp-refresh-post-lock][post_id]"))
     if id == 0 { return }
-    let .Some(p) = bp.db.get_post(env.rest.db, id)? else { return }
+    let .Some(p) = bp.db.get_post(id)? else { return }
     if !bp.core.user_can_edit_post(c.user, p) { return }
-    let lock = bp.db.acquire_lock(env.rest.db, id, c.user.id, c.now)?
+    let lock = bp.db.acquire_lock(id, c.user.id, c.now)?
     let j = bp.blocks.J.obj()
     if lock.user_id == c.user.id {
         j.set("new_lock", bp.blocks.J.str("${lock.locked_at}:${lock.user_id}"))
-    } else if bp.db.get_user(env.rest.db, lock.user_id)? is .Some(u) {
+    } else if bp.db.get_user(lock.user_id)? is .Some(u) {
         j.set("lock_error", holder_json(c, u, "has taken over and is currently editing.", 64))
     }
     out.set("wp-refresh-post-lock", j)
@@ -240,11 +240,11 @@ priv fn locked_posts(env: AdminEnv, c: AdminCtx, mut out: bp.blocks.J) needs { b
         if id > 0 && ids.len() < 1000 { ids.push(id) }
     }
     let checked = bp.blocks.J.obj()
-    for l in bp.db.get_locks_batch(env.rest.db, ids)? {
+    for l in bp.db.get_locks_batch(ids)? {
         if l.user_id == c.user.id || l.locked_at + bp.db.LOCK_WINDOW_SEC <= c.now { continue }
-        let .Some(p) = bp.db.get_post(env.rest.db, l.post_id)? else { continue }
+        let .Some(p) = bp.db.get_post(l.post_id)? else { continue }
         if !bp.core.user_can_edit_post(c.user, p) { continue }
-        if bp.db.get_user(env.rest.db, l.user_id)? is .Some(u) { checked.set("post-${l.post_id}", holder_json(c, u, "is currently editing", 18)) }
+        if bp.db.get_user(l.user_id)? is .Some(u) { checked.set("post-${l.post_id}", holder_json(c, u, "is currently editing", 18)) }
     }
     if !checked.is_empty() { out.set("wp-check-locked-posts", checked) }
 }
@@ -255,7 +255,7 @@ priv fn heartbeat_autosave(env: AdminEnv, c: AdminCtx, mut out: bp.blocks.J) nee
     let id = to_id(post_arg(c, "data[wp_autosave][post_id]"))
     if id == 0 { return }
     let j = bp.blocks.J.obj()
-    let found = bp.db.get_post(env.rest.db, id)?
+    let found = bp.db.get_post(id)?
     let ok = if found is .Some(p) { bp.core.user_can_edit_post(c.user, p) && nonce_ok(env, c, post_arg(c, "data[wp_autosave][_wpnonce]"), "update-post_$id") } else { false }
     if ok && found is .Some(p) {
         let title = allowed_html(c, post_arg(c, "data[wp_autosave][post_title]"))
@@ -263,9 +263,9 @@ priv fn heartbeat_autosave(env: AdminEnv, c: AdminCtx, mut out: bp.blocks.J) nee
         let excerpt = allowed_html(c, post_arg(c, "data[wp_autosave][excerpt]"))
         let own_draft = p.post_author == c.user.id && (p.post_status == "draft" || p.post_status == "auto-draft")
         if own_draft && check_lock(env, c, id)? is .None {
-            let _ = bp.db.update_post(env.rest.db, p, bp.core.Post { post_title: title, post_content: content, post_excerpt: excerpt, post_status: "draft", ..p.clone() }, false, c.user.id)?
+            let _ = bp.db.update_post(p, bp.core.Post { post_title: title, post_content: content, post_excerpt: excerpt, post_status: "draft", ..p.clone() }, false, c.user.id)?
         } else {
-            let _ = bp.db.upsert_autosave(env.rest.db, id, c.user.id, title, content, excerpt, "{}")?
+            let _ = bp.db.upsert_autosave(id, c.user.id, title, content, excerpt, "{}")?
         }
         j.set("success", bp.blocks.J.bool(true))
         j.set("message", bp.blocks.J.str("Draft saved at ${php_date("g:i:s a", local_now(c))}."))
@@ -281,11 +281,11 @@ priv fn remove_lock(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest
     let lock = post_arg(c, "active_post_lock")
     if id == 0 || lock.is_empty() { return say("0") }
     if !ajax_nonce(env, c, "update-post_$id", "") { return bad_nonce() }
-    let .Some(p) = bp.db.get_post(env.rest.db, id)? else { return say("0") }
+    let .Some(p) = bp.db.get_post(id)? else { return say("0") }
     if !bp.core.user_can_edit_post(c.user, p) { return not_allowed() }
     let holder = to_id(lock[(lock.find(":") ?? return say("0")) + 1..].clone())
     if holder != c.user.id { return say("0") }
-    let _ = bp.db.release_lock(env.rest.db, id, c.user.id)?
+    let _ = bp.db.release_lock(id, c.user.id)?
     say("1")
 }
 
@@ -298,7 +298,7 @@ priv fn unique_slug(env: AdminEnv, slug: str, post_type: str, id: i64) -> str ne
     let out = slug.clone()
     let n: i64 = 1
     while n < 1000 {
-        let res = env.rest.db.query("SELECT 1 FROM bp_posts WHERE post_name = $1 AND post_type = $2 AND id <> $3 LIMIT 1", [bp.db.p_str(out), bp.db.p_str(post_type), bp.db.p_i64(id)], 0)?
+        let res = bp.db.Database.query("SELECT 1 FROM bp_posts WHERE post_name = $1 AND post_type = $2 AND id <> $3 LIMIT 1", [bp.db.p_str(out), bp.db.p_str(post_type), bp.db.p_i64(id)], 0)?
         if res.rows.len() == 0 { return out }
         n += 1
         out = "$slug-$n"
@@ -328,7 +328,7 @@ priv fn post_from_quick_edit(env: AdminEnv, c: AdminCtx, t: bp.core.PostTypeDef,
     if has_field(form, "post_password") { n.post_password = cut(field(form, "post_password"), 255) }
     n.post_date = form_date(c, p.post_date)
     let author = to_id(field(form, "post_author"))
-    if author > 0 && author != p.post_author && can(c, bp.core.post_type_caps(t.slug).edit_others) && bp.db.get_user(env.rest.db, author)? is .Some(_) { n.post_author = author }
+    if author > 0 && author != p.post_author && can(c, bp.core.post_type_caps(t.slug).edit_others) && bp.db.get_user(author)? is .Some(_) { n.post_author = author }
     // Empty checkboxes are not sent.
     if t.supports.contains("comments") { n.comment_status = if field(form, "comment_status") == "open" { "open" } else { "closed" } }
     if t.supports.contains("trackbacks") { n.ping_status = if field(form, "ping_status") == "open" { "open" } else { "closed" } }
@@ -363,14 +363,14 @@ priv fn save_quick_terms(env: AdminEnv, c: AdminCtx, t: bp.core.PostTypeDef, p: 
             let ids = to_ids(sent)
             let first = option_int(c, "default_category", 0)
             if ids.is_empty() && x.slug == "category" && t.slug == "post" && first > 0 { ids.push(first) }
-            bp.db.set_post_terms(env.rest.db, p, x.slug, ids)?
+            bp.db.set_post_terms(p, x.slug, ids)?
         } else if has_field(c.req.post, "tax_input[${x.slug}]") {
             let ids: Vec<i64> = []
             for word in post_arg(c, "tax_input[${x.slug}]").split(",") {
                 let id = term_named(env, x.slug, clean_text(word))?
                 if id > 0 && !ids.contains(id) { ids.push(id) }
             }
-            bp.db.set_post_terms(env.rest.db, p, x.slug, ids)?
+            bp.db.set_post_terms(p, x.slug, ids)?
         }
     }
 }
@@ -380,24 +380,24 @@ priv fn term_named(env: AdminEnv, taxonomy: str, name: str) -> i64 needs { bp.re
     if name.is_empty() { return 0 }
     let slug = bp.core.sanitize_title(name)
     if slug.is_empty() { return 0 }
-    if bp.db.get_term_by_slug(env.rest.db, slug, taxonomy)? is .Some(t) { return t.term_id }
-    bp.db.create_term(env.rest.db, bp.core.Term { taxonomy: taxonomy.clone(), name: name.clone(), slug })?.term_id
+    if bp.db.get_term_by_slug(slug, taxonomy)? is .Some(t) { return t.term_id }
+    bp.db.create_term(bp.core.Term { taxonomy: taxonomy.clone(), name: name.clone(), slug })?.term_id
 }
 
 /// Quick Edit: saves and answers with the new row.
 priv fn inline_save(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     if !ajax_nonce(env, c, "inlineeditnonce", "_inline_edit") { return bad_nonce() }
     let id = to_id(post_arg(c, "post_ID"))
-    let .Some(p) = bp.db.get_post(env.rest.db, id)? else { return say("") }
+    let .Some(p) = bp.db.get_post(id)? else { return say("") }
     let t = env.rest.registry.get_post_type(p.post_type) ?? fail .BadRequest("Invalid post type.")
     if !bp.core.user_can_edit_post(c.user, p) { return say("Sorry, you are not allowed to edit this ${if t.slug == "page" { "page" } else { "post" }}.") }
     if check_lock(env, c, id)? is .Some(u) { return say("Saving is disabled: ${esc(u.display_name)} is currently editing this ${if t.slug == "page" { "page" } else { "post" }}.") }
-    let saved = bp.db.update_post(env.rest.db, p, post_from_quick_edit(env, c, t, p)?, false, c.user.id)?
+    let saved = bp.db.update_post(p, post_from_quick_edit(env, c, t, p)?, false, c.user.id)?
     save_quick_terms(env, c, t, saved)?
     let level: u64 = 0
     let up = saved.post_parent
     while t.hierarchical && up > 0 && level < 50 {
-        let .Some(parent) = bp.db.get_post(env.rest.db, up)? else { break }
+        let .Some(parent) = bp.db.get_post(up)? else { break }
         level += 1
         up = parent.post_parent
     }
@@ -409,11 +409,11 @@ priv fn inline_save(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest
 priv fn remove_post(env: AdminEnv, c: AdminCtx, action: str) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let id = to_id(any_arg(c, "id"))
     if !ajax_nonce(env, c, "${if action == "delete-page" { "delete-page" } else { action.clone() }}_$id", "") { return bad_nonce() }
-    let .Some(p) = bp.db.get_post(env.rest.db, id)? else { return say("1") }
+    let .Some(p) = bp.db.get_post(id)? else { return say("1") }
     if !may_delete(c, p) { return not_allowed() }
     match action {
         "trash-post" => trash_one(env, c, p)?
-        "untrash-post" => if p.post_status == "trash" { let _ = bp.db.untrash_post(env.rest.db, id)? }
+        "untrash-post" => if p.post_status == "trash" { let _ = bp.db.untrash_post(id)? }
         _ => delete_one(env, c, p)?
     }
     say("1")
@@ -422,7 +422,7 @@ priv fn remove_post(env: AdminEnv, c: AdminCtx, action: str) -> http.Response ne
 priv fn sample_permalink(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     if !ajax_nonce(env, c, "samplepermalink", "samplepermalinknonce") { return bad_nonce() }
     let id = to_id(post_arg(c, "post_id"))
-    let .Some(p) = bp.db.get_post(env.rest.db, id)? else { return say("") }
+    let .Some(p) = bp.db.get_post(id)? else { return say("") }
     if !bp.core.user_can_edit_post(c.user, p) { return not_allowed() }
     let wanted = if has_field(c.req.post, "new_slug") { post_arg(c, "new_slug") } else { p.post_name.clone() }
     if wanted.trim().is_empty() { wanted = if post_arg(c, "new_title").is_empty() { p.post_title.clone() } else { post_arg(c, "new_title") } }
@@ -450,7 +450,7 @@ priv fn link_search(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest
     }
     if !search.trim().is_empty() { q.search = .Some(search.trim()) }
     let out = bp.blocks.J.list()
-    for p in bp.db.query_posts(env.rest.db, q)?.items {
+    for p in bp.db.query_posts(q)?.items {
         let j = bp.blocks.J.obj()
         j.set("ID", bp.blocks.J.int(p.id))
         j.set("title", bp.blocks.J.str(esc(bp.core.strip_tags(p.post_title)).trim()))
@@ -464,7 +464,7 @@ priv fn link_search(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest
 }
 
 priv fn revision_diffs(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
-    let .Some(p) = bp.db.get_post(env.rest.db, to_id(any_arg(c, "post_id")))? else { return send_json("{\"success\":false}") }
+    let .Some(p) = bp.db.get_post(to_id(any_arg(c, "post_id")))? else { return send_json("{\"success\":false}") }
     if !bp.core.user_can_edit_post(c.user, p) { return send_json("{\"success\":false}") }
     if !ajax_nonce(env, c, "revisions-ajax-nonce", "nonce") { return bad_nonce() }
     let all = all_revisions(env, p.id)?
@@ -493,21 +493,21 @@ priv fn revision_diffs(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.r
 /// The Featured image box: its new markup after the change.
 priv fn post_thumbnail(env: AdminEnv, c: AdminCtx, action: str) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let id = to_id(post_arg(c, "post_id"))
-    let .Some(p) = bp.db.get_post(env.rest.db, id)? else { return not_allowed() }
+    let .Some(p) = bp.db.get_post(id)? else { return not_allowed() }
     if !bp.core.user_can_edit_post(c.user, p) { return not_allowed() }
     let as_json = !any_arg(c, "json").is_empty() || action == "get-post-thumbnail-html"
     if !ajax_nonce(env, c, if as_json { "update-post_$id" } else { "set_post_thumbnail-$id" }, "") { return bad_nonce() }
     let image_id = to_int(post_arg(c, "thumbnail_id"), 0)
     let html = "<p class=\"hide-if-no-js\"><a href=\"${esc_url(admin_url(env, "media-upload.php?post_id=$id&type=image&TB_iframe=1"))}\" id=\"set-post-thumbnail\" class=\"thickbox\">Set featured image</a></p>"
     if image_id > 0 {
-        let .Some(img) = bp.db.get_post(env.rest.db, image_id)? else { return say("0") }
+        let .Some(img) = bp.db.get_post(image_id)? else { return say("0") }
         if img.post_type != "attachment" { return say("0") }
         let m = load_media(env, img)?
         html = "<p class=\"hide-if-no-js\"><a href=\"${esc_url(admin_url(env, "media-upload.php?post_id=$id&type=image&TB_iframe=1"))}\" id=\"set-post-thumbnail\" aria-describedby=\"set-post-thumbnail-desc\" class=\"thickbox\"><img width=\"266\" src=\"${esc_url(m.url)}\" class=\"attachment-266x266 size-266x266\" alt=\"${esc(m.alt)}\" decoding=\"async\" loading=\"lazy\" /></a></p><p class=\"hide-if-no-js howto\" id=\"set-post-thumbnail-desc\">Click the image to edit or update</p><p class=\"hide-if-no-js\"><a href=\"#\" id=\"remove-post-thumbnail\">Remove featured image</a></p>"
     }
     html.push("<input type=\"hidden\" id=\"_thumbnail_id\" name=\"_thumbnail_id\" value=\"${if image_id > 0 { "$image_id" } else { "-1" }}\" />")
     if action == "set-post-thumbnail" {
-        let _ = bp.db.update_post(env.rest.db, p, bp.core.Post { featured_media: if image_id > 0 { image_id } else { 0 }, ..p.clone() }, false, c.user.id)?
+        let _ = bp.db.update_post(p, bp.core.Post { featured_media: if image_id > 0 { image_id } else { 0 }, ..p.clone() }, false, c.user.id)?
     }
     if as_json { success(bp.blocks.J.str(html)) } else { say(html) }
 }
@@ -545,7 +545,7 @@ priv fn query_attachments(env: AdminEnv, c: AdminCtx) -> http.Response needs { b
     q.include = to_ids(fields(form, "query[post__in]"))
     q.exclude = to_ids(fields(form, "query[post__not_in]"))
     if to_id(field(form, "query[p]")) > 0 { q.include = [to_id(field(form, "query[p]"))] }
-    let found = bp.db.query_posts(env.rest.db, q)?
+    let found = bp.db.query_posts(q)?
     let out = bp.blocks.J.list()
     for p in found.items { out.items.push(attachment_json(env, c, p)?) }
     let r = success(out)
@@ -554,7 +554,7 @@ priv fn query_attachments(env: AdminEnv, c: AdminCtx) -> http.Response needs { b
 }
 
 priv fn find_attachment(env: AdminEnv, id: i64) -> Option<bp.core.Post> needs { bp.rest.RestServices } fails { bp.core.BpError } {
-    let .Some(p) = bp.db.get_post(env.rest.db, id)? else { return .None }
+    let .Some(p) = bp.db.get_post(id)? else { return .None }
     if p.post_type == "attachment" { .Some(p) } else { .None }
 }
 
@@ -574,8 +574,8 @@ priv fn save_attachment(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.
     if has_any(c, "changes[title]") { n.post_title = allowed_html(c, any_arg(c, "changes[title]")) }
     if has_any(c, "changes[caption]") { n.post_excerpt = allowed_html(c, any_arg(c, "changes[caption]")) }
     if has_any(c, "changes[description]") { n.post_content = allowed_html(c, any_arg(c, "changes[description]")) }
-    if has_any(c, "changes[alt]") { bp.db.set_postmeta(env.rest.db, id, "_wp_attachment_image_alt", clean_text(any_arg(c, "changes[alt]")))? }
-    let _ = bp.db.update_post(env.rest.db, p, n, false, c.user.id)?
+    if has_any(c, "changes[alt]") { bp.db.set_postmeta(id, "_wp_attachment_image_alt", clean_text(any_arg(c, "changes[alt]")))? }
+    let _ = bp.db.update_post(p, n, false, c.user.id)?
     send_json("{\"success\":true}")
 }
 
@@ -591,7 +591,7 @@ priv fn find_posts(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.
     if !search.is_empty() { q.search = .Some(search) }
     let rows = ""
     let odd = true
-    for p in bp.db.query_posts(env.rest.db, q)?.items {
+    for p in bp.db.query_posts(q)?.items {
         if !bp.core.user_can_read_post(c.user, p) { continue }
         let kind = if env.rest.registry.get_post_type(p.post_type) is .Some(t) { t.singular_name.clone() } else { p.post_type.clone() }
         let status = match p.post_status {
@@ -616,7 +616,7 @@ priv fn term_level(env: AdminEnv, t: bp.core.Term) -> u64 needs { bp.rest.RestSe
     let level: u64 = 0
     let up = t.parent
     while up > 0 && level < 50 {
-        let .Some(p) = bp.db.get_term(env.rest.db, up, t.taxonomy)? else { break }
+        let .Some(p) = bp.db.get_term(up, t.taxonomy)? else { break }
         level += 1
         up = p.parent
     }
@@ -632,7 +632,7 @@ priv fn add_tag(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.Res
     if !ajax_nonce(env, c, "add-tag", "_wpnonce_add-tag") { return bad_nonce() }
     let .Some(x) = ajax_taxonomy(env, c) else { return say("0") }
     if !can(c, taxonomy_cap(x.slug)) { return not_allowed() }
-    let made = try { bp.db.create_term(env.rest.db, term_from_form(env, c, x, post_arg(c, "tag-name"), .None)?)? } catch {
+    let made = try { bp.db.create_term(term_from_form(env, c, x, post_arg(c, "tag-name"), .None)?)? } catch {
         bp.core.BpError.BadRequest(m) => return send_xml("add-tag", [XmlPart { what: "taxonomy", error: .Some(("empty_term_name", m.clone())) }])
         bp.core.BpError.Conflict(_) => return send_xml("add-tag", [XmlPart { what: "taxonomy", error: .Some(("term_exists", "A term with the name provided already exists in this taxonomy.")) }])
         e => fail e
@@ -654,8 +654,8 @@ priv fn inline_save_tax(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.
     let .Some(x) = ajax_taxonomy(env, c) else { return say("0") }
     let id = to_id(post_arg(c, "tax_ID"))
     if id == 0 || !can(c, taxonomy_cap(x.slug)) { return not_allowed() }
-    let .Some(old) = bp.db.get_term(env.rest.db, id, x.slug)? else { return say("Item not updated.") }
-    let saved = try { bp.db.update_term(env.rest.db, term_from_form(env, c, x, post_arg(c, "name"), .Some(old))?)? } catch {
+    let .Some(old) = bp.db.get_term(id, x.slug)? else { return say("Item not updated.") }
+    let saved = try { bp.db.update_term(term_from_form(env, c, x, post_arg(c, "name"), .Some(old))?)? } catch {
         bp.core.BpError.BadRequest(m) | bp.core.BpError.Conflict(m) => return say(esc(m))
         e => fail e
     }
@@ -667,9 +667,9 @@ priv fn delete_tag(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.
     if !ajax_nonce(env, c, "delete-tag_$id", "") { return bad_nonce() }
     let .Some(x) = ajax_taxonomy(env, c) else { return say("0") }
     if !can(c, taxonomy_cap(x.slug)) { return not_allowed() }
-    if bp.db.get_term(env.rest.db, id, x.slug)?.is_none() { return say("1") }
+    if bp.db.get_term(id, x.slug)?.is_none() { return say("1") }
     if x.slug == "category" && option_int(c, "default_category", 0) == id { return say("0") }
-    bp.db.delete_term(env.rest.db, id, x.slug)?
+    bp.db.delete_term(id, x.slug)?
     say("1")
 }
 
@@ -683,7 +683,7 @@ priv fn tag_search(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.
     if word.len() < 2 { return say("") }
     let n = to_id(get_arg(c, "number"))
     let names: Vec<str> = []
-    for t in bp.db.list_terms(env.rest.db, x.slug, .Some(word), .None, false, "name", "asc", 1, if n == 0 || n > 100 { 20 } else { n })?.items { names.push(esc(t.name)) }
+    for t in bp.db.list_terms(x.slug, .Some(word), .None, false, "name", "asc", 1, if n == 0 || n > 100 { 20 } else { n })?.items { names.push(esc(t.name)) }
     say(std.text.join(names, "\n"))
 }
 
@@ -693,8 +693,8 @@ priv fn tag_search(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.
 
 /// Numbers for the counters on the page after a comment has changed.
 priv fn comment_reply_xml(env: AdminEnv, c: AdminCtx, action: str, id: i64, delta: i64) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
-    let cm = bp.db.get_comment(env.rest.db, id)?
-    let n = bp.db.get_comment_counts(env.rest.db, 0)?
+    let cm = bp.db.get_comment(id)?
+    let n = bp.db.get_comment_counts(0)?
     let status = if cm is .Some(x) { x.comment_approved.clone() } else { "" }
     let post_id = if cm is .Some(x) { "${x.comment_post_id}" } else { "" }
     let total = to_id(post_arg(c, "_total"))
@@ -702,7 +702,7 @@ priv fn comment_reply_xml(env: AdminEnv, c: AdminCtx, action: str, id: i64, delt
     let extra: Vec<(str, str)> = [("status", status.clone()), ("postId", post_id)]
     if total == 0 || size == 0 || to_id(post_arg(c, "_page")) == 0 || post_arg(c, "_url").is_empty() {
         let link = ""
-        if status == "1" && cm is .Some(x) && bp.db.get_post(env.rest.db, x.comment_post_id)? is .Some(p) { link = "${permalink(env, c, p)}#comment-$id" }
+        if status == "1" && cm is .Some(x) && bp.db.get_post(x.comment_post_id)? is .Some(p) { link = "${permalink(env, c, p)}#comment-$id" }
         extra.push(("time", "${c.now}"))
         extra.push(("in_moderation", "${n.awaiting_moderation}"))
         extra.push(("i18n_comments_text", "${num(n.approved)} ${plural(n.approved, "Comment", "Comments")}"))
@@ -724,10 +724,10 @@ priv fn comment_reply_xml(env: AdminEnv, c: AdminCtx, action: str, id: i64, delt
 
 priv fn dim_comment(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let id = to_id(post_arg(c, "id"))
-    let .Some(cm) = bp.db.get_comment(env.rest.db, id)? else {
+    let .Some(cm) = bp.db.get_comment(id)? else {
         return send_xml("dim-comment", [XmlPart { what: "comment", error: .Some(("invalid_comment", "Comment $id does not exist")) }])
     }
-    if !may_edit_comment(c, bp.db.get_post(env.rest.db, cm.comment_post_id)?) && !can(c, "moderate_comments") { return not_allowed() }
+    if !may_edit_comment(c, bp.db.get_post(cm.comment_post_id)?) && !can(c, "moderate_comments") { return not_allowed() }
     let now = comment_status(cm)
     if post_arg(c, "new") == now { return say("${c.now}") }
     if !ajax_nonce(env, c, "approve-comment_$id", "") { return bad_nonce() }
@@ -737,8 +737,8 @@ priv fn dim_comment(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest
 
 priv fn delete_comment_ajax(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let id = to_id(post_arg(c, "id"))
-    let .Some(cm) = bp.db.get_comment(env.rest.db, id)? else { return say("${c.now}") }
-    if !may_edit_comment(c, bp.db.get_post(env.rest.db, cm.comment_post_id)?) { return not_allowed() }
+    let .Some(cm) = bp.db.get_comment(id)? else { return say("${c.now}") }
+    if !may_edit_comment(c, bp.db.get_post(cm.comment_post_id)?) { return not_allowed() }
     if !ajax_nonce(env, c, "delete-comment_$id", "") { return bad_nonce() }
     let status = comment_status(cm)
     let verb = ""
@@ -764,7 +764,7 @@ priv fn comment_markup(env: AdminEnv, c: AdminCtx, cm: bp.core.Comment, p: bp.co
 
 priv fn reply_comment(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     if !ajax_nonce(env, c, "replyto-comment", "_ajax_nonce-replyto-comment") { return bad_nonce() }
-    let .Some(p) = bp.db.get_post(env.rest.db, to_id(post_arg(c, "comment_post_ID")))? else { return not_allowed() }
+    let .Some(p) = bp.db.get_post(to_id(post_arg(c, "comment_post_ID")))? else { return not_allowed() }
     if !bp.core.user_can_edit_post(c.user, p) { return not_allowed() }
     if p.post_status == "draft" || p.post_status == "pending" || p.post_status == "trash" { return say("You cannot reply to a comment on a draft post.") }
     let content = post_arg(c, "content").trim()
@@ -772,7 +772,7 @@ priv fn reply_comment(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.re
     let free = can(c, "unfiltered_html") && nonce_ok(env, c, post_arg(c, "_wp_unfiltered_html_comment"), "unfiltered-html-comment")
     let parent = to_id(post_arg(c, "comment_ID"))
     let extra: Vec<(str, str)> = []
-    if parent > 0 && bp.db.get_comment(env.rest.db, parent)? is .Some(old) {
+    if parent > 0 && bp.db.get_comment(parent)? is .Some(old) {
         if old.comment_post_id != p.id { return not_allowed() }
         if !post_arg(c, "approve_parent").is_empty() && old.comment_approved == "0" {
             let _ = set_comment_status(env, old, "approve")?
@@ -780,7 +780,7 @@ priv fn reply_comment(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.re
             extra.push(("parent_post_id", "${p.id}"))
         }
     }
-    let made = bp.db.create_comment(env.rest.db, bp.core.Comment {
+    let made = bp.db.create_comment(bp.core.Comment {
         comment_post_id: p.id
         comment_author: c.user.display_name.clone()
         comment_author_email: c.user.user_email.clone()
@@ -791,12 +791,12 @@ priv fn reply_comment(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.re
         comment_parent: parent
         user_id: c.user.id
     })?
-    let n = bp.db.get_comment_counts(env.rest.db, 0)?
+    let n = bp.db.get_comment_counts(0)?
     extra.push(("in_moderation", "${n.awaiting_moderation}"))
     extra.push(("i18n_comments_text", "${num(n.approved)} ${plural(n.approved, "Comment", "Comments")}"))
     extra.push(("i18n_moderation_text", awaiting(n.awaiting_moderation)))
     // The count shown in the row is the post's, which has just changed.
-    let fresh = bp.db.get_post(env.rest.db, p.id)? ?? p.clone()
+    let fresh = bp.db.get_post(p.id)? ?? p.clone()
     let position = if to_int(post_arg(c, "position"), -1) == 0 { "-1" } else { "${to_int(post_arg(c, "position"), -1)}" }
     send_xml("replyto-comment", [XmlPart { what: "comment", id: "${made.comment_id}", position, data: comment_markup(env, c, made, fresh)?, extra }])
 }
@@ -804,11 +804,11 @@ priv fn reply_comment(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.re
 priv fn edit_comment(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     if !ajax_nonce(env, c, "replyto-comment", "_ajax_nonce-replyto-comment") { return bad_nonce() }
     let id = to_id(post_arg(c, "comment_ID"))
-    let .Some(cm) = bp.db.get_comment(env.rest.db, id)? else { return not_allowed() }
-    let .Some(p) = bp.db.get_post(env.rest.db, cm.comment_post_id)? else { return not_allowed() }
+    let .Some(cm) = bp.db.get_comment(id)? else { return not_allowed() }
+    let .Some(p) = bp.db.get_post(cm.comment_post_id)? else { return not_allowed() }
     if !may_edit_comment(c, .Some(p.clone())) { return not_allowed() }
     if post_arg(c, "content").trim().is_empty() { return say("Please type your comment text.") }
-    let saved = bp.db.update_comment(env.rest.db, comment_from_form(c, cm))?
+    let saved = bp.db.update_comment(comment_from_form(c, cm))?
     send_xml("edit-comment", [XmlPart { what: "edit_comment", id: "$id", position: "${to_int(post_arg(c, "position"), -1)}", data: comment_markup(env, c, saved, p)? }])
 }
 
@@ -834,15 +834,15 @@ priv fn name_list(text: str) -> str {
 priv fn save_hidden_columns(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     if !ajax_nonce(env, c, "screen-options-nonce", "screenoptionnonce") { return bad_nonce() }
     let .Some(page) = preference_page(c) else { return say("0") }
-    bp.db.set_usermeta(env.rest.db, c.user.id, "manage${page}columnshidden", name_list(post_arg(c, "hidden")))?
+    bp.db.set_usermeta(c.user.id, "manage${page}columnshidden", name_list(post_arg(c, "hidden")))?
     say("1")
 }
 
 priv fn save_closed_boxes(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     if !ajax_nonce(env, c, "closedpostboxes", "closedpostboxesnonce") { return bad_nonce() }
     let .Some(page) = preference_page(c) else { return say("0") }
-    bp.db.set_usermeta(env.rest.db, c.user.id, "closedpostboxes_$page", name_list(post_arg(c, "closed")))?
-    bp.db.set_usermeta(env.rest.db, c.user.id, "metaboxhidden_$page", name_list(post_arg(c, "hidden")))?
+    bp.db.set_usermeta(c.user.id, "closedpostboxes_$page", name_list(post_arg(c, "closed")))?
+    bp.db.set_usermeta(c.user.id, "metaboxhidden_$page", name_list(post_arg(c, "hidden")))?
     say("1")
 }
 
@@ -855,22 +855,22 @@ priv fn save_box_order(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.r
         let ids = saved_names(f.1)
         j.set(clean_key(f.0[6..].clone()), bp.blocks.J.str(std.text.join(ids, ",")))
     }
-    if !j.is_empty() { bp.db.set_usermeta(env.rest.db, c.user.id, "meta-box-order_$page", j.encode())? }
+    if !j.is_empty() { bp.db.set_usermeta(c.user.id, "meta-box-order_$page", j.encode())? }
     let columns = to_id(post_arg(c, "page_columns"))
-    if columns > 0 && columns < 10 { bp.db.set_usermeta(env.rest.db, c.user.id, "screen_layout_$page", "$columns")? }
+    if columns > 0 && columns < 10 { bp.db.set_usermeta(c.user.id, "screen_layout_$page", "$columns")? }
     send_json("{\"success\":true}")
 }
 
 priv fn destroy_sessions(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let id = to_id(post_arg(c, "user_id"))
-    let found = bp.db.get_user(env.rest.db, id)?
+    let found = bp.db.get_user(id)?
     if found.is_none() || !bp.core.user_can_edit_user(c.user, id) || !nonce_ok(env, c, post_arg(c, "nonce"), "update-user_$id") { return failure("Could not log out user sessions. Please try again.") }
     let d = bp.blocks.J.obj()
     if id == c.user.id {
-        let _ = bp.db.delete_user_sessions_except(env.rest.db, id, bp.core.sha256_hex(std.bytes.of_str(c.token)))?
+        let _ = bp.db.delete_user_sessions_except(id, bp.core.sha256_hex(std.bytes.of_str(c.token)))?
         d.set("message", bp.blocks.J.str("You are now logged out everywhere else."))
     } else {
-        let _ = bp.db.delete_all_user_sessions(env.rest.db, id)?
+        let _ = bp.db.delete_all_user_sessions(id)?
         d.set("message", bp.blocks.J.str("${if found is .Some(u) { u.display_name.clone() } else { "" }} has been logged out."))
     }
     success(d)
@@ -879,7 +879,7 @@ priv fn destroy_sessions(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp
 priv fn send_reset(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     let id = to_id(post_arg(c, "user_id"))
     if !ajax_nonce(env, c, "reset-password-for-$id", "nonce") { return bad_nonce() }
-    let .Some(u) = bp.db.get_user(env.rest.db, id)? else { return send_json("{\"success\":false,\"data\":\"Cannot send password reset, invalid user.\"}") }
+    let .Some(u) = bp.db.get_user(id)? else { return send_json("{\"success\":false,\"data\":\"Cannot send password reset, invalid user.\"}") }
     if !can(c, "edit_users") { return send_json("{\"success\":false,\"data\":\"Cannot send password reset, permission denied.\"}") }
     send_reset_link(env, c, u)?
     success(bp.blocks.J.str("A password reset link was emailed to ${u.display_name}."))
@@ -894,21 +894,21 @@ priv fn save_color(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.
     d.set("currentScheme", bp.blocks.J.str("admin-color-$color"))
     let u = c.user.clone()
     u.admin_color = color
-    let _ = bp.db.update_user(env.rest.db, u)?
+    let _ = bp.db.update_user(u)?
     success(d)
 }
 
 priv fn save_welcome(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     if !ajax_nonce(env, c, "welcome-panel-nonce", "welcomepanelnonce") { return bad_nonce() }
     if !can(c, "edit_theme_options") { return not_allowed() }
-    bp.db.set_usermeta(env.rest.db, c.user.id, "show_welcome_panel", if to_id(post_arg(c, "visible")) == 0 { "0" } else { "1" })?
+    bp.db.set_usermeta(c.user.id, "show_welcome_panel", if to_id(post_arg(c, "visible")) == 0 { "0" } else { "1" })?
     say("1")
 }
 
 /// "Allow screen elements to be rearranged", new in 7.2.
 priv fn save_reordering(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.rest.RestServices } fails { bp.core.BpError } {
     if !ajax_nonce(env, c, "screen-options-nonce", "screenoptionnonce") { return bad_nonce() }
-    bp.db.set_usermeta(env.rest.db, c.user.id, "${env.rest.config.table_prefix}meta_box_reordering", if post_arg(c, "enabled") == "1" { "enabled" } else { "disabled" })?
+    bp.db.set_usermeta(c.user.id, "${env.rest.config.table_prefix}meta_box_reordering", if post_arg(c, "enabled") == "1" { "enabled" } else { "disabled" })?
     say("1")
 }
 
@@ -917,6 +917,6 @@ priv fn dismiss_pointer(env: AdminEnv, c: AdminCtx) -> http.Response needs { bp.
     if name.is_empty() || clean_key(name) != name { return say("0") }
     let known = user_flag(env, c, "dismissed_wp_pointers")
     if in_list(known.split(","), name) { return say("0") }
-    if known.len() < 4000 { bp.db.set_usermeta(env.rest.db, c.user.id, "dismissed_wp_pointers", if known.is_empty() { name } else { "$known,$name" })? }
+    if known.len() < 4000 { bp.db.set_usermeta(c.user.id, "dismissed_wp_pointers", if known.is_empty() { name } else { "$known,$name" })? }
     say("1")
 }

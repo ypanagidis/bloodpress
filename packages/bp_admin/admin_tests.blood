@@ -5,14 +5,14 @@ namespace bp.admin
 priv const WP: str = "data/test/wp-7.2"
 priv const SITE: str = "http://127.0.0.1:8080"
 
-priv struct Fixture { env: AdminEnv, schema: str, uploads: str }
+priv struct Fixture { env: AdminEnv, db: bp.db.Db, schema: str, uploads: str }
 
 priv fn db_config(schema: str) -> bp.db.DbConfig {
     bp.db.DbConfig { host: "127.0.0.1", port: 8473, user: "bloodpress", password: "bloodpress", database: "bloodpress_native", max_conns: 4, min_idle: 1, schema: schema.clone() }
 }
 
 /// A new site with the users `admin` (password `s3cret-Pass`) and `writer`, a contributor.
-priv fn open_site() -> Fixture needs { bp.rest.RestServices } fails { bp.core.BpError, std.sys.IoError, std.Malformed } {
+priv fn open_site() -> Fixture needs { bp.rest.HostIo } fails { bp.core.BpError, std.sys.IoError, std.Malformed } {
     let schema = "bpa_${cut(bp.core.random_hex(8) catch { std.os.Errno { .. } => fail .Internal("random") }, 12)}"
     let theme = "$WP/wp-content/themes/ipsum"
     let uploads = "/tmp/$schema"
@@ -22,30 +22,28 @@ priv fn open_site() -> Fixture needs { bp.rest.RestServices } fails { bp.core.Bp
     create_schema(schema)?
     let db = bp.db.Db.open(db_config(schema))?
     errdefer db.close()
-    fill_site(db, uploads)?
-    let rest = bp.rest.RestEnv { db: move db, config, registry: bp.core.SiteRegistry.wp_default("7.2"), render_env }
-    Fixture { env: AdminEnv { rest: move rest, assets }, schema, uploads }
+    provide { bp.db.Database.Using(db) } { fill_site(uploads)? }
+    let rest = bp.rest.RestEnv { config, registry: bp.core.SiteRegistry.wp_default("7.2"), render_env }
+    Fixture { env: AdminEnv { rest: move rest, assets }, db: move db, schema, uploads }
 }
 
-priv fn create_schema(schema: str) needs { bp.rest.RestServices } fails { bp.core.BpError } {
+priv fn create_schema(schema: str) needs { bp.rest.HostIo } fails { bp.core.BpError } {
     let root = bp.db.Db.open(db_config(""))?
     defer root.close()
     let _ = root.simple_query("CREATE SCHEMA $schema")?
 }
 
-priv fn fill_site(db: bp.db.Db, uploads: str) needs { bp.rest.RestServices } fails { bp.core.BpError, std.sys.IoError, std.Malformed } {
-    bp.db.apply_schema(db, std.sys.Fs.read_text("schema/001_core.sql")?, [])?
-    bp.db.seed_default_site(db, SITE, "Test & Site", "admin", hash_password("s3cret-Pass")?, "admin@example.com")?
-    let _ = bp.db.create_user(db, bp.core.User { user_login: "writer", user_pass: hash_password("writer-Pass")?, user_email: "writer@example.com", roles: ["contributor"] })?
+priv fn fill_site(uploads: str) needs { bp.rest.HostIo, bp.db.Database } fails { bp.core.BpError, std.sys.IoError, std.Malformed } {
+    bp.db.apply_schema(std.sys.Fs.read_text("schema/001_core.sql")?, [])?
+    bp.db.seed_default_site(SITE, "Test & Site", "admin", hash_password("s3cret-Pass")?, "admin@example.com")?
+    let _ = bp.db.create_user(bp.core.User { user_login: "writer", user_pass: hash_password("writer-Pass")?, user_email: "writer@example.com", roles: ["contributor"] })?
     std.sys.Fs.make_dir_all(uploads)?
 }
 
-priv fn close_site(move f: Fixture) needs { bp.rest.RestServices } {
-    let _ = try f.env.rest.db.simple_query("SET client_min_messages = warning; DROP SCHEMA ${f.schema} CASCADE")
+priv fn close_site(move f: Fixture) needs { bp.rest.HostIo } {
+    let _ = try f.db.simple_query("SET client_min_messages = warning; DROP SCHEMA ${f.schema} CASCADE")
     let _ = try std.sys.Fs.remove_tree(f.uploads)
-    let Fixture { env, .. } = move f
-    let AdminEnv { rest, .. } = move env
-    let bp.rest.RestEnv { db, .. } = move rest
+    let Fixture { db, .. } = move f
     db.close()
 }
 
@@ -109,6 +107,7 @@ test "login: form, wrong password, session, cookies, logout" {
     provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
+        provide { bp.db.Database.Using(f.db) } {
         // Strangers are sent to the login form and back afterwards.
         let r = send(f, "GET", "/wp-admin/edit.php?post_type=page", "", "")
         assert r.status == 302
@@ -141,7 +140,7 @@ test "login: form, wrong password, session, cookies, logout" {
         let short = send(f, "POST", "/wp-login.php", "wordpress_test_cookie=1", "log=admin%40example.com&pwd=s3cret-Pass")
         assert short.status == 302
         assert !short.headers.contains("Max-Age")
-        let left = f.env.rest.db.query("SELECT count(*) FROM bp_user_sessions WHERE expires_at - login_at IN (172800, 1209600)", [], 0)?
+        let left = bp.db.Database.query("SELECT count(*) FROM bp_user_sessions WHERE expires_at - login_at IN (172800, 1209600)", [], 0)?
         assert bp.db.first_i64(left) == 2
 
         // A changed cookie is not a login, and neither is a redirect to another site.
@@ -158,6 +157,7 @@ test "login: form, wrong password, session, cookies, logout" {
         assert out.headers.contains("wordpress_logged_in_$hash=%20; expires=")
         assert send(f, "GET", "/wp-admin/", cookie, "").status == 302
         assert body_of(send(f, "GET", "/wp-login.php?loggedout=true", "", "")).contains("You are now logged out.")
+        }
     } }
 }
 
@@ -165,10 +165,11 @@ test "login: a lost password is reset once with the mailed key" {
     provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
+        provide { bp.db.Database.Using(f.db) } {
         assert body_of(send(f, "GET", "/wp-login.php?action=lostpassword", "", "")).contains("id=\"lostpasswordform\"")
         assert body_of(send(f, "POST", "/wp-login.php?action=lostpassword", "", "user_login=nobody")).contains("There is no account with that username or email address.")
         assert send(f, "POST", "/wp-login.php?action=lostpassword", "", "user_login=admin").status == 302
-        let mail = f.env.rest.db.query("SELECT args->>'to', args->>'message' FROM bp_cron_jobs WHERE hook = 'bp_send_mail'", [], 0)?
+        let mail = bp.db.Database.query("SELECT args->>'to', args->>'message' FROM bp_cron_jobs WHERE hook = 'bp_send_mail'", [], 0)?
         assert mail.rows.len() == 1
         assert bp.db.col_str(mail.rows[0], 0) == "admin@example.com"
         let key = between(bp.db.col_str(mail.rows[0], 1), "&key=", "&")
@@ -186,6 +187,7 @@ test "login: a lost password is reset once with the mailed key" {
         let protected = send(f, "POST", "/wp-login.php?action=postpass", "", "post_password=sesame&redirect_to=%2Fsecret%2F")
         assert protected.status == 302
         assert protected.headers.contains("wp-postpass_") && protected.headers.contains("Location: /secret/\r\n")
+        }
     } }
 }
 
@@ -193,6 +195,7 @@ test "frame: menu, toolbar, styles, scripts and footer in WordPress's order" {
     provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
+        provide { bp.db.Database.Using(f.db) } {
         f.env.rest.registry.register_post_type(bp.core.PostTypeDef { slug: "story", name: "Stories", singular_name: "Story", menu_icon: "dashicons-megaphone", supports: ["title", "editor"] })
         let cookie = log_in(f, "admin", "s3cret-Pass")
         let html = body_of(send(f, "GET", "/wp-admin/tools.php", cookie, ""))
@@ -219,6 +222,7 @@ test "frame: menu, toolbar, styles, scripts and footer in WordPress's order" {
         assert send(f, "GET", "/wp-admin/nonsense.php", cookie, "").status == 404
         assert send(f, "GET", "/wp-admin/../secret", cookie, "").status == 404
         assert send(f, "DELETE", "/wp-admin/index.php", cookie, "").status == 405
+        }
     } }
 }
 
@@ -226,10 +230,11 @@ test "every screen renders, with nothing left to fill in" {
     provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
+        provide { bp.db.Database.Using(f.db) } {
         let cookie = log_in(f, "admin", "s3cret-Pass")
-        let cm = f.env.rest.db.query("SELECT id FROM bp_posts WHERE post_name = 'hello-world'", [], 0)?
-        let made = bp.db.create_comment(f.env.rest.db, bp.core.Comment { comment_post_id: bp.db.first_i64(cm), comment_author: "Eve <b>", comment_author_url: "javascript:alert(1)", comment_content: "Hi <script>alert(1)</script> there" })?
-        let note = bp.db.create_comment(f.env.rest.db, bp.core.Comment { comment_post_id: bp.db.first_i64(cm), comment_author: "Ed", comment_type: "note", comment_content: "An editorial note" })?
+        let cm = bp.db.Database.query("SELECT id FROM bp_posts WHERE post_name = 'hello-world'", [], 0)?
+        let made = bp.db.create_comment(bp.core.Comment { comment_post_id: bp.db.first_i64(cm), comment_author: "Eve <b>", comment_author_url: "javascript:alert(1)", comment_content: "Hi <script>alert(1)</script> there" })?
+        let note = bp.db.create_comment(bp.core.Comment { comment_post_id: bp.db.first_i64(cm), comment_author: "Ed", comment_type: "note", comment_content: "An editorial note" })?
         let problem = ""
         for (url, want) in [
             ("index.php", "id=\"quick-press\""), ("edit.php", "id=\"the-list\""), ("edit.php?post_type=page", "Sample Page"), ("upload.php?mode=grid", "id=\"wp-media-grid\""), ("upload.php?mode=list", "No media files found."),
@@ -248,6 +253,7 @@ test "every screen renders, with nothing left to fill in" {
         let list = body_of(send(f, "GET", "/wp-admin/edit-comments.php", cookie, ""))
         assert !list.contains("An editorial note") && !list.contains("id='comment-${note.comment_id}'")
         assert !list.contains("javascript:alert") && !list.contains("<script>alert(1)") && list.contains("Eve &lt;b&gt;")
+        }
     } }
 }
 
@@ -255,11 +261,12 @@ test "post-new.php: auto-draft, lock, boot scripts, preload and editor DOM" {
     provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
+        provide { bp.db.Database.Using(f.db) } {
         let cookie = log_in(f, "admin", "s3cret-Pass")
         let r = send(f, "GET", "/wp-admin/post-new.php?post_type=page&post_title=Ideas%3C%2Fscript%3E", cookie, "")
         assert r.status == 200
         let html = body_of(r)
-        let row = f.env.rest.db.query("SELECT p.id, p.post_type, l.user_id FROM bp_posts p JOIN bp_post_locks l ON l.post_id = p.id WHERE p.post_status = 'auto-draft'", [], 0)?
+        let row = bp.db.Database.query("SELECT p.id, p.post_type, l.user_id FROM bp_posts p JOIN bp_post_locks l ON l.post_id = p.id WHERE p.post_status = 'auto-draft'", [], 0)?
         assert row.rows.len() == 1
         let id = bp.db.col_i64(row.rows[0], 0)
         assert bp.db.col_str(row.rows[0], 1) == "page" && bp.db.col_i64(row.rows[0], 2) == 1
@@ -300,6 +307,7 @@ test "post-new.php: auto-draft, lock, boot scripts, preload and editor DOM" {
         assert problem == ""
         f.env.assets.version = WpVersionInfo.parse("6.9.4")
         assert post_preload_paths(f.env, c, t, bp.core.Post { id }, "/wp/v2/pages/$id", 7).len() == paths.len() - 6
+        }
     } }
 }
 
@@ -315,8 +323,9 @@ test "preload cache: a contributor never gets what was prepared for an administr
     provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
-        let _ = bp.db.create_user(f.env.rest.db, bp.core.User { user_login: "second", user_pass: hash_password("second-Pass")?, user_email: "second@example.com", roles: ["administrator"] })?
-        let _ = bp.db.create_user(f.env.rest.db, bp.core.User { user_login: "trusted", user_pass: hash_password("trusted-Pass")?, user_email: "trusted@example.com", roles: ["contributor"], extra_caps_json: "{\"manage_options\":true}" })?
+        provide { bp.db.Database.Using(f.db) } {
+        let _ = bp.db.create_user(bp.core.User { user_login: "second", user_pass: hash_password("second-Pass")?, user_email: "second@example.com", roles: ["administrator"] })?
+        let _ = bp.db.create_user(bp.core.User { user_login: "trusted", user_pass: hash_password("trusted-Pass")?, user_email: "trusted@example.com", roles: ["contributor"], extra_caps_json: "{\"manage_options\":true}" })?
         let admin = log_in(f, "admin", "s3cret-Pass")
         let second = log_in(f, "second", "second-Pass")
         let writer = log_in(f, "writer", "writer-Pass")
@@ -375,6 +384,7 @@ test "preload cache: a contributor never gets what was prepared for an administr
             assert preloaded(html).has("/wp/v2/posts/$id?context=edit")
             assert between(html, "\"activePostLock\":\"", "\"").ends_with(":${c.user.id}")
         }
+        }
     } }
 }
 
@@ -382,6 +392,7 @@ test "editor caches: options, styles and templates show at once, and a hit print
     provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
+        provide { bp.db.Database.Using(f.db) } {
         let cookie = log_in(f, "admin", "s3cret-Pass")
         let url = "/wp-admin/site-editor.php"
         // The time of the request is the one thing that may differ.
@@ -390,8 +401,8 @@ test "editor caches: options, styles and templates show at once, and a hit print
         let time = between(miss, "\"time\":\"", "\"")
         assert hit.replace(between(hit, "\"time\":\"", "\""), time) == miss
 
-        bp.db.set_option(f.env.rest.db, "blogdescription", "Changed <just> now", true)?
-        bp.db.set_option(f.env.rest.db, "large_size_w", "777", true)?
+        bp.db.set_option("blogdescription", "Changed <just> now", true)?
+        bp.db.set_option("large_size_w", "777", true)?
         let html = body_of(send(f, "GET", url, cookie, ""))
         assert answer_of(html, "/wp/v2/settings").str_at(["description"]) == "Changed <just> now"
         assert html.contains("\"large\":{\"width\":777")
@@ -401,9 +412,10 @@ test "editor caches: options, styles and templates show at once, and a hit print
         let path = "/wp/v2/global-styles/${state.styles_id}?context=edit"
         assert !answer_of(html, path).encode().contains("#123456")
         let old = find_post(f.env, state.styles_id)?
-        let _ = bp.db.update_post(f.env.rest.db, old, bp.core.Post { post_content: "{\"version\":3,\"isGlobalStylesUserThemeJSON\":true,\"styles\":{\"color\":{\"text\":\"#123456\"}}}", ..old.clone() }, false, 1)?
+        let _ = bp.db.update_post(old, bp.core.Post { post_content: "{\"version\":3,\"isGlobalStylesUserThemeJSON\":true,\"styles\":{\"color\":{\"text\":\"#123456\"}}}", ..old.clone() }, false, 1)?
         assert content_state(f.env, c)?.version != state.version
         assert answer_of(body_of(send(f, "GET", url, cookie, "")), path).str_at(["styles", "color", "text"]) == "#123456"
+        }
     } }
 }
 
@@ -411,26 +423,28 @@ test "post-new.php: the quick draft is the post bp.db would have made" {
     provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
+        provide { bp.db.Database.Using(f.db) } {
         let c = ctx_of(f, log_in(f, "writer", "writer-Pass"))?
         c.tz_offset = 7200
-        bp.db.set_option(f.env.rest.db, "timezone_string", "", true)?
-        bp.db.set_option(f.env.rest.db, "gmt_offset", "2", true)?
+        bp.db.set_option("timezone_string", "", true)?
+        bp.db.set_option("gmt_offset", "2", true)?
         let draft = bp.core.Post { post_author: c.user.id, post_type: "page", post_status: "auto-draft", post_title: "Auto Draft", comment_status: "closed", ping_status: "open" }
-        let slow = bp.db.create_post(f.env.rest.db, draft)?
+        let slow = bp.db.create_post(draft)?
         let quick = create_draft(f.env, c, draft)?
         assert quick.id > slow.id
         // Every column but the id, and dates that belong together.
-        let same = f.env.rest.db.query("SELECT count(DISTINCT to_jsonb(p) - 'id' - 'post_date' - 'post_date_gmt' - 'post_modified' - 'post_modified_gmt'), bool_and(post_date - post_date_gmt = interval '2 hours' AND post_modified = post_date AND post_modified_gmt = post_date_gmt), max(post_date_gmt) - min(post_date_gmt) < interval '1 minute' FROM bp_posts p WHERE id = ANY($1::bigint[])", [bp.db.p_ids([slow.id, quick.id])], 0)?
+        let same = bp.db.Database.query("SELECT count(DISTINCT to_jsonb(p) - 'id' - 'post_date' - 'post_date_gmt' - 'post_modified' - 'post_modified_gmt'), bool_and(post_date - post_date_gmt = interval '2 hours' AND post_modified = post_date AND post_modified_gmt = post_date_gmt), max(post_date_gmt) - min(post_date_gmt) < interval '1 minute' FROM bp_posts p WHERE id = ANY($1::bigint[])", [bp.db.p_ids([slow.id, quick.id])], 0)?
         assert bp.db.col_i64(same.rows[0], 0) == 1 && bp.db.col_bool(same.rows[0], 1) && bp.db.col_bool(same.rows[0], 2)
         for table in ["bp_post_status_counts", "bp_post_author_counts"] {
-            let n = f.env.rest.db.query("SELECT sum(total)::bigint FROM $table WHERE post_type = 'page' AND post_status = 'auto-draft'", [], 0)?
+            let n = bp.db.Database.query("SELECT sum(total)::bigint FROM $table WHERE post_type = 'page' AND post_status = 'auto-draft'", [], 0)?
             assert bp.db.first_i64(n) == 2
         }
-        let lock = bp.db.get_lock(f.env.rest.db, quick.id)? ?? fail bp.core.BpError.Internal("no lock")
+        let lock = bp.db.get_lock(quick.id)? ?? fail bp.core.BpError.Internal("no lock")
         assert lock.user_id == c.user.id && lock.locked_at == c.now
         // Only that one statement goes without waiting for the disk.
-        let later = f.env.rest.db.query("SELECT count(*) FROM generate_series(1, 1) WHERE current_setting('synchronous_commit') = 'off'", [], 0)?
+        let later = bp.db.Database.query("SELECT count(*) FROM generate_series(1, 1) WHERE current_setting('synchronous_commit') = 'off'", [], 0)?
         assert bp.db.first_i64(later) == 0
+        }
     } }
 }
 
@@ -438,6 +452,7 @@ test "editors: modules the REST API names, and the styles of functions.php" {
     provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
+        provide { bp.db.Database.Using(f.db) } {
         let cookie = log_in(f, "admin", "s3cret-Pass")
         for url in ["/wp-admin/post-new.php", "/wp-admin/site-editor.php"] {
             let html = body_of(send(f, "GET", url, cookie, ""))
@@ -447,6 +462,7 @@ test "editors: modules the REST API names, and the styles of functions.php" {
             assert html.contains("id=\"wp-emoji-settings\"") == url.contains("site-editor")
         }
         assert !body_of(send(f, "GET", "/wp-admin/tools.php", cookie, "")).contains("core-fields/")
+        }
     } }
 }
 
@@ -454,16 +470,17 @@ test "post.php: someone else's lock, taking over, trash and the site editor" {
     provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
+        provide { bp.db.Database.Using(f.db) } {
         let cookie = log_in(f, "admin", "s3cret-Pass")
-        let writer = bp.db.get_user_by_login(f.env.rest.db, "writer")? ?? fail bp.core.BpError.Internal("writer")
-        let p = bp.db.create_post(f.env.rest.db, bp.core.Post { post_author: writer.id, post_title: "Draft", post_status: "draft" })?
-        let _ = bp.db.acquire_lock(f.env.rest.db, p.id, writer.id, unix_now())?
+        let writer = bp.db.get_user_by_login("writer")? ?? fail bp.core.BpError.Internal("writer")
+        let p = bp.db.create_post(bp.core.Post { post_author: writer.id, post_title: "Draft", post_status: "draft" })?
+        let _ = bp.db.acquire_lock(p.id, writer.id, unix_now())?
         let html = body_of(send(f, "GET", "/wp-admin/post.php?post=${p.id}&action=edit", cookie, ""))
         assert html.contains("\"postLock\":{\"isLocked\":true,\"user\":{\"name\":\"writer\"")
         let c = ctx_of(f, cookie)?
         assert send(f, "GET", "/wp-admin/post.php?post=${p.id}&action=edit&get-post-lock=1&_wpnonce=bad", cookie, "").status == 403
         assert send(f, "GET", "/wp-admin/post.php?post=${p.id}&action=edit&get-post-lock=1&_wpnonce=${nonce(f.env, c, "lock-post_${p.id}")}", cookie, "").status == 302
-        assert (bp.db.get_lock(f.env.rest.db, p.id)? ?? bp.core.PostLock {}).user_id == 1
+        assert (bp.db.get_lock(p.id)? ?? bp.core.PostLock {}).user_id == 1
         // The writer may not trash the greeting of someone else.
         let other = log_in(f, "writer", "writer-Pass")
         assert send(f, "GET", "/wp-admin/post.php?post=1&action=trash&_wpnonce=${nonce(f.env, ctx_of(f, other)?, "trash-post_1")}", other, "").status == 403
@@ -472,6 +489,7 @@ test "post.php: someone else's lock, taking over, trash and the site editor" {
         assert body_of(send(f, "GET", "/wp-admin/edit.php?post_status=trash&post_type=post", cookie, "")).contains("Restore &#8220;Hello world!&#8221; from the Trash")
         let site = body_of(send(f, "GET", "/wp-admin/site-editor.php", cookie, ""))
         assert missing(site, ["<div class=\"edit-site\" id=\"site-editor\">", "wp.editSite.initializeEditor( \"site-editor\", {", "\"defaultTemplateTypes\":[{", "createPreloadingMiddleware( ", "id=\"wp-edit-site-js\"", "id='wp-edit-site-css'"]) == ""
+        }
     } }
 }
 
@@ -479,10 +497,11 @@ test "revision.php: compare and restore" {
     provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
+        provide { bp.db.Database.Using(f.db) } {
         let cookie = log_in(f, "admin", "s3cret-Pass")
-        let first = bp.db.create_post(f.env.rest.db, bp.core.Post { post_title: "One", post_content: "alpha\nbeta gamma" })?
-        let a = bp.db.update_post(f.env.rest.db, first, bp.core.Post { post_title: "Two", ..first.clone() }, true, 1)?
-        let _ = bp.db.update_post(f.env.rest.db, a, bp.core.Post { post_content: "alpha\nbeta delta\nnew <i>", ..a.clone() }, true, 1)?
+        let first = bp.db.create_post(bp.core.Post { post_title: "One", post_content: "alpha\nbeta gamma" })?
+        let a = bp.db.update_post(first, bp.core.Post { post_title: "Two", ..first.clone() }, true, 1)?
+        let _ = bp.db.update_post(a, bp.core.Post { post_content: "alpha\nbeta delta\nnew <i>", ..a.clone() }, true, 1)?
         let revs = all_revisions(f.env, first.id)?
         assert revs.len() == 2
         let html = body_of(send(f, "GET", "/wp-admin/revision.php?revision=${revs[1].id}", cookie, ""))
@@ -492,6 +511,7 @@ test "revision.php: compare and restore" {
         assert diff.contains("beta <del>gamma</del>") && diff.contains("beta <ins>delta</ins>") && diff.contains("new &lt;i&gt;")
         assert send(f, "GET", "/wp-admin/revision.php?action=restore&revision=${revs[0].id}&_wpnonce=${nonce(f.env, c, "restore-post_${revs[0].id}")}", cookie, "").headers.contains("message=5")
         assert find_post(f.env, first.id)?.post_content == "alpha\nbeta gamma"
+        }
     } }
 }
 
@@ -499,10 +519,11 @@ test "edit.php: tabs from the counters and the Quick Edit DOM" {
     provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
+        provide { bp.db.Database.Using(f.db) } {
         let cookie = log_in(f, "admin", "s3cret-Pass")
-        let tag = bp.db.create_term(f.env.rest.db, bp.core.Term { taxonomy: "post_tag", name: "R&D", slug: "rd" })?
-        let p = bp.db.create_post(f.env.rest.db, bp.core.Post { post_title: "A <b>title</b> & \"more\"", post_name: "a-title", post_date: "2026-03-09T08:05:07", is_sticky: true, post_password: "pw" })?
-        bp.db.set_post_terms(f.env.rest.db, p, "post_tag", [tag.term_id])?
+        let tag = bp.db.create_term(bp.core.Term { taxonomy: "post_tag", name: "R&D", slug: "rd" })?
+        let p = bp.db.create_post(bp.core.Post { post_title: "A <b>title</b> & \"more\"", post_name: "a-title", post_date: "2026-03-09T08:05:07", is_sticky: true, post_password: "pw" })?
+        bp.db.set_post_terms(p, "post_tag", [tag.term_id])?
         let html = body_of(send(f, "GET", "/wp-admin/edit.php", cookie, ""))
         assert html.contains("<li class='all'><a href=\"edit.php?post_type=post\" class=\"current\" aria-current=\"page\">All <span class=\"count\">(2)</span></a> |</li>")
         assert html.contains("Sticky <span class=\"count\">(1)</span>")
@@ -519,6 +540,7 @@ test "edit.php: tabs from the counters and the Quick Edit DOM" {
         let done = send(f, "GET", "/wp-admin/edit.php?$bulk${nonce_in(html, "_wpnonce")}", cookie, "")
         assert done.status == 302 && done.headers.contains("trashed=2")
         assert find_post(f.env, p.id)?.post_status == "trash"
+        }
     } }
 }
 
@@ -526,11 +548,13 @@ test "pages: children under their parents, page fields in Quick Edit" {
     provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
+        provide { bp.db.Database.Using(f.db) } {
         let cookie = log_in(f, "admin", "s3cret-Pass")
-        let up = bp.db.create_post(f.env.rest.db, bp.core.Post { post_type: "page", post_title: "Zebra", menu_order: 0 })?
-        let down = bp.db.create_post(f.env.rest.db, bp.core.Post { post_type: "page", post_title: "Ant", post_parent: up.id })?
+        let up = bp.db.create_post(bp.core.Post { post_type: "page", post_title: "Zebra", menu_order: 0 })?
+        let down = bp.db.create_post(bp.core.Post { post_type: "page", post_title: "Ant", post_parent: up.id })?
         let html = body_of(send(f, "GET", "/wp-admin/edit.php?post_type=page", cookie, ""))
         assert misplaced(html, ["Sample Page</a>", "id=\"post-${up.id}\" class=\"iedit author-self level-0", "id=\"post-${down.id}\" class=\"iedit author-self level-1", "<strong>&#8212; <a class=\"row-title\"", "<div class=\"post_parent\">${up.id}</div>", "<div class=\"menu_order\">0</div>", "<select name='post_parent' id='post_parent'>", "id='bulk_edit_post_parent'"]) == ""
+        }
     } }
 }
 
@@ -538,6 +562,7 @@ test "admin-ajax.php: refusals, rest-nonce, heartbeat, locks" {
     provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
+        provide { bp.db.Database.Using(f.db) } {
         let cookie = log_in(f, "admin", "s3cret-Pass")
         let c = ctx_of(f, cookie)?
         let ajax = "/wp-admin/admin-ajax.php"
@@ -559,9 +584,9 @@ test "admin-ajax.php: refusals, rest-nonce, heartbeat, locks" {
         let j = bp.blocks.J.parse(body_of(beat)) ?? bp.blocks.J.null()
         assert j.str_at(["wp-refresh-post-lock", "new_lock"]).ends_with(":1") && j.truthy("wp-auth-check") && j.i64_or("server_time", 0) > 0
         let lock = j.str_at(["wp-refresh-post-lock", "new_lock"])
-        assert (bp.db.get_lock(f.env.rest.db, 1)? ?? bp.core.PostLock {}).user_id == 1
+        assert (bp.db.get_lock(1)? ?? bp.core.PostLock {}).user_id == 1
         // The heartbeat never touches the post or its meta.
-        assert bp.db.first_i64(f.env.rest.db.query("SELECT count(*) FROM bp_postmeta WHERE meta_key = '_edit_lock'", [], 0)?) == 0
+        assert bp.db.first_i64(bp.db.Database.query("SELECT count(*) FROM bp_postmeta WHERE meta_key = '_edit_lock'", [], 0)?) == 0
 
         // An old nonce comes back renewed; one that is no nonce ends the conversation.
         let old = bp.core.wp_create_nonce("heartbeat-nonce", 1, c.token, c.now - 43200)
@@ -570,21 +595,22 @@ test "admin-ajax.php: refusals, rest-nonce, heartbeat, locks" {
         assert body_of(send(f, "POST", ajax, cookie, "action=heartbeat&_nonce=0000000000")).contains("\"nonces_expired\":true")
 
         // Someone else takes over: the list shows it and the editor is told.
-        let writer = bp.db.get_user_by_login(f.env.rest.db, "writer")? ?? fail bp.core.BpError.Internal("writer")
-        let _ = bp.db.take_over_lock(f.env.rest.db, 1, writer.id, unix_now())?
+        let writer = bp.db.get_user_by_login("writer")? ?? fail bp.core.BpError.Internal("writer")
+        let _ = bp.db.take_over_lock(1, writer.id, unix_now())?
         let told = body_of(send(f, "POST", ajax, cookie, "action=heartbeat&_nonce=$nonce_&data%5Bwp-refresh-post-lock%5D%5Bpost_id%5D=1&data%5Bwp-check-locked-posts%5D%5B%5D=post-1"))
         assert told.contains("\"lock_error\":{\"name\":\"writer\",\"text\":\"writer has taken over and is currently editing.\"") && told.contains("\"wp-check-locked-posts\":{\"post-1\":{\"name\":\"writer\"")
         // Only the holder can let go.
         let let_go = "action=wp-remove-post-lock&post_ID=1&active_post_lock=$lock&_wpnonce=${nonce(f.env, c, "update-post_1")}"
         let _ = send(f, "POST", ajax, cookie, let_go)
-        assert (bp.db.get_lock(f.env.rest.db, 1)? ?? bp.core.PostLock {}).user_id == writer.id
-        let _ = bp.db.take_over_lock(f.env.rest.db, 1, 1, unix_now())?
+        assert (bp.db.get_lock(1)? ?? bp.core.PostLock {}).user_id == writer.id
+        let _ = bp.db.take_over_lock(1, 1, unix_now())?
         assert body_of(send(f, "POST", ajax, cookie, let_go)) == "1"
-        assert bp.db.get_lock(f.env.rest.db, 1)? is .None
+        assert bp.db.get_lock(1)? is .None
 
         let auto = body_of(send(f, "POST", ajax, cookie, "action=heartbeat&_nonce=$nonce_&data%5Bwp_autosave%5D%5Bpost_id%5D=1&data%5Bwp_autosave%5D%5B_wpnonce%5D=${nonce(f.env, c, "update-post_1")}&data%5Bwp_autosave%5D%5Bpost_title%5D=New&data%5Bwp_autosave%5D%5Bcontent%5D=Text&data%5Bwp_autosave%5D%5Bexcerpt%5D="))
         assert auto.contains("\"wp_autosave\":{\"success\":true")
-        assert find_post(f.env, 1)?.post_title == "Hello world!" && bp.db.list_autosaves(f.env.rest.db, 1)?.len() == 1
+        assert find_post(f.env, 1)?.post_title == "Hello world!" && bp.db.list_autosaves(1)?.len() == 1
+        }
     } }
 }
 
@@ -592,6 +618,7 @@ test "admin-ajax.php: inline-save returns the new row" {
     provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
+        provide { bp.db.Database.Using(f.db) } {
         let cookie = log_in(f, "admin", "s3cret-Pass")
         let c = ctx_of(f, cookie)?
         let form = "action=inline-save&post_type=post&post_ID=1&edit_date=true&post_status=all&post_title=Changed+%26+saved&post_name=hello-world&mm=02&jj=30&aa=2026&hh=10&mn=11&ss=12&post_author=1&post_password=&post_category%5B%5D=0&post_category%5B%5D=1&tax_input%5Bpost_tag%5D=Αθήνα%2C+news&ping_status=open&_status=draft&sticky=sticky&post_view=list&screen=edit-post&_inline_edit=${nonce(f.env, c, "inlineeditnonce")}"
@@ -600,14 +627,15 @@ test "admin-ajax.php: inline-save returns the new row" {
         let p = find_post(f.env, 1)?
         // 30 February is not a date, so the old one stays.
         assert p.post_title == "Changed & saved" && p.post_status == "draft" && p.is_sticky && !p.post_date.starts_with("2026-02")
-        assert bp.db.get_post_terms(f.env.rest.db, 1, "post_tag")?.len() == 2
+        assert bp.db.get_post_terms(1, "post_tag")?.len() == 2
         let other = log_in(f, "writer", "writer-Pass")
         let no = body_of(send(f, "POST", "/wp-admin/admin-ajax.php", other, "action=inline-save&post_ID=1&post_title=Mine&_inline_edit=${nonce(f.env, ctx_of(f, other)?, "inlineeditnonce")}"))
         assert no == "Sorry, you are not allowed to edit this post."
         // Contributors ask for review; they do not publish.
-        let own = bp.db.create_post(f.env.rest.db, bp.core.Post { post_author: ctx_of(f, other)?.user.id, post_title: "Mine", post_status: "draft" })?
+        let own = bp.db.create_post(bp.core.Post { post_author: ctx_of(f, other)?.user.id, post_title: "Mine", post_status: "draft" })?
         let _ = send(f, "POST", "/wp-admin/admin-ajax.php", other, "action=inline-save&post_ID=${own.id}&post_title=Mine&_status=publish&_inline_edit=${nonce(f.env, ctx_of(f, other)?, "inlineeditnonce")}")
         assert find_post(f.env, own.id)?.post_status == "pending"
+        }
     } }
 }
 
@@ -615,6 +643,7 @@ test "admin-ajax.php: terms, comments and preferences" {
     provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
+        provide { bp.db.Database.Using(f.db) } {
         let cookie = log_in(f, "admin", "s3cret-Pass")
         let c = ctx_of(f, cookie)?
         let ajax = "/wp-admin/admin-ajax.php"
@@ -623,14 +652,14 @@ test "admin-ajax.php: terms, comments and preferences" {
         assert made.content_type.starts_with("text/xml")
         assert misplaced(body_of(made), ["<?xml version='1.0' encoding='UTF-8' standalone='yes'?><wp_ajax><response action='add-tag_0'><taxonomy id='0' position='1'><response_data><![CDATA[Category added.]]></response_data><supplemental><parents><![CDATA[<tr id=\"tag-", "class=\"level-1\"", "<noparents><![CDATA[<tr id=\"tag-", "<term id='0' position='1'>", "<slug><![CDATA[news]]></slug>", "</wp_ajax>"]) == ""
         assert body_of(send(f, "POST", ajax, cookie, add)).contains("<wp_error code='term_exists'>")
-        let news = bp.db.get_term_by_slug(f.env.rest.db, "news", "category")? ?? fail bp.core.BpError.Internal("news")
+        let news = bp.db.get_term_by_slug("news", "category")? ?? fail bp.core.BpError.Internal("news")
         let row = body_of(send(f, "POST", ajax, cookie, "action=inline-save-tax&taxonomy=category&tax_ID=${news.term_id}&name=World&slug=world&_inline_edit=${nonce(f.env, c, "taxinlineeditnonce")}"))
         assert row.starts_with("<tr id=\"tag-${news.term_id}\"") && row.contains("<div class=\"slug\">world</div>")
         assert body_of(send(f, "GET", "$ajax?action=ajax-tag-search&tax=category&q=x%2C+wor", cookie, "")) == "World"
         assert body_of(send(f, "POST", ajax, cookie, "action=delete-tag&taxonomy=category&tag_ID=1&_wpnonce=${nonce(f.env, c, "delete-tag_1")}")) == "0"
         assert body_of(send(f, "POST", ajax, cookie, "action=delete-tag&taxonomy=category&tag_ID=${news.term_id}&_wpnonce=${nonce(f.env, c, "delete-tag_${news.term_id}")}")) == "1"
 
-        let cm = bp.db.create_comment(f.env.rest.db, bp.core.Comment { comment_post_id: 1, comment_author: "Eve", comment_content: "First", comment_approved: "0" })?
+        let cm = bp.db.create_comment(bp.core.Comment { comment_post_id: 1, comment_author: "Eve", comment_content: "First", comment_approved: "0" })?
         let id = cm.comment_id
         let dim = body_of(send(f, "POST", ajax, cookie, "action=dim-comment&id=$id&new=approved&_ajax_nonce=${nonce(f.env, c, "approve-comment_$id")}"))
         assert dim.contains("<comment id='$id'") && dim.contains("<status><![CDATA[1]]></status>") && dim.contains("<in_moderation><![CDATA[0]]></in_moderation>")
@@ -638,12 +667,12 @@ test "admin-ajax.php: terms, comments and preferences" {
         let reply = body_of(send(f, "POST", ajax, cookie, "action=replyto-comment&comment_ID=$id&comment_post_ID=1&mode=detail&position=-1&content=Thanks&_ajax_nonce-replyto-comment=$reply_nonce"))
         assert reply.contains("<response_data><![CDATA[\t\t<tr id='comment-") && reply.contains("<p>Thanks</p>")
         assert body_of(send(f, "POST", ajax, cookie, "action=edit-comment&comment_ID=$id&comment_post_ID=1&content=Second&newcomment_author=Eva&_ajax_nonce-replyto-comment=$reply_nonce")).contains("<edit_comment id='$id'")
-        assert (bp.db.get_comment(f.env.rest.db, id)? ?? bp.core.Comment {}).comment_author == "Eva"
+        assert (bp.db.get_comment(id)? ?? bp.core.Comment {}).comment_author == "Eva"
         let gone = nonce(f.env, c, "delete-comment_$id")
         let _ = send(f, "POST", ajax, cookie, "action=delete-comment&id=$id&trash=1&_ajax_nonce=$gone")
-        assert (bp.db.get_comment(f.env.rest.db, id)? ?? bp.core.Comment {}).comment_approved == "trash"
+        assert (bp.db.get_comment(id)? ?? bp.core.Comment {}).comment_approved == "trash"
         let _ = send(f, "POST", ajax, cookie, "action=delete-comment&id=$id&untrash=1&_ajax_nonce=$gone")
-        assert (bp.db.get_comment(f.env.rest.db, id)? ?? bp.core.Comment {}).comment_approved == "1"
+        assert (bp.db.get_comment(id)? ?? bp.core.Comment {}).comment_approved == "1"
 
         assert body_of(send(f, "POST", ajax, cookie, "action=hidden-columns&hidden=author%2Ctags&page=edit-post&screenoptionnonce=${nonce(f.env, c, "screen-options-nonce")}")) == "1"
         assert body_of(send(f, "GET", "/wp-admin/edit.php", cookie, "")).contains("class='manage-column column-author hidden'")
@@ -652,7 +681,8 @@ test "admin-ajax.php: terms, comments and preferences" {
         assert body_of(send(f, "POST", ajax, cookie, "action=logged-in")) == "1"
         let _ = log_in(f, "admin", "s3cret-Pass")
         assert body_of(send(f, "POST", ajax, cookie, "action=destroy-sessions&user_id=1&nonce=${nonce(f.env, c, "update-user_1")}")).contains("You are now logged out everywhere else.")
-        assert bp.db.first_i64(f.env.rest.db.query("SELECT count(*) FROM bp_user_sessions WHERE user_id = 1", [], 0)?) == 1
+        assert bp.db.first_i64(bp.db.Database.query("SELECT count(*) FROM bp_user_sessions WHERE user_id = 1", [], 0)?) == 1
+        }
     } }
 }
 
@@ -660,6 +690,7 @@ test "options.php: saves what the page allows, and nothing else" {
     provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
+        provide { bp.db.Database.Using(f.db) } {
         let cookie = log_in(f, "admin", "s3cret-Pass")
         let page = body_of(send(f, "GET", "/wp-admin/options-general.php", cookie, ""))
         assert page.contains("id=\"blogname\" value=\"Test &amp; Site\"")
@@ -667,7 +698,7 @@ test "options.php: saves what the page allows, and nothing else" {
         assert send(f, "POST", "/wp-admin/options.php", cookie, form.replace("_wpnonce=", "_wpnonce=x")).status == 403
         let r = send(f, "POST", "/wp-admin/options.php", cookie, form)
         assert r.status == 302 && r.headers.contains("Location: /wp-admin/options-general.php?settings-updated=partial")
-        let o = bp.db.load_autoload_options(f.env.rest.db)?
+        let o = bp.db.load_autoload_options()?
         let problem = ""
         for (name, want) in [("blogname", "New Name"), ("siteurl", SITE), ("default_role", "subscriber"), ("timezone_string", "Europe/Athens"), ("date_format", "d/m/Y"), ("active_plugins", "[]"), ("template", "ipsum")] {
             if (o.lookup_str(name) ?? "") != want { problem = "$name is ${o.lookup_str(name) ?? "missing"}" }
@@ -678,13 +709,14 @@ test "options.php: saves what the page allows, and nothing else" {
         // A box that is not ticked is not sent, and that switches it off.
         let c = ctx_of(f, cookie)?
         let _ = send(f, "POST", "/wp-admin/options.php", cookie, "option_page=discussion&action=update&_wpnonce=${nonce(f.env, c, "discussion-options")}&default_comment_status=open&comment_order=desc&comments_per_page=20")
-        let d = bp.db.load_autoload_options(f.env.rest.db)?
+        let d = bp.db.load_autoload_options()?
         assert (d.lookup_str("default_ping_status") ?? "") == "closed" && (d.lookup_str("comments_notify") ?? "x") == "" && (d.lookup_str("comment_order") ?? "") == "desc" && (d.lookup_str("comments_per_page") ?? "") == "20"
         assert (d.lookup_str("avatar_default") ?? "") == "mystery"
         assert send(f, "POST", "/wp-admin/options.php", cookie, "option_page=nothing&action=update&_wpnonce=${nonce(f.env, c, "nothing-options")}").status == 400
         let _ = send(f, "POST", "/wp-admin/options-permalink.php", cookie, "_wpnonce=${nonce(f.env, c, "update-permalink")}&selection=custom&permalink_structure=%2Fnews%2F%2F%25postname%25%2F")
-        assert (bp.db.get_option(f.env.rest.db, "permalink_structure")? ?? "") == "/news/%postname%/"
+        assert (bp.db.get_option("permalink_structure")? ?? "") == "/news/%postname%/"
         assert body_of(send(f, "GET", "/wp-admin/edit.php", cookie, "")).contains("$SITE/news/hello-world/")
+        }
     } }
 }
 
@@ -721,6 +753,7 @@ test "async-upload.php: stores the image with its sizes and describes it" {
     provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
+        provide { bp.db.Database.Using(f.db) } {
         let cookie = log_in(f, "admin", "s3cret-Pass")
         let r = upload(f, cookie, "Η φωτογραφία μου.png", image.png_encode(picture(1200, 800))?)?
         let j = bp.blocks.J.parse(body_of(r)) ?? bp.blocks.J.null()
@@ -736,7 +769,7 @@ test "async-upload.php: stores the image with its sizes and describes it" {
         assert d.copy_at(["sizes", "medium"]).i64_or("width", 0) == 300 && d.copy_at(["sizes", "medium"]).i64_or("height", 0) == 200
         assert d.copy_at(["sizes", "large"]).i64_or("height", 0) == 683
         let id = d.i64_or("id", 0)
-        let file = bp.db.get_postmeta(f.env.rest.db, id, "_wp_attached_file")?[0].clone()
+        let file = bp.db.get_postmeta(id, "_wp_attached_file")?[0].clone()
         assert std.sys.Fs.exists("${f.uploads}/$file")?
         let thumb = image.decode(std.sys.Fs.read("${f.uploads}/${cut(file, 8)}${between(d.str_at(["sizes", "thumbnail", "url"]), "uploads/${cut(file, 8)}", "?")}${std.text.strip_prefix(d.str_at(["sizes", "thumbnail", "url"]), "$SITE/wp-content/uploads/${cut(file, 8)}") ?? ""}")?, image.Caps.default())?
         assert thumb.w == 150 && thumb.h == 150
@@ -752,6 +785,7 @@ test "async-upload.php: stores the image with its sizes and describes it" {
         assert body_of(send(f, "POST", ajax, cookie, "action=delete-post&id=$id&_wpnonce=${nonce(f.env, c, "delete-post_$id")}")) == "1"
         assert !std.sys.Fs.exists("${f.uploads}/$file")?
         assert std.sys.Fs.list("${f.uploads}/${cut(file, 7)}")?.len() == 0
+        }
     } }
 }
 
@@ -759,6 +793,7 @@ test "async-upload.php: refuses what it should" {
     provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
+        provide { bp.db.Database.Using(f.db) } {
         let cookie = log_in(f, "admin", "s3cret-Pass")
         let problem = ""
         for (name, text) in [("shell.php", "<?php echo 1;"), ("photo.jpg", "<?php echo 1;"), ("paper.pdf", "<script>alert(1)</script>"), ("drawing.svg", "<svg/>"), ("noext", "x"), ("empty.txt", "")] {
@@ -778,6 +813,7 @@ test "async-upload.php: refuses what it should" {
         assert body_of(upload(f, writer, "x.txt", b"hi")?).contains("Sorry, you are not allowed to upload files.")
         let headers: Vec<(str, str)> = [("Cookie", cookie), ("Content-Type", "multipart/form-data; boundary=XyZ")]
         assert handle_admin(f.env, "POST", "/wp-admin/async-upload.php", "", headers, form_with_file([("action", "upload-attachment")], "x.txt", b"hi"), false).status == 403
+        }
     } }
 }
 
@@ -802,18 +838,19 @@ test "users: create, edit, change the password and delete" {
     provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
+        provide { bp.db.Database.Using(f.db) } {
         let cookie = log_in(f, "admin", "s3cret-Pass")
         let c = ctx_of(f, cookie)?
         let add = "action=createuser&_wpnonce_create-user=${nonce(f.env, c, "create-user")}&user_login=anna&email=anna%40example.com&first_name=Anna&pass1=pw-Anna-1&pass2=pw-Anna-1&role=editor"
         assert body_of(send(f, "POST", "/wp-admin/user-new.php", cookie, add.replace("anna%40example.com", "admin%40example.com"))).contains("This email is already registered.")
         assert send(f, "POST", "/wp-admin/user-new.php", cookie, add).headers.contains("update=add")
-        let anna = bp.db.get_user_by_login(f.env.rest.db, "anna")? ?? fail bp.core.BpError.Internal("anna")
+        let anna = bp.db.get_user_by_login("anna")? ?? fail bp.core.BpError.Internal("anna")
         assert anna.roles == ["editor"] && log_in(f, "anna", "pw-Anna-1").contains("wordpress_logged_in_")
         // An editor cannot give herself another role.
         let hers = log_in(f, "anna", "pw-Anna-1")
         let mine = "action=update&_wpnonce=${nonce(f.env, ctx_of(f, hers)?, "update-user_${anna.id}")}&nickname=anna&email=anna%40example.com&role=administrator&admin_color=ocean&display_name=Anna+K"
         assert send(f, "POST", "/wp-admin/profile.php", hers, mine).headers.contains("updated=1")
-        let saved = bp.db.get_user(f.env.rest.db, anna.id)? ?? anna.clone()
+        let saved = bp.db.get_user(anna.id)? ?? anna.clone()
         assert saved.roles == ["editor"] && saved.admin_color == "ocean" && saved.display_name == "Anna K"
         assert body_of(send(f, "GET", "/wp-admin/profile.php", hers, "")).contains("/wp-admin/css/colors/ocean/colors.min.css?ver=7.2' media='all'")
         assert send(f, "GET", "/wp-admin/user-edit.php?user_id=1", hers, "").status == 403
@@ -826,12 +863,13 @@ test "users: create, edit, change the password and delete" {
         assert send(f, "GET", "/wp-admin/users.php?action=-1&changeit=Change&new_role=author&users%5B%5D=${anna.id}&_wpnonce=$bulk", cookie, "").headers.contains("update=promote")
         assert send(f, "GET", "/wp-admin/users.php?changeit=Change&new_role=author&users%5B%5D=1&_wpnonce=$bulk", cookie, "").headers.contains("err_admin_role")
         assert send(f, "POST", "/wp-admin/users.php", cookie, "action=dodelete&users%5B%5D=${anna.id}&delete_option=reassign&reassign_user=1&_wpnonce=${nonce(f.env, c, "delete-users")}").headers.contains("update=del")
-        assert bp.db.get_user(f.env.rest.db, anna.id)? is .None
+        assert bp.db.get_user(anna.id)? is .None
         // Deleting someone with everything they wrote.
-        let writer = bp.db.get_user_by_login(f.env.rest.db, "writer")? ?? fail bp.core.BpError.Internal("writer")
-        for i in 0..205u64 { let _ = bp.db.create_post(f.env.rest.db, bp.core.Post { post_author: writer.id, post_title: "Note $i" })? }
+        let writer = bp.db.get_user_by_login("writer")? ?? fail bp.core.BpError.Internal("writer")
+        for i in 0..205u64 { let _ = bp.db.create_post(bp.core.Post { post_author: writer.id, post_title: "Note $i" })? }
         assert send(f, "POST", "/wp-admin/users.php", cookie, "action=dodelete&users%5B%5D=${writer.id}&delete_option=delete&_wpnonce=${nonce(f.env, c, "delete-users")}").headers.contains("update=del")
-        assert bp.db.first_i64(f.env.rest.db.query("SELECT count(*) FROM bp_posts", [], 0)?) == 2
+        assert bp.db.first_i64(bp.db.Database.query("SELECT count(*) FROM bp_posts", [], 0)?) == 2
+        }
     } }
 }
 
@@ -839,6 +877,7 @@ test "dashboard: Quick Draft saves, export downloads" {
     provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let f = open_site()?
         defer close_site(move f)
+        provide { bp.db.Database.Using(f.db) } {
         let cookie = log_in(f, "admin", "s3cret-Pass")
         let html = body_of(send(f, "GET", "/wp-admin/", cookie, ""))
         assert html.contains("1 Published post</a>") && html.contains("id=\"wp-version-message\"") || html.contains("id='wp-version-message'")
@@ -848,6 +887,7 @@ test "dashboard: Quick Draft saves, export downloads" {
         let file = send(f, "GET", "/wp-admin/export.php?download=true&content=all", cookie, "")
         assert file.content_type.starts_with("text/xml") && file.headers.contains("Content-Disposition: attachment; filename=")
         assert misplaced(body_of(file), ["<wp:wxr_version>1.2</wp:wxr_version>", "<wp:author_login><![CDATA[admin]]>", "<wp:category_nicename><![CDATA[uncategorized]]>", "<title><![CDATA[Hello world!]]></title>", "</rss>"]) == ""
+        }
     } }
 }
 

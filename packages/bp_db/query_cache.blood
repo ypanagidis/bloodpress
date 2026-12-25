@@ -102,10 +102,10 @@ priv fn is_ident_byte(c: u8) -> bool {
 
 /// The value under `key`, or else what `load` reads from the database, which is then kept. A copy
 /// that cannot be decoded counts as missing.
-priv fn cached<T>(db: Db, group: str, key: str, ttl_ns: u64, pack: (mut std.bytes.Bytes, T) -> (), unpack: ([u8], mut u64) -> Option<T>, load: () -> T fails E) -> T needs { Io } fails E {
-    if !db.query_cache { return load()? }
-    let slot = slot_of(db.cache, group, "$FORMAT:$key")
-    if slot_fetch(db.cache, slot) is .Some(text) {
+priv fn cached<T>(group: str, key: str, ttl_ns: u64, pack: (mut std.bytes.Bytes, T) -> (), unpack: ([u8], mut u64) -> Option<T>, load: () -> T fails E) -> T needs { Database } fails E {
+    if !Database.query_cache_on() { return load()? }
+    let slot = Database.slot_of(group, "$FORMAT:$key")
+    if Database.slot_fetch(slot) is .Some(text) {
         let b: [u8] = text
         let at: u64 = 0
         if unpack(b, mut at) is .Some(v) { if at == b.len() { return v } }
@@ -113,7 +113,7 @@ priv fn cached<T>(db: Db, group: str, key: str, ttl_ns: u64, pack: (mut std.byte
     let made = load()?
     let out = std.bytes.Bytes.new()
     pack(mut out, made)
-    slot_fill(db.cache, slot, std.bytes.Bytes.into_str_lossy(move out), ttl_ns)
+    Database.slot_fill(slot, std.bytes.Bytes.into_str_lossy(move out), ttl_ns)
     made
 }
 

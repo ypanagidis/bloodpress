@@ -694,8 +694,8 @@ priv fn index_out(x: Cx, r: Req) -> Out needs { RestServices } fails { RestErr, 
     j.set("authentication", how)
     // The descriptions are most of the work here, and the editor asks for the index without them.
     if wanted(want, "routes") { j.set("routes", routes_json(x.env, x.root, "")) }
-    let logo = to_int(bp.db.get_option(x.env.db, "site_logo")? ?? "0")
-    let icon = to_int(bp.db.get_option(x.env.db, "site_icon")? ?? "0")
+    let logo = to_int(bp.db.get_option("site_logo")? ?? "0")
+    let icon = to_int(bp.db.get_option("site_icon")? ?? "0")
     j.set("site_logo", bp.blocks.J.int(logo))
     j.set("site_icon", bp.blocks.J.int(icon))
     j.set("site_icon_url", bp.blocks.J.str(if icon > 0 { attachment_url(x, icon)? } else { "" }))

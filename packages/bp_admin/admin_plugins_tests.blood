@@ -11,7 +11,7 @@ test "classic themes: headers of PHP templates" {
 
 /// Switches a site to another theme.
 priv fn use_theme(mut f: Fixture, dir: str) needs { bp.rest.RestServices } fails { bp.core.BpError } {
-    bp.db.set_option(f.env.rest.db, "stylesheet", dir[(std.text.rfind(dir, "/") ?? 0) + 1..].clone(), true)?
+    bp.db.set_option("stylesheet", dir[(std.text.rfind(dir, "/") ?? 0) + 1..].clone(), true)?
     f.env.rest.config.theme_dir = dir.clone()
     f.env.rest.config.active_theme = dir[(std.text.rfind(dir, "/") ?? 0) + 1..].clone()
     f.env.rest.render_env = bp.blocks.RenderEnv.load(WP, dir)
@@ -27,9 +27,10 @@ priv fn settings_in(html: str) -> bp.blocks.J {
 }
 
 test "editor layout: classic themes get WordPress's column and their own styles, block themes get neither" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
+    provide { std.sys.Host } {
         let f = open_site()?
         defer close_site(move f)
+        provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.Database.Using(f.db), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let cookie = log_in(f, "admin", "s3cret-Pass")
         let block = body_of(send(f, "GET", "/wp-admin/post.php?post=1&action=edit", cookie, ""))
         for name in ["wp-editor-classic-layout-styles", "classic-theme-styles", "wp-block-library-theme-css"] { assert "$name ${block.contains(name)}" == "$name false" }
@@ -51,14 +52,15 @@ test "editor layout: classic themes get WordPress's column and their own styles,
 }
 
 test "Classic blocks: TinyMCE is on the page, unless the user writes plain text" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
+    provide { std.sys.Host } {
         let f = open_site()?
         defer close_site(move f)
+        provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.Database.Using(f.db), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), AdminPlugins.None } {
         let cookie = log_in(f, "admin", "s3cret-Pass")
         let html = body_of(send(f, "GET", "/wp-admin/post.php?post=1&action=edit", cookie, ""))
         assert misplaced(html, ["window.wp.editor.getDefaultSettings", "tinymce: {theme:\"modern\"", "var tinyMCEPreInit = {", "id=\"wp-tinymce-root-js\"", "tinymce.addI18n( 'en'"]) == ""
         assert !html.contains("[[") && html.contains("wp_lang_attr:\"en-US\"")
-        let _ = f.env.rest.db.simple_query("UPDATE bp_users SET rich_editing = false WHERE id = 1")?
+        let _ = bp.db.Database.simple_query("UPDATE bp_users SET rich_editing = false WHERE id = 1")?
         let plain = body_of(send(f, "GET", "/wp-admin/post.php?post=1&action=edit", cookie, ""))
         assert plain.contains("tinymce: {},") && !plain.contains("tinyMCEPreInit = {")
     } }
@@ -88,7 +90,7 @@ priv layer AdminPlugins.Checklist: AdminPlugins needs { bp.rest.RestServices } {
         if !page.starts_with("checklist") && page != "nobody" { return .None }
         if is_post(c) {
             need_nonce(env, c, "checklist")?
-            bp.db.set_option(env.rest.db, "checklist", post_arg(c, "text"), true)?
+            bp.db.set_option("checklist", post_arg(c, "text"), true)?
             return .Some(redirect(admin_url(env, "admin.php?page=$page&saved=1")))
         }
         .Some(render_admin_page(env, c, plugin_page(c, "Check & list", "<form method=\"post\">${nonce_field(env, c, "checklist", "_wpnonce")}<p>${esc(option(c, "checklist"))}</p></form>")))
@@ -131,36 +133,38 @@ priv layer AdminPlugins.Checklist: AdminPlugins needs { bp.rest.RestServices } {
         ]
     }
 
-    fn save_metaboxes(env: AdminEnv, c: AdminCtx, post: bp.core.Post) fails { bp.core.BpError } { bp.db.set_postmeta(env.rest.db, post.id, "checked", post_arg(c, "checked"))? }
+    fn save_metaboxes(env: AdminEnv, c: AdminCtx, post: bp.core.Post) fails { bp.core.BpError } { bp.db.set_postmeta(post.id, "checked", post_arg(c, "checked"))? }
 }
 
 priv fn switch_url(env: AdminEnv, c: AdminCtx, verb: str) -> str needs { bp.core.Secrets } { "/wp-admin/plugins.php?action=$verb&plugin=checklist%2Fchecklist.php&_wpnonce=${nonce(env, c, "$verb-plugin_checklist/checklist.php")}" }
 
 test "plugins: they are listed, found under older names and switched" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?) } { provide { AdminPlugins.Checklist } {
+    provide { std.sys.Host } {
         let f = open_site()?
         defer close_site(move f)
+        provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.Database.Using(f.db), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?) } { provide { AdminPlugins.Checklist } {
         let cookie = log_in(f, "admin", "s3cret-Pass")
         let c = ctx_of(f, cookie)?
         let html = body_of(send(f, "GET", "/wp-admin/plugins.php", cookie, ""))
         assert misplaced(html, ["All <span class=\"count\">(2)</span>", "class=\"inactive\" data-slug=\"checklist\" data-plugin=\"checklist/checklist.php\"", "<strong>Check &amp; list</strong>", "What is &lt;left&gt; to do.", "Version 2.5 |", "class=\"active\" data-slug=\"types\""]) == ""
         // One that is always on has no switch.
         assert !html.contains("deactivate-types")
-        bp.db.set_option(f.env.rest.db, "active_plugins", "[\"old-checklist/index.php\"]", true)?
+        bp.db.set_option("active_plugins", "[\"old-checklist/index.php\"]", true)?
         assert body_of(send(f, "GET", "/wp-admin/plugins.php", cookie, "")).contains("class=\"active\" data-slug=\"checklist\"")
         assert send(f, "GET", switch_url(f.env, c, "deactivate"), cookie, "").headers.contains("deactivate=true")
-        assert (bp.db.get_option(f.env.rest.db, "active_plugins")? ?? "") == "[]"
+        assert (bp.db.get_option("active_plugins")? ?? "") == "[]"
         assert send(f, "GET", switch_url(f.env, c, "activate"), cookie, "").headers.contains("activate=true")
-        assert (bp.db.get_option(f.env.rest.db, "active_plugins")? ?? "") == "[\"checklist/checklist.php\"]"
+        assert (bp.db.get_option("active_plugins")? ?? "") == "[\"checklist/checklist.php\"]"
         let unknown = send(f, "GET", "/wp-admin/plugins.php?action=activate&plugin=x%2Fx.php&_wpnonce=${nonce(f.env, c, "activate-plugin_x/x.php")}", cookie, "")
         assert unknown.status == 404
     } } }
 }
 
 test "plugins: screens in the menu, for those who may see them" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?) } { provide { AdminPlugins.Checklist } {
+    provide { std.sys.Host } {
         let f = open_site()?
         defer close_site(move f)
+        provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.Database.Using(f.db), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?) } { provide { AdminPlugins.Checklist } {
         let cookie = log_in(f, "admin", "s3cret-Pass")
         let html = body_of(send(f, "GET", "/wp-admin/admin.php?page=checklist-rules", cookie, ""))
         assert misplaced(html, ["id=\"menu-comments\"", "id=\"toplevel_page_checklist\"", "Check &amp; list <span class=\"awaiting-mod count-3\">", "<a href='admin.php?page=checklist' class=\"wp-first-item\">", "<a href='admin.php?page=checklist-rules' class=\"current\" aria-current=\"page\">Rules</a>", "options-general.php?page=checklist-settings'>Checklist</a>", "<h1>Check &amp; list</h1>"]) == ""
@@ -184,9 +188,10 @@ test "plugins: screens in the menu, for those who may see them" {
 }
 
 test "plugins: Ajax actions, for visitors as well" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?) } { provide { AdminPlugins.Checklist } {
+    provide { std.sys.Host } {
         let f = open_site()?
         defer close_site(move f)
+        provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.Database.Using(f.db), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?) } { provide { AdminPlugins.Checklist } {
         let cookie = log_in(f, "admin", "s3cret-Pass")
         let ajax = "/wp-admin/admin-ajax.php?action="
         assert body_of(send(f, "GET", "${ajax}checklist_ping", cookie, "")) == "{\"user\":1}" && body_of(send(f, "GET", "${ajax}checklist_ping", "", "")) == "{\"user\":0}"
@@ -197,9 +202,10 @@ test "plugins: Ajax actions, for visitors as well" {
 }
 
 test "plugins: scripts, styles, blocks, settings and boxes of the editor" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?) } { provide { AdminPlugins.Checklist } {
+    provide { std.sys.Host } {
         let f = open_site()?
         defer close_site(move f)
+        provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.Database.Using(f.db), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?) } { provide { AdminPlugins.Checklist } {
         let cookie = log_in(f, "admin", "s3cret-Pass")
         let html = body_of(send(f, "GET", "/wp-admin/post.php?post=1&action=edit", cookie, ""))
         assert html.contains("<html class=\"wp-toolbar\"\n\tlang=\"el\">") && html.contains("wp_lang_attr:\"el\"")
@@ -220,7 +226,7 @@ test "plugins: scripts, styles, blocks, settings and boxes of the editor" {
         assert send(f, "POST", "/wp-admin/post.php?meta-box-loader=1", cookie, "${form}wrong").status == 403
         let own = nonce_in(html[(html.find("metabox-base-form") ?? 0)..].clone(), "_wpnonce")
         let saved = send(f, "POST", "/wp-admin/post.php?meta-box-loader=1", cookie, "$form$own")
-        assert saved.status == 302 && saved.headers.contains("meta-box-loader-nonce=") && bp.db.get_postmeta(f.env.rest.db, 1, "checked")? == ["yes"]
+        assert saved.status == 302 && saved.headers.contains("meta-box-loader-nonce=") && bp.db.get_postmeta(1, "checked")? == ["yes"]
     } } }
 }
 

@@ -91,17 +91,17 @@ priv fn srch_date(d: Option<str>) -> Option<str> fails { bp.core.BpError } {
 }
 
 /// Searches published articles. An empty query finds nothing.
-pub fn search_articles(db: bp.db.Db, q: SearchQuery) -> SearchResult needs { bp.db.Io } fails { bp.core.BpError } {
+pub fn search_articles(q: SearchQuery) -> SearchResult needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     let text = srch_text(q.text)
     if text.is_empty() { return SearchResult {} }
     let words = "p.search_vec @@ plainto_tsquery('simple', bp_norm_text($1))"
-    let found = srch_run(db, q, text, words, SEARCH_WORD_SCORE)?
+    let found = srch_run(q, text, words, SEARCH_WORD_SCORE)?
     if found.total > 0 || !q.fuzzy { return found }
     // `<%` holds the query against the closest stretch of a headline, which finds one mistyped
     // word in a long headline. `%` compares them as a whole and is looser. Both use the trigram
     // index.
-    let near = srch_run(db, q, text, "bp_norm_text($1) <% p.title_norm", "2 * word_similarity(bp_norm_text($1), p.title_norm)")?
-    if near.total == 0 { near = srch_run(db, q, text, "p.title_norm % bp_norm_text($1)", "2 * similarity(p.title_norm, bp_norm_text($1))")? }
+    let near = srch_run(q, text, "bp_norm_text($1) <% p.title_norm", "2 * word_similarity(bp_norm_text($1), p.title_norm)")?
+    if near.total == 0 { near = srch_run(q, text, "p.title_norm % bp_norm_text($1)", "2 * similarity(p.title_norm, bp_norm_text($1))")? }
     near.fuzzy = near.total > 0
     near
 }
@@ -109,10 +109,10 @@ pub fn search_articles(db: bp.db.Db, q: SearchQuery) -> SearchResult needs { bp.
 /// `search_articles` through Elasticsearch when the site has one. Whenever Elasticsearch is away,
 /// slow or refuses, PostgreSQL answers in its place; a mistake in the query itself, such as a bad
 /// date, fails as it does there.
-pub fn search_articles_with_es(db: bp.db.Db, es: EsConfig, q: SearchQuery) -> SearchResult needs { bp.db.Io } fails { bp.core.BpError } {
-    if !es.is_enabled() { return search_articles(db, q)? }
-    try { es_search_articles(db, es, q)? } catch {
-        bp.core.BpError.Io(_) => search_articles(db, q)?
+pub fn search_articles_with_es(es: EsConfig, q: SearchQuery) -> SearchResult needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
+    if !es.is_enabled() { return search_articles(q)? }
+    try { es_search_articles(es, q)? } catch {
+        bp.core.BpError.Io(_) => search_articles(q)?
         e => fail e
     }
 }
@@ -152,7 +152,7 @@ priv fn srch_sql(matches: str, base: str, q: SearchQuery) -> str {
     sql
 }
 
-priv fn srch_run(db: bp.db.Db, q: SearchQuery, text: str, matches: str, base: str) -> SearchResult needs { bp.db.Io } fails { bp.core.BpError } {
+priv fn srch_run(q: SearchQuery, text: str, matches: str, base: str) -> SearchResult needs { bp.db.Database, bp.db.Io } fails { bp.core.BpError } {
     let limit = std.num.clamp(q.per_page, 1, SEARCH_MAX_PER_PAGE)
     let offset = std.i64.saturating_mul(std.num.max(q.page, 1) - 1, limit)
     // Past the window the total and the facets are still right; there are just no hits.
@@ -160,7 +160,7 @@ priv fn srch_run(db: bp.db.Db, q: SearchQuery, text: str, matches: str, base: st
     let shown = if past { 0 } else { limit }
     if past { offset = 0 }
     // Unprepared: a plan made for a rare word would be wrong for a common one.
-    let res = db.query_unprepared(srch_sql(matches, base, q), [
+    let res = bp.db.Database.query_unprepared(srch_sql(matches, base, q), [
         bp.db.p_str(text), bp.db.p_strs(q.post_types), bp.db.p_opt_i64(q.category), bp.db.p_opt_i64(q.author),
         bp.db.p_opt_str(srch_date(q.after)?), bp.db.p_opt_str(srch_date(q.before)?), bp.db.p_i64(shown), bp.db.p_i64(offset),
     ])?
@@ -192,7 +192,7 @@ priv fn srch_run(db: bp.db.Db, q: SearchQuery, text: str, matches: str, base: st
     srch_sort_facet(mut out.facets.post_types)
     out.facets.months.sort_by { a, b => b.key.cmp(a.key) }
     for x in ranked { ids.push(x.1) }
-    for p in bp.db.get_posts_by_ids(db, ids)? {
+    for p in bp.db.get_posts_by_ids(ids)? {
         let score = scores.lookup(p.id) ?? 0.0
         out.hits.push(SearchHit { post: p.clone(), score })
     }
