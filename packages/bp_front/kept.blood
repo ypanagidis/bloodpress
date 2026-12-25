@@ -22,10 +22,10 @@ priv const COUNTS_LIFE: u64 = 60_000_000_000
 pub fn rows_of(env: FrontEnv, sql: str, params: [pg.Param]) -> Vec<Vec<Option<Vec<u8>>>> needs { bp.db.Database, bp.db.Io, bp.db.ObjectCache } fails { bp.core.BpError } { bp.db.Database.query(sql, params, 0)?.rows.clone() }
 
 /// The rows of a query, kept under `key`, which must name everything they depend on.
-pub fn kept_rows(env: FrontEnv, group: str, life: u64, key: str, sql: str, params: [pg.Param]) -> Vec<Vec<Option<Vec<u8>>>> needs { bp.db.Database, bp.db.Io, bp.db.ObjectCache } fails { bp.core.BpError } {
+pub fn kept_rows(env: FrontEnv, group: str, life: u64, key: str, sql: str, params: [pg.Param]) -> Vec<Vec<Option<Vec<u8>>>> needs { bp.db.Database, bp.db.Io, bp.db.ObjectCache, PageStore } fails { bp.core.BpError } {
     let now = std.sys.Clock.now()
     // Read before the query: rows found while a post is being saved must not be found after it.
-    let k = "${env.page_cache.lists_mark()} $key"
+    let k = "${PageStore.lists_mark()} $key"
     if bp.db.ObjectCache.get(group, k, now) is .Some(text) { if unpack_rows(std.bytes.of_str(text)) is .Some(rows) { return rows } }
     let rows = rows_of(env, sql, params)?
     bp.db.ObjectCache.set(group, k, pack_rows(rows), life, now)
@@ -91,15 +91,15 @@ pub fn ids_text(ids: [i64]) -> str { std.text.join(["$i" for i in ids], ",") }
 // ---- Terms ----
 
 /// Terms of a taxonomy and all below them, as term taxonomy ids: an archive shows their posts as well.
-pub fn term_trees(env: FrontEnv, taxonomy: str, ids: [i64]) -> Vec<i64> needs { bp.db.Database, bp.db.Io, bp.db.ObjectCache } fails { bp.core.BpError } {
+pub fn term_trees(env: FrontEnv, taxonomy: str, ids: [i64]) -> Vec<i64> needs { bp.db.Database, bp.db.Io, bp.db.ObjectCache, PageStore } fails { bp.core.BpError } {
     if ids.len() == 0 { return [] }
     let sql = "WITH RECURSIVE down AS (SELECT term_taxonomy_id, term_id, 1 AS depth FROM bp_term_taxonomy WHERE term_id = ANY($1::bigint[]) AND taxonomy = $2 UNION ALL SELECT tt.term_taxonomy_id, tt.term_id, down.depth + 1 FROM down JOIN bp_term_taxonomy tt ON tt.parent = down.term_id AND tt.taxonomy = $2 WHERE down.depth < 12) SELECT DISTINCT term_taxonomy_id FROM down LIMIT 500"
     [bp.db.col_i64(r, 0) for r in kept_rows(env, TREES, TREES_LIFE, "below $taxonomy ${ids_text(ids)}", sql, [bp.db.p_ids(ids), bp.db.p_str(taxonomy)])?]
 }
-pub fn term_tree(env: FrontEnv, term: bp.core.Term) -> Vec<i64> needs { bp.db.Database, bp.db.Io, bp.db.ObjectCache } fails { bp.core.BpError } { term_trees(env, term.taxonomy, [term.term_id])? }
+pub fn term_tree(env: FrontEnv, term: bp.core.Term) -> Vec<i64> needs { bp.db.Database, bp.db.Io, bp.db.ObjectCache, PageStore } fails { bp.core.BpError } { term_trees(env, term.taxonomy, [term.term_id])? }
 
 /// These terms alone, or all of the taxonomy without any.
-pub fn own_ttids(env: FrontEnv, taxonomy: str, ids: [i64]) -> Vec<i64> needs { bp.db.Database, bp.db.Io, bp.db.ObjectCache } fails { bp.core.BpError } {
+pub fn own_ttids(env: FrontEnv, taxonomy: str, ids: [i64]) -> Vec<i64> needs { bp.db.Database, bp.db.Io, bp.db.ObjectCache, PageStore } fails { bp.core.BpError } {
     let sql = "SELECT term_taxonomy_id FROM bp_term_taxonomy WHERE taxonomy = $1 AND (cardinality($2::bigint[]) = 0 OR term_id = ANY($2::bigint[])) ORDER BY term_taxonomy_id LIMIT 5000"
     [bp.db.col_i64(r, 0) for r in kept_rows(env, TREES, TREES_LIFE, "own $taxonomy ${ids_text(ids)}", sql, [bp.db.p_str(taxonomy), bp.db.p_ids(ids)])?]
 }
@@ -131,7 +131,7 @@ priv const NEWEST_SQL: str = "SELECT x.id, to_char(x.d AT TIME ZONE 'UTC', 'YYYY
 /// The ids of a list with their dates. Each term and type is read from the end of its own feed, so the
 /// cost depends on the length of the list and not on the archive. Rather than asking for a list
 /// without some posts, ask for a longer one and pass over them: then pages share what is kept.
-pub fn feed_hits(env: FrontEnv, a: FeedAsk) -> Vec<(i64, str)> needs { bp.db.Database, bp.db.Io, bp.db.ObjectCache } fails { bp.core.BpError } {
+pub fn feed_hits(env: FrontEnv, a: FeedAsk) -> Vec<(i64, str)> needs { bp.db.Database, bp.db.Io, bp.db.ObjectCache, PageStore } fails { bp.core.BpError } {
     if a.count <= 0 || a.types.len() == 0 { return [] }
     let types: Vec<str> = []
     for t in a.types { if !types.contains(t) { types.push(t.clone()) } }
@@ -144,7 +144,7 @@ pub fn feed_hits(env: FrontEnv, a: FeedAsk) -> Vec<(i64, str)> needs { bp.db.Dat
     } else { params.push(bp.db.p_str(a.flag)) }
     [(bp.db.col_i64(r, 0), bp.db.col_str(r, 1)) for r in kept_rows(env, LISTS, LISTS_LIFE, key, sql, params)?]
 }
-pub fn feed_ids(env: FrontEnv, a: FeedAsk) -> Vec<i64> needs { bp.db.Database, bp.db.Io, bp.db.ObjectCache } fails { bp.core.BpError } { [h.0 for h in feed_hits(env, a)?] }
+pub fn feed_ids(env: FrontEnv, a: FeedAsk) -> Vec<i64> needs { bp.db.Database, bp.db.Io, bp.db.ObjectCache, PageStore } fails { bp.core.BpError } { [h.0 for h in feed_hits(env, a)?] }
 
 /// The first `most` of `ids` that are not in `skip`.
 pub fn others(ids: [i64], skip: [i64], most: u64) -> Vec<i64> {
@@ -154,7 +154,7 @@ pub fn others(ids: [i64], skip: [i64], most: u64) -> Vec<i64> {
 }
 
 /// The most commented articles since a local time a week ago. `most` has room for the one being read.
-pub fn commented_ids(env: FrontEnv, since: str, most: i64) -> Vec<i64> needs { bp.db.Database, bp.db.Io, bp.db.ObjectCache } fails { bp.core.BpError } {
+pub fn commented_ids(env: FrontEnv, since: str, most: i64) -> Vec<i64> needs { bp.db.Database, bp.db.Io, bp.db.ObjectCache, PageStore } fails { bp.core.BpError } {
     // From the articles of the week to their counts; the other way round leads through all articles
     // that ever had more comments. OFFSET 0 keeps the planner to this order.
     let sql = "SELECT id FROM (SELECT id, post_date, comment_count FROM bp_posts WHERE post_type = 'post' AND post_status = 'publish' AND post_date >= ($1::text::timestamp AT TIME ZONE 'UTC') OFFSET 0) p WHERE comment_count > 0 ORDER BY comment_count DESC, post_date DESC LIMIT $2::bigint"
@@ -163,7 +163,7 @@ pub fn commented_ids(env: FrontEnv, since: str, most: i64) -> Vec<i64> needs { b
 
 /// A page of an archive as cards. The first page only learns whether there is another one, which is all
 /// it says about the rest; later pages name their number, and the total behind it is kept.
-pub fn archive_cards(env: FrontEnv, q: bp.core.PostQuery) -> Listing needs { bp.db.Database, bp.db.Io, bp.db.ObjectCache } fails { bp.core.BpError } {
+pub fn archive_cards(env: FrontEnv, q: bp.core.PostQuery) -> Listing needs { bp.db.Database, bp.db.Io, bp.db.ObjectCache, PageStore } fails { bp.core.BpError } {
     if q.term_taxonomy_ids.len() == 0 {
         let r = bp.db.query_post_cards(q)?
         return Listing { posts: r.items, total: r.total, pages: r.total_pages, page: q.page }
@@ -182,9 +182,9 @@ pub fn archive_cards(env: FrontEnv, q: bp.core.PostQuery) -> Listing needs { bp.
 }
 
 /// How many posts the terms of a query have, whatever it leaves out.
-pub fn term_total(env: FrontEnv, q: bp.core.PostQuery) -> i64 needs { bp.db.Database, bp.db.Io, bp.db.ObjectCache } fails { bp.core.BpError } {
+pub fn term_total(env: FrontEnv, q: bp.core.PostQuery) -> i64 needs { bp.db.Database, bp.db.Io, bp.db.ObjectCache, PageStore } fails { bp.core.BpError } {
     let now = std.sys.Clock.now()
-    let key = "${env.page_cache.lists_mark()} ${std.text.join(q.post_types, ",")} ${q.post_type} ${ids_text(q.term_taxonomy_ids)}"
+    let key = "${PageStore.lists_mark()} ${std.text.join(q.post_types, ",")} ${q.post_type} ${ids_text(q.term_taxonomy_ids)}"
     if bp.db.ObjectCache.get(COUNTS, key, now) is .Some(text) { return to_i64(text) }
     let total = bp.db.count_posts(bp.core.PostQuery { exclude: [], ..q.clone() })?
     bp.db.ObjectCache.set(COUNTS, key, "$total", COUNTS_LIFE, now)
@@ -212,9 +212,9 @@ pub fn filled(list: [bp.core.Post], cards: Map<i64, bp.core.Post>) -> Vec<bp.cor
 }
 
 /// Which version of a post something was made of.
-pub fn version_of(env: FrontEnv, p: bp.core.Post) -> str { "${env.page_cache.post_mark(p.id)} ${p.id} ${p.post_modified_gmt}" }
+pub fn version_of(_env: FrontEnv, p: bp.core.Post) -> str needs { PageStore } { "${PageStore.post_mark(p.id)} ${p.id} ${p.post_modified_gmt}" }
 
 /// All categories, by name.
-pub fn load_cats(env: FrontEnv) -> Vec<bp.core.Term> needs { bp.db.Database, bp.db.Io, bp.db.ObjectCache } fails { bp.core.BpError } {
+pub fn load_cats(env: FrontEnv) -> Vec<bp.core.Term> needs { bp.db.Database, bp.db.Io, bp.db.ObjectCache, PageStore } fails { bp.core.BpError } {
     [term_of(r, 0) for r in kept_rows(env, TREES, TREES_LIFE, "categories", "SELECT $TERM_FIELDS FROM bp_term_taxonomy tt JOIN bp_terms t ON t.term_id = tt.term_id WHERE tt.taxonomy = 'category' ORDER BY t.name_norm, t.term_id", [])?]
 }

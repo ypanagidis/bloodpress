@@ -22,6 +22,8 @@ pub bundle SiteServices = {
     bp.core.Secrets,
     bp.db.Database,
     bp.db.ObjectCache,
+    bp.search.Search,
+    bp.front.PageStore,
 }
 
 /// One loaded site. It never changes; after a change of settings or theme a new one takes its place.
@@ -35,7 +37,7 @@ pub struct AppState {
 pub fn AppState.site(s: AppState) -> view bp.core.SiteConfig from { s } { s.admin.rest.config }
 
 /// Reads the options and loads the WordPress and theme files using the active `Database` service.
-pub fn AppState.load(c: ServerConfig) -> AppState needs { SiteIo, bp.db.Database, SitePlugins } fails { bp.core.BpError } {
+pub fn AppState.load(c: ServerConfig) -> AppState needs { SiteIo, bp.db.Database, bp.front.PageStore, SitePlugins } fails { bp.core.BpError } {
     let assets = bp.admin.AssetRegistry.load(c.wp_assets_dir)?
     let version = assets.version.version.clone()
     need_schema(c.db.schema)?
@@ -49,11 +51,10 @@ pub fn AppState.load(c: ServerConfig) -> AppState needs { SiteIo, bp.db.Database
     let registry = bp.core.SiteRegistry.wp_default(version)
     SitePlugins.register_types(mut registry)
     let render = bp.blocks.RenderEnv.load(c.wp_assets_dir, site.theme_dir)
-    let front = open_front(site, registry, render.clone())?
-    front.es = c.es.clone()
-    bp.front.start_route_epoch(front)
+    let front = bp.front.FrontEnv.load(site, registry, render.clone())
+    bp.front.start_route_epoch()
     let rest = bp.rest.RestEnv { config: site, registry, render_env: render }
-    AppState { config: own, admin: bp.admin.AdminEnv { rest: move rest, assets }, front: move front }
+    AppState { config: own, admin: bp.admin.AdminEnv { rest: move rest, assets }, front }
 }
 
 /// Creates what the tables of the plugins lack. The site itself must be there: `init-db` makes it.
@@ -75,15 +76,7 @@ priv fn need_schema(name: str) needs { bp.db.Database, bp.db.Io } fails { bp.cor
 
 pub const NO_SCHEMA: str = "there is no such schema"
 
-priv fn open_front(site: bp.core.SiteConfig, registry: bp.core.SiteRegistry, move render: bp.blocks.RenderEnv) -> bp.front.FrontEnv needs { SiteIo } fails { bp.core.BpError } {
-    let pages = bp.front.PageCache.open(bp.front.PageCacheConfig {})?
-    bp.front.FrontEnv.load(site, registry, render, move pages)
-}
-
-pub fn AppState.close(move s: AppState) {
-    let AppState { front, .. } = move s
-    front.close()
-}
+pub fn AppState.close(move _s: AppState) {}
 
 // ---------------------------------------------------------------------------
 // Requests
@@ -140,7 +133,7 @@ pub struct Answer {
 
 /// The answers that need neither the database nor a file: the health check, and pages in the cache
 /// for visitors who are not logged in. The server gives them without waiting for a worker.
-pub fn quick_answer(state: AppState, req: http.Request) -> Option<http.Response> needs { std.sys.Clock } {
+pub fn quick_answer(state: AppState, req: http.Request) -> Option<http.Response> needs { std.sys.Clock, bp.front.PageStore } {
     if !(req.method() is .Get | .Head) { return .None }
     let r = incoming(req)
     r.path = plain_path(state.config.content, r.path)
@@ -153,7 +146,7 @@ pub fn quick_answer(state: AppState, req: http.Request) -> Option<http.Response>
         return .Some(for_method(r.method, move hit))
     }
     let key = bp.front.page_key(r.method, r.path, r.query, r.headers)?
-    state.front.page_cache.get(key, bp.front.PageRequest.from_headers(r.method, r.headers), std.sys.Clock.now())
+    bp.front.PageStore.get(key, bp.front.PageRequest.from_headers(r.method, r.headers), std.sys.Clock.now())
 }
 
 /// Answers any request.
@@ -233,10 +226,9 @@ priv const STATUS_API: str = "/bp/v1/status"
 priv const STATUS_ES_MS: u64 = 1_000
 
 /// Anyone can read this: it holds no address, user name, password or error text.
-priv fn status_answer(state: AppState) -> http.Response needs { bp.db.Database, bp.db.Io } {
-    let es: view bp.search.EsConfig = state.config.es
+priv fn status_answer(state: AppState) -> http.Response needs { bp.db.Database, bp.db.Io, bp.search.Search, bp.front.PageStore } {
     let db_cache = bp.db.Database.cache_stats()
-    let pages = state.front.page_cache.stats()
+    let pages = bp.front.PageStore.stats()
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("version", bp.core.VERSION)
@@ -251,9 +243,10 @@ priv fn status_answer(state: AppState) -> http.Response needs { bp.db.Database, 
     w.end_object()
     w.key("elasticsearch")
     w.begin_object()
-    w.field_bool("enabled", es.is_enabled())
-    if es.is_enabled() {
-        let h = bp.search.es_health(bp.search.EsConfig { timeout_ms: std.num.min(es.timeout_ms, STATUS_ES_MS), ..state.config.es.clone() })
+    let external = bp.search.Search.is_external()
+    w.field_bool("enabled", external)
+    if external {
+        let h = bp.search.Search.health(STATUS_ES_MS)
         w.field_bool("ok", h.ok)
         w.field_str("status", h.status)
         w.field_str("index", h.index)
@@ -306,16 +299,15 @@ priv fn id_in(query: str, body: [u8], name: str) -> i64 {
 }
 
 /// Makes stale what a plugin says it changed.
-priv fn apply_change(state: AppState, change: Change) needs { bp.db.Database, bp.db.Io } {
-    let pages: view bp.front.PageCache = state.front.page_cache
+priv fn apply_change(_state: AppState, change: Change) needs { bp.search.Search, bp.front.PageStore } {
     match change {
         .Nothing => {}
-        .Comments { post } => if post > 0 { pages.invalidate_comments(post) } else { pages.purge() }
+        .Comments { post } => if post > 0 { bp.front.PageStore.invalidate_comments(post) } else { bp.front.PageStore.purge() }
         .Posts { ids } => {
-            pages.purge()
-            if state.config.es.is_enabled() { sync_posts(state, ids) }
+            bp.front.PageStore.purge()
+            sync_posts(ids)
         }
-        .Everything => pages.purge()
+        .Everything => bp.front.PageStore.purge()
     }
 }
 
@@ -329,8 +321,8 @@ priv fn posts_now(_state: AppState, ids: [i64]) -> Map<i64, bp.core.Post> needs 
 }
 
 /// Tells the search and the plugins about posts that a request may have changed.
-priv fn posts_changed(state: AppState, before: Map<i64, bp.core.Post>, ids: [i64]) needs { bp.db.Database, bp.db.Io, std.sys.Stdio, SitePlugins } {
-    if state.config.es.is_enabled() { sync_posts(state, ids) }
+priv fn posts_changed(state: AppState, before: Map<i64, bp.core.Post>, ids: [i64]) needs { bp.db.Database, bp.db.Io, bp.search.Search, std.sys.Stdio, SitePlugins } {
+    sync_posts(ids)
     let after = posts_now(state, ids)
     for id in ids { post_written(before.lookup(id), after.lookup(id)) }
 }
@@ -407,23 +399,22 @@ priv fn is_live(f: PostFacts) -> bool {
 }
 
 /// Makes the pages stale that a successful write changed. Returns whether it may have been a setting.
-priv fn after_rest_write(state: AppState, target: RestTarget, before: PostFacts, answer: str) -> bool needs { bp.db.Database, bp.db.Io, std.sys.Stdio, SitePlugins } {
-    let pages: view bp.front.PageCache = state.front.page_cache
+priv fn after_rest_write(state: AppState, target: RestTarget, before: PostFacts, answer: str) -> bool needs { bp.db.Database, bp.db.Io, bp.search.Search, bp.front.PageStore, std.sys.Stdio, SitePlugins } {
     match target {
         .Nothing => return false
         .Site => {
-            pages.purge()
+            bp.front.PageStore.purge()
             return true
         }
         .Comment => {
             let post = id_in("", std.bytes.of_str(answer), "post")
-            if post > 0 { pages.invalidate_comments(post) } else { pages.purge() }
+            if post > 0 { bp.front.PageStore.invalidate_comments(post) } else { bp.front.PageStore.purge() }
             return false
         }
         .Post { id } => {
             let after = post_facts(state, if id > 0 { id } else { id_in("", std.bytes.of_str(answer), "id") })
-            forget_pages(pages, before, after)
-            sync_article(state, before, after)
+            forget_pages(before, after)
+            sync_article(before, after)
             post_written(before.post, after.post)
             false
         }
@@ -431,23 +422,23 @@ priv fn after_rest_write(state: AppState, target: RestTarget, before: PostFacts,
 }
 
 /// Makes the pages stale that show a post, by what it was and by what it is.
-priv fn forget_pages(pages: bp.front.PageCache, before: PostFacts, after: PostFacts) {
+priv fn forget_pages(before: PostFacts, after: PostFacts) needs { bp.front.PageStore } {
     if before.unknown || after.unknown {
-        pages.purge()
+        bp.front.PageStore.purge()
         return
     }
     // Saving a draft changes no page.
     if !is_live(before) && !is_live(after) { return }
-    if before.post is .Some(p) { pages.invalidate_post(p, before.terms) }
-    if after.post is .Some(p) { pages.invalidate_post(p, after.terms) }
+    if before.post is .Some(p) { bp.front.PageStore.invalidate_post(p, before.terms) }
+    if after.post is .Some(p) { bp.front.PageStore.invalidate_post(p, after.terms) }
 }
 
 // ---------------------------------------------------------------------------
-// Elasticsearch
+// Search index sync
 // ---------------------------------------------------------------------------
 //
-// The index follows every write of an article. A failure is nobody's error: the article is saved,
-// PostgreSQL has the truth, and `bloodpress es-reindex` brings the index back in line.
+// The external search index follows every write of an article. A failure is nobody's error: the
+// article is saved, PostgreSQL has the truth, and `bloodpress es-reindex` brings the index back in line.
 
 /// Several posts of one batch request.
 priv const BATCH_API: str = "/batch/v1"
@@ -457,23 +448,23 @@ priv const MAX_SYNC: u64 = 1_000
 /// for a server that is gone.
 priv const MAX_SYNC_LOST: u64 = 3
 
-priv fn sync_article(state: AppState, before: PostFacts, after: PostFacts) needs { bp.db.Database, bp.db.Io } {
-    let es: view bp.search.EsConfig = state.config.es
-    if !es.is_enabled() { return }
+priv fn sync_article(before: PostFacts, after: PostFacts) needs { bp.search.Search } {
+    if !bp.search.Search.is_external() { return }
     if after.post is .Some(p) {
         // This takes out what is no longer published.
-        let _ = bp.search.es_index_post(es, p.id)
+        let _ = bp.search.Search.index_post(p.id)
     } else if before.post is .Some(p) {
         // When the database could not say, it is asked again.
-        let _ = if after.unknown { bp.search.es_index_post(es, p.id) } else { bp.search.es_delete_post(es, p.id) }
+        let _ = if after.unknown { bp.search.Search.index_post(p.id) } else { bp.search.Search.delete_post(p.id) }
     }
 }
 
 /// Brings posts up to date by what the database says now: published, or gone from the index.
-priv fn sync_posts(state: AppState, ids: [i64]) needs { bp.db.Database, bp.db.Io } {
+priv fn sync_posts(ids: [i64]) needs { bp.search.Search } {
+    if !bp.search.Search.is_external() { return }
     let lost: u64 = 0
     for id in ids {
-        if bp.search.es_index_post(state.config.es, id) { lost = 0 } else { lost += 1 }
+        if bp.search.Search.index_post(id) { lost = 0 } else { lost += 1 }
         if lost >= MAX_SYNC_LOST { return }
     }
 }
@@ -548,14 +539,14 @@ priv fn answer_admin(state: AppState, r: Incoming, body: [u8]) -> Answer needs {
             return Answer { response }
         }
         if ajax_writes(action) && !is_refusal(response) {
-            state.front.page_cache.purge()
+            bp.front.PageStore.purge()
             posts_changed(state, before, ids)
         }
         return Answer { response }
     }
     let changed = screen_wrote(r, response)
     if changed {
-        state.front.page_cache.purge()
+        bp.front.PageStore.purge()
         for id in admin_ids([], response.header("Location") ?? "") { add_id(mut ids, id) }
         if may_write_posts(r, action) { posts_changed(state, before, ids) }
     }
@@ -679,7 +670,7 @@ pub struct Live {
     priv loading: Mutex<u64>
 }
 
-pub fn Live.open(config: ServerConfig) -> Live needs { SiteIo, bp.db.Database, SitePlugins } fails { bp.core.BpError } {
+pub fn Live.open(config: ServerConfig) -> Live needs { SiteIo, bp.db.Database, bp.front.PageStore, SitePlugins } fails { bp.core.BpError } {
     update_plugin_schemas(config)?
     let state = AppState.load(config)?
     Live { current: Mutex.new(Shared.new(move state)), loading: Mutex.new<u64>(0) }
@@ -699,7 +690,7 @@ pub fn Live.state(live: Live) -> Shared<AppState> { Mutex.with(live.current, { m
 pub fn drop_state(move s: Shared<AppState>) { Shared.release_with(move s, { move state => AppState.close(move state) }) }
 
 /// See `quick_answer`.
-pub fn Live.quick(live: Live, req: http.Request) -> Option<http.Response> needs { SiteIo } {
+pub fn Live.quick(live: Live, req: http.Request) -> Option<http.Response> needs { SiteIo, bp.front.PageStore } {
     let s = live.state()
     let out = Shared.with(s, { state => quick_answer(state, req) })
     drop_state(move s)
@@ -717,7 +708,7 @@ pub fn Live.handle(live: Live, req: http.Request) -> http.Response needs { SiteS
 }
 
 /// Loads the site again if its options no longer match, and returns whether it did.
-pub fn Live.refresh(live: Live) -> bool needs { SiteIo, bp.db.Database, SitePlugins } fails { bp.core.BpError } {
+pub fn Live.refresh(live: Live) -> bool needs { SiteIo, bp.db.Database, bp.front.PageStore, SitePlugins } fails { bp.core.BpError } {
     Mutex.with(live.loading, { mut count =>
         let fresh = live.reload_if_stale()?
         if fresh { count += 1 }
@@ -726,14 +717,14 @@ pub fn Live.refresh(live: Live) -> bool needs { SiteIo, bp.db.Database, SitePlug
 }
 
 /// Without the new settings the site goes on with the old ones, and tries again at the next tick.
-priv fn Live.refresh_or_report(live: Live) needs { SiteIo, bp.db.Database, std.sys.Stdio, SitePlugins } {
+priv fn Live.refresh_or_report(live: Live) needs { SiteIo, bp.db.Database, bp.front.PageStore, std.sys.Stdio, SitePlugins } {
     let done = try live.refresh()
     if done is .Err(e) { report("cannot load the changed settings", e) }
 }
 
 priv fn report(what: str, e: bp.core.BpError) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("bloodpress: $what: ${e.message()}") }
 
-priv fn Live.reload_if_stale(live: Live) -> bool needs { SiteIo, bp.db.Database, SitePlugins } fails { bp.core.BpError } {
+priv fn Live.reload_if_stale(live: Live) -> bool needs { SiteIo, bp.db.Database, bp.front.PageStore, SitePlugins } fails { bp.core.BpError } {
     let s = live.state()
     defer drop_state(move s)
     let config = Shared.with(s, { state => state.config.clone() })
@@ -743,6 +734,7 @@ priv fn Live.reload_if_stale(live: Live) -> bool needs { SiteIo, bp.db.Database,
     if site_fingerprint(site_config(config, version, options)) == have { return false }
     let fresh = Shared.new(AppState.load(config)?)
     let old = Mutex.with(live.current, { mut now => std.mem.replace(mut now, move fresh) })
+    bp.front.PageStore.purge()
     // Requests that still use it keep it open.
     drop_state(move old)
     true
@@ -758,7 +750,7 @@ priv fn Live.tick_plugins(live: Live) needs { SiteIo, bp.db.Database, std.sys.St
 
 /// Work that belongs to no request; call it every few seconds. `slow` adds what is needed once a
 /// minute. Settings are compared here too, for changes made through another server.
-pub fn Live.tick(live: Live, slow: bool) needs { SiteIo, bp.db.Database, std.sys.Stdio, SitePlugins } {
+pub fn Live.tick(live: Live, slow: bool) needs { SiteIo, bp.db.Database, bp.front.PageStore, std.sys.Stdio, SitePlugins } {
     live.refresh_or_report()
     live.tick_plugins()
     if !slow { return }

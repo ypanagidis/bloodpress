@@ -579,3 +579,30 @@ test "live es: PostgreSQL answers when Elasticsearch is off or away" {
         }
     }
 }
+
+test "Search service: Postgres and Elasticsearch layers" {
+    provide { std.sys.Host } {
+        let (db, schema) = srt_open()?
+        defer srt_drop(move db, schema)
+        provide { bp.db.Database.Using(db) } {
+            let n = srt_news()?
+            provide { Search.Postgres } {
+                assert !Search.is_external()
+                assert Search.index_post(n.title) && Search.delete_post(n.title)
+                assert !Search.health(500).ok
+                assert srt_slugs(Search.search_articles(SearchQuery { text: "ΕΚΛΟΓΕΣ" })?) == ["title", "excerpt"]
+            }
+            provide { Search.Elasticsearch(EsConfig {}) } {
+                assert !Search.is_external()
+                assert Search.index_post(n.title) && Search.delete_post(n.title)
+                assert srt_slugs(Search.search_articles(SearchQuery { text: "ΕΚΛΟΓΕΣ" })?) == ["title", "excerpt"]
+            }
+            provide { Search.Elasticsearch(EsConfig { url: "http://127.0.0.1:1", timeout_ms: 500 }) } {
+                assert Search.is_external()
+                assert !Search.health(500).ok
+                assert !Search.index_post(n.title) && !Search.delete_post(n.title)
+                assert srt_slugs(Search.search_articles(SearchQuery { text: "ΕΚΛΟΓΕΣ" })?) == ["title", "excerpt"]
+            }
+        }
+    }
+}

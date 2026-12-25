@@ -160,6 +160,82 @@ pub fn PageCache.invalidate_post(c: PageCache, post: bp.core.Post, term_ids: [i6
 /// Call after a comment on a post is approved, changed or removed.
 pub fn PageCache.invalidate_comments(c: PageCache, post_id: i64) { c.invalidate(["post:$post_id", "comments"]) }
 
+/// Full-page HTTP response cache and route-API cache epoch service.
+pub shareable service PageStore {
+    fn begin() -> u64
+    fn get(key: str, req: PageRequest, now_ns: u64) -> Option<http.Response>
+    fn put(key: str, move page: CachedPage, tags: [str], epoch: u64, now_ns: u64)
+    fn invalidate(tags: [str])
+    fn invalidate_post(post: bp.core.Post, term_ids: [i64])
+    fn invalidate_comments(post_id: i64)
+    fn purge()
+    fn stats() -> cache.Stats
+    fn lists_mark() -> str
+    fn post_mark(id: i64) -> str
+    fn seed() -> str
+    fn route_epoch() -> u64
+    fn raise_route_epoch(min_epoch: u64)
+}
+
+/// Owning in-memory page cache layer; closes the cache when its `provide` scope exits.
+pub layer PageStore.Memory(move cache: PageCache): PageStore {
+    defer PageCache.close(move cache)
+
+    fn begin() -> u64 { cache.begin() }
+    fn get(key: str, req: PageRequest, now_ns: u64) -> Option<http.Response> { cache.get(key, req, now_ns) }
+    fn put(key: str, move page: CachedPage, tags: [str], epoch: u64, now_ns: u64) { cache.put(key, move page, tags, epoch, now_ns) }
+    fn invalidate(tags: [str]) { cache.invalidate(tags) }
+    fn invalidate_post(post: bp.core.Post, term_ids: [i64]) { cache.invalidate_post(post, term_ids) }
+    fn invalidate_comments(post_id: i64) { cache.invalidate_comments(post_id) }
+    fn purge() { cache.purge() }
+    fn stats() -> cache.Stats { cache.stats() }
+    fn lists_mark() -> str { cache.lists_mark() }
+    fn post_mark(id: i64) -> str { cache.post_mark(id) }
+    fn seed() -> str { cache.seed.clone() }
+    fn route_epoch() -> u64 { cache.lists.load(.SeqCst) }
+    fn raise_route_epoch(min_epoch: u64) {
+        if min_epoch > cache.lists.load(.SeqCst) { cache.lists.store(min_epoch, .SeqCst) }
+    }
+}
+
+/// Non-owning layer borrowing an existing `PageCache`.
+pub layer PageStore.Using(cache: PageCache): PageStore {
+    fn begin() -> u64 { cache.begin() }
+    fn get(key: str, req: PageRequest, now_ns: u64) -> Option<http.Response> { cache.get(key, req, now_ns) }
+    fn put(key: str, move page: CachedPage, tags: [str], epoch: u64, now_ns: u64) { cache.put(key, move page, tags, epoch, now_ns) }
+    fn invalidate(tags: [str]) { cache.invalidate(tags) }
+    fn invalidate_post(post: bp.core.Post, term_ids: [i64]) { cache.invalidate_post(post, term_ids) }
+    fn invalidate_comments(post_id: i64) { cache.invalidate_comments(post_id) }
+    fn purge() { cache.purge() }
+    fn stats() -> cache.Stats { cache.stats() }
+    fn lists_mark() -> str { cache.lists_mark() }
+    fn post_mark(id: i64) -> str { cache.post_mark(id) }
+    fn seed() -> str { cache.seed.clone() }
+    fn route_epoch() -> u64 { cache.lists.load(.SeqCst) }
+    fn raise_route_epoch(min_epoch: u64) {
+        if min_epoch > cache.lists.load(.SeqCst) { cache.lists.store(min_epoch, .SeqCst) }
+    }
+}
+
+/// No-op page store layer for tests or cache-disabled setups.
+pub layer PageStore.Disabled: PageStore {
+    fn begin() -> u64 { 0 }
+    fn get(_key: str, _req: PageRequest, _now_ns: u64) -> Option<http.Response> { .None }
+    fn put(_key: str, move _page: CachedPage, _tags: [str], _epoch: u64, _now_ns: u64) {}
+    fn invalidate(_tags: [str]) {}
+    fn invalidate_post(_post: bp.core.Post, _term_ids: [i64]) {}
+    fn invalidate_comments(_post_id: i64) {}
+    fn purge() {}
+    fn stats() -> cache.Stats {
+        cache.Stats { entries: 0, weight: 0, hits: 0, misses: 0, inserts: 0, updates: 0, evicted_capacity: 0, evicted_expired: 0, rejected_oversized: 0, rejected_admission: 0, removed: 0 }
+    }
+    fn lists_mark() -> str { "" }
+    fn post_mark(_id: i64) -> str { "" }
+    fn seed() -> str { "" }
+    fn route_epoch() -> u64 { 1 }
+    fn raise_route_epoch(_min_epoch: u64) {}
+}
+
 /// Compresses and fingerprints a response body.
 pub fn CachedPage.make(status: u16, content_type: str, headers: str, move body: Vec<u8>) -> CachedPage {
     let packed: Vec<u8> = []

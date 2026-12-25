@@ -117,6 +117,68 @@ pub fn search_articles_with_es(es: EsConfig, q: SearchQuery) -> SearchResult nee
     }
 }
 
+/// Full-text search and indexing service.
+///
+/// Provide `Search.Postgres` for PostgreSQL-only sites, or `Search.Elasticsearch(cfg)`
+/// for sites backed by Elasticsearch 8 (with automatic PostgreSQL fallback on I/O errors
+/// and transparent PostgreSQL mode when `cfg.is_enabled()` is false).
+pub shareable service Search {
+    /// Searches published articles.
+    fn search_articles(q: SearchQuery) -> SearchResult fails { bp.core.BpError }
+
+    /// Syncs a post into the external search index (no-op for PostgreSQL).
+    /// Returns false only when an external search backend failed to accept the update.
+    fn index_post(post_id: i64) -> bool { true }
+
+    /// Removes a post from the external search index (no-op for PostgreSQL).
+    /// Returns false only when an external search backend failed to accept the delete.
+    fn delete_post(post_id: i64) -> bool { true }
+
+    /// Health check capped by `timeout_ms`.
+    fn health(timeout_ms: u64) -> EsHealth
+
+    /// True when an external search backend (such as Elasticsearch) is active.
+    fn is_external() -> bool { false }
+}
+
+/// PostgreSQL full-text and trigram search.
+pub layer Search.Postgres: Search needs { bp.db.Database, bp.db.Io } {
+    fn search_articles(q: SearchQuery) -> SearchResult fails { bp.core.BpError } {
+        search_articles(q)?
+    }
+
+    fn health(_timeout_ms: u64) -> EsHealth {
+        EsHealth { error: "Elasticsearch is not configured" }
+    }
+}
+
+/// Elasticsearch 8 search with automatic PostgreSQL fallback on I/O errors.
+pub layer Search.Elasticsearch(cfg: EsConfig): Search needs { bp.db.Database, bp.db.Io } {
+    fn search_articles(q: SearchQuery) -> SearchResult fails { bp.core.BpError } {
+        search_articles_with_es(cfg, q)?
+    }
+
+    fn index_post(post_id: i64) -> bool {
+        if !cfg.is_enabled() { return true }
+        es_index_post(cfg, post_id)
+    }
+
+    fn delete_post(post_id: i64) -> bool {
+        if !cfg.is_enabled() { return true }
+        es_delete_post(cfg, post_id)
+    }
+
+    fn health(timeout_ms: u64) -> EsHealth {
+        if !cfg.is_enabled() { return EsHealth { error: "Elasticsearch is not configured" } }
+        let probe = EsConfig { timeout_ms: std.num.min(cfg.timeout_ms, timeout_ms), ..cfg.clone() }
+        es_health(probe)
+    }
+
+    fn is_external() -> bool {
+        cfg.is_enabled()
+    }
+}
+
 /// Words in the headline (full-text weight A) count about three times as much as words in the
 /// excerpt (B), and more in a short headline than in a long one.
 priv const SEARCH_WORD_SCORE: str = "8 * ts_rank('{0.05, 0.1, 0.3, 1.0}', p.search_vec, plainto_tsquery('simple', bp_norm_text($1)), 1)"

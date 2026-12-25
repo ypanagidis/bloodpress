@@ -19,18 +19,17 @@ pub bundle FrontServices = {
     bp.core.Secrets,
     bp.db.Database,
     bp.db.ObjectCache,
+    bp.search.Search,
+    PageStore,
 }
 
-/// Shared by all requests. `FrontEnv.load()` makes it once, when the server starts.
+/// Immutable site snapshot shared by all requests. `FrontEnv.load()` builds it once on boot or reload.
 pub struct FrontEnv {
     pub config: bp.core.SiteConfig
     pub registry: bp.core.SiteRegistry
     pub render_env: bp.blocks.RenderEnv
-    pub page_cache: PageCache
     /// The theme's files, from `BlockTheme.load()`.
     pub theme: BlockTheme
-    /// The Elasticsearch that searches ask first. Without one, or while it is away, PostgreSQL answers.
-    pub es: bp.search.EsConfig = bp.search.EsConfig {}
 }
 
 /// What a request asks for.

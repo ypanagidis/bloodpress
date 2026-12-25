@@ -37,23 +37,16 @@ priv fn open_site(theme: str) -> TestSite needs { FrontIo } fails { bp.core.BpEr
     let admin = bp.db.Db.open(db_config(""))?
     defer admin.close()
     let _ = admin.simple_query("CREATE SCHEMA $schema")?
-    let pages = PageCache.open(PageCacheConfig { max_entries: 1000, max_bytes: 100_000_000, shards: 4 })?
-    let db = bp.db.Db.open(db_config(schema)) catch {
-        e => {
-            pages.close()
-            fail e
-        }
-    }
+    let db = bp.db.Db.open(db_config(schema))?
     let filled: Option<()> = provide { bp.db.Database.Using(db) } { try fill_site() }
     if filled is .None {
-        pages.close()
         db.close()
         drop_schema(schema)
         fail .Internal("cannot fill the test site")
     }
     let config = bp.core.SiteConfig { site_url: SITE.clone(), home_url: SITE.clone(), blog_name: "Reference", blog_description: "", wp_version: "7.2", wp_assets_dir: ASSETS.clone(), active_theme: theme.clone() }
     let render = bp.blocks.RenderEnv.load(ASSETS, "$ASSETS/wp-content/themes/$theme")
-    TestSite { env: FrontEnv.load(config, bp.core.SiteRegistry.wp_default("7.2"), render, move pages), db: move db, schema }
+    TestSite { env: FrontEnv.load(config, bp.core.SiteRegistry.wp_default("7.2"), render), db: move db, schema }
 }
 
 priv fn drop_schema(name: str) needs { bp.db.Io } {
@@ -63,8 +56,7 @@ priv fn drop_schema(name: str) needs { bp.db.Io } {
 }
 
 priv fn close_site(move s: TestSite) needs { bp.db.Io } {
-    let TestSite { env, db, schema } = move s
-    env.close()
+    let TestSite { db, schema, .. } = move s
     db.close()
     drop_schema(schema)
 }
@@ -152,10 +144,10 @@ priv fn route_of(env: FrontEnv, address: str) -> str needs { bp.db.Database, bp.
 }
 
 test "router: posts, pages, archives, search, feeds and files" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), PageStore.Memory(PageCache.open(PageCacheConfig { max_entries: 1000, max_bytes: 100_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         let s = open_site("ipsum")?
         defer close_site(move s)
-        provide { bp.db.Database.Using(s.db) } {
+        provide { bp.db.Database.Using(s.db) } { provide { bp.search.Search.Postgres } {
         let post = "/2026/12/24/hello-world/"
         for c in [
             ("/", "home 1"), ("/page/3/", "home 3"), ("/?paged=2", "home 2"), ("/index.php?p=1", "301 /?p=1"), ("/?utm_source=x", "home 1"),
@@ -171,15 +163,15 @@ test "router: posts, pages, archives, search, feeds and files" {
             ("${post}feed/", "feed rss2 post 1"), ("/search/hello/feed/rss2/", "feed rss2 search hello"), ("/?feed=nonsense", "404"), ("/feed/nonsense/", "404"),
             ("/wp-sitemap.xml", "sitemap index 1"), ("/sitemap.xml", "sitemap index 1"), ("/news-sitemap.xml", "sitemap news 1"), ("/wp-sitemap-posts-post-2.xml", "sitemap posts-post 2"), ("/wp-sitemap-taxonomies-category-1.xml", "sitemap taxonomies-category 1"), ("/wp-sitemap-x.xml", "404"),
         ] { assert "${c.0} ${route_of(s.env, c.0)?}" == "${c.0} ${c.1}" }
-        }
+        } }
     } }
 }
 
 test "router: canonical addresses and old slugs" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), PageStore.Memory(PageCache.open(PageCacheConfig { max_entries: 1000, max_bytes: 100_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         let s = open_site("ipsum")?
         defer close_site(move s)
-        provide { bp.db.Database.Using(s.db) } {
+        provide { bp.db.Database.Using(s.db) } { provide { bp.search.Search.Postgres } {
         bp.db.set_postmeta(1, "_wp_old_slug", "first-name")?
         for c in [
             ("/2026/12/24/hello-world", "301 /2026/12/24/hello-world/"), ("/sample-page", "301 /sample-page/"), ("/category/uncategorized?a=1&b=2", "301 /category/uncategorized/?a=1&b=2"),
@@ -193,15 +185,15 @@ test "router: canonical addresses and old slugs" {
         let split = get(s.env, "/sample-page?x=%0d%0aSet-Cookie:a=b\r\nX-Bad: 1")
         assert split.status == 301
         assert split.header("X-Bad") is .None
-        }
+        } }
     } }
 }
 
 test "router: other permalink structures" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), PageStore.Memory(PageCache.open(PageCacheConfig { max_entries: 1000, max_bytes: 100_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         let s = open_site("ipsum")?
         defer close_site(move s)
-        provide { bp.db.Database.Using(s.db) } {
+        provide { bp.db.Database.Using(s.db) } { provide { bp.search.Search.Postgres } {
         s.env.config.permalink_structure = "/%postname%/"
         assert route_of(s.env, "/hello-world/")? == "post 1"
         assert route_of(s.env, "/sample-page/")? == "page 2"
@@ -218,7 +210,7 @@ test "router: other permalink structures" {
         let child = bp.db.create_post(bp.core.Post { post_type: "page", post_title: "Team", post_name: "team", post_parent: 2, post_content: "Us" })?
         assert route_of(s.env, "/sample-page/team/")? == "page ${child.id}"
         assert route_of(s.env, "/team/")? == "301 /sample-page/team/"
-        s.env.page_cache.purge()
+        PageStore.purge()
         assert body(get(s.env, "/")).contains("href=\"$SITE/sample-page/team/\"")
         s.env.config.show_on_front = "page"
         s.env.config.page_on_front = 2
@@ -226,7 +218,7 @@ test "router: other permalink structures" {
         assert route_of(s.env, "/")? == "page 2"
         assert route_of(s.env, "/sample-page/")? == "301 /"
         assert route_of(s.env, "/sample-page/team/")? == "home 1"
-        }
+        } }
     } }
 }
 
@@ -235,10 +227,10 @@ priv fn signed_in(env: FrontEnv) -> bp.core.AuthContext needs { bp.db.Database, 
 }
 
 test "drafts and passwords stay private" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), PageStore.Memory(PageCache.open(PageCacheConfig { max_entries: 1000, max_bytes: 100_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         let s = open_site("ipsum")?
         defer close_site(move s)
-        provide { bp.db.Database.Using(s.db) } {
+        provide { bp.db.Database.Using(s.db) } { provide { bp.search.Search.Postgres } {
         let draft = bp.db.create_post(bp.core.Post { post_title: "Secret plan", post_name: "secret-plan", post_status: "draft", post_content: "hidden words" })?
         let locked_post = bp.db.create_post(bp.core.Post { post_title: "Members", post_name: "members", post_password: "pw", post_date: "2026-12-24T20:00:00", post_content: "hidden words", post_excerpt: "" })?
         for path in ["/?p=${draft.id}", "/secret-plan/", "/?p=${draft.id}&preview=true"] { assert get(s.env, path).status == 404 }
@@ -252,7 +244,7 @@ test "drafts and passwords stay private" {
         let _ = bp.db.upsert_autosave(1, 1, "Hello again", "<!-- wp:paragraph -->\n<p>newer words</p>\n<!-- /wp:paragraph -->", "", "{}")?
         assert body(handle_front(s.env, FrontReq { query: "p=1&preview=true", auth: auth.clone() })).contains("newer words")
         assert !body(get(s.env, "/?p=1")).contains("newer words")
-        }
+        } }
     } }
 }
 
@@ -284,14 +276,14 @@ priv fn assert_same_as_wordpress(env: FrontEnv, path: str, file: str) needs { Fr
 }
 
 test "block theme: articles are byte for byte what WordPress prints" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), PageStore.Memory(PageCache.open(PageCacheConfig { max_entries: 1000, max_bytes: 100_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         let s = open_site("ipsum")?
         defer close_site(move s)
-        provide { bp.db.Database.Using(s.db) } {
+        provide { bp.db.Database.Using(s.db) } { provide { bp.search.Search.Postgres } {
         assert_same_as_wordpress(s.env, "/2026/12/24/hello-world/", "wordpress-hello.html")?
         assert_same_as_wordpress(s.env, "/?p=1", "wordpress-hello.html")?
         assert_same_as_wordpress(s.env, "/?p=32", "wordpress-editor.html")?
-        }
+        } }
     } }
 }
 
@@ -307,10 +299,10 @@ priv fn sheet_ids(html: str) -> Vec<str> {
 }
 
 test "block theme: styles load as in WordPress, for the blocks that show" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), PageStore.Memory(PageCache.open(PageCacheConfig { max_entries: 1000, max_bytes: 100_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         let s = open_site("ipsum")?
         defer close_site(move s)
-        provide { bp.db.Database.Using(s.db) } {
+        provide { bp.db.Database.Using(s.db) } { provide { bp.search.Search.Postgres } {
         let html = body(get(s.env, "/?p=32"))
         // As WordPress 7.2 printed them for this post: inner blocks first, the largest two as links,
         // and nothing for the logo and tagline, which are empty.
@@ -328,7 +320,7 @@ test "block theme: styles load as in WordPress, for the blocks that show" {
         ] { assert "$one ${html.contains(one)}" == "$one true" }
         // Rules of theme.json for blocks that are not on the page stay out of it.
         for one in [".wp-block-pullquote", ".wp-block-accordion", ".wp-block-calendar"] { assert "$one ${html.contains(":root :where($one")}" == "$one false" }
-        }
+        } }
     } }
 }
 
@@ -341,10 +333,10 @@ test "block theme: the order of shown blocks and the inline limit" {
 }
 
 test "block theme: the document around the template" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), PageStore.Memory(PageCache.open(PageCacheConfig { max_entries: 1000, max_bytes: 100_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         let s = open_site("ipsum")?
         defer close_site(move s)
-        provide { bp.db.Database.Using(s.db) } {
+        provide { bp.db.Database.Using(s.db) } { provide { bp.search.Search.Postgres } {
         let html = body(get(s.env, "/?p=1"))
         for want in [
             "<html lang=\"en-US\">", "<title>Hello world! &#8211; Reference</title>", "<body class=\"wp-singular post-template-default single single-post postid-1 single-format-standard wp-embed-responsive wp-theme-ipsum\">",
@@ -362,30 +354,30 @@ test "block theme: the document around the template" {
         assert body(missing).contains("<body class=\"error404 ")
         assert body(get(s.env, "/category/uncategorized/")).contains("Category: <span>Uncategorized</span>")
         assert body(get(s.env, "/?s=hello")).contains("Search results for: &#8220;hello&#8221;")
-        }
+        } }
     } }
 }
 
 test "block theme: signed in people get the toolbar and nothing is shared" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), PageStore.Memory(PageCache.open(PageCacheConfig { max_entries: 1000, max_bytes: 100_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         let s = open_site("ipsum")?
         defer close_site(move s)
-        provide { bp.db.Database.Using(s.db) } {
+        provide { bp.db.Database.Using(s.db) } { provide { bp.search.Search.Postgres } {
         let r = handle_front(s.env, FrontReq { path: "/2026/12/24/hello-world/", auth: signed_in(s.env)? })
         let html = body(r)
         for want in ["<div id=\"wpadminbar\"", "post.php?post=1&#038;action=edit", "site-editor.php?postType=wp_template&#038;postId=ipsum//single&#038;canvas=edit", "Logged in as admin.", "_wp_unfiltered_html_comment_disabled", "comment.php?action=editcomment&#038;c=1", " logged-in admin-bar "] { assert "$want ${html.contains(want)}" == "$want true" }
         assert (r.header("Cache-Control") ?? "").contains("private")
         assert r.header("ETag") is .None
         assert !body(get(s.env, "/2026/12/24/hello-world/")).contains("wpadminbar")
-        }
+        } }
     } }
 }
 
 test "block theme: pagination, sticky posts and templates from the site editor" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), PageStore.Memory(PageCache.open(PageCacheConfig { max_entries: 1000, max_bytes: 100_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         let s = open_site("ipsum")?
         defer close_site(move s)
-        provide { bp.db.Database.Using(s.db) } {
+        provide { bp.db.Database.Using(s.db) } { provide { bp.search.Search.Postgres } {
         s.env.config.posts_per_page = 1
         let first = body(get(s.env, "/"))
         assert first.contains("<a href=\"$SITE/page/2/\" class=\"wp-block-query-pagination-next\">Next Page<span class='wp-block-query-pagination-next-arrow is-arrow-arrow' aria-hidden='true'>→</span></a>")
@@ -393,7 +385,7 @@ test "block theme: pagination, sticky posts and templates from the site editor" 
         assert body(get(s.env, "/page/2/")).contains("<a href=\"$SITE/\" class=\"wp-block-query-pagination-previous\">")
         assert get(s.env, "/page/9/").status == 404
         let _ = bp.db.Database.simple_query("UPDATE bp_posts SET is_sticky = true WHERE id = 1")?
-        s.env.page_cache.purge()
+        PageStore.purge()
         assert body(get(s.env, "/")).contains("Hello world!</a></h2>")
         let theme = bp.db.create_term(bp.core.Term { taxonomy: "wp_theme", name: "ipsum", slug: "ipsum" })?
         let own = bp.db.create_post(bp.core.Post { post_type: "wp_template", post_title: "404", post_name: "404", post_content: "<!-- wp:template-part {\"slug\":\"footer\"} /--><!-- wp:query-title {\"type\":\"archive\"} /--><!-- wp:tag-cloud /--><!-- wp:archives /--><!-- wp:latest-comments /--><!-- wp:paragraph --><p>Lost and found</p><!-- /wp:paragraph -->" })?
@@ -403,32 +395,32 @@ test "block theme: pagination, sticky posts and templates from the site editor" 
         assert lost.contains("<a href='$SITE/2026/12/'>December 2026</a>")
         assert lost.contains("wp-block-latest-comments__comment-link\" href=\"$SITE/2026/12/24/hello-world/#comment-1\"")
         assert lost.contains("Designed with <a href=\"https://wordpress.org\" rel=\"nofollow\">WordPress</a>")
-        }
+        } }
     } }
 }
 
 test "block theme: every block theme that comes with WordPress renders" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), PageStore.Memory(PageCache.open(PageCacheConfig { max_entries: 1000, max_bytes: 100_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         for theme in ["twentytwentyfive", "twentytwentyfour", "twentytwentythree", "twentytwentytwo"] {
             let s = open_site(theme)?
             defer close_site(move s)
-        provide { bp.db.Database.Using(s.db) } {
+        provide { bp.db.Database.Using(s.db) } { provide { bp.search.Search.Postgres } {
             assert s.env.theme.is_block_theme()
             let html = body(get(s.env, "/2026/12/24/hello-world/"))
             assert html.contains("entry-content")
             assert html.contains("Welcome to WordPress.")
             assert html.contains("<footer")
             assert body(get(s.env, "/")).contains("Written in the editor, twice")
-        }
+        } }
         }
     } }
 }
 
 test "hostile posts, comments and addresses do no harm" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), PageStore.Memory(PageCache.open(PageCacheConfig { max_entries: 1000, max_bytes: 100_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         let s = open_site("ipsum")?
         defer close_site(move s)
-        provide { bp.db.Database.Using(s.db) } {
+        provide { bp.db.Database.Using(s.db) } { provide { bp.search.Search.Postgres } {
         let deep = "${"<!-- wp:group --><div>".repeat(400)}x${"</div><!-- /wp:group -->".repeat(400)}"
         let queries = "<!-- wp:query {\"query\":{\"postType\":\"wp_block\",\"perPage\":100000,\"offset\":-5,\"inherit\":false}} --><div><!-- wp:post-template --><!-- wp:post-content /--><!-- wp:avatar /--><!-- /wp:post-template --></div><!-- /wp:query -->".repeat(40)
         let bad = bp.db.create_post(bp.core.Post { post_title: "Bad", post_name: "bad", post_content: "$deep$queries<!-- wp:block {\"ref\":1} /--><!-- wp:navigation /--><!-- wp:social-link {\"url\":\"javascript:alert(1)\"} /-->" })?
@@ -452,7 +444,7 @@ test "hostile posts, comments and addresses do no harm" {
         }
         let post = handle_front(s.env, FrontReq { method: "POST" })
         assert post.status == 405
-        }
+        } }
     } }
 }
 
@@ -461,17 +453,17 @@ test "hostile posts, comments and addresses do no harm" {
 priv fn ask(env: FrontEnv, path: str, headers: [(str, str)]) -> http.Response needs { FrontServices, FrontPlugins, BlockPlugins } { handle_front(env, FrontReq { path: path.clone(), headers: [h.clone() for h in headers] }) }
 
 test "page cache: hits, 304, gzip and HEAD" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), PageStore.Memory(PageCache.open(PageCacheConfig { max_entries: 1000, max_bytes: 100_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         let s = open_site("ipsum")?
         defer close_site(move s)
-        provide { bp.db.Database.Using(s.db) } {
+        provide { bp.db.Database.Using(s.db) } { provide { bp.search.Search.Postgres } {
         let first = get(s.env, "/")
         let tag = first.header("ETag") ?? ""
         assert tag.starts_with("W/\"")
-        let before = s.env.page_cache.stats().hits
+        let before = PageStore.stats().hits
         // What an address carries for statistics does not make another page of it.
         assert body(get(s.env, "/?utm_source=mail&fbclid=1")) == body(first)
-        assert s.env.page_cache.stats().hits == before + 1
+        assert PageStore.stats().hits == before + 1
         let same = ask(s.env, "/", [("If-None-Match", "\"other\", $tag")])
         assert same.status == 304
         assert same.body.is_empty()
@@ -485,37 +477,37 @@ test "page cache: hits, 304, gzip and HEAD" {
         assert head.status == 200
         assert head.body.len() == first.body.len()
         assert head.body.as_bytes().len() == 0
-        }
+        } }
     } }
 }
 
 test "page cache: a saved post shows at once, and only its pages are made again" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), PageStore.Memory(PageCache.open(PageCacheConfig { max_entries: 1000, max_bytes: 100_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         let s = open_site("ipsum")?
         defer close_site(move s)
-        provide { bp.db.Database.Using(s.db) } {
+        provide { bp.db.Database.Using(s.db) } { provide { bp.search.Search.Postgres } {
         for path in ["/", "/sample-page/", "/2026/12/24/hello-world/", "/feed/", "/category/uncategorized/"] { let _ = get(s.env, path) }
         let .Some(old) = bp.db.get_post(1)? else { return }
         let changed = old.clone()
         changed.post_title = "Hello moon!"
         let saved = bp.db.update_post(old, changed, false, 1)?
         assert body(get(s.env, "/2026/12/24/hello-world/")).contains("Hello world!")
-        s.env.page_cache.invalidate_post(saved, [1])
+        PageStore.invalidate_post(saved, [1])
         for path in ["/", "/2026/12/24/hello-world/", "/feed/", "/category/uncategorized/"] { assert "$path ${body(get(s.env, path)).contains("Hello moon!")}" == "$path true" }
-        let hits = s.env.page_cache.stats().hits
+        let hits = PageStore.stats().hits
         let _ = get(s.env, "/sample-page/")
-        assert s.env.page_cache.stats().hits == hits + 1
+        assert PageStore.stats().hits == hits + 1
         // An address that was missing works as soon as something is published there.
         assert get(s.env, "/2026/12/25/news/").status == 404
         let made = bp.db.create_post(bp.core.Post { post_title: "News", post_name: "news", post_date: "2026-12-25T08:00:00" })?
-        s.env.page_cache.invalidate_post(made, [])
+        PageStore.invalidate_post(made, [])
         assert get(s.env, "/2026/12/25/news/").status == 200
-        s.env.page_cache.purge()
-        let missed = s.env.page_cache.stats().hits
+        PageStore.purge()
+        let missed = PageStore.stats().hits
         let _ = get(s.env, "/sample-page/")
         assert body(get(s.env, "/sample-page/")).len() > 0
-        assert s.env.page_cache.stats().hits >= missed + 1
-        }
+        assert PageStore.stats().hits >= missed + 1
+        } }
     } }
 }
 
@@ -530,7 +522,7 @@ test "page cache: who and what goes around it" {
 }
 
 test "page cache: a page that was being made during a save is not kept" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), PageStore.Memory(PageCache.open(PageCacheConfig { max_entries: 1000, max_bytes: 100_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         let c = PageCache.open(PageCacheConfig { max_entries: 100, max_bytes: 1_000_000, shards: 1 })?
         defer c.close()
         let ask = PageRequest {}
@@ -572,10 +564,10 @@ priv fn assert_xml(text: str) fails { xml.Error } {
 }
 
 test "feeds: RSS and Atom" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), PageStore.Memory(PageCache.open(PageCacheConfig { max_entries: 1000, max_bytes: 100_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         let s = open_site("ipsum")?
         defer close_site(move s)
-        provide { bp.db.Database.Using(s.db) } {
+        provide { bp.db.Database.Using(s.db) } { provide { bp.search.Search.Postgres } {
         let _ = bp.db.create_post(bp.core.Post { post_title: "A < B & \"C\"", post_name: "odd", post_date: "2026-12-24T21:00:00", post_excerpt: "One & two ]]> \u{1} three", post_content: "Ends ]]> early &nbsp; <b>x</b>" })?
         s.env.config.blog_description = "News & views"
         for path in ["/feed/", "/?feed=rss2", "/feed/atom/", "/category/uncategorized/feed/", "/author/admin/feed/", "/comments/feed/", "/2026/12/24/hello-world/feed/", "/?s=hello&feed=rss2", "/wp-sitemap.xml", "/wp-sitemap-posts-post-1.xml", "/wp-sitemap-posts-page-1.xml", "/wp-sitemap-taxonomies-category-1.xml", "/wp-sitemap-users-1.xml", "/news-sitemap.xml"] {
@@ -598,15 +590,15 @@ test "feeds: RSS and Atom" {
         assert r.header("Last-Modified") == .Some("Thu, 24 Dec 2026 21:00:00 GMT")
         assert get(s.env, "/category/nothing/feed/").status == 404
         assert body(get(s.env, "/comments/feed/")).contains("<title>Comment on Hello world! by A WordPress Commenter</title>")
-        }
+        } }
     } }
 }
 
 test "sitemaps and robots.txt are those of WordPress" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), PageStore.Memory(PageCache.open(PageCacheConfig { max_entries: 1000, max_bytes: 100_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         let s = open_site("ipsum")?
         defer close_site(move s)
-        provide { bp.db.Database.Using(s.db) } {
+        provide { bp.db.Database.Using(s.db) } { provide { bp.search.Search.Postgres } {
         let head = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
         let ns = "xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\""
         assert body(get(s.env, "/wp-sitemap.xml")) == "$head<sitemapindex $ns><sitemap><loc>$SITE/wp-sitemap-posts-post-1.xml</loc></sitemap><sitemap><loc>$SITE/wp-sitemap-posts-page-1.xml</loc></sitemap><sitemap><loc>$SITE/wp-sitemap-taxonomies-category-1.xml</loc></sitemap><sitemap><loc>$SITE/wp-sitemap-users-1.xml</loc></sitemap></sitemapindex>\n"
@@ -617,18 +609,18 @@ test "sitemaps and robots.txt are those of WordPress" {
         assert get(s.env, "/wp-sitemap-posts-wp_block-1.xml").status == 404
         assert body(get(s.env, "/robots.txt")) == "User-agent: *\nDisallow: /wp-admin/\nAllow: /wp-admin/admin-ajax.php\n\nSitemap: $SITE/wp-sitemap.xml\n"
         bp.db.set_option("blog_public", "0", true)?
-        s.env.page_cache.purge()
+        PageStore.purge()
         assert get(s.env, "/wp-sitemap.xml").status == 404
         assert body(get(s.env, "/")).contains("<meta name='robots' content='noindex, nofollow' />")
-        }
+        } }
     } }
 }
 
 test "newsroom: addresses of sections, series, editions and reports" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), PageStore.Memory(PageCache.open(PageCacheConfig { max_entries: 1000, max_bytes: 100_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         let s = open_site(DEFAULT_THEME)?
         defer close_site(move s)
-        provide { bp.db.Database.Using(s.db) } {
+        provide { bp.db.Database.Using(s.db) } { provide { bp.search.Search.Postgres } {
         make_news(mut s.env)?
         for c in [("/2026/12/22/opinions/comment/eidisi-2/", "eidisi-2"), ("/reports/2026/12/20/politics/entypi/", "entypi")] {
             let found = resolve(s.env, bp.core.AuthContext {}, c.0, "")?
@@ -645,15 +637,15 @@ test "newsroom: addresses of sections, series, editions and reports" {
         ] { assert "${c.0} ${route_of(s.env, c.0)?}" == "${c.0} ${c.1}" }
         let article = body(get(s.env, "/2026/12/21/politics/eidisi-1/"))
         assert absent(article, ["href=\"$SITE/north/\">Βορράς</a>", "href=\"$SITE/in-series/fakelos/\">Φάκελος</a>"]) == ""
-        }
+        } }
     } }
 }
 
 test "newsroom: home page, articles, archives and search" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), PageStore.Memory(PageCache.open(PageCacheConfig { max_entries: 1000, max_bytes: 100_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         let s = open_site(DEFAULT_THEME)?
         defer close_site(move s)
-        provide { bp.db.Database.Using(s.db) } {
+        provide { bp.db.Database.Using(s.db) } { provide { bp.search.Search.Postgres } {
         make_news(mut s.env)?
         assert absent(body(get(s.env, "/")), ["<html lang=\"el\">", "class=\"bp-hero\"", "bp-card bp-card--lead", ">Πολιτική</a></h2>", ">Απόψεις</a></h2>", "fetchpriority=\"high\"", "photo-1024x683.jpg 1024w"]) == ""
         let article = body(get(s.env, ARTICLE_2))
@@ -674,16 +666,17 @@ test "newsroom: home page, articles, archives and search" {
             assert_xml(body(r))?
         }
         assert body(get(s.env, "/news-sitemap.xml")).contains("<news:language>el</news:language>")
-        }
+        } }
     } }
 }
 
 test "search reads Greek and forgives typing errors, in every theme" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), PageStore.Memory(PageCache.open(PageCacheConfig { max_entries: 1000, max_bytes: 100_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         for theme in [DEFAULT_THEME.clone(), "ipsum"] {
+            PageStore.purge()
             let s = open_site(theme)?
             defer close_site(move s)
-        provide { bp.db.Database.Using(s.db) } {
+        provide { bp.db.Database.Using(s.db) } { provide { bp.search.Search.Postgres } {
             make_news(mut s.env)?
             let _ = bp.db.create_post(bp.core.Post { post_title: "Ο πρωθυπουργός στις Βρυξέλλες", post_name: "vryxelles", post_date: "2026-12-20T10:00:00" })?
             for q in ["ΠΡΩΘΥΠΟΥΡΓΟΣ", "πρωθυπουργώς"] { assert "$theme $q ${body(get(s.env, "/?s=$q")).contains("/vryxelles/")}" == "$theme $q true" }
@@ -692,7 +685,7 @@ test "search reads Greek and forgives typing errors, in every theme" {
                 assert body(get(s.env, "/?s=ΑΛΛΑΓΗ")).contains("14 αποτελέσματα") && body(get(s.env, "/?s=ΑΛΛΑΓΗ&paged=2")).contains("bp-card")
                 assert body(get(s.env, "/?s=qqqq")).contains("Δεν βρέθηκαν αποτελέσματα")
             }
-        }
+        } }
         }
     } }
 }
@@ -708,10 +701,10 @@ test "patterns: the PHP that themes write" {
 }
 
 test "a broken database gives a plain error page that is not kept" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), PageStore.Memory(PageCache.open(PageCacheConfig { max_entries: 1000, max_bytes: 100_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         let s = open_site("ipsum")?
         defer close_site(move s)
-        provide { bp.db.Database.Using(s.db) } {
+        provide { bp.db.Database.Using(s.db) } { provide { bp.search.Search.Postgres } {
         let _ = bp.db.Database.simple_query("ALTER TABLE bp_posts RENAME COLUMN post_title TO away")?
         let r = get(s.env, "/")
         assert r.status == 503
@@ -719,7 +712,7 @@ test "a broken database gives a plain error page that is not kept" {
         assert !body(r).contains("post_title")
         let _ = bp.db.Database.simple_query("ALTER TABLE bp_posts RENAME COLUMN away TO post_title")?
         assert get(s.env, "/").status == 200
-        }
+        } }
     } }
 }
 
@@ -748,10 +741,10 @@ test "rows are kept as they were" {
 }
 
 test "lists for themes: newest of a term, pages of an archive, most commented, and gone after a save" {
-    provide { std.sys.Host } { provide { bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?) } {
+    provide { std.sys.Host } { provide { bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), PageStore.Memory(PageCache.open(PageCacheConfig { max_entries: 1000, max_bytes: 100_000_000, shards: 4 })?) } {
         let s = open_site(DEFAULT_THEME)?
         defer close_site(move s)
-        provide { bp.db.Database.Using(s.db) } {
+        provide { bp.db.Database.Using(s.db) } { provide { bp.search.Search.Postgres } {
         make_news(mut s.env)?
         let env: view FrontEnv = s.env
         let .Some(politics) = bp.db.get_term_by_slug("politics", "category")? else { fail NotFound {} }
@@ -770,9 +763,9 @@ test "lists for themes: newest of a term, pages of an archive, most commented, a
         bp.db.set_post_terms(made, "category", [politics.term_id])?
         let ask = FeedAsk { types: ["post"], terms: [politics.term_taxonomy_id], count: 3 }
         assert feed_ids(env, ask)? == ids
-        env.page_cache.invalidate_post(made, [politics.term_id])
+        PageStore.invalidate_post(made, [politics.term_id])
         assert feed_ids(env, ask)?[0] == made.id
-        }
+        } }
     } }
 }
 
@@ -847,11 +840,12 @@ priv fn away(env: FrontEnv, address: str) -> str needs { FrontServices, FrontPlu
 }
 
 test "route API: the home page and an article" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), PageStore.Memory(PageCache.open(PageCacheConfig { max_entries: 1000, max_bytes: 100_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         for theme in [DEFAULT_THEME.clone(), "ipsum"] {
+            PageStore.purge()
             let s = open_site(theme)?
             defer close_site(move s)
-        provide { bp.db.Database.Using(s.db) } {
+        provide { bp.db.Database.Using(s.db) } { provide { bp.search.Search.Postgres } {
             make_news(mut s.env)?
             let home: RouteHome = wire(route_json(s.env, "/"))?
             assert home.kind == "home" && home.status == 200 && home.sections[0].id == "hero" && home.sections[0].posts.len() == 5 && home.sections.len() == 4 && home.sections.all({ x => x.id == "hero" || (x.template == "category" && x.link.starts_with("/category/")) })
@@ -879,28 +873,28 @@ test "route API: the home page and an article" {
             assert hello.article.comment_count == 1 && hello.article.content_html.contains("Welcome to WordPress.")
             let page: RouteSingle = wire(route_json(s.env, "/sample-page/"))?
             assert page.kind == "page" && page.article.related.len() == 0 && page.article.latest.len() == 0 && page.article.content_html.contains("This is an example page.")
-        }
+        } }
         }
     } }
 }
 
 test "route API: a page behind a password says nothing of its text" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), PageStore.Memory(PageCache.open(PageCacheConfig { max_entries: 1000, max_bytes: 100_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         let s = open_site(DEFAULT_THEME)?
         defer close_site(move s)
-        provide { bp.db.Database.Using(s.db) } {
+        provide { bp.db.Database.Using(s.db) } { provide { bp.search.Search.Postgres } {
         make_news(mut s.env)?
         let _ = bp.db.create_post(bp.core.Post { post_title: "Closed", post_name: "closed", post_password: "x", post_date: "2026-12-24T22:00:00", post_content: "<p>HIDDEN</p>", post_excerpt: "HIDDEN" })?
         for path in ["/2026/12/24/uncategorized/closed/", "/"] { assert !route_json(s.env, path).contains("HIDDEN") }
-        }
+        } }
     } }
 }
 
 test "route API: archives, their pages and search" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), PageStore.Memory(PageCache.open(PageCacheConfig { max_entries: 1000, max_bytes: 100_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         let s = open_site(DEFAULT_THEME)?
         defer close_site(move s)
-        provide { bp.db.Database.Using(s.db) } {
+        provide { bp.db.Database.Using(s.db) } { provide { bp.search.Search.Postgres } {
         make_news(mut s.env)?
         let politics = (bp.db.get_term_by_slug("politics", "category")? ?? fail bp.core.BpError.NotFound("politics")).term_id
         for i in 0..30u64 {
@@ -934,15 +928,15 @@ test "route API: archives, their pages and search" {
         // As Astro sends it: encoded once more in the parameter, which the server takes off.
         assert wire<RouteFound>(body(handle_route_api(s.env, "/", "s=%CE%91%CE%9B%CE%9B%CE%91%CE%93%CE%97&paged=1", [])))?.search.total == 14
         assert wire<RouteFound>(body(handle_route_api(s.env, "/?s=ΑΛΛΑΓΗ", "", [])))?.search.total == 14
-        }
+        } }
     } }
 }
 
 test "route API: redirects and pages that are not there" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), PageStore.Memory(PageCache.open(PageCacheConfig { max_entries: 1000, max_bytes: 100_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         let s = open_site(DEFAULT_THEME)?
         defer close_site(move s)
-        provide { bp.db.Database.Using(s.db) } {
+        provide { bp.db.Database.Using(s.db) } { provide { bp.search.Search.Postgres } {
         make_news(mut s.env)?
         bp.db.set_postmeta(post_id_of(s.env, "eidisi-6")?, "_wp_old_slug", "palio-onoma")?
         for c in [("/category/greece", "301 /category/greece/"), ("/2026/12/21/politics/eidisi-6/", "301 /2026/12/21/greece/eidisi-6/"), ("/2026/12/21/greece/palio-onoma/", "301 /2026/12/21/greece/eidisi-6/")] { assert "${c.0} ${away(s.env, c.0)?}" == "${c.0} ${c.1}" }
@@ -950,19 +944,19 @@ test "route API: redirects and pages that are not there" {
             let r: RouteMissing = wire(route_json(s.env, gone))?
             assert "$gone ${r.kind} ${r.status}" == "$gone not_found 404" && r.seo.robots.starts_with("noindex") && r.chrome.nav.len() > 0
         }
-        }
+        } }
         assert local_url("$SITE", s.env.config) == "/" && local_url("$SITE/a/?b#c", s.env.config) == "/a/?b#c" && local_url("$SITE.evil.example/", s.env.config) == "$SITE.evil.example/" && local_url("$SITE/?p=1", s.env.config) == "/?p=1"
     } }
 }
 
 test "route API: headers, the epoch and ways around the cache" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), PageStore.Memory(PageCache.open(PageCacheConfig { max_entries: 1000, max_bytes: 100_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         let s = open_site(DEFAULT_THEME)?
         defer close_site(move s)
-        provide { bp.db.Database.Using(s.db) } {
+        provide { bp.db.Database.Using(s.db) } { provide { bp.search.Search.Postgres } {
         make_news(mut s.env)?
-        start_route_epoch(s.env)
-        let epoch = route_epoch(s.env)
+        start_route_epoch()
+        let epoch = route_epoch()
         assert epoch > 1_700_000_000_000 && cached_route_api(s.env, "/", "", []) is .None
         let first = handle_route_api(s.env, "/", "", [])
         assert first.header("X-BP-Cache-Epoch") == .Some("$epoch") && first.header("Cache-Control") == .Some("public, max-age=30, stale-while-revalidate=60") && first.header("Vary") == .Some("Accept-Encoding")
@@ -986,17 +980,17 @@ test "route API: headers, the epoch and ways around the cache" {
 
         // Something is published: the epoch moves on, and everything is made anew.
         let p = bp.db.create_post(bp.core.Post { post_title: "Φρέσκια είδηση", post_name: "freskia", post_date: "2026-12-29T09:00:00" })?
-        s.env.page_cache.invalidate_post(p, [])
+        PageStore.invalidate_post(p, [])
         let next = handle_route_api(s.env, "/", "", [])
         assert next.header("X-BP-Cache-Epoch") == .Some("${epoch + 1}") && wire<RouteHome>(body(next))?.epoch == epoch + 1 && body(next).contains("Φρέσκια είδηση")
         // A comment changes the page of its article, and no epoch.
         let six = "/2026/12/21/greece/eidisi-6/"
         let _ = handle_route_api(s.env, six, "", [])
         assert cached_route_api(s.env, six, "", []) is .Some(_)
-        s.env.page_cache.invalidate_comments(post_id_of(s.env, "eidisi-6")?)
-        assert cached_route_api(s.env, six, "", []) is .None && route_epoch(s.env) == epoch + 1
-        s.env.page_cache.purge()
-        assert route_epoch(s.env) == epoch + 2
+        PageStore.invalidate_comments(post_id_of(s.env, "eidisi-6")?)
+        assert cached_route_api(s.env, six, "", []) is .None && route_epoch() == epoch + 1
+        PageStore.purge()
+        assert route_epoch() == epoch + 2
         // Redirects are not kept, and a taxonomy in the query is another page than the one without it.
         let _ = handle_route_api(s.env, "/category/greece", "", [])
         assert cached_route_api(s.env, "/category/greece", "", []) is .None
@@ -1005,7 +999,7 @@ test "route API: headers, the epoch and ways around the cache" {
         let _ = bp.db.Database.simple_query("ALTER TABLE bp_posts RENAME COLUMN post_title TO away")?
         let broken = handle_route_api(s.env, "/category/politics/", "", [])
         assert broken.status == 503 && broken.header("Cache-Control") == .Some("no-store") && !body(broken).contains("post_title") && std.json.Value.parse(body(broken))?.get_view("code").is_some()
-        }
+        } }
     } }
 }
 
@@ -1043,7 +1037,7 @@ priv layer FrontPlugins.Demo: FrontPlugins needs { FrontServices, BlockPlugins }
 
     fn handle_route_api(env: FrontEnv, path: str, query: str, bypass_cache: bool) -> Option<str> fails { bp.core.BpError } {
         match path {
-            "/" => .Some("{\"kind\":\"home\",\"epoch\":${route_epoch(env)},\"query\":\"$query\",\"fresh\":$bypass_cache}")
+            "/" => .Some("{\"kind\":\"home\",\"epoch\":${route_epoch()},\"query\":\"$query\",\"fresh\":$bypass_cache}")
             "/old/" => .Some(redirect_document(env, "$SITE/sample-page/\r\nX: y", 302)?)
             "/gone/" => .Some(redirect_document(env, "", 410)?)
             "/nonsense/" => .Some("no json")
@@ -1080,7 +1074,7 @@ test "plugins: pages, redirects, files and forms of a site's own" {
     provide { std.sys.Host } {
         let s = open_site("ipsum")?
         defer close_site(move s)
-        provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.Database.Using(s.db), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?) } { provide { BlockPlugins.Demo, FrontPlugins.Demo } {
+        provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.Database.Using(s.db), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), PageStore.Memory(PageCache.open(PageCacheConfig { max_entries: 1000, max_bytes: 100_000_000, shards: 4 })?) } { provide { bp.search.Search.Postgres } { provide { BlockPlugins.Demo, FrontPlugins.Demo } {
         for _ in 0..2 {
             let r = get(s.env, "/old/")
             assert r.status == 302 && location(r) == "$SITE/sample-page/"
@@ -1091,7 +1085,7 @@ test "plugins: pages, redirects, files and forms of a site's own" {
         assert ads.status == 200 && body(ads) == "ads for Reference" && ads.content_type.starts_with("text/plain") && ads.header("X-Demo") == .Some("1") && ads.header("ETag") is .Some(_)
         s.env.config.blog_name = "Changed"
         assert body(get(s.env, "/ads.txt")) == "ads for Reference"
-        s.env.page_cache.purge()
+        PageStore.purge()
         assert body(get(s.env, "/ads.txt")) == "ads for Changed"
         assert body(get(s.env, "/today/?d=1")) == "today 1" && body(get(s.env, "/today/?d=2")) == "today 2"
         assert body(handle_front(s.env, FrontReq { method: "POST", path: "/form/", form: [("a", "b")] })) == "got b" && handle_front(s.env, FrontReq { method: "POST", path: "/" }).status == 405
@@ -1100,7 +1094,7 @@ test "plugins: pages, redirects, files and forms of a site's own" {
         let own = body(get(s.env, "/2026/12/24/hello-world/"))
         assert own.starts_with("<h1>Hello world!</h1>") && own.contains("Welcome to WordPress.") && own.ends_with("<a href=\"$SITE/2026/12/24/hello-world/\">")
         assert get(s.env, "/2026/12/24/written-in-the-editor/").status == 200 && get(s.env, "/nothing/").status == 404
-        } }
+        } } }
     }
 }
 
@@ -1109,14 +1103,14 @@ test "plugins: heads, places around the content and blocks, in both kinds of the
         for theme in [DEFAULT_THEME.clone(), "ipsum"] {
             let s = open_site(theme)?
             defer close_site(move s)
-            provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.Database.Using(s.db), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?) } { provide { BlockPlugins.Demo, FrontPlugins.Demo } {
+            provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.Database.Using(s.db), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), PageStore.Memory(PageCache.open(PageCacheConfig { max_entries: 1000, max_bytes: 100_000_000, shards: 4 })?) } { provide { bp.search.Search.Postgres } { provide { BlockPlugins.Demo, FrontPlugins.Demo } {
             let _ = bp.db.create_post(bp.core.Post { post_title: "Clock", post_name: "clock", post_date: "2026-12-25T08:00:00", post_content: "<!-- wp:paragraph --><p>TEXT</p><!-- /wp:paragraph --><!-- wp:acme/clock {\"zone\":\"UTC\"} /-->" })?
             let html = body(get(s.env, "/2026/12/25/clock/"))
             assert "$theme ${out_of_order(html, ["<title>single clock 1</title>", "https://seo.example/clock", "<meta name=\"demo\">", "</head>", "AFTER-HEADER", "BEFORE<", "TEXT", "<b>single UTC</b>", "AFTER<", "BEFORE-FOOTER"])}" == "$theme "
             assert html.contains("OWN-COMMENTS") && !html.contains("commentform") && std.text.count(html, "<title>") == 1 && std.text.count(html, "rel=\"canonical\"") == 1
             assert body(get(s.env, "/category/uncategorized/")).contains("<title>category uncategorized 1</title>") && body(get(s.env, "/author/admin/")).contains("<title>author admin 1</title>")
             assert !body(get(s.env, "/nothing/")).contains("seo.example")
-            } }
+            } } }
         }
     }
 }
@@ -1125,11 +1119,11 @@ test "plugins: documents of the route API" {
     provide { std.sys.Host } {
         let s = open_site("ipsum")?
         defer close_site(move s)
-        provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.Database.Using(s.db), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?) } { provide { BlockPlugins.Demo, FrontPlugins.Demo } {
+        provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.Database.Using(s.db), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), PageStore.Memory(PageCache.open(PageCacheConfig { max_entries: 1000, max_bytes: 100_000_000, shards: 4 })?) } { provide { bp.search.Search.Postgres } { provide { BlockPlugins.Demo, FrontPlugins.Demo } {
         let first = handle_route_api(s.env, "/", "s=1", [])
-        assert first.status == 200 && first.header("X-BP-Cache-Epoch") == .Some("${route_epoch(s.env)}") && body(first).contains("\"fresh\":false") && cached_route_api(s.env, "/", "s=1", []) is .Some(_)
+        assert first.status == 200 && first.header("X-BP-Cache-Epoch") == .Some("${route_epoch()}") && body(first).contains("\"fresh\":false") && cached_route_api(s.env, "/", "s=1", []) is .Some(_)
         assert body(handle_route_api(s.env, "/", "s=1", [("X-BP-Bypass-Cache", "1")])).contains("\"fresh\":true")
-        s.env.page_cache.purge()
+        PageStore.purge()
         assert cached_route_api(s.env, "/", "s=1", []) is .None
         // Redirects have the shape of BloodPress's own, and are not kept.
         assert away(s.env, "/old/")?.starts_with("302 /sample-page/") && cached_route_api(s.env, "/old/", "", []) is .None
@@ -1139,7 +1133,7 @@ test "plugins: documents of the route API" {
         // The others are BloodPress's own, with the head of the plugin.
         let page: RouteSingle = wire(route_json(s.env, "/sample-page/"))?
         assert page.seo.title == "page sample-page 1" && page.seo.canonical == "https://seo.example/sample-page"
-        } }
+        } } }
     }
 }
 
@@ -1196,18 +1190,18 @@ priv fn fake_es_serve(listener: std.os.Fd, stop: Atomic<u32>, es: Mutex<FakeEs>)
 
 /// What the searches of the front end find: the page of the theme and the route API.
 priv fn both_searches(env: FrontEnv, words: str) -> Vec<str> needs { FrontServices, FrontPlugins, BlockPlugins } {
-    env.page_cache.purge()
+    PageStore.purge()
     let q = "/?s=${bp.core.url_encode(words)}"
     [body(get(env, q)), route_json(env, q)]
 }
 
 test "search: all of it asks Elasticsearch when the site has one" {
-    provide { std.sys.Host, std.tasks.PoolTasks } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), PageStore.Memory(PageCache.open(PageCacheConfig { max_entries: 1000, max_bytes: 100_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         let s = open_site(DEFAULT_THEME)?
         defer close_site(move s)
-        provide { bp.db.Database.Using(s.db) } {
+        provide { bp.db.Database.Using(s.db) } { provide { bp.search.Search.Postgres } {
         make_news(mut s.env)?
-        assert !s.env.es.is_enabled()
+        assert !bp.search.Search.is_external()
         // PostgreSQL knows no such word, so whoever finds the article has asked the other one.
         for found in both_searches(s.env, "qqqq") { assert !found.contains("eidisi-5") }
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 32 })?
@@ -1215,34 +1209,38 @@ test "search: all of it asks Elasticsearch when the site has one" {
         let es: Mutex<FakeEs> = Mutex.new(FakeEs { hit: post_id_of(s.env, "eidisi-5")? })
         defer { let _ = Mutex.into_inner(move es) }
         let stop: Atomic<u32> = Atomic.new(0)
-        s.env.es = bp.search.EsConfig { url: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}", index: "bp_test" }
-        scope {
-            let server = fork { fake_es_serve(listener, stop, es) }
-            defer {
-                stop.store(1, .Release)
-                let _ = server.join()
+        let es_cfg = bp.search.EsConfig { url: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}", index: "bp_test" }
+        provide { bp.search.Search.Elasticsearch(es_cfg) } {
+            scope {
+                let server = fork { fake_es_serve(listener, stop, es) }
+                defer {
+                    stop.store(1, .Release)
+                    let _ = server.join()
+                }
+                for found in both_searches(s.env, "qqqq") { assert found.contains("eidisi-5") }
+                let asked = fake_es_asked(es)
+                assert asked.len() == 2 && asked.all({ l => l.starts_with("POST /bp_test/_search") })
             }
-            for found in both_searches(s.env, "qqqq") { assert found.contains("eidisi-5") }
-            let asked = fake_es_asked(es)
-            assert asked.len() == 2 && asked.all({ l => l.starts_with("POST /bp_test/_search") })
         }
-        }
+        } }
     } }
 }
 
 test "search: PostgreSQL answers while Elasticsearch is out of reach" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), PageStore.Memory(PageCache.open(PageCacheConfig { max_entries: 1000, max_bytes: 100_000_000, shards: 4 })?), FrontPlugins.None, BlockPlugins.None } {
         let s = open_site(DEFAULT_THEME)?
         defer close_site(move s)
-        provide { bp.db.Database.Using(s.db) } {
+        provide { bp.db.Database.Using(s.db) } { provide { bp.search.Search.Postgres } {
         make_news(mut s.env)?
         let own = both_searches(s.env, "ΑΛΛΑΓΗ")
         assert own.all({ found => found.contains("eidisi-5") })
-        s.env.es = bp.search.EsConfig { url: "http://127.0.0.1:1", timeout_ms: 1_000 }
-        assert s.env.es.is_enabled()
-        let away = both_searches(s.env, "ΑΛΛΑΓΗ")
-        assert away.all({ found => found.contains("eidisi-5") }) && away[0].contains("14 αποτελέσματα")
-        assert wire<RouteFound>(away[1])?.search.total == 14
+        let es_cfg = bp.search.EsConfig { url: "http://127.0.0.1:1", timeout_ms: 1_000 }
+        assert es_cfg.is_enabled()
+        provide { bp.search.Search.Elasticsearch(es_cfg) } {
+            let away = both_searches(s.env, "ΑΛΛΑΓΗ")
+            assert away.all({ found => found.contains("eidisi-5") }) && away[0].contains("14 αποτελέσματα")
+            assert wire<RouteFound>(away[1])?.search.total == 14
         }
+        } }
     } }
 }

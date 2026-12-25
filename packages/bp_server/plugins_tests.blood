@@ -78,11 +78,9 @@ test "plugins: tables, types, capabilities, routes and secrets" {
         let (db, config) = open_scratch_db(bp.search.EsConfig {})?
         defer close_scratch_db(move db, config)
         let keys = bp.core.SecretKeys.generate()?
-        let cache = bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?
-        let club = Shared.new(Club {})
         let secrets: Map<str, str> = Map.new()
         secrets.insert("club", "club-key")
-        provide { bp.core.Secrets.FromKeys(keys, secrets), bp.db.Database.Using(db), bp.db.ObjectCache.Live(move cache) } { provide { SitePlugins.Club(club.share()), bp.admin.AdminPlugins.Club, bp.front.FrontPlugins.Club(move club), bp.front.BlockPlugins.None } {
+        provide { bp.core.Secrets.FromKeys(keys, secrets), bp.db.Database.Using(db), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), bp.front.PageStore.Memory(bp.front.PageCache.open(bp.front.PageCacheConfig {})?) } { provide { bp.search.Search.Postgres } { let club = Shared.new(Club {}); provide { SitePlugins.Club(club.share()), bp.admin.AdminPlugins.Club, bp.front.FrontPlugins.Club(move club), bp.front.BlockPlugins.None } {
             let live = Live.open(config)?
             defer live.close()
             assert sql_text(live, "SELECT n::text FROM club_visits") == "0"
@@ -96,7 +94,7 @@ test "plugins: tables, types, capabilities, routes and secrets" {
             // Loading the site again, after a change of settings, keeps the types.
             run_sql(live, "UPDATE bp_options SET option_value = 'New name' WHERE option_name = 'blogname'")
             assert live.refresh()? && get(live, "/matches/").status == 200
-        } }
+        } } }
     }
 }
 
@@ -105,9 +103,7 @@ test "plugins: every write of a post is told, with what it was" {
         let (db, config) = open_scratch_db(bp.search.EsConfig {})?
         defer close_scratch_db(move db, config)
         let keys = bp.core.SecretKeys.generate()?
-        let cache = bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?
-        let club = Shared.new(Club {})
-        provide { bp.core.Secrets.Fixed(keys), bp.db.Database.Using(db), bp.db.ObjectCache.Live(move cache) } { provide { SitePlugins.Club(club.share()), bp.admin.AdminPlugins.Club, bp.front.FrontPlugins.Club(move club), bp.front.BlockPlugins.None } {
+        provide { bp.core.Secrets.Fixed(keys), bp.db.Database.Using(db), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), bp.front.PageStore.Memory(bp.front.PageCache.open(bp.front.PageCacheConfig {})?) } { provide { bp.search.Search.Postgres } { let club = Shared.new(Club {}); provide { SitePlugins.Club(club.share()), bp.admin.AdminPlugins.Club, bp.front.FrontPlugins.Club(move club), bp.front.BlockPlugins.None } {
             let live = Live.open(config)?
             defer live.close()
             let lines = json_lines(live)
@@ -125,7 +121,7 @@ test "plugins: every write of a post is told, with what it was" {
             let trash = link_with(body_of(live.handle(ask("GET", "/wp-admin/edit.php", form, ""))), "post.php?post=1&action=trash")
             assert live.handle(ask("GET", trash, form, "")).status == 302 && log_of(live) == "C:publish > C:trash"
             assert live.handle(ask("GET", "/wp-admin/post.php?post=1&action=trash", form, "")).status != 302 && log_of(live) == ""
-        } }
+        } } }
     }
 }
 
@@ -134,9 +130,7 @@ test "plugins: what an answer changed decides which pages stay" {
         let (db, config) = open_scratch_db(bp.search.EsConfig {})?
         defer close_scratch_db(move db, config)
         let keys = bp.core.SecretKeys.generate()?
-        let cache = bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?
-        let club = Shared.new(Club {})
-        provide { bp.core.Secrets.Fixed(keys), bp.db.Database.Using(db), bp.db.ObjectCache.Live(move cache) } { provide { SitePlugins.Club(club.share()), bp.admin.AdminPlugins.Club, bp.front.FrontPlugins.Club(move club), bp.front.BlockPlugins.None } {
+        provide { bp.core.Secrets.Fixed(keys), bp.db.Database.Using(db), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), bp.front.PageStore.Memory(bp.front.PageCache.open(bp.front.PageCacheConfig {})?) } { provide { bp.search.Search.Postgres } { let club = Shared.new(Club {}); provide { SitePlugins.Club(club.share()), bp.admin.AdminPlugins.Club, bp.front.FrontPlugins.Club(move club), bp.front.BlockPlugins.None } {
             let live = Live.open(config)?
             defer live.close()
             let home = ask("GET", "/", "", "")
@@ -152,7 +146,7 @@ test "plugins: what an answer changed decides which pages stay" {
                 assert !r.headers.contains("X-BP-Change")
                 assert "${c.0} ${c.1} ${live.quick(home).is_some()} ${live.quick(page).is_some()}" == "${c.0} ${c.1} ${c.2} ${c.3}"
             }
-        } }
+        } } }
     }
 }
 
@@ -161,9 +155,7 @@ test "plugins: their state is shared by all workers and saved in the background"
         let (db, config) = open_scratch_db(bp.search.EsConfig {})?
         defer close_scratch_db(move db, config)
         let keys = bp.core.SecretKeys.generate()?
-        let cache = bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?
-        let club = Shared.new(Club {})
-        provide { bp.core.Secrets.Fixed(keys), bp.db.Database.Using(db), bp.db.ObjectCache.Live(move cache) } { provide { SitePlugins.Club(club.share()), bp.admin.AdminPlugins.Club, bp.front.FrontPlugins.Club(move club), bp.front.BlockPlugins.None } {
+        provide { bp.core.Secrets.Fixed(keys), bp.db.Database.Using(db), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), bp.front.PageStore.Memory(bp.front.PageCache.open(bp.front.PageCacheConfig {})?) } { provide { bp.search.Search.Postgres } { let club = Shared.new(Club {}); provide { SitePlugins.Club(club.share()), bp.admin.AdminPlugins.Club, bp.front.FrontPlugins.Club(move club), bp.front.BlockPlugins.None } {
             let live = Live.open(config)?
             defer live.close()
             let signals = std.sys.Signals.open([.Usr1])?
@@ -183,7 +175,7 @@ test "plugins: their state is shared by all workers and saved in the background"
             assert good == 24 * asks.len()
             live.tick(false)
             assert sql_text(live, "SELECT n::text FROM club_visits") == "48"
-        } }
+        } } }
     }
 }
 
@@ -195,22 +187,25 @@ test "plugins: their tables come with init-db, and a second start changes nothin
         let keys = bp.core.SecretKeys.generate()?
         let cache = bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?
         provide { bp.core.Secrets.Fixed(keys), bp.db.ObjectCache.Live(move cache) } {
-            let db = bp.db.Db.open(config.db)?
-            let club = Shared.new(Club {})
-            provide { bp.db.Database.Postgres(move db) } { provide { SitePlugins.Club(move club), bp.admin.AdminPlugins.None, bp.front.FrontPlugins.None, bp.front.BlockPlugins.None } {
-                // Before there is a site, a start says so instead of making half of one.
-                match move (try Live.open(config)) {
-                    .Ok(live) => {
-                        live.close()
-                        assert false
+            let pages = bp.front.PageCache.open(bp.front.PageCacheConfig {})?
+            provide { bp.front.PageStore.Memory(move pages) } {
+                let db = bp.db.Db.open(config.db)?
+                let club = Shared.new(Club {})
+                provide { bp.db.Database.Postgres(move db) } { provide { bp.search.Search.Postgres } { provide { SitePlugins.Club(move club), bp.admin.AdminPlugins.None, bp.front.FrontPlugins.None, bp.front.BlockPlugins.None } {
+                    // Before there is a site, a start says so instead of making half of one.
+                    match move (try Live.open(config)) {
+                        .Ok(live) => {
+                            live.close()
+                            assert false
+                        }
+                        .Err(_) => {}
                     }
-                    .Err(_) => {}
-                }
-                for _ in 0..2 { assert (try init_db(config, ["init-db", "http://site.test", "admin", PASSWORD, "admin@example.com"])).is_ok() }
-                let live = Live.open(config)?
-                defer live.close()
-                assert sql_text(live, "SELECT count(*)::text FROM club_visits") == "1"
-            } }
+                    for _ in 0..2 { assert (try init_db(config, ["init-db", "http://site.test", "admin", PASSWORD, "admin@example.com"])).is_ok() }
+                    let live = Live.open(config)?
+                    defer live.close()
+                    assert sql_text(live, "SELECT count(*)::text FROM club_visits") == "1"
+                } } }
+            }
         }
     }
 }

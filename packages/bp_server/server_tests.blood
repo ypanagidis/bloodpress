@@ -126,7 +126,7 @@ test "es-reindex reads its flags in any order and refuses the rest" {
 }
 
 test "es-reindex needs an Elasticsearch, and says so before it opens the database" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), NoPlugins } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), bp.front.PageStore.Memory(bp.front.PageCache.open(bp.front.PageCacheConfig {})?), NoPlugins } {
         let nowhere = ServerConfig { db: bp.db.DbConfig { port: 1 } }
         match try es_reindex(nowhere, ["es-reindex"]) {
             .Ok(_) => { assert false }
@@ -304,9 +304,9 @@ priv fn close_scratch_db(move db: bp.db.Db, config: ServerConfig) needs { SiteIo
     let _ = try std.sys.Fs.remove_tree(config.uploads_dir)
 }
 
-priv fn open_fixture() -> Fixture needs { SiteIo, SitePlugins } fails { bp.core.BpError, std.sys.IoError, std.Malformed, std.os.Errno } { open_fixture_with(bp.search.EsConfig {})? }
+priv fn open_fixture() -> Fixture needs { SiteIo, bp.front.PageStore, SitePlugins } fails { bp.core.BpError, std.sys.IoError, std.Malformed, std.os.Errno } { open_fixture_with(bp.search.EsConfig {})? }
 
-priv fn open_fixture_with(es: bp.search.EsConfig) -> Fixture needs { SiteIo, SitePlugins } fails { bp.core.BpError, std.sys.IoError, std.Malformed, std.os.Errno } {
+priv fn open_fixture_with(es: bp.search.EsConfig) -> Fixture needs { SiteIo, bp.front.PageStore, SitePlugins } fails { bp.core.BpError, std.sys.IoError, std.Malformed, std.os.Errno } {
     let (db, config) = open_scratch_db(es)?
     let live = provide { bp.db.Database.Using(db) } { try Live.open(config) }
     match move live {
@@ -353,10 +353,10 @@ priv fn between(s: str, from: str, to: str) -> str {
 }
 
 test "every kind of address reaches its handler" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), NoPlugins } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), bp.front.PageStore.Memory(bp.front.PageCache.open(bp.front.PageCacheConfig {})?), NoPlugins } {
         let f = open_fixture()?
         defer close_fixture(move f)
-        provide { bp.db.Database.Using(f.db) } {
+        provide { bp.db.Database.Using(f.db) } { provide { bp.search.Search.Elasticsearch(f.config.es) } {
         let live: view Live = f.live
         let health = get(live, "/healthz")
         assert health.status == 200 && body_of(health) == "{\"status\":\"ok\",\"version\":\"${bp.core.VERSION}\"}"
@@ -385,15 +385,15 @@ test "every kind of address reaches its handler" {
         assert home.status == 200 && body_of(home).contains("Hello world!") && body_of(home).contains("</html>")
         assert get(live, "/no/such/page/").status == 404 && live.handle(ask("POST", "/", "", "a=b")).status == 405
         assert body_of(get(live, "/sitemap.xml")).contains("<sitemapindex") && get(live, "/wp-sitemap.xml").status == 200
-        }
+        } }
     } }
 }
 
 test "a cached page needs no worker, and a write makes it stale" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), NoPlugins } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), bp.front.PageStore.Memory(bp.front.PageCache.open(bp.front.PageCacheConfig {})?), NoPlugins } {
         let f = open_fixture()?
         defer close_fixture(move f)
-        provide { bp.db.Database.Using(f.db) } {
+        provide { bp.db.Database.Using(f.db) } { provide { bp.search.Search.Elasticsearch(f.config.es) } {
         let live: view Live = f.live
         let plain = ask("GET", "/", "", "")
         assert live.quick(plain) is .None
@@ -416,20 +416,20 @@ test "a cached page needs no worker, and a write makes it stale" {
             // A draft that stays one changes nothing.
             let draft = PostFacts { post: .Some(bp.core.Post { id: 999, post_status: "draft" }) }
             let _ = after_rest_write(state, .Post { id: 999 }, draft, "{\"id\":999}")
-            assert state.front.page_cache.get(bp.front.page_key("GET", "/", "", []) ?? "", bp.front.PageRequest {}, std.sys.Clock.now()).is_some()
+            assert bp.front.PageStore.get(bp.front.page_key("GET", "/", "", []) ?? "", bp.front.PageRequest {}, std.sys.Clock.now()).is_some()
             let _ = after_rest_write(state, .Post { id: 1 }, facts, "{\"id\":1}")
         })
         drop_state(move s)
         assert live.quick(plain) is .None && body_of(live.handle(plain)).contains("Changed title")
-        }
+        } }
     } }
 }
 
 test "logging in, saving settings and seeing them at once" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), NoPlugins } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), bp.front.PageStore.Memory(bp.front.PageCache.open(bp.front.PageCacheConfig {})?), NoPlugins } {
         let f = open_fixture()?
         defer close_fixture(move f)
-        provide { bp.db.Database.Using(f.db) } {
+        provide { bp.db.Database.Using(f.db) } { provide { bp.search.Search.Elasticsearch(f.config.es) } {
         let live: view Live = f.live
         let cookie = log_in(live)
         // One for the admin screens, one for plugins and one for the site: none may get lost.
@@ -443,7 +443,7 @@ test "logging in, saving settings and seeing them at once" {
         assert saved.status == 302
         assert body_of(get(live, "/")).contains("Renamed Site")
         assert !live.refresh()?
-        }
+        } }
     } }
 }
 
@@ -461,10 +461,10 @@ priv fn sql_text(_live: Live, sql: str) -> str needs { bp.db.Database, SiteIo } 
 }
 
 test "secrets are made once and kept, and a missing schema is no site" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), NoPlugins } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), bp.front.PageStore.Memory(bp.front.PageCache.open(bp.front.PageCacheConfig {})?), NoPlugins } {
         let f = open_fixture()?
         defer close_fixture(move f)
-        provide { bp.db.Database.Using(f.db) } {
+        provide { bp.db.Database.Using(f.db) } { provide { bp.search.Search.Elasticsearch(f.config.es) } {
             let a = fill_secrets(bp.core.SecretKeys { nonce_key: "given" })?
             let b = fill_secrets(bp.core.SecretKeys {})?
             assert a.nonce_key == "given" && a.auth_key.len() == 64 && a.auth_key == b.auth_key && a.jwt_secret == b.jwt_secret
@@ -482,7 +482,7 @@ test "secrets are made once and kept, and a missing schema is no site" {
                 }
                 .Err(e) => { assert e.message() == NO_SCHEMA }
             }
-        }
+        } }
     } }
 }
 
@@ -536,10 +536,10 @@ priv fn all_clients(clients: [u64], port: u16, asks: [(str, str)], server: http.
 }
 
 test "many keep-alive clients are served at once by few workers" {
-    provide { std.sys.Host, std.tasks.PoolTasks } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), NoPlugins } {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), bp.front.PageStore.Memory(bp.front.PageCache.open(bp.front.PageCacheConfig {})?), NoPlugins } {
         let f = open_fixture()?
         defer close_fixture(move f)
-        provide { bp.db.Database.Using(f.db) } {
+        provide { bp.db.Database.Using(f.db) } { provide { bp.search.Search.Elasticsearch(f.config.es) } {
         let signals = std.sys.Signals.open([.Usr1])?
         defer { let _ = try std.sys.Signals.close(move signals) }
         let (server, handle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 2000 })?
@@ -556,7 +556,7 @@ test "many keep-alive clients are served at once by few workers" {
             asking.join_ok()
         }
         assert good == 48 * asks.len()
-        }
+        } }
     } }
 }
 
@@ -607,7 +607,7 @@ test "Bedrock: its addresses are WordPress's own by another name" {
 }
 
 test "Bedrock: files of the site, and the admin side below /wp" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), NoPlugins } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), bp.front.PageStore.Memory(bp.front.PageCache.open(bp.front.PageCacheConfig {})?), NoPlugins } {
         let schema = "bpsrvt_${bp.core.random_hex(6)?}"
         let root = "/tmp/$schema"
         make_bedrock(root)?
@@ -616,7 +616,7 @@ test "Bedrock: files of the site, and the admin side below /wp" {
         defer drop_schema(schema)
         let config = ServerConfig { db: admin_db(schema), wp_assets_dir: WP, themes_dir: "$root/app/themes", plugins_dir: "$root/app/plugins", uploads_dir: "$root/uploads", workers: 4, active_theme: "daily", placeholders: true, permalinks: "/%category%/%postname%/" }
         let db = bp.db.Db.open(config.db)?
-        provide { bp.db.Database.Postgres(move db) } {
+        provide { bp.db.Database.Postgres(move db) } { provide { bp.search.Search.Elasticsearch(config.es) } {
         let live = Live.open(config)?
         defer live.close()
         for both in ["app", "wp-content"] {
@@ -638,17 +638,17 @@ test "Bedrock: files of the site, and the admin side below /wp" {
         run_sql(live, "UPDATE bp_options SET option_value = '' WHERE option_name = 'permalink_structure'")
         live.tick(false)
         assert get(live, "/uncategorized/hello-world/").status == 200
-        }
+        } }
     } }
 }
 
 test "the folders of Bedrock are not there for a plain WordPress" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), NoPlugins } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), bp.front.PageStore.Memory(bp.front.PageCache.open(bp.front.PageCacheConfig {})?), NoPlugins } {
         let f = open_fixture()?
         defer close_fixture(move f)
-        provide { bp.db.Database.Using(f.db) } {
+        provide { bp.db.Database.Using(f.db) } { provide { bp.search.Search.Elasticsearch(f.config.es) } {
         for p in ["/app/themes/ipsum/style.css", "/wp/wp-login.php", "/wp-content/plugins/clock/clock.js", "/wp-content/uploads/nothing.jpg"] { assert "$p ${get(f.live, p).status}" == "$p 404" }
-        }
+        } }
     } }
 }
 
@@ -669,10 +669,10 @@ priv fn route_goal(r: http.Response) -> str fails { std.json.Bad } { std.json.Cu
 priv fn epoch_of(r: http.Response) -> u64 { std.num.parse_u64(r.header("X-BP-Cache-Epoch") ?? "") ?? 0 }
 
 test "route API: any page as JSON, kept without a worker" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), NoPlugins } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), bp.front.PageStore.Memory(bp.front.PageCache.open(bp.front.PageCacheConfig {})?), NoPlugins } {
         let f = open_fixture()?
         defer close_fixture(move f)
-        provide { bp.db.Database.Using(f.db) } {
+        provide { bp.db.Database.Using(f.db) } { provide { bp.search.Search.Elasticsearch(f.config.es) } {
         let live: view Live = f.live
         let hello = body_of(get(live, "/")).split("href=\"http://site.test")
         let article = ""
@@ -700,15 +700,15 @@ test "route API: any page as JSON, kept without a worker" {
         for r in [live.handle(ask("HEAD", route_target("/", ""), "", "")), live.quick(ask("HEAD", route_target("/", ""), "", "")) ?? http.Response.status(500)] { assert r.status == 200 && r.body.as_bytes().len() == 0 && r.body.len() == first.body.len() && epoch_of(r) == epoch_of(first) }
         // Other methods and routes beside it are what they were.
         assert live.handle(ask("POST", route_target("/", ""), "", "")).status == 404 && get(live, "/wp-json/bp/v1/routes").status == 404 && live.quick(ask("GET", "/wp-json/", "", "")) is .None
-        }
+        } }
     } }
 }
 
 test "route API: the epoch only goes up, also when the site is loaded again" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), NoPlugins } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), bp.front.PageStore.Memory(bp.front.PageCache.open(bp.front.PageCacheConfig {})?), NoPlugins } {
         let f = open_fixture()?
         defer close_fixture(move f)
-        provide { bp.db.Database.Using(f.db) } {
+        provide { bp.db.Database.Using(f.db) } { provide { bp.search.Search.Elasticsearch(f.config.es) } {
         let live: view Live = f.live
         let at = route_target("/", "")
         let one = epoch_of(get(live, at))
@@ -730,7 +730,7 @@ test "route API: the epoch only goes up, also when the site is loaded again" {
         assert epoch_of(three) > epoch_of(two) && body_of(three).contains("\"site_name\":\"Renamed\"")
         // Without the plugins the table of redirects is not asked first, as for pages.
         assert route_kind(get(live, route_target("/no/such/", "")))? == "not_found 404" && route_kind(get(live, route_target("/newspapers-efimerides/", "")))? == "not_found 404"
-        }
+        } }
     } }
 }
 
@@ -798,10 +798,10 @@ priv fn json_at(json: str, path: [str]) -> str fails { std.json.Bad } {
 }
 
 test "status: how the server is, for anyone and without secrets" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), NoPlugins } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), bp.front.PageStore.Memory(bp.front.PageCache.open(bp.front.PageCacheConfig {})?), NoPlugins } {
         let f = open_fixture()?
         defer close_fixture(move f)
-        provide { bp.db.Database.Using(f.db) } {
+        provide { bp.db.Database.Using(f.db) } { provide { bp.search.Search.Elasticsearch(f.config.es) } {
         let live: view Live = f.live
         let _ = get(live, "/")
         let _ = get(live, "/")
@@ -818,12 +818,12 @@ test "status: how the server is, for anyone and without secrets" {
         let head = live.handle(ask("HEAD", STATUS_AT, "", ""))
         assert head.status == 200 && head.body.as_bytes().len() == 0
         assert live.handle(ask("POST", STATUS_AT, "", "")).status == 404
-        }
+        } }
     } }
 }
 
 test "status: an Elasticsearch and a Redis out of reach are told, their secrets are not" {
-    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), NoPlugins } {
+    provide { std.sys.Host } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), bp.front.PageStore.Memory(bp.front.PageCache.open(bp.front.PageCacheConfig {})?), NoPlugins } {
         let f = open_fixture_with(bp.search.EsConfig { url: "http://127.0.0.1:1", index: "bp_test", username: "es-USER", password: "es-SECRET", api_key: "es-KEY" })?
         defer close_fixture(move f)
         let config = f.config.clone()
@@ -831,7 +831,7 @@ test "status: an Elasticsearch and a Redis out of reach are told, their secrets 
         config.db.redis_port = 1
         config.db.redis_password = "redis-SECRET"
         let db = bp.db.Db.open(config.db)?
-        provide { bp.db.Database.Postgres(move db) } {
+        provide { bp.db.Database.Postgres(move db) } { provide { bp.search.Search.Elasticsearch(config.es) } {
             let live = Live.open(config)?
             defer live.close()
             let json = body_of(get(live, STATUS_AT))
@@ -841,7 +841,7 @@ test "status: an Elasticsearch and a Redis out of reach are told, their secrets 
             // Saving goes on without them.
             let lines = json_lines(live)
             assert live.handle(ask("POST", "/wp-json/wp/v2/posts/1", lines, "{\"title\":\"Saved\"}")).status == 200 && body_of(get(live, "/?s=saved")).contains("Saved")
-        }
+        } }
     } }
 }
 
@@ -872,7 +872,7 @@ priv fn link_with(html: str, part: str) -> str {
 }
 
 test "Elasticsearch follows every write of an article" {
-    provide { std.sys.Host, std.tasks.PoolTasks } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), NoPlugins } {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { bp.core.Secrets.Fixed(bp.core.SecretKeys.generate()?), bp.db.ObjectCache.Live(bp.db.BpCache.open(bp.db.CacheConfig { max_entries: 1000, max_bytes: 16_000_000, shards: 4 })?), bp.front.PageStore.Memory(bp.front.PageCache.open(bp.front.PageCacheConfig {})?), NoPlugins } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 32 })?
         defer std.sys.Net.close_quiet(move listener)
         let es: Mutex<FakeEs> = Mutex.new(FakeEs {})
@@ -880,7 +880,7 @@ test "Elasticsearch follows every write of an article" {
         let stop: Atomic<u32> = Atomic.new(0)
         let f = open_fixture_with(bp.search.EsConfig { url: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}", index: "bp_test", password: "SECRET" })?
         defer close_fixture(move f)
-        provide { bp.db.Database.Using(f.db) } {
+        provide { bp.db.Database.Using(f.db) } { provide { bp.search.Search.Elasticsearch(f.config.es) } {
         scope {
             let server = fork { fake_es_serve(listener, stop, es) }
             defer {
@@ -904,7 +904,7 @@ test "Elasticsearch follows every write of an article" {
             wrong.db.schema = "bpsrvt_no_such_schema"
             assert (try es_reindex(wrong, ["es-reindex", "--recreate"])).is_err() && fake_es_asked(es).len() == 0
         }
-        }
+        } }
     } }
 }
 
